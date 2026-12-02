@@ -1,0 +1,31 @@
+// node-bramble-terminal = wasmnet's netstack + wasmshim's image provider + our bramble-terminal
+// component: a Linux laptop on a site's LAN, a device of the playground (decision 0039).
+//
+// The terminal's `wasi:sockets` are the netstack's, and so are its ping sockets, TCP abort and
+// list of interfaces (`wasmnet:sockets-ext`); its root filesystem is the provider's
+// (`linux:host`), which `cargo run -p xtask -- build` builds with the image of
+// `components/bramble-terminal/image/terminal.toml` compiled in. Every other import (clocks,
+// random, stdio, arguments, and the netstack's wasmnet:link wire and log) goes to the host with
+// `...`. The device exports the netstack's device side and the terminal's `wasi:cli/run`,
+// renamed `app-bramble-terminal`.
+package bramble:node-bramble-terminal;
+
+let net = new wasmnet:netstack { ... };
+
+let image = new wasmshim:linux-image { ... };
+
+let terminal = new bramble:terminal {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    "wasi:sockets/ip-name-lookup@0.3.0": net["wasi:sockets/ip-name-lookup@0.3.0"],
+    "wasmnet:sockets-ext/tcp@0.1.0": net["wasmnet:sockets-ext/tcp@0.1.0"],
+    "wasmnet:sockets-ext/icmp@0.1.0": net["wasmnet:sockets-ext/icmp@0.1.0"],
+    "wasmnet:sockets-ext/interfaces@0.1.0": net["wasmnet:sockets-ext/interfaces@0.1.0"],
+    "linux:host/blob@0.1.1": image["linux:host/blob@0.1.1"],
+    "linux:host/blob-words@0.1.1": image["linux:host/blob-words@0.1.1"],
+    ...
+};
+
+export net["wasmnet:link/device@0.1.0"];
+export net["wasmnet:link/lifecycle@0.1.0"];
+export net["wasmnet:link/counters@0.1.0"];
+export terminal["wasi:cli/run@0.3.0"] as "app-bramble-terminal";

@@ -68,11 +68,13 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 # Each component, for its own target:
 for p in bramble-node bramble-client bramble-fabric bramble-front bramble-disk \
-         bramble-app-pages bramble-app-noticeboard karyon-wasi; do
+         bramble-app-pages bramble-app-noticeboard bramble-terminal karyon-wasi; do
   cargo clippy --target wasm32-wasip2 -p $p --all-targets -- -D warnings
 done
 # wasmnet's netstack, switch and router, built from the pinned wasmnet revision; our
-# components; the composed nodes (compositions/*.wac); all validated. Writes
+# components; the composed nodes (compositions/*.wac); all validated. The terminal's root
+# filesystem is packed by wasmshim's packer from its recipe, its two programs downloaded over
+# https once (toybox from landley.net, curl from github.com) and checked by SHA-256. Writes
 # target/components/. The first run builds wasmnet's components (a few minutes).
 cargo run -p xtask -- build
 cargo test --workspace
@@ -80,7 +82,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 # The protocol crates and the components also run their tests as wasm, inside wasmtime:
 for p in bramble-membership bramble-gossip bramble-state bramble-store bramble-apps \
          bramble-facts bramble-appnet bramble-fabric bramble-front bramble-disk bramble-node \
-         bramble-client bramble-app-pages bramble-app-noticeboard karyon-wasi; do
+         bramble-client bramble-app-pages bramble-app-noticeboard bramble-terminal karyon-wasi; do
   CARGO_TARGET_WASM32_WASIP2_RUNNER=wasmtime cargo test --target wasm32-wasip2 -p $p
 done
 ```

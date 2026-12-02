@@ -1,0 +1,127 @@
+# The terminal's root filesystem (decision 0039): a recipe for wasmshim's packer
+# (`wasmshim-image-pack`, `docs/design/image-format.md` in wasmshim), which
+# `cargo run -p xtask -- build` runs. Every download is pinned by URL and SHA-256, checked before
+# use; nothing downloaded is executed or extracted on the host. Every program is a static AArch64
+# Linux binary.
+#
+# - toybox 0.8.15, toybox's own release build (0BSD; the musl C library linked into it: MIT), as
+#   in wasmshim's `images/toybox.toml`. Its SHA-256 matches the sums the release announcement
+#   publishes (lists.landley.net, toybox, 2026-October, 010015). A multi-call binary: the
+#   commands a person types on the LAN are links to it.
+# - curl 8.11.0, moparisthebest/static-curl's release build (curl's MIT-style licence, and its
+#   TLS library's own), the last release with an AArch64 binary; the SHA-256 is the one the
+#   release publishes in its sha256sum.txt.
+# - `/etc/resolv.conf` names the node's DNS stub, `127.0.0.53` (wasmshim's `--dns-stub`, which the
+#   terminal is run with): the programs' resolvers (musl's, curl's, toybox's `host`) know no
+#   multicast DNS, and the stub answers from the netstack's resolver, which asks `.local` names by
+#   multicast DNS on the LAN.
+
+description = "toybox 0.8.15 and curl 8.11.0 (static, aarch64): a laptop's shell for the playground's LAN"
+
+[[artifact]]
+url = "https://landley.net/toybox/downloads/binaries/0.8.15/toybox-aarch64"
+sha256 = "be360e78774c9ad599f2c0a606a2a7579840f9957ffccdc9898b0dd8e3f87e88"
+kind = "file"
+path = "bin/toybox"
+
+[[artifact]]
+url = "https://github.com/moparisthebest/static-curl/releases/download/v8.11.0/curl-aarch64"
+sha256 = "1b050abd1669f9a2ac29b34eb022cdeafb271dce5a4fb57d8ef8fadff6d7be1f"
+kind = "file"
+path = "bin/curl"
+
+[[symlink]]
+path = "bin/sh"
+target = "toybox"
+
+[[symlink]]
+path = "bin/ping"
+target = "toybox"
+
+[[symlink]]
+path = "bin/ping6"
+target = "toybox"
+
+[[symlink]]
+path = "bin/wget"
+target = "toybox"
+
+[[symlink]]
+path = "bin/nc"
+target = "toybox"
+
+[[symlink]]
+path = "bin/host"
+target = "toybox"
+
+[[symlink]]
+path = "bin/hostname"
+target = "toybox"
+
+[[symlink]]
+path = "bin/uname"
+target = "toybox"
+
+[[symlink]]
+path = "bin/cat"
+target = "toybox"
+
+[[symlink]]
+path = "bin/echo"
+target = "toybox"
+
+[[symlink]]
+path = "bin/ls"
+target = "toybox"
+
+[[symlink]]
+path = "bin/grep"
+target = "toybox"
+
+[[symlink]]
+path = "bin/head"
+target = "toybox"
+
+[[symlink]]
+path = "bin/sleep"
+target = "toybox"
+
+[[dir]]
+path = "etc"
+
+[[dir]]
+path = "root"
+mode = "700"
+
+[[dir]]
+path = "tmp"
+mode = "1777"
+
+[[file]]
+path = "etc/hosts"
+content = "127.0.0.1\tlocalhost\n::1\tlocalhost\n"
+
+[[file]]
+path = "etc/resolv.conf"
+content = "nameserver 127.0.0.53\n"
+
+[[file]]
+path = "etc/os-release"
+content = """
+NAME="Bramble terminal"
+ID=toybox
+VERSION_ID=0.8.15
+PRETTY_NAME="toybox 0.8.15 and curl 8.11.0 on wasmshim"
+"""
+
+[[file]]
+path = "etc/passwd"
+content = "root:x:0:0:root:/root:/bin/sh\n"
+
+[[file]]
+path = "etc/group"
+content = "root:x:0:\n"
+
+[[file]]
+path = "etc/hostname"
+content = "laptop\n"

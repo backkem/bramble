@@ -27,7 +27,7 @@
 import { serveRun } from './codelib-web/dist/worker/index.js';
 import { Network, type JournalEntry, type Outcome } from './network.js';
 import { FrameReader, RECORDS, bound } from './frames.js';
-import { STEP_MS, readLine, type Action, type Applied, type Done, type FromRun, type Init, type Line, type Memory, type ToRun } from './protocol.js';
+import { STEP_MS, readLine, typable, type Action, type Applied, type Done, type FromRun, type Init, type Line, type Memory, type Said, type ToRun } from './protocol.js';
 import {
   GW_PORT,
   INTERNET_LATENCY,
@@ -184,7 +184,7 @@ serveRun<Init, Done>(async (init, ctx) => {
    * instance is gone, and the node answers a line typed in the instant it starts. Remove once
    * wasmnet drops a released instance's stdin read.
    */
-  const booting: ({ lines: string[]; booted: boolean } | null)[] = Array(boxes).fill(null);
+  const booting: ({ lines: { line: string; by: 'page' | 'you' }[]; booted: boolean } | null)[] = Array(boxes).fill(null);
   let visitorAt = world.visitorAt;
   let looked = 0;
   /** Each visitor's request in flight, by its id. */
@@ -196,6 +196,10 @@ serveRun<Init, Done>(async (init, ctx) => {
   let digest = '';
   let batchText = '';
   let lines: Line[] = [];
+  /** The boxes' lines as printed and the lines typed to them, this step (the machine room's console). */
+  let said: Said[] = [];
+  /** A box was made, or the simulator journalled a link added or removed: the page is told the links again. */
+  let linksChanged = true;
   const boxOf = (device: string) => world.boxes.findIndex((b) => b.device === device);
 
   const read = (fresh: JournalEntry[]) => {
@@ -204,9 +208,11 @@ serveRun<Init, Done>(async (init, ctx) => {
       batchText += `${entryText(e)}\n`;
       const at = Number(e.at) / 1e6;
       if (e.record === 'event') {
+        if (e.kind === 'link-added' || e.kind === 'link-removed') linksChanged = true;
         lines.push({ at, device: e.device, rec: 'event', kind: e.kind, f: Object.fromEntries(e.fields) });
         continue;
       }
+      if (e.record === 'output' && boxOf(e.device) >= 0) said.push({ at, box: boxOf(e.device), rec: e.stream === 'stdout' ? 'out' : 'err', text: e.line });
       if (e.record !== 'output' || e.stream !== 'stdout') continue;
       const { kind, f } = readLine(e.line);
       lines.push({ at, device: e.device, rec: 'out', kind, f });
@@ -241,10 +247,14 @@ serveRun<Init, Done>(async (init, ctx) => {
       }
     }
   };
-  const stdin = (device: string, line: string, at: bigint) => {
-    const held = booting[boxOf(device)];
-    if (held) held.lines.push(line);
+  /** Types `line` to `device`: by the page playing the owner, or by the person (the machine room's console). The console is told what a box was typed, and when. */
+  const stdin = (device: string, line: string, at: bigint, by: 'page' | 'you' = 'page') => {
+    const box = boxOf(device);
+    const held = booting[box];
+    const ms = Number(at) / 1e6;
+    if (held) held.lines.push({ line, by });
     else net.op({ kind: 'stdin', device, bytes: `${line}\n`, at });
+    if (box >= 0) said.push({ at: ms, box, rec: 'in', text: line, by, ...(held ? { held: true } : {}) });
   };
 
   // ---- what the person does ----
@@ -269,6 +279,27 @@ serveRun<Init, Done>(async (init, ctx) => {
     else if (m.type === 'stop') stopping = true;
     else if (m.type === 'tail') frames.want(m.want);
     else if (m.type === 'frames') frames.demand();
+    else if (m.type === 'packets') frames.packets(m.want, m.box);
+    else if (m.type === 'frame' || m.type === 'pcap') asks.push(m);
+  };
+  /** What the page asked of the captures, answered between steps: never while the simulator runs. */
+  const asks: Extract<ToRun, { type: 'frame' | 'pcap' }>[] = [];
+  const answer = () => {
+    for (const a of asks.splice(0)) {
+      if (a.type === 'frame') post({ type: 'frame', id: a.id, frame: frames.bytes(a.li, a.n) });
+      else {
+        const c = frames.capture(a.li);
+        if (c) ctx.post({ type: 'pcap', id: a.id, link: c.link, bytes: c.bytes } satisfies FromRun, [c.bytes.buffer as ArrayBuffer]);
+      }
+    }
+  };
+  /** The links the page was last told of: told again when the network has more. */
+  let linksTold = 0;
+  const tellLinks = () => {
+    const all = net.links();
+    if (all.length === linksTold) return;
+    linksTold = all.length;
+    post({ type: 'links', links: all.map((l) => l.name) });
   };
 
   /** The links from box `b`'s devices to its place's switch: its own cable, its router's uplink and its front's cable (`ends` narrows the devices). */
@@ -340,12 +371,19 @@ serveRun<Init, Done>(async (init, ctx) => {
       uplinkUp[action.site] = action.up;
     } else if (action.kind === 'add' && !made[action.box] && world.boxes[action.box]?.added && ids[0] !== null) {
       await make(action.box, ids[0]!);
+      linksChanged = true;
     } else if (action.kind === 'invite' && made[action.box] && inviteFor[action.box] === null && !awaiting.includes(action.box)) {
       stdin(world.boxes[0]!.device, 'invite', at);
       awaiting.push(action.box);
     } else if (action.kind === 'move' && visitorAt !== action.site && visitorOf[action.site]) {
       visitorAt = action.site;
       nextLook = 0;
+    } else if (action.kind === 'type' && made[action.box] && on[action.box]) {
+      // A line from the machine room's console, typed to the node as the owner's are; one the
+      // page refuses (typable) changes nothing and is not recorded.
+      const t = typable(action.line);
+      if (!('line' in t)) return;
+      stdin(world.boxes[action.box]!.device, t.line, at, 'you');
     } else return;
     applied.push(done);
     // Told to the page after this step's lines, which all happened before it (decision 0032,
@@ -381,6 +419,7 @@ serveRun<Init, Done>(async (init, ctx) => {
   for (const m of inbox.splice(0)) onRun(m);
   anchor();
   while (!stopping) {
+    answer();
     if (init.untilStep !== undefined && step >= init.untilStep) break;
     if (!replay) {
       if (paused && !digestAsked) {
@@ -417,7 +456,7 @@ serveRun<Init, Done>(async (init, ctx) => {
     for (const [i, held] of booting.entries()) {
       if (!held?.booted) continue;
       booting[i] = null;
-      for (const line of held.lines) stdin(world.boxes[i]!.device, line, at);
+      for (const l of held.lines) stdin(world.boxes[i]!.device, l.line, at, l.by);
     }
 
     // What the person did, then what the owner does.
@@ -441,6 +480,7 @@ serveRun<Init, Done>(async (init, ctx) => {
         awaiting.push(i);
       }
       started = true;
+      linksChanged = true;
     }
     for (let i = 1; i < boxes; i++) {
       if (!joinSent[i] && made[i] && ids[i] !== null && inviteFor[i] !== null) {
@@ -484,8 +524,13 @@ serveRun<Init, Done>(async (init, ctx) => {
       nextMap = ms + MAP_EVERY;
     }
 
-    post({ type: 'step', step, ms, lines, frames: frames.read(step, ms), sent: performance.timeOrigin + performance.now() });
+    if (linksChanged) {
+      linksChanged = false;
+      tellLinks();
+    }
+    post({ type: 'step', step, ms, lines, said, frames: frames.read(step, ms), sent: performance.timeOrigin + performance.now() });
     lines = [];
+    said = [];
     for (const done of appliedNow.splice(0)) post({ type: 'applied', applied: done });
     if (step % MEMORY_EVERY === 0) post({ type: 'memory', step, memory: memory() });
     if (digestAsked && replay) {

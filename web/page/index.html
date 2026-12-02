@@ -77,16 +77,16 @@
       <label class="small" for="speed">speed</label>
       <select id="speed" aria-label="How fast the boxes’ time runs"><option value="0.5">½×</option><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option></select>
       <button id="reset" type="button">Start over</button>
+      <button id="mrOpen" class="mrlink" type="button" aria-expanded="false" aria-controls="mr" title="The machine room: the wiring, the nodes’ consoles, every packet, the component files, everything that happened"><span class="pr">&gt;</span>machine room</button>
     </div>
     <p class="runline small" id="runline"></p>
-    <details class="history"><summary>Everything that happened</summary><ol id="history"></ol></details>
   </section>
 
   <aside class="visitor" aria-labelledby="capvis">
     <p class="cap" id="capvis">What a visitor sees</p>
     <div class="win">
-      <div class="winbar"><span class="dots"><i></i><i></i><i></i></span><span class="addr" id="addr">http://web/</span></div>
-      <div class="loadtrack"><div class="loadbar" id="loadbar"></div></div>
+      <div class="winbar"><span class="dots"><i></i><i></i><i></i></span><span class="reload" id="reload" aria-hidden="true"><svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg></span><span class="addr" id="addr">http://web/</span></div>
+      <div class="loadtrack"></div>
       <div class="where" id="where" role="group" aria-label="Where you are"><span>You are at</span><button type="button" data-s="0">home</button><button type="button" data-s="1">the cabin</button></div>
       <div class="nbhead"><h2>Our noticeboard</h2><p>Notes kept at home and at the cabin.</p></div>
       <form class="owner cur" id="owner">
@@ -184,5 +184,43 @@
   <svg id="fsvg" viewBox="0 0 1000 150" preserveAspectRatio="xMidYMid meet" aria-hidden="true"></svg>
   <div class="wrap"><span>Bramble · a mesh of home servers with no master</span></div>
 </footer>
+
+<!--
+  The machine room (decision 0038): docked to the bottom of the window, so the shelf and the
+  visitor's pane stay usable above it. The tabs are drawn from one list (src/drawer.ts, TABS).
+-->
+<section class="mr" id="mr" hidden aria-label="The machine room">
+  <div class="mrbar">
+    <span class="ttl">machine room</span>
+    <span class="mrtabs" id="mrTabs" role="tablist" aria-label="The machine room"></span>
+    <span class="sp"></span>
+    <button type="button" id="mrClose" aria-label="Close the machine room">Close</button>
+  </div>
+  <div class="mrbody">
+    <div class="mrpane" data-p="map" id="mrPane-map" role="tabpanel" aria-labelledby="mrTab-map" hidden>
+      <div class="mrsub" id="mapLayers"><span>what is plugged into what<span class="why">, as the run has it · click anything</span> · show</span><button type="button" data-l="addr" aria-pressed="true">addresses</button><button type="button" data-l="mesh" aria-pressed="true">links between nodes</button></div>
+      <div class="mrsplit"><div class="mrmap" id="mrMap"></div>
+        <div class="mrinfo"><pre class="mrdetail" id="mapInfo" tabindex="0" aria-label="What it is"></pre><div class="mapact" id="mapAct" hidden><button type="button" id="mapCon">Open its console</button><button type="button" id="mapPk">Its frames</button></div></div></div>
+    </div>
+    <div class="mrpane" data-p="con" id="mrPane-con" role="tabpanel" aria-labelledby="mrTab-con" hidden>
+      <div class="mrsub" id="mrBoxes"></div>
+      <pre class="mrlog" id="mrLog" tabindex="0" aria-label="What this box has printed, and what was typed to it"></pre>
+      <form class="mrprompt" id="mrForm"><label for="mrIn" id="mrPs">shed&gt;</label><input id="mrIn" autocomplete="off" spellcheck="false" placeholder="type to the node: map · objects · app-status board · front · appnet · stats" aria-describedby="mrPs"></form>
+    </div>
+    <div class="mrpane" data-p="pk" id="mrPane-pk" role="tabpanel" aria-labelledby="mrTab-pk" hidden>
+      <div class="mrsub"><span id="mrPkWhat"></span></div>
+      <div class="mrsub"><span id="mrPkBoxes"></span><span class="sp"></span><label for="mrLink">capture</label><select id="mrLink"></select><button type="button" id="mrPcap">Save</button></div>
+      <div class="mrsplit"><div class="mrlist" id="mrPk"></div><pre class="mrdetail" id="mrHex" tabindex="0" aria-label="The frame’s layers and bytes"></pre></div>
+    </div>
+    <div class="mrpane" data-p="cmp" id="mrPane-cmp" role="tabpanel" aria-labelledby="mrTab-cmp" hidden>
+      <div class="mrsub"><span>the files this tab runs, as <code>cargo run -p xtask -- web</code> staged them, hashed from their bytes · click one for its interface</span></div>
+      <div class="mrsplit"><div class="mrlist" id="mrCmp"></div><pre class="mrdetail" id="mrWit" tabindex="0" aria-label="The file’s interface"></pre></div>
+    </div>
+    <div class="mrpane" data-p="log" id="mrPane-log" role="tabpanel" aria-labelledby="mrTab-log" hidden>
+      <div class="mrsub"><span>everything that happened, as the story told it from the run’s lines, the newest last</span></div>
+      <div class="mrlog"><ol class="history" id="history"></ol></div>
+    </div>
+  </div>
+</section>
 </body>
 </html>

@@ -9,6 +9,7 @@ members = [
     "components/bramble-front",
     "components/bramble-facts",
     "components/bramble-node",
+    "components/bramble-terminal",
     "components/karyon-wasi",
     # Apps: `bramble-app-<name>` in `apps/<name>/`.
     "apps/pages",
@@ -108,3 +109,17 @@ httparse = { version = "=1.10.1", default-features = false }
 # others: the bindings of wasmnet's app world, and its DNS codec for mDNS.
 wasmnet-app-kit = { git = "https://github.com/backkem/wasmnet", rev = "1e390cc28b70e45ea1070fd96a0f00758b8214f1" }
 wasmnet-wire = { git = "https://github.com/backkem/wasmnet", rev = "1e390cc28b70e45ea1070fd96a0f00758b8214f1" }
+#
+# wasmshim, for the playground's terminal (decision 0039): unmodified AArch64 Linux programs in a
+# WASI 0.3 component. Every wasmshim dependency names one revision of the public repository;
+# `cargo run -p xtask -- build` builds its image provider from that checkout and packs the
+# terminal's image with its packer. It pins the same wit-bindgen and wasip3 as wasmnet.
+# The node, as a library: no `wasi:cli/run` export of its own (`export` off), sockets over
+# `wasi:sockets@0.3` (`net`), its image from a composed provider (`blob-words`).
+wasmshim-linux-node = { git = "https://github.com/backkem/wasmshim", rev = "bae894af105768b2bc2b825009e4a75fb7a9ef88", default-features = false, features = ["net", "blob-words"] }
+# The personality's configuration (the CPU, the interfaces netlink reports).
+wasmshim-linux = { git = "https://github.com/backkem/wasmshim", rev = "bae894af105768b2bc2b825009e4a75fb7a9ef88" }
+# The empty ahead-of-time translation object the node links against.
+wasmshim-aarch64-translate = { git = "https://github.com/backkem/wasmshim", rev = "bae894af105768b2bc2b825009e4a75fb7a9ef88" }
+# Root filesystem images from recipes of pinned, hash-checked downloads (xtask).
+wasmshim-image-pack = { git = "https://github.com/backkem/wasmshim", rev = "bae894af105768b2bc2b825009e4a75fb7a9ef88" }

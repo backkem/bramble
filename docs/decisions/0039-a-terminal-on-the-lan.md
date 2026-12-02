@@ -1,7 +1,8 @@
 # 0039. A terminal on the LAN: stock Linux programs as one more device
 
-Status: accepted for the spike of rung O13 ("The opening-up ladder", `PLAN.md`). It answers the
-spike's questions and says what a build would be; it builds no tab. Builds on 0013 (the store over
+Status: accepted for the spike of rung O13 ("The opening-up ladder", `PLAN.md`), and for the
+first part of its build ("The build, part one", at the end: the device, its image, the build and
+a check; the tab is part two). The spike answers its questions and says what a build would be. Builds on 0013 (the store over
 HTTP), 0023 and 0030 (a site's front and its LAN name), 0024 and 0027 (the node in a tab, the page
 reads a real run), 0032 (the page's way in) and 0037 (the simulator's records bounded).
 
@@ -219,6 +220,9 @@ instead of 33; toybox's shell, slower than busybox's, had not finished the loop 
 boxes' clock). Inferred: a value near 80 would keep the page's 4 to 1 on this machine; a slower
 machine needs more, and the run's own slow-step report is what would tell.
 
+*Corrected in "The build, part one": the growth is the guest shell's own, toybox's, natively
+too; the native run named below was busybox's shell. Nothing of the tab or of jco is in it.*
+
 **In the tab the terminal's memory grows while its guest runs, and natively it does not.**
 Observed: with the default CPU the terminal's memory went from 18.6 MiB to 222.8 MiB over 60,000
 polls of the busy loop (about 3.5 KiB per quantum of 100,000 instructions); with quanta ten times
@@ -346,3 +350,220 @@ spike.
    A question to look into with the kit, not a known fault of the node: wasmshim's own page runs
    short commands, where it would not show. To see it: `spikes/terminal/page`, the shell loop at
    30 s, the terminal's memory in `o13.log`.
+
+## The build, part one (2026-12-02)
+
+What the build of rung O13 needs outside the page (`web/src`, `web/page` and `web/test` are part
+two): the device as a member of the tree, its image, `xtask` building both, a check, and the CPU.
+The spike's code (`spikes/terminal`) is removed; it is in the tree's history.
+
+### The device: `components/bramble-terminal`
+
+**Where and what name.** It is neither a part of a box (a system or core component) nor an app
+of the mesh (`bramble-app-<name>`, run by the boxes from desired state): it is a device of the
+playground, a visitor's machine on a site's LAN. The tree already has one: `bramble-client`, the
+visitor's client, `components/bramble-client`, composed with the netstack by
+`compositions/bramble-client.wac`. The terminal is the same kind of thing and takes the same
+place and form: `components/bramble-terminal` (package `bramble-terminal`, `bramble:terminal`
+in compositions), `compositions/bramble-terminal.wac`, `node-bramble-terminal.wasm`. Not chosen:
+a new top-level directory for the playground's devices (one more place for two members, and
+`bramble-client` would have to move with it), and `bramble-app-terminal` (an app is what the
+boxes run; nothing of the mesh runs this).
+
+**What it is.** The spike's embedder, kept small: wasmshim's node as a library
+(`wasmshim-linux-node`, features `net` and `blob-words`, no `export`), its `SocketExt` the
+netstack's ICMP echo sockets and TCP abort and no-delay, composed (a failure returns from `run`).
+New: its `NodeExt::config` sets
+
+- **the CPU** (below), unless the node's arguments set it before the program (`src/lib.rs`, with
+  a property test: an option given is the node's, whatever else is there);
+- **the interfaces netlink reports**, from the netstack's own list
+  (`wasmnet:sockets-ext/interfaces`), unless `--iface` is given. This was asked of wasmshim in
+  the spike (its item 4); the node's `Config` already takes them, so the embedder does it and the
+  ask is withdrawn.
+
+wasmshim is a set of git dependencies at one revision of the public repository (`d33fa90`), the
+node's only on `wasm32` (`[target.'cfg(target_arch = "wasm32")'.dependencies]`): the native
+workspace checks build none of it but the packer `xtask` uses.
+
+**The image**, `components/bramble-terminal/image/terminal.toml`, a recipe for wasmshim's packer:
+toybox 0.8.15 (from landley.net) and curl 8.11.0 (moparisthebest/static-curl, from github.com),
+each pinned by URL and the SHA-256 its release publishes, links for the commands a person types,
+and `/etc/hosts` with `10.0.0.250 noticeboard.local`. The manifest names it:
+`[package.metadata.wasmshim] image = "image/terminal.toml"`. 4,274,176 bytes packed.
+
+### `xtask build` builds it, always
+
+`xtask/src/wasmshim.rs`, called from `build` as one step of its own (and from `web` for the
+staging), as wasmnet's components are found and built:
+
+1. `cargo metadata` names the member that asks for an image and where cargo checked out the
+   wasmshim revision (`wasmshim-linux-node`'s package).
+2. The image is packed by that revision's packer (`wasmshim-image-pack`, a dependency of
+   `xtask`): downloads once into `<target>/wasmshim-images/downloads/`, each checked by SHA-256
+   before every use; the tar is rewritten only when its bytes change, so the provider is not
+   rebuilt for nothing.
+3. wasmshim's image provider (`wasmshim-linux-image`) is built in the checkout with
+   `LINUX_IMAGE` naming the tar, `--locked`, into `<target>/wasmshim-<commit>/`, a directory per
+   revision as `wasmnet_target` does for wasmnet; it goes into wac's dependencies as
+   `wasmshim:linux-image`, and `compositions/bramble-terminal.wac` is composed with the others.
+4. `xtask web` stages a stripped copy (`wasm-tools strip -a`) and its import names in
+   `web/inputs/on-demand/bramble-terminal.{wasm,imports.json}`, apart from the components the
+   page loads at once, for the page to fetch when a visitor opens the terminal (part two).
+
+**Always, not behind a flag**: the check below runs with the other scenarios and needs the node,
+and the warm cost is nothing. The costs, measured on this workstation:
+
+| What | Cost |
+|---|---|
+| downloads, once | the wasmshim revision through cargo (its checkout 5.7 MB, its git database 1.4 MB), toybox 0.9 MB and curl 3.3 MB over https into `<target>/wasmshim-images/downloads/` |
+| the terminal's own build, cold (its dependencies alone, a fresh target directory) | 38 s, an upper bound of what it adds to a cold `xtask build` |
+| `xtask` itself, cold, with the packer | 57 s in a fresh target directory |
+| the image step, cold (packing, the provider's first build), the rest warm | 18.4 s of a 20 s `xtask build` |
+| the whole public tree, cold (export, then `xtask build` there: wasmnet's and every component) | 178 s wall (xtask's clock 130 s; the image step 20 s of it) |
+| `xtask build`, warm | 2.3 s, of which the image step 0.5 s |
+| the node | 11,583,889 bytes (4,101,672 gzipped); stripped for the page 8,040,678 (3,396,305 gzipped) |
+
+Measured while other builds ran on the same machine, so the cold times are high.
+
+The public tree carries it: the export includes the component, the composition and the recipe,
+its lockfile may name the public wasmshim (`LOCK_SOURCES`), and its scan is clean. The `ci` and
+`pages` workflows run `xtask build` (or `web`), so they fetch the wasmshim revision through cargo
+and the two programs over https (landley.net, github.com) with the runner's `curl`; the runner's
+`target/` cache keeps the downloads. `ci` lints and tests `bramble-terminal` for wasm with the
+other components. Checked: the exported tree, built on its own with `cargo run -p xtask -- build`
+in a fresh directory, fetched both programs, packed the same image (4,274,176 bytes, the same
+SHA-256) and composed `node-bramble-terminal.wasm`.
+
+### The check: `scenarios/tests/terminal.rs`
+
+Not ignored any more: it runs with the scenarios, and like them it fails with a message saying
+how to build the components when `node-bramble-terminal.wasm` is missing. The front scenarios'
+world with a laptop at each place (`t0` at home, `t1` at the cabin, both `10.0.0.160` and
+`fd00:1a::a0` on port 14 of their LAN, `--console --hostname laptop /bin/sh`), the same lines
+typed to both at the same times, at RNG seeds 1 and 2, each run twice with identical journals,
+captures and disks (`sites::replay`). Each laptop:
+
+- `ping -c 2 10.0.0.1`: two replies; `ping -c 2 -W 1 10.0.0.99`: 100 % loss;
+- `curl -sS http://noticeboard.local/notes`: its own place's board (`"site":"home"` at home,
+  `"site":"cabin"` at the cabin), by name through the way in;
+- `curl -sS 'http://[fd00:1a::1]:8080/board?list-type=2'`: a `ListBucketResult` of `board`;
+- `curl -sS http://10.0.0.1:8080/...`: refused (`curl: (7) Failed to connect to 10.0.0.1 port
+  8080`; the check also takes a reset, which busybox's `wget` saw in the spike);
+- `10.0.0.1` resolved by ARP to its own place's first box (`02:00:00:00:00:01` at home,
+  `02:00:00:00:00:03` at the cabin): the same address at the other place is another box.
+
+6.4 s for the four runs. The harness keeps `Sites::hosts` (another host on a site's LAN, from a
+file of the components directory) from the spike.
+
+### The CPU: 80 ns per instruction, quanta of a million
+
+The terminal's default (`bramble_terminal::NS_PER_INSN`, `QUANTUM`), from the measures:
+
+| CPU | Pace of the run in the tab while the guest is busy | Measure |
+|---|---|---|
+| wasmshim's default: 1 ns, quanta of 100,000 | 0.05 to 0.07 | the spike (5) |
+| 60 ns, quanta of 1,000,000 | 3.1 to 3.3 | the spike (5), with another page's test running beside it |
+| **80 ns, quanta of 1,000,000** (the default) | **3.8 to 4.1** for the whole 60 s, as without the terminal (3.97 to 4.09) | below |
+
+The last row: the page copied and patched as in the spike, the terminal from `xtask web`'s
+on-demand copy at its own defaults, headless Chromium in the Linux guest, seed 1, the shell loop
+typed at 30 s and still running at the end (60 s of wall time, 246 s of the run's clock). At
+80 ns the guest is a 12.5 MHz machine in the run's time, and the tab interpreted it fast enough
+to keep the run at four to one. A slower machine than this one falls behind with a busy guest,
+and only then (the run's slow-step report says so). Natively (`measure_terminal`, ignored): 2,000
+turns of toybox's shell loop take 10.2 s of the run's clock at the default CPU (1.33 s for 20,000
+at wasmshim's), the whole 105 s world 8.1 s of wall time, peak fuel per instant 0.3 billion (the
+guard is 4 billion). The commands of the check take longer in the run's time than at 1 ns (the
+first `ping` reply 8 ms, not 4: the guest's own work counts), as on a slow laptop.
+
+### The memory growth in the tab: toybox's shell, natively too
+
+Found within the time box: **the growth is the guest's own memory**, and it happens natively as
+in the tab. Observed natively (`measure_terminal` with `LOOP=20000` and wasmshim's CPU,
+`--ns-per-insn 1 --quantum 100000`), with a temporary probe of the node module's linear memory
+every 200 kernel runs (not kept): the memory rose steadily from 22 MiB to 102 MiB over the loop,
+about 7.4 KiB per run of 100,000 instructions, and the shell itself, asked at the end of its
+loop, said `VmPeak: 106356 kB`, `VmRSS: 106356 kB` (wasmshim's `/proc/self/status`): about 4.8 KiB
+per turn of `i=$((i+1))`. A second shell running the same loop afterwards ended at the same
+106,356 kB while the module grew by 1.5 MiB only: wasmshim reuses what the first shell freed, and
+a wasm memory never shrinks. With 2,000 turns: `VmRSS: 18860 kB`. The spike's "natively it does
+not" compared toybox's shell in the tab with busybox's shell natively (Alpine's `ash`, 22 MiB
+after 200,000 turns).
+
+Inferred, not checked: toybox's shell (`toysh`) keeps memory for each turn of this loop. Running toybox's x86_64 build on a Linux kernel with the same
+loop would confirm it; that was not done here. So nothing is asked of wasmnet, the host kit or
+jco, and the spike's ask to wasmshim (its item 5) is withdrawn. What remains for the tab (part
+two): a guest that keeps memory keeps it in the visitor's tab; a memory limit on the device
+(`DeviceOptions::memory`, crashing the terminal alone) or a fresh shell per session bounds it.
+
+### The owner's decision on question 6 (2026-12-02)
+
+The owner decided, in their words: "Yes, terminal is allowed to make changes." The tab is not
+read-only, as recommended above: it says plainly that the run is the visitor's own and that a
+laptop on the LAN may do whatever any host there may, the store having no authentication yet
+(`PLAN.md`, the owner's decision 19).
+
+### Asked, changed
+
+Of wasmnet: nothing new (gaps 50 and 51 stand). Of wasmshim: items 1 to 3 stand; item 4 is done
+by the embedder; item 5 is withdrawn (above).
+
+## Names by multicast DNS (2026-12-02)
+
+The `/etc/hosts` line is gone. The owner approved changes to wasmshim, and its item 1 (the guest's
+DNS answered from the embedder's name lookup) is in its public main at `bb6144a`, which this tree
+now pins.
+
+**In wasmshim** (its `docs/design/node.md`, "The DNS stub"), in three parts, each the kind its
+notes argue for:
+
+- **An extension point in its personality**: a provider may serve an address of this host
+  (`Network::serves`); a datagram to such a port that no guest socket holds goes to the
+  provider, as if to another host. The personality knows no DNS: on Linux the thing at
+  `127.0.0.53` is a userspace daemon, not the kernel.
+- **A baked feature of its node, off unless asked for**: `--dns-stub ADDR` makes the node play
+  that daemon. A pure stub reads each query and builds the answer (A and AAAA; NODATA,
+  NXDOMAIN, SERVFAIL and the other codes; TC past 512 bytes), and nothing leaves the node.
+- **An extension point for the embedder**: the answer comes from `SocketExt::resolve(name)`.
+
+Not chosen there: the stub in the personality (a protocol codec in the layer that models the
+kernel), and the node importing `wasi:sockets/ip-name-lookup` itself, which would give every
+`net` node a working resolver on stock wasmtime for a new import of every `net` node, and is
+the owner's to decide (asked).
+
+**Here**: the terminal's `SocketExt::resolve` asks the netstack's `wasi:sockets/ip-name-lookup`
+(wired in `compositions/bramble-terminal.wac`), which answers a `.local` name by one-shot multicast
+DNS on the LAN (the journal shows the netstack's `dns-query` to `224.0.0.251`). The image's
+`/etc/resolv.conf` says `nameserver 127.0.0.53`; the terminal runs with `--dns-stub 127.0.0.53`.
+`host` and `curl` were checked; toybox's `wget` and `ping` use the same resolver (inferred).
+
+**What the hosts line hid, now seen** (`--test terminal`, both places, seeds 1 and 2, identical
+twice): before any front holds the name (the owner sets the service address at 9 s), `host
+noticeboard.local` at 1 s answers `Host not found: Non-existant domain` at 4 s, and `curl
+http://noticeboard.local/notes` at 6 s gives `Could not resolve host` at 9.17 s: the netstack asks
+three times, a second apart, and nobody answers. Once a front holds it, `host` answers
+`noticeboard.local has address 10.0.0.250` in 8 ms, and `curl` has the place's own board 268 ms
+after it was typed (most of it the guest's own work at 80 ns an instruction). Inferred, not run
+here: a name a front renames on a conflict (`noticeboard-2.local`, decision 0030) resolves under
+its new name, as on a real LAN, since the netstack asks the LAN each time.
+
+The build used the pinned revision: `xtask build` names it (`wasmshim: git+https://github.com/
+backkem/wasmshim?rev=bb6144ae...`) and built the provider into `target/wasmshim-bb6144ae65c1/`,
+with no local override in place.
+
+## The tools that read interfaces (2026-12-02)
+
+The pin moves to wasmshim `bae894a` (its main, with the rest of what the spike asked of it, items
+2 to 4; `bb6144a`'s own CI failed on a doc link, fixed in `f729a49`). Built into its personality,
+as Linux has them: the netlink route dump, `/proc/net/{dev,route,if_inet6}` and the `SIOCGIF*`
+ioctls. The spike's hang had one cause: toybox's `route` asks netlink for the routes, wasmshim
+answered `EOPNOTSUPP`, and `route` waits for the dump's end, so the shell that ran it took no more
+input. The node now asks its embedder for the interfaces (`SocketExt::interfaces`, an extension
+point): the terminal answers from `wasmnet:sockets-ext/interfaces`, where part one filled the
+node's configuration itself.
+
+`--test terminal` types `ifconfig` (each laptop's `eth0` with its MAC, `10.0.0.160`, its
+broadcast and mask, and `lo`), `route -n` (`10.0.0.0  *  255.255.255.0  U ... eth0`; no default
+route, since the netstack lists no gateway) and then `echo done`, which the shell runs. The build
+used `target/wasmshim-bae894af1057/`.

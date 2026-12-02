@@ -1,0 +1,57 @@
+[package]
+name = "bramble-terminal"
+version = "0.0.0"
+description = "A terminal device for the playground: wasmshim's Linux node, running stock programs (a shell, ping, curl) on a site's LAN as a stranger's laptop would."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A WASI 0.3 component in wasmnet's app shape, like `bramble-client`: a device of the playground
+# beside the nodes, not part of the mesh (decision 0039). It is wasmshim's node as a library,
+# given the netstack's ICMP echo sockets, TCP abort and interfaces, a default CPU, and composed
+# (`compositions/bramble-terminal.wac`) with the netstack and wasmshim's image provider holding
+# the image of `image/terminal.toml`. `src/lib.rs` is the logic (the node's options), tested
+# natively and inside wasmtime; `src/component.rs` is the glue, compiled for wasm only. Built by
+# `cargo run -p xtask -- build`, which also packs the image.
+
+[lib]
+# The artifact is `bramble_terminal.wasm`.
+name = "bramble_terminal"
+crate-type = ["cdylib"]
+
+# Built as a component by `cargo run -p xtask -- build`; compositions name it `bramble:terminal`.
+[package.metadata.component]
+package = "bramble:terminal"
+
+# The root filesystem it is composed with: a recipe for wasmshim's packer, which `xtask build`
+# packs and compiles into wasmshim's image provider (`wasmshim:linux-image` in compositions).
+[package.metadata.wasmshim]
+image = "image/terminal.toml"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasmshim-linux-node.workspace = true
+wasmshim-linux.workspace = true
+# The app world's bindings: `wasmnet:sockets-ext/{icmp,tcp,interfaces}` and the `wasi:cli/run`
+# export.
+wasmnet-app-kit.workspace = true
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async"] }
+wasip3 = { workspace = true, features = ["std"] }
+
+[build-dependencies]
+# The empty ahead-of-time translation object the node's engine links against (`build.rs`).
+wasmshim-aarch64-translate.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
+# wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module
+# (`component.rs`). Our own code stays free of it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

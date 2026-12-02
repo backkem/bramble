@@ -12,6 +12,9 @@ publish.workspace = true
 [dependencies]
 # Reads `cargo metadata`, which is how the wasmnet checkout is found.
 serde_json = "1"
+# wasmshim's packer, at the revision the root Cargo.toml pins: packs a component's root
+# filesystem image from its recipe of pinned, hash-checked downloads (the terminal's).
+wasmshim-image-pack.workspace = true
 
 [lints]
 workspace = true

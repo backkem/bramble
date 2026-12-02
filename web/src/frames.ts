@@ -17,8 +17,8 @@
 //
 // What it decodes: Ethernet; ARP; IPv4 and IPv6 (no extension headers but hop-by-hop); ICMPv6's
 // neighbour discovery and echo; TCP's ports, flags and, when the payload begins with one, an
-// HTTP request or status line; UDP's ports; Geneve on the tunnel port, and the packet inside it
-// in turn. TCP to a node's link port is a link between nodes (karyon); its payload is not
+// HTTP request or status line; UDP's ports; on the tunnel port, STUN (the routers') or Geneve,
+// and the packet inside it in turn. TCP to a node's link port is a link between nodes (karyon); its payload is not
 // decoded. Anything else is named by its protocol number and length, and no more.
 //
 // Names: an address is named by what the world says is at it, on the cable's place (both
@@ -38,7 +38,7 @@
 // before any answer (the way in while no box held it). Those frames are marked.
 
 import type { Network } from './network.js';
-import type { Frame, Trip } from './protocol.js';
+import type { Frame, FrameBytes, Trip } from './protocol.js';
 import { HTTP_PORT, INGRESS_PORT, LINK_PORT, TUNNEL_PORT, WAN, atSite, front, hostOf, linkEnds, outerIp, router, serviceIp, systemAddress, visitorIp, type World } from './world.js';
 
 /** How many bytes of each frame the page's own cables keep: room for Geneve, the inner IPv6 and TCP headers and an HTTP request line. */
@@ -77,8 +77,9 @@ const READ_EVERY = 20;
 const READ_WALL_MS = 1_000;
 /** The frames a read decodes for the tail: those of the last TAIL_WINDOW_MS of virtual time. */
 const TAIL_WINDOW_MS = 3_000;
-/** The frames one read reports for the tail at most (the newest). */
+/** The frames one read reports for the tail at most (the newest), and for the machine room's Packets. */
 const TAIL = 40;
+const PACKETS = 120;
 /** A visit's frames at most; the visits remembered until read; how long a visit with no answer is waited for. */
 const TRIP_FRAMES = 160;
 const OPEN_VISITS = 40;
@@ -111,6 +112,14 @@ function ipv6(b: Uint8Array, at: number): string {
   return best < 0 ? part(0, 8) : `${part(0, best)}::${part(best + len, 8)}`;
 }
 const ipv4 = (b: Uint8Array, at: number) => `${b[at]}.${b[at + 1]}.${b[at + 2]}.${b[at + 3]}`;
+/** A STUN message at `at` (its magic cookie, RFC 5389): what it is, or null. */
+function stun(b: Uint8Array, at: number): string | null {
+  if (b.length < at + 8 || b[at + 4] !== 0x21 || b[at + 5] !== 0x12 || b[at + 6] !== 0xa4 || b[at + 7] !== 0x42 || ((b[at] ?? 0) & 0xc0) !== 0) return null;
+  const type = ((b[at] ?? 0) << 8) | (b[at + 1] ?? 0);
+  const len = ((b[at + 2] ?? 0) << 8) | (b[at + 3] ?? 0);
+  const what = type === 0x0001 ? 'binding request' : type === 0x0101 ? 'binding response' : type === 0x0111 ? 'binding error' : `message 0x${type.toString(16).padStart(4, '0')}`;
+  return `${what}, ${len} bytes of attributes`;
+}
 
 /** What a frame's layers say: addresses, the protocol name and the summary, and a TCP segment's facts. */
 export interface Decoded {
@@ -187,6 +196,10 @@ function transport(b: Uint8Array, at: number, proto: number, src: string, dst: s
     const dport = (b[at + 2]! << 8) | b[at + 3]!;
     const ulen = (b[at + 4]! << 8) | b[at + 5]!;
     const g = at + 8;
+    // The routers also speak STUN on the tunnel port (decision 0038: until then it was read as
+    // Geneve, with the STUN header's bytes taken for a tunnel id).
+    const stunType = stun(b, g);
+    if ((sport === TUNNEL_PORT || dport === TUNNEL_PORT) && stunType) return { ...base, proto: 'STUN', info: stunType };
     if ((sport === TUNNEL_PORT || dport === TUNNEL_PORT) && b.length >= g + 8) {
       const opt = (b[g]! & 0x3f) * 4;
       const ptype = (b[g + 2]! << 8) | b[g + 3]!;
@@ -207,6 +220,106 @@ function transport(b: Uint8Array, at: number, proto: number, src: string, dst: s
   }
   if (proto === 1 && !v6 && b.length >= at + 1) return { ...base, proto: 'ICMP', info: `type ${b[at]}` };
   return { ...base, proto: v6 ? 'IPv6' : 'IPv4', info: `protocol ${proto}, ${plen} bytes` };
+}
+
+/**
+ * A frame's layers, one line each, for the machine room (decision 0038): what `decode` reads, with
+ * the fields of each header that the bytes kept hold. `len` is its length on the wire; past the
+ * bytes kept, a line says so. Never throws.
+ */
+export function layers(b: Uint8Array, len: number): [string, string][] {
+  const out: [string, string][] = [];
+  const mac = (at: number) => [...b.subarray(at, at + 6)].map((x) => x.toString(16).padStart(2, '0')).join(':');
+  const u16 = (at: number) => ((b[at] ?? 0) << 8) | (b[at + 1] ?? 0);
+  const u32 = (at: number) => (((b[at] ?? 0) << 24) | ((b[at + 1] ?? 0) << 16) | ((b[at + 2] ?? 0) << 8) | (b[at + 3] ?? 0)) >>> 0;
+  const cut = (at: number, what: string) => {
+    if (b.length >= at) return false;
+    out.push(['', `${what}: past the ${b.length} bytes kept`]);
+    return true;
+  };
+  const PROTOS: Record<number, string> = { 1: 'ICMP', 6: 'TCP', 17: 'UDP', 58: 'ICMPv6', 0: 'hop-by-hop' };
+  const ether = (at: number): void => {
+    if (cut(at + 14, 'ethernet')) return;
+    const type = u16(at + 12);
+    const name = type === 0x0800 ? 'IPv4' : type === 0x86dd ? 'IPv6' : type === 0x0806 ? 'ARP' : `0x${type.toString(16).padStart(4, '0')}`;
+    out.push(['ethernet', `${mac(at + 6)} → ${mac(at)}  ${name}`]);
+    if (type === 0x0806) {
+      if (cut(at + 42, 'arp')) return;
+      const op = u16(at + 20);
+      out.push(['arp', `${op === 1 ? 'request' : op === 2 ? 'reply' : `op ${op}`}  ${mac(at + 22)} ${ipv4(b, at + 28)} → ${mac(at + 32)} ${ipv4(b, at + 38)}`]);
+    } else inet(at + 14, type);
+  };
+  const inet = (at: number, type: number): void => {
+    if (type === 0x0800) {
+      if (cut(at + 20, 'ipv4')) return;
+      const ihl = ((b[at] ?? 0) & 0x0f) * 4;
+      const p = b[at + 9] ?? 0;
+      out.push(['ipv4', `${ipv4(b, at + 12)} → ${ipv4(b, at + 16)}  ttl ${b[at + 8]}  ${PROTOS[p] ?? `protocol ${p}`}  ${u16(at + 2)} bytes`]);
+      transport(at + ihl, p, u16(at + 2) - ihl);
+    } else if (type === 0x86dd) {
+      if (cut(at + 40, 'ipv6')) return;
+      let p = b[at + 6] ?? 0;
+      let off = at + 40;
+      let rest = u16(at + 4);
+      out.push(['ipv6', `${ipv6(b, at + 8)} → ${ipv6(b, at + 24)}  hop limit ${b[at + 7]}  ${PROTOS[p] ?? `next header ${p}`}  ${rest} bytes of payload`]);
+      if (p === 0 && b.length >= off + 8) {
+        const hl = ((b[off + 1] ?? 0) + 1) * 8;
+        p = b[off] ?? 0;
+        out.push(['hop-by-hop', `${hl} bytes, then ${PROTOS[p] ?? p}`]);
+        off += hl;
+        rest -= hl;
+      }
+      transport(off, p, rest);
+    }
+  };
+  const transport = (at: number, p: number, plen: number): void => {
+    if (p === 6) {
+      if (cut(at + 20, 'tcp')) return;
+      const doff = ((b[at + 12] ?? 0) >> 4) * 4;
+      const fl = b[at + 13] ?? 0;
+      const flags = TCP_FLAGS.filter(([m]) => fl & m).map(([, n]) => n).join(', ') || 'no flags';
+      const payload = Math.max(0, plen - doff);
+      out.push(['tcp', `${u16(at)} → ${u16(at + 2)}  ${flags}  seq ${u32(at + 4)}  ack ${u32(at + 8)}  window ${u16(at + 14)}  ${payload} bytes of payload`]);
+      if (payload > 0) {
+        const line = httpLine(b.subarray(at + doff));
+        const port = u16(at) === LINK_PORT || u16(at + 2) === LINK_PORT;
+        out.push(['payload', line ? `HTTP  ${line}` : port ? 'a link between nodes (karyon): not decoded' : b.length > at + doff ? 'not decoded' : 'past the bytes kept']);
+      }
+    } else if (p === 17) {
+      if (cut(at + 8, 'udp')) return;
+      const sport = u16(at);
+      const dport = u16(at + 2);
+      out.push(['udp', `${sport} → ${dport}  ${u16(at + 4) - 8} bytes of payload`]);
+      const s = stun(b, at + 8);
+      if ((sport === TUNNEL_PORT || dport === TUNNEL_PORT) && s) out.push(['stun', `${s}  (a router’s, on the tunnel port)`]);
+      else if ((sport === TUNNEL_PORT || dport === TUNNEL_PORT) && !cut(at + 16, 'geneve')) {
+        const g = at + 8;
+        const opt = ((b[g] ?? 0) & 0x3f) * 4;
+        const ptype = u16(g + 2);
+        const vni = ((b[g + 4] ?? 0) << 16) | ((b[g + 5] ?? 0) << 8) | (b[g + 6] ?? 0);
+        out.push(['geneve', `tunnel id ${vni}  carries ${ptype === 0x6558 ? 'Ethernet' : ptype === 0x0800 ? 'IPv4' : ptype === 0x86dd ? 'IPv6' : `0x${ptype.toString(16)}`}${opt ? `  ${opt} bytes of options` : ''}`]);
+        if (ptype === 0x6558) ether(g + 8 + opt);
+        else if (ptype === 0x0800 || ptype === 0x86dd) inet(g + 8 + opt, ptype);
+      } else if (sport === 5353 || dport === 5353) out.push(['payload', 'multicast DNS: not decoded']);
+    } else if (p === 58 || p === 1) {
+      if (cut(at + 4, 'icmp')) return;
+      out.push([p === 58 ? 'icmpv6' : 'icmp', `type ${b[at]}  code ${b[at + 1]}`]);
+    }
+  };
+  ether(0);
+  out.push(['', `${len} bytes on the wire, ${b.length} kept`]);
+  return out;
+}
+
+/** A hex dump of `b`: offset, sixteen bytes, and their printable ASCII. */
+export function hexdump(b: Uint8Array): string {
+  const rows: string[] = [];
+  for (let o = 0; o < b.length; o += 16) {
+    const row = [...b.subarray(o, o + 16)];
+    const hex = row.map((x) => x.toString(16).padStart(2, '0')).join(' ');
+    rows.push(`${o.toString(16).padStart(4, '0')}  ${hex.padEnd(48)} ${row.map((x) => (x >= 0x20 && x < 0x7f ? String.fromCharCode(x) : '.')).join('')}`);
+  }
+  return rows.join('\n');
 }
 
 const STARTS = ['GET ', 'PUT ', 'POST ', 'HEAD ', 'DELETE ', 'HTTP/1.'];
@@ -243,6 +356,8 @@ interface Open {
 export interface Read {
   tail: Frame[];
   trips: Trip[];
+  /** For the machine room's Packets, while they are on screen: the newest frames of the read, of the box they are filtered to. */
+  packets: Frame[];
 }
 
 export class FrameReader {
@@ -259,6 +374,9 @@ export class FrameReader {
   private lastWall = -Infinity;
   private wanted = false;
   private demanded = false;
+  /** The machine room's Packets: on screen, and the box they are filtered to (null: every cable). */
+  private packetsWanted = false;
+  private packetsOf: number | null = null;
 
   constructor(
     private readonly net: Network,
@@ -275,6 +393,58 @@ export class FrameReader {
   /** Reads at the end of the next step, whatever the pace. */
   demand(): void {
     this.demanded = true;
+  }
+  /** Whether the machine room's Packets are on screen, and the box they are filtered to: the reader reads while they are, as for the tail. */
+  packets(on: boolean, box: number | null): void {
+    this.packetsWanted = on;
+    this.packetsOf = box;
+  }
+
+  /**
+   * Packet `n` of link `li`'s capture as the capture keeps it, or null when the ring no longer
+   * does (or never did): read now, from the capture, and nothing kept.
+   */
+  bytes(li: number, n: number): FrameBytes | null {
+    const name = this.net.links()[li]?.name;
+    if (name === undefined) return null;
+    const cap = this.net.pcap(li);
+    const v = new DataView(cap.buffer, cap.byteOffset, cap.byteLength);
+    const ifaces: string[] = [];
+    let at = 0;
+    let k = 0;
+    while (at + 12 <= cap.length) {
+      const type = v.getUint32(at, LE);
+      const len = v.getUint32(at + 4, LE);
+      if (len < 12 || len % 4 !== 0 || at + len > cap.length) return null;
+      if (type === 1) ifaces.push(this.ifName(cap, v, at + 16, at + len - 4, false));
+      else if (type === 5) k += this.dropped(v, at + 20, at + len - 4);
+      else if (type === 6) {
+        if (k === n && len >= 32) {
+          const caplen = v.getUint32(at + 20, LE);
+          if (at + 28 + caplen > at + len - 4) return null;
+          const ts = (BigInt(v.getUint32(at + 12, LE)) << 32n) | BigInt(v.getUint32(at + 16, LE));
+          return {
+            link: name,
+            n,
+            at: ts.toString(),
+            iface: ifaces[v.getUint32(at + 8, LE)] ?? '',
+            dir: this.direction(v, at + 28 + ((caplen + 3) & ~3), at + len - 4),
+            orig: v.getUint32(at + 24, LE),
+            bytes: cap.slice(at + 28, at + 28 + caplen),
+          };
+        }
+        k += 1;
+        if (k > n) return null;
+      }
+      at += len;
+    }
+    return null;
+  }
+
+  /** Link `li`'s whole capture as the simulator keeps it (pcap-ng), and its name. */
+  capture(li: number): { link: string; bytes: Uint8Array } | null {
+    const name = this.net.links()[li]?.name;
+    return name === undefined ? null : { link: name, bytes: this.net.pcap(li) };
   }
 
   /** A replica of box `box` at `address` (`[addr]:port`), from its `replica-start` line. */
@@ -305,8 +475,8 @@ export class FrameReader {
   /** At the end of step `step` (`ms`): reads what is new on the drawn cables, if a read is due; answers the newest frames and the visits now complete. */
   read(step: number, ms: number): Read {
     const wall = performance.now();
-    const due = this.demanded || (this.wanted && step - this.lastStep >= READ_EVERY && wall - this.lastWall >= READ_WALL_MS);
-    if (!due) return { tail: [], trips: [] };
+    const due = this.demanded || ((this.wanted || this.packetsWanted) && step - this.lastStep >= READ_EVERY && wall - this.lastWall >= READ_WALL_MS);
+    if (!due) return { tail: [], trips: [], packets: [] };
     this.demanded = false;
     this.lastStep = step;
     this.lastWall = wall;
@@ -326,8 +496,11 @@ export class FrameReader {
     const trips: Trip[] = [];
     for (const o of this.open) if ((o.until !== null && o.until <= ms) || ms - o.from > VISIT_MS) trips.push(this.finish(o));
     this.open = this.open.filter((o) => !((o.until !== null && o.until <= ms) || ms - o.from > VISIT_MS));
-    const tail = fresh.filter((f) => f.frame.at >= ms - TAIL_WINDOW_MS).slice(-TAIL).map((f) => f.frame);
-    return { tail, trips };
+    const recent = fresh.filter((f) => f.frame.at >= ms - TAIL_WINDOW_MS);
+    const tail = recent.slice(-TAIL).map((f) => f.frame);
+    const box = this.packetsOf;
+    const packets = this.packetsWanted ? recent.filter((f) => box === null || f.frame.cable === `box:${box}`).slice(-PACKETS).map((f) => f.frame) : [];
+    return { tail, trips, packets };
   }
 
   /** Learns links made since the last read (the boxes' fabric makes routers and their cables while the run goes on). */
@@ -389,7 +562,7 @@ export class FrameReader {
         const dataEnd = at + 28 + caplen;
         if (ts >= fromNs && dataEnd <= at + len - 4 && this.direction(v, at + 28 + ((caplen + 3) & ~3), at + len - 4) !== 'in') {
           const d = decode(cap.subarray(at + 28, dataEnd), orig);
-          out.push({ frame: this.frame(l, Number(ts) / 1e6, ifaces[iface] ?? '', d), d });
+          out.push({ frame: this.frame(l, n - 1, Number(ts) / 1e6, ifaces[iface] ?? '', d), d });
         }
       }
       at += len;
@@ -410,13 +583,19 @@ export class FrameReader {
     return 0;
   }
 
-  private ifName(cap: Uint8Array, v: DataView, from: number, to: number): string {
-    let at = from + 8;
+  /** An Interface Description Block's `if_name`: the device, and with `port` its port too. */
+  private ifName(cap: Uint8Array, v: DataView, from: number, to: number, device = true): string {
+    // The options start right after the block's fixed fields (`from`). Until decision 0038 this
+    // began eight bytes further on, past the name: every interface read as unnamed.
+    let at = from;
     while (at + 4 <= to) {
       const code = v.getUint16(at, LE);
       const len = v.getUint16(at + 2, LE);
       if (code === 0) break;
-      if (code === 2) return new TextDecoder().decode(cap.subarray(at + 4, at + 4 + len)).replace(/[.:]\d+$/, '');
+      if (code === 2) {
+        const name = new TextDecoder().decode(cap.subarray(at + 4, at + 4 + len));
+        return device ? name.replace(/[.:]\d+$/, '') : name;
+      }
       at += 4 + ((len + 3) & ~3);
     }
     return '';
@@ -437,11 +616,11 @@ export class FrameReader {
     return null;
   }
 
-  private frame(l: LinkInfo, at: number, sender: string, d: Decoded): Frame {
+  private frame(l: LinkInfo, n: number, at: number, sender: string, d: Decoded): Frame {
     const shown = d.inner && d.inner.src ? d.inner : d;
     const from = this.name(shown.src, l.site) || this.deviceName(sender) || shown.src;
     const to = this.name(shown.dst, l.site) || shown.dst || this.deviceName(l.ends[0] === sender ? l.ends[1] : l.ends[0]);
-    return { at, link: l.name, cable: l.cable!, from, to, proto: d.proto, info: d.info, lost: false };
+    return { at, link: l.name, cable: l.cable!, from, to, proto: d.proto, info: d.info, lost: false, li: l.index, n };
   }
 
   private deviceName(device: string): string {

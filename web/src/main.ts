@@ -10,16 +10,20 @@
 import { hasJspi, JSPI_MISSING } from './codelib-web/dist/jspi.js';
 import { runInWorker, type WorkerRun } from './codelib-web/dist/worker/index.js';
 import type { ComponentSource } from './network.js';
-import { STEP_MS, type Action, type Applied, type Done, type Frame, type FromRun, type Init, type Line, type Memory, type ToRun, type Trip } from './protocol.js';
+import { Drawer, type Machine, type Source } from './drawer.js';
+import { STEP_MS, type Action, type Applied, type Done, type Frame, type FrameBytes, type FromRun, type Init, type Line, type Memory, type Said, type ToRun, type Trip } from './protocol.js';
 import { Reader, T, type View, type Visit } from './reader.js';
+import { Room } from './room.js';
 import { Shelf, drawBranding } from './shelf.js';
 import { NOTE_MAX, WORLD, lanName } from './world.js';
 
 interface Assets {
   simulator: { file: string; bytes: number };
   components: Record<string, { module: string; moduleBytes: number; componentBytes: number; coreModules: { file: string; path: string; bytes: number }[]; imports: string[]; digest: string }>;
+  /** What the machine room's Components list (scripts/build.mjs); absent from an older build. */
+  machine?: Machine;
 }
-type Loaded = { simulator: WebAssembly.Module; components: Record<string, ComponentSource>; bytes: number };
+type Loaded = { simulator: WebAssembly.Module; components: Record<string, ComponentSource>; bytes: number; machine: Machine | null };
 
 const $ = (id: string) => document.getElementById(id)!;
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c] ?? c);
@@ -68,14 +72,19 @@ async function load(): Promise<Loaded> {
       return [key, { url: new URL(c.module, document.baseURI).href, modules: Object.fromEntries(compiled), imports: c.imports, digest: c.digest }] as const;
     }),
   );
-  return { simulator: await simulator, components: Object.fromEntries(entries), bytes };
+  return { simulator: await simulator, components: Object.fromEntries(entries), bytes, machine: assets.machine ?? null };
 }
 
 const plain = <V>(v: V): V => JSON.parse(JSON.stringify(v, (_k, x: unknown) => (typeof x === 'bigint' ? String(x) : x instanceof Set ? [...x] : x instanceof Map ? Object.fromEntries(x) : x)));
 
 /** One live run: its Worker, its reader, and what the page draws from it. */
-class Live {
+class Live implements Source {
   readonly reader = new Reader(WORLD);
+  /** What the machine room shows of the run (room.ts). */
+  readonly room = new Room(WORLD);
+  /** What the drawer asked the run, waiting for its answer, by id. */
+  private asked = new Map<number, (m: FromRun) => void>();
+  private nextAsk = 0;
   readonly applied: Applied[] = [];
   /** The run's last lines, as it reported them (for tests and the curious); bounded. */
   readonly lines: Line[] = [];
@@ -136,6 +145,10 @@ class Live {
       this.lag = Math.round(performance.timeOrigin + performance.now() - m.sent);
       for (const l of m.lines) this.reader.line(l);
       this.reader.frames(m.frames);
+      this.room.lines(m.lines);
+      this.room.heard(m.said);
+      this.room.frames(m.frames.packets);
+      for (const b of v.boxes) if (b.power !== 'absent') this.room.made(b.index);
       this.lines.push(...m.lines);
       if (this.lines.length > KEEP_LINES) this.lines.splice(0, this.lines.length - KEEP_LINES);
       v.now = m.ms;
@@ -144,7 +157,7 @@ class Live {
       if (v.lastVisit && v.lastVisit !== this.seenVisit) {
         this.seenVisit = v.lastVisit;
         shelf?.request(v.lastVisit);
-        loadbar(v.lastVisit);
+        reload(v.lastVisit);
       }
       this.dirty = true;
     } else if (m.type === 'applied') {
@@ -161,6 +174,12 @@ class Live {
         this.reader.view.story.push({ at: v.now, head: 'This run has filled its memory.', detail: 'The network keeps records of the run, and this one has gone on long enough to fill them. Start over to begin a fresh run.', cause: 'run memory' });
       }
       this.dirty = true;
+    } else if (m.type === 'links') {
+      this.room.links = m.links;
+      this.dirty = true;
+    } else if (m.type === 'frame' || m.type === 'pcap') {
+      this.asked.get(m.id)?.(m);
+      this.asked.delete(m.id);
     } else if (m.type === 'digest') {
       for (const w of this.digestWaiters.splice(0)) w(m);
     } else if (m.type === 'pace') {
@@ -190,6 +209,32 @@ class Live {
   act(a: Action): void {
     this.send({ type: 'act', action: a });
   }
+  /** Asks the run, which answers between steps; null if it does not within 30 s (it has stopped). */
+  private ask(m: { type: 'frame'; li: number; n: number } | { type: 'pcap'; li: number }): Promise<FromRun | null> {
+    const id = this.nextAsk++;
+    return new Promise((r) => {
+      const t = setTimeout(() => {
+        this.asked.delete(id);
+        r(null);
+      }, 30_000);
+      this.asked.set(id, (x) => {
+        clearTimeout(t);
+        r(x);
+      });
+      this.send({ ...m, id });
+    });
+  }
+  async frameBytes(li: number, n: number): Promise<FrameBytes | null> {
+    const m = await this.ask({ type: 'frame', li, n });
+    return m?.type === 'frame' ? m.frame : null;
+  }
+  async capture(li: number): Promise<{ link: string; bytes: Uint8Array } | null> {
+    const m = await this.ask({ type: 'pcap', li });
+    return m?.type === 'pcap' ? { link: m.link, bytes: m.bytes } : null;
+  }
+  packets(want: boolean, box: number | null): void {
+    this.send({ type: 'packets', want, box });
+  }
   pause(p: boolean): void {
     this.paused = p;
     this.send({ type: 'pause', paused: p });
@@ -215,12 +260,14 @@ class Live {
 
 let shelf: Shelf | null = null;
 let live: Live | null = null;
+let drawer: Drawer | null = null;
 
-function loadbar(v: Visit): void {
-  const lb = $('loadbar');
-  lb.className = 'loadbar';
+/** The visitor's reload icon flashes once per request it answered: amber, and longer, for one answered after a retry. */
+function reload(v: Visit): void {
+  const lb = $('reload');
+  lb.className = 'reload';
   void lb.offsetWidth;
-  lb.className = `loadbar go${v.status === 200 && v.retried.length ? ' retry' : ''}`;
+  lb.className = `reload go${v.status === 200 && v.retried.length ? ' retry' : ''}`;
 }
 
 function sec(ms: number): string {
@@ -423,6 +470,8 @@ function draw(l: Live): void {
   $('tape2').innerHTML = tape(26);
   $('barstat').textContent = lv && ok(lv) ? `Online at ${place} · ${name(lv.by)}` : lv ? `Offline at ${place}` : '';
   drawTail(l);
+  // The machine room, when it is open.
+  drawer?.draw();
   // The run's own line.
   $('pause').textContent = l.paused ? 'Resume' : 'Pause';
   ($('speed') as HTMLSelectElement).value = String(l.speed);
@@ -457,12 +506,19 @@ async function main(): Promise<void> {
     add: (i) => live?.act({ kind: 'add', box: i }),
     invite: (i) => live?.act({ kind: 'invite', box: i }),
   });
+  drawer = new Drawer(
+    WORLD,
+    loaded.machine,
+    WebAssembly.Module.exports(loaded.simulator).map((e) => `${e.kind} ${e.name}`),
+    () => live && draw(live),
+  );
   // The run reads the cables' captures only while the tail is on screen (frames.ts says why).
   let tailSeen = false;
   const start = () => {
     live?.stop();
     live = new Live(loaded, SEED, draw);
     live.send({ type: 'tail', want: tailSeen });
+    drawer?.attach(live);
     setState('running');
     draw(live);
   };
@@ -527,8 +583,16 @@ async function main(): Promise<void> {
     kept: () => {
       if (!live) return null;
       const v = live.reader.view;
-      return { story: v.story.length, visits: v.visits.length, tail: v.tail.length, trips: v.trips.length, lines: live.lines.length, memoryLog: live.memoryLog.length, applied: live.applied.length, history: $('history').childElementCount, sent: v.sent.length, apart: v.apart.length };
+      return { story: v.story.length, visits: v.visits.length, tail: v.tail.length, trips: v.trips.length, lines: live.lines.length, memoryLog: live.memoryLog.length, applied: live.applied.length, history: $('history').childElementCount, sent: v.sent.length, apart: v.apart.length, room: live.room.kept() };
     },
+    /** The machine room: what the drawer has on screen, and what it holds of the run (decision 0038). */
+    drawer: () => drawer?.state() ?? null,
+    room: () => {
+      if (!live) return null;
+      const r = live.room;
+      return plain({ boxes: r.boxes, devices: r.devices, links: r.links, linkUp: r.linkUp, said: r.said, packets: r.packets.length });
+    },
+    machine: () => loaded.machine,
     memoryLog: () => live?.memoryLog ?? [],
     lines: () => live?.lines ?? [],
     slow: () => ({ lag: live?.lag, slow: live?.slow ?? [] }),
@@ -542,8 +606,10 @@ async function main(): Promise<void> {
      * Runs `seed` with `script` in a Worker of its own, as fast as it can, to `untilStep`; answers its digest, and when each box said `booted`.
      * `records`: what the simulator keeps of the frames, if not the page's own (decision 0037).
      */
-    replay: async (seed: string, script: Applied[], untilStep: number, timeoutMs = 600_000, records?: Init['records']) => {
-      const seen: { slow: FromRun[]; step: number; booted: { at: number; device: string }[] } = { slow: [], step: 0, booted: [] };
+    replay: async (seed: string, script: Applied[], untilStep: number, timeoutMs = 600_000, records?: Init['records'], grep?: string) => {
+      // `grep`: the boxes' lines (printed or typed) that match it, as the machine room's console has them.
+      const seen: { slow: FromRun[]; step: number; booted: { at: number; device: string }[]; said: Said[] } = { slow: [], step: 0, booted: [], said: [] };
+      const pick = grep ? new RegExp(grep) : null;
       const run = runInWorker<Init, Done>(new URL('run.js', import.meta.url), {
         init: { seed, simulator: loaded.simulator, components: loaded.components, speed: 0, script, untilStep, ...(records ? { records } : {}) },
         timeoutMs,
@@ -552,12 +618,13 @@ async function main(): Promise<void> {
           if (m.type === 'step') {
             seen.step = m.step;
             for (const l of m.lines) if (l.rec === 'out' && l.kind === 'booted') seen.booted.push({ at: l.at, device: l.device });
+            if (pick) for (const s of m.said) if (pick.test(s.text) && seen.said.length < 200) seen.said.push(s);
           }
           if (m.type === 'slow') seen.slow.push(m);
         },
       });
       const o = await run.outcome;
-      return o.status === 'ok' ? { ...o.value, slow: seen.slow, booted: seen.booted } : { error: o.status === 'error' ? o.error.message : o.status, step: seen.step, slow: seen.slow, booted: seen.booted };
+      return o.status === 'ok' ? { ...o.value, slow: seen.slow, booted: seen.booted, said: seen.said } : { error: o.status === 'error' ? o.error.message : o.status, step: seen.step, slow: seen.slow, booted: seen.booted, said: seen.said };
     },
   };
 }

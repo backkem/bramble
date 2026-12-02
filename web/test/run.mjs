@@ -6,7 +6,14 @@
 //
 //   1. It loads and starts the boxes and the noticeboard live at the default pace (four to one):
 //      every box a member, a replica at each place, each place's way in held by one box, and the
-//      visitor at home served by name.
+//      visitor at home served by name. The machine room (decision 0038) opens below, on Wiring:
+//      the way in drawn on the box whose front-holder lines say it holds it, at the address its
+//      front-take gave; the replicas at the addresses their replica-start gave; a box's app subnet
+//      as its appnet-net said; a pair tunnel wherever a box's path line says it reaches the other
+//      place. In shed's console, `members` (not one of its commands) and `map` are typed and
+//      answered by the node, each an action of the run; `claim` is refused by the page. Every file
+//      the Components list has the SHA-256 of the bytes xtask staged and the page serves, and the
+//      composed node's interface and plugs are those staged.
 //   2. A note is written and added at home: the board shows it, copied, and the shelf shows it on
 //      two boxes; a visitor at the cabin sees it too.
 //   3. With the packet tail on screen, the plug of the box holding home's way in is pulled: the
@@ -14,14 +21,19 @@
 //      begun 8 s after the pull is answered at the same address, the others suspect the box and
 //      mark it down, every note has two copies on boxes that are on. The tail lists a request
 //      that was retried or waited; following it shows the unanswered attempt, and "watch it on
-//      the shelf" lights the cables it crossed.
-//   4. It is plugged back in: it returns with its disk, every box reports one view; 30 s on, the
+//      the shelf" lights the cables it crossed. The Wiring draws the way in on its new holder and
+//      the box off, whose console takes nothing. In Packets a frame shows its layers and bytes,
+//      and the visitor's cable is saved as a pcap-ng file: read strictly, it holds the followed
+//      request's frames at their numbers and instants (and `capinfos` reads it, where installed).
+//   4. It is plugged back in, and `objects` is typed to it as it starts: answered once it has
+//      booted. It returns with its disk, every box reports one view; 30 s on, the
 //      run keeps its pace and the requests are answered (but for one in flight when the way in
 //      moved back: decision 0030, finding 1).
 //   5. The cabin is cut off: home is served by home; a note added at home is on home's board;
 //      the visitor moves to the cabin, whose board does not have it; a note added at the cabin is
 //      shown not yet copied; the link is put back: every box reports one view, both boards list
-//      every note, copied, and the story says the notes caught up.
+//      every note, copied, and the story says the notes caught up. While apart the Wiring draws
+//      the uplink cut and no tunnel between the places; after the join, the tunnels again.
 //   6. A box's network cable is pulled (it keeps power): the others mark it down, home's way in
 //      stays where it is; it is put back and every box reports one view.
 //   7. A fourth box is added at the cabin and invited: it joins, and every box lists it.
@@ -29,12 +41,14 @@
 //      be reached there, and home's is not affected. They are switched back on.
 //   9. The story said each of these, each line from a line of the run. No page errors; a replay
 //      of the same seed and the same actions, in a Worker of its own, gives the same journal (its
-//      digest at the same step); a box started again 1 ms after a whole even second boots, at
+//      digest at the same step) and types the machine room's lines at the same steps, answered
+//      the same; a box started again 1 ms after a whole even second boots, at
 //      each instant one faulted at (decision 0032, finding 8); and replayed on to 305 s the
 //      boxes' clock still moves. The replays run last, after the live run is ended.
 //
 // Before the replays, with REST_S set, the page is left alone that many wall seconds at the
-// default pace with the shelf on screen, and its own memory (the main thread's heap after a
+// default pace with the shelf on screen and the machine room open (on Wiring, then on Packets;
+// REST_DRAWER=0: closed), and its own memory (the main thread's heap after a
 // collection, its DOM nodes, what it keeps of the run) and the simulator's are printed; the
 // page's own must stay flat, and so must the simulator's after its first WARM_MIN minutes (it
 // keeps rings of packets, decision 0037). At the end the tail is brought on screen again: it
@@ -43,7 +57,9 @@
 //   node test/run.mjs     CHROMIUM=<path>  SPEED (default: the page's, 4)  REST_S (default 0)  SHOT=<png path>
 
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
@@ -59,6 +75,8 @@ if (!fs.existsSync(path.join(site, 'main.js'))) {
 const SPEED = process.env.SPEED ? Number(process.env.SPEED) : null;
 const PACE = SPEED ?? 4;
 const REST_S = Number(process.env.REST_S ?? 0);
+/** Whether the rest is taken with the machine room open (Wiring, then Packets): REST_DRAWER=0 takes it closed. */
+const REST_DRAWER = process.env.REST_DRAWER !== '0';
 /** The rest's warm-up, in minutes (the captures' rings fill), and what the simulator may grow by after it, per hour of the boxes' clock (decision 0037). */
 const WARM_MIN = 5;
 const REST_GROWTH_MIB = 64;
@@ -211,6 +229,119 @@ async function stand(s) {
   return (await until(`the visitor stands at ${s === 0 ? 'home' : 'the cabin'}`, (x) => x.visitorAt === s, 30_000))?.now ?? 0;
 }
 
+// ---- the machine room (decision 0038) ----
+const escRe = (s) => s.replace(/[.*+?^$()|[\]\\/{}]/g, '\\$&');
+/**
+ * Reads a pcap-ng file strictly, as the format says and apart from the page's own reader: a
+ * Section Header Block first (little-endian), every block's length a multiple of four and repeated
+ * at its end, Interface Description Blocks (Ethernet, a snap length, a name), Interface Statistics
+ * Blocks (packets dropped before the first kept, `isb_osdrop`), Enhanced Packet Blocks of known
+ * interfaces, each kept no longer than its interface's snap length or its own length. Answers the
+ * packets, numbered from the dropped ones, or the first thing wrong.
+ */
+function readPcapng(buf) {
+  const v = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  const ifaces = [];
+  const packets = [];
+  let dropped = 0;
+  let at = 0;
+  const opts = (from, to) => {
+    const o = new Map();
+    while (from + 4 <= to) {
+      const code = v.getUint16(from, true);
+      const len = v.getUint16(from + 2, true);
+      if (code === 0) break;
+      o.set(code, buf.subarray(from + 4, from + 4 + len));
+      from += 4 + ((len + 3) & ~3);
+    }
+    return o;
+  };
+  if (buf.length < 28 || v.getUint32(0, true) !== 0x0a0d0d0a || v.getUint32(8, true) !== 0x1a2b3c4d) return { error: 'no section header block, little-endian, first' };
+  while (at < buf.length) {
+    if (at + 12 > buf.length) return { error: `a block cut short at ${at}` };
+    const type = v.getUint32(at, true);
+    const len = v.getUint32(at + 4, true);
+    if (len < 12 || len % 4 !== 0 || at + len > buf.length || v.getUint32(at + len - 4, true) !== len) return { error: `block at ${at}: length ${len} not repeated or not a multiple of four` };
+    if (type === 1) {
+      const name = opts(at + 16, at + len - 4).get(2);
+      ifaces.push({ linktype: v.getUint16(at + 8, true), snaplen: v.getUint32(at + 12, true), name: name ? Buffer.from(name).toString() : '' });
+    } else if (type === 5) {
+      if (v.getUint32(at + 8, true) >= ifaces.length) return { error: `statistics of an unknown interface at ${at}` };
+      const d = opts(at + 20, at + len - 4).get(7);
+      if (d) dropped += Number(Buffer.from(d).readBigUInt64LE(0));
+    } else if (type === 6) {
+      const iface = v.getUint32(at + 8, true);
+      const caplen = v.getUint32(at + 20, true);
+      const orig = v.getUint32(at + 24, true);
+      const ifc = ifaces[iface];
+      if (!ifc || caplen > orig || (ifc.snaplen && caplen > ifc.snaplen) || at + 28 + caplen > at + len - 4) return { error: `packet block at ${at}: interface ${iface}, ${caplen} of ${orig} bytes` };
+      const ts = (BigInt(v.getUint32(at + 12, true)) << 32n) | BigInt(v.getUint32(at + 16, true));
+      packets.push({ n: dropped + packets.length, iface, ts, caplen, orig, data: buf.subarray(at + 28, at + 28 + caplen) });
+    } else if (type === 0x0a0d0d0a && at !== 0) return { error: 'a second section' };
+    at += len;
+  }
+  if (ifaces.length === 0 || ifaces.some((i) => i.linktype !== 1)) return { error: 'no Ethernet interface' };
+  return { ifaces, packets, dropped };
+}
+const drawerState = () => page.evaluate(() => window.bramble.drawer());
+/** Opens the drawer (on `tab`, if given): it docks to the bottom of the window. */
+async function openDrawer(tab) {
+  if (!(await drawerState())?.open) await page.click('#mrOpen');
+  if (tab) await page.click(`#mrTab-${tab}`);
+  await drawn();
+  await page.waitForTimeout(300);
+}
+/** Closes it: the shelf's tail lies under it in this tall window. */
+async function closeDrawer() {
+  if ((await drawerState())?.open) await page.click('#mrClose');
+  await drawn();
+}
+/** What the Wiring draws now: which box holds a way in, the replicas, the tunnels and links, the cut wires. */
+const wiring = () =>
+  page.evaluate(() => {
+    const sels = (s) => [...document.querySelectorAll(`#mrMap ${s}`)].map((e) => e.getAttribute('data-sel'));
+    return {
+      fronts: sels('rect[data-sel$=".front"]').map((s) => Number(/^box(\d+)/.exec(s)[1])),
+      reps: sels('rect[data-sel*=".rep:"]').map((s) => ({ box: Number(/^box(\d+)/.exec(s)[1]), replica: s.split('.rep:')[1] })),
+      tunnels: sels('path.tun'),
+      links: document.querySelectorAll('#mrMap path.lnk').length,
+      uplinksCut: [...document.querySelectorAll('#mrMap path[data-uplink].cut')].map((e) => Number(e.getAttribute('data-uplink'))),
+    };
+  });
+/** Clicks a thing in the Wiring (`box0`, `box1.front`, `lan0`, ...) and answers what the detail says of it. */
+async function pick(sel) {
+  await page.locator(`#mrMap rect[data-sel="${sel}"]`).first().click({ position: { x: 30, y: 8 } });
+  await drawn();
+  await page.waitForTimeout(100);
+  return (await page.textContent('#mapInfo')) ?? '';
+}
+/** The last line of `kind` each box printed, among the lines the page keeps, by box index. */
+const lastOf = (lines, kind) => world.boxes.map((b) => lines.filter((l) => l.rec === 'out' && l.device === b.device && l.kind === kind).at(-1) ?? null);
+/** Checks the Wiring against the boxes' own lines: who holds each way in (`front-holder`, the reader's), the address its `front-take` gave, the replicas `replica-start` and `replica-ready` named. */
+async function checkWiring(when) {
+  await openDrawer('map');
+  const v = await view();
+  const w = await wiring();
+  const lines = await page.evaluate(() => window.bramble.lines());
+  const holders = v.way.filter((x) => x !== null).sort();
+  check(JSON.stringify([...w.fronts].sort()) === JSON.stringify(holders), `${when}: the Wiring draws the way in on the box that holds it, by the boxes’ front-holder lines`, `(drawn on ${w.fronts.map((i) => v.boxes[i].name).join(', ') || 'none'}; held by ${holders.map((i) => v.boxes[i].name).join(', ')})`);
+  const takes = lastOf(lines, 'front-take').map((l, i) => lastOf(lines, 'front-change')[i] ?? l);
+  const fronts = [];
+  for (const i of w.fronts) fronts.push({ i, info: await pick(`box${i}.front`), said: takes[i]?.f.address ?? null });
+  check(fronts.every((f) => f.said === null || f.info.includes(`address ${f.said}`)), `${when}: each way in’s detail has the address its box’s front-take line gave`, `(${fronts.map((f) => `${v.boxes[f.i].name}: ${f.said}`).join(', ')})`);
+  const ready = v.boxes.filter((b) => b.replica !== 'none').map((b) => b.index).sort();
+  const drawnReady = [...new Set(w.reps.map((r) => r.box))].sort();
+  const starts = lines.filter((l) => l.rec === 'out' && l.kind === 'replica-start');
+  const repOk = [];
+  for (const r of w.reps) {
+    const said = starts.findLast((l) => l.device === world.boxes[r.box].device && l.f.replica === r.replica);
+    if (!said) continue;
+    repOk.push((await pick(`box${r.box}.rep:${r.replica}`)).includes(said.f.address));
+  }
+  check(JSON.stringify(drawnReady) === JSON.stringify(ready) && repOk.every(Boolean), `${when}: the Wiring draws a replica on each box whose replica-ready said so, at the address its replica-start gave`, `(drawn on ${drawnReady.map((i) => v.boxes[i].name).join(', ')}; ready on ${ready.map((i) => v.boxes[i].name).join(', ')}; ${repOk.length} addresses checked)`);
+  return { v, w, lines };
+}
+
 await page.goto(url);
 await page.waitForFunction(() => document.body.dataset.state !== 'loading', null, { timeout: 300_000 });
 check((await page.evaluate(() => document.body.dataset.state)) === 'running', 'the page loads and starts a run', `(${wall()} ms)`);
@@ -256,6 +387,89 @@ if (v) {
   check(booted(v) && up.at >= homeWay.at, 'the story told the boot: both places’ ways in, then the noticeboard up at home', `(${heads(v).join(' | ')}; home’s way in at ${Math.round(homeWay.at)} ms [${homeWay.cause}], up at ${Math.round(up.at)} ms)`);
 }
 
+// ---- 1b. the machine room on the live run (decision 0038) ----
+// It opens on the first of its tabs, Wiring; what it draws is checked against the boxes' lines.
+let typed = { members: null, map: null };
+{
+  await page.click('#mrOpen');
+  await drawn();
+  const st = await drawerState();
+  check(st.open && st.tab === 'map' && (await page.getAttribute('#mrOpen', 'aria-expanded')) === 'true' && (await page.getAttribute('#mrTab-map', 'aria-selected')) === 'true' && !(await page.isHidden('#mrPane-map')), 'the machine room opens, docked below, on its first tab: Wiring', `(${JSON.stringify(st)})`);
+  const { v: v1, w, lines } = await checkWiring('at the start');
+  // A box's addresses: its app subnet as its appnet-net line said; how it reaches each other box as its link-up and path lines said.
+  const net0 = lastOf(lines, 'appnet-net')[0];
+  const info0 = await pick('box0');
+  check(!!net0 && info0.includes(`app net  ${net0.f.subnet}`) && info0.includes('10.0.0.1/24') && info0.includes('fd62:7261:6d00::1'), 'a box’s detail has its addresses, its app subnet as its appnet-net line gave it', `(${net0?.f.subnet})`);
+  const paths = new Map();
+  for (const l of lines) if (l.rec === 'out' && l.kind === 'path') paths.set(`${l.device} ${l.f.peer}`, l.f);
+  const pairs = new Set();
+  for (const [k, f] of paths) {
+    const a = world.boxes.findIndex((b) => b.device === k.split(' ')[0]);
+    const end = f.via === 'relay' ? f.relay : f.peer;
+    const c = v1.boxes.findIndex((b) => b.node === end);
+    if (f.via !== 'none' && a >= 0 && c >= 0) pairs.add(`tun${Math.min(a, c)}-${Math.max(a, c)}`);
+  }
+  check(w.tunnels.length > 0 && JSON.stringify([...w.tunnels].sort()) === JSON.stringify([...pairs].sort()), 'the Wiring draws a pair tunnel where a box’s path line says it reaches a box at the other place', `(${w.tunnels.join(', ')}; ${w.links} link(s) between nodes on a LAN)`);
+  const reach = info0.split('how it reaches the others')[1] ?? '';
+  check(v1.boxes.filter((b) => b.index !== 0 && b.power === 'on').every((b) => new RegExp(`${b.name}\\s+linked`).test(reach)), 'a box’s detail says how it reaches each other box, from its link-up lines', `(${reach.trim().split('\n').map((x) => x.trim().slice(0, 60)).join(' | ')})`);
+
+  // Node console: shed's own command line. `members` is not one of its commands; its answer is its own.
+  await page.click('#mapCon');
+  await drawn();
+  check((await drawerState()).tab === 'con' && (await drawerState()).box === 0, '“Open its console” opens the box’s console');
+  const at0 = (await view()).now;
+  for (const line of ['members', 'map', 'claim']) {
+    await page.fill('#mrIn', line);
+    await page.press('#mrIn', 'Enter');
+  }
+  const answered = async (re) => {
+    const end = performance.now() + 20_000;
+    while (performance.now() < end) {
+      const said = (await page.evaluate(() => window.bramble.room().said[0])).filter((s) => s.at >= at0);
+      const asked = said.find((s) => s.rec === 'in' && s.by === 'you' && re.typed.test(s.text));
+      const answer = asked ? said.find((s) => s.rec === 'out' && s.at >= asked.at && re.answer.test(s.text)) : null;
+      if (answer) return { asked, answer };
+      await new Promise((r) => setTimeout(r, 200));
+    }
+    return null;
+  };
+  typed.members = await answered({ typed: /^members$/, answer: /^command-error reason=members:/ });
+  typed.map = await answered({ typed: /^map$/, answer: /^reply command=map / });
+  // The drawer draws at most four times a second.
+  await page.waitForTimeout(400);
+  await drawn();
+  const log = await page.textContent('#mrLog');
+  check(!!typed.members && log.includes('> members') && log.includes(typed.members.answer.text), 'a typed members is answered by the node itself, in its console: not one of its commands, and its own list of them', `(${typed.members?.answer.text.slice(0, 90)}…)`);
+  check(!!typed.map && log.includes(typed.map.answer.text), 'a typed map is answered by the node, with its map’s digest', `(${typed.map?.answer.text})`);
+  const applied = (await view()).applied.filter((a) => a.action.kind === 'type');
+  check(applied.map((a) => a.action.line).join(',') === 'members,map' && /did not type “claim”/.test(log), 'each typed line is an action of the run, recorded with its step; the owner’s claim is refused by the page and not typed', `(${JSON.stringify(applied)})`);
+
+  // Components: every listed file's SHA-256 is that of the bytes `xtask web` staged, and of the file the page serves.
+  await openDrawer('cmp');
+  const stage = JSON.parse(fs.readFileSync(path.join(web, 'inputs', 'stage.json'), 'utf8'));
+  const rows = await page.evaluate(() => [...document.querySelectorAll('#mrCmp tr[data-k]')].map((r) => ({ file: r.cells[0].textContent, bytes: Number(r.cells[1].textContent.replace(/,/g, '')), sha256: r.cells[2].dataset.sha256 })));
+  const sha = (b) => createHash('sha256').update(b).digest('hex');
+  const wanted = [...Object.entries(stage.files).map(([key, file]) => ({ file, path: path.join(web, 'inputs', 'components', `${key}.wasm`), served: `files/${file}` })), { file: 'wasmnet_disk_page.wasm', path: path.join(web, 'inputs', 'simulator.wasm'), served: 'simulator.wasm' }];
+  const bad = [];
+  for (const f of wanted) {
+    const bytes = fs.readFileSync(f.path);
+    const row = rows.find((r) => r.file === f.file);
+    const served = Buffer.from(await (await fetch(new URL(f.served, url.replace(/\?.*$/, '')))).arrayBuffer());
+    if (!row || row.sha256 !== sha(bytes) || row.bytes !== bytes.length || sha(served) !== sha(bytes)) bad.push(f.file);
+  }
+  check(rows.length === wanted.length && bad.length === 0, 'every file the Components list, its size and SHA-256 those of the bytes xtask staged, and of the file the page serves', `(${rows.length} files${bad.length ? `; not matching: ${bad.join(', ')}` : ''})`);
+  // A composed file: its interface as staged, and what is plugged into what as its composition says.
+  const k = rows.findIndex((r) => r.file === stage.files['bramble-node']);
+  await page.locator(`#mrCmp tr[data-k="${k}"]`).click();
+  await page.waitForFunction(() => /world root/.test(document.getElementById('mrWit').textContent), null, { timeout: 10_000 }).catch(() => {});
+  const wit = await page.textContent('#mrWit');
+  const staged = fs.readFileSync(path.join(web, 'inputs', 'wit', 'bramble-node.wit'), 'utf8');
+  const wac = fs.readFileSync(path.join(web, 'inputs', 'compositions', 'bramble-node.wac'), 'utf8').replace(/\/\/[^\n]*/g, '');
+  const plugs = [...wac.matchAll(/"([^"]+)"\s*:\s*([\w-]+)\[/g)].map((m) => [m[1], m[2]]);
+  check(wit.includes(staged.trim()) && plugs.length > 0 && plugs.every(([imp, from]) => new RegExp(escRe(imp) + '\\s+<- ' + from + '\\b').test(wit)), 'the composed node’s interface is the one staged, and what is plugged into what is its composition’s', `(${plugs.map(([i, f]) => `${i} <- ${f}`).join(', ')})`);
+  await closeDrawer();
+}
+
 // ---- 2. a note at home, copied; seen at the cabin ----
 const first = await addNote('Bring jars on Saturday');
 v = await until('the note is on home’s board, copied', (x) => onBoard(x, HOME, first) && x.visitorAt === HOME && x.lastVisit?.site === HOME, 60_000);
@@ -299,6 +513,15 @@ if (v) {
   const firstAfter = v.visits.find((q) => q.site === HOME && ok(q) && q.at > pullAt);
   console.log(`the takeover as the visitor saw it: the way in moved ${((moved.at - pullAt) / 1000).toFixed(2)} s after the pull; the first answer after it at +${((firstAfter.at - pullAt) / 1000).toFixed(2)} s, a request begun at +${((sentAt(firstAfter) - pullAt) / 1000).toFixed(2)} s that waited ${firstAfter.elapsedMs} ms (${firstAfter.tries} tries, address ${firstAfter.address}${firstAfter.cached ? ', cached' : ''})`);
   console.log(`requests at home across the pull: ${v.visits.filter((q) => q.site === HOME && q.at > pullAt - 2000).map((q) => `${q.id} sent +${((sentAt(q) - pullAt) / 1000).toFixed(1)} s: ${q.status || q.failed} in ${q.elapsedMs} ms`).join('; ')}`);
+  // The machine room after the pull: the way in drawn on its new holder, nothing on the box that is off, whose console takes nothing.
+  const { w } = await checkWiring('after the pull');
+  const off = await page.evaluate((i) => document.querySelector(`#mrMap rect[data-sel="box${i}"]`)?.closest('g')?.classList.contains('off'), victim);
+  check(off && !w.fronts.includes(victim) && !w.reps.some((r) => r.box === victim), 'the Wiring draws the box that lost power off, holding nothing', `(${victimName})`);
+  await pick(`box${victim}`);
+  await page.click('#mapCon');
+  await drawn();
+  check(await page.isDisabled('#mrIn'), 'its console takes no line while it has no power', `(${await page.textContent('#mrPs')})`);
+  await closeDrawer();
 }
 v = await until('the copies restored, 30 s of requests after the pull', (x) => x.boxes.filter((b) => b.power === 'on').length >= 2 && x.sent.every((s) => x.boxes.filter((b) => b.power === 'on' && b.notes.includes(s.id)).length >= 2) && x.now > pullAt + 30_000 + 8_000, 180_000);
 if (v) {
@@ -344,10 +567,64 @@ if (retried) {
   check(want.every((w) => lit.some((c) => c.startsWith(w))) && traced >= 2, 'watching it lights the cables it crossed', `(lit ${lit.join(' ')}; ${traced} drawn; in through ${retried.entry >= 0 ? pinned.boxes[retried.entry].name : '?'})`);
   console.log(`the journey: ${await page.textContent('#trip')}`);
   await page.click('#pinbtn');
+
+  // Packets: the frames listed with their layers and bytes; the visitor's cable saved as pcap-ng,
+  // holding the request just followed (decision 0038).
+  await openDrawer('pk');
+  await page.waitForSelector('#mrPk tr[data-k]', { timeout: 30_000 }).catch(() => {});
+  const row = page.locator('#mrPk tr[data-k]').first();
+  await row.click();
+  await page.waitForFunction(() => /bytes on the wire/.test(document.getElementById('mrHex').textContent) || /no longer keeps/.test(document.getElementById('mrHex').textContent), null, { timeout: 30_000 }).catch(() => {});
+  const hex = await page.textContent('#mrHex');
+  check(/ethernet/.test(hex) && /the first \d+ kept/.test(hex) && /^0000 {2}[0-9a-f]{2} /m.test(hex), 'a frame clicked in Packets shows its layers and the bytes its capture kept', `(${hex.split('\n').slice(0, 4).join(' | ')})`);
+  const link = retried.frames.find((f) => f.cable.startsWith('visitor:'))?.link;
+  if (link) await page.selectOption('#mrLink', link);
+  const [dl] = await Promise.all([page.waitForEvent('download', { timeout: 30_000 }), page.click('#mrPcap')]);
+  const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'bramble-')), dl.suggestedFilename());
+  await dl.saveAs(file);
+  const cap = readPcapng(fs.readFileSync(file));
+  // The followed request's frames on that cable, at their packet numbers and instants.
+  const mine = retried.frames.filter((f) => f.link === link);
+  const found = mine.filter((f) => {
+    const p = cap.packets?.find((x) => x.n === f.n);
+    return p && Math.abs(Number(p.ts) / 1e6 - f.at) < 0.001;
+  });
+  const asked = cap.packets?.some((p) => p.ts >= BigInt(Math.floor(retried.frames[0].at * 1e6)) && Buffer.from(p.data).includes('GET /notes') && Buffer.from(p.data).includes(Buffer.from([10, 0, 0, 150])));
+  let capinfos = 'capinfos not found';
+  try {
+    capinfos = execFileSync('capinfos', [file], { encoding: 'utf8' }).split('\n').find((l) => /Number of packets/.test(l))?.trim() ?? 'capinfos read it';
+  } catch (e) {
+    if (e.code !== 'ENOENT') capinfos = `capinfos failed: ${e.message}`;
+  }
+  check(!cap.error && dl.suggestedFilename() === `${link}.pcapng` && mine.length > 0 && found.length === mine.length && asked && !/failed/.test(capinfos), 'the visitor’s cable saved as a pcap-ng file that parses and holds the followed request', `(${dl.suggestedFilename()}: ${cap.error ?? `${cap.packets.length} packets, ${cap.dropped} dropped before the first kept, ${cap.ifaces.map((i) => i.name).join(' and ')}`}; ${found.length} of the request’s ${mine.length} frames on it at their numbers and instants; ${capinfos})`);
+  await closeDrawer();
 }
 
 // ---- 4. plug it back in ----
 await page.click(`#plugs .plug[data-box="${victim}"]`);
+// A line typed to it as it starts again waits until it says booted (decision 0032, finding 8); the
+// node answers it then. The console says which.
+{
+  await openDrawer('con');
+  await page.click(`#mrBoxes [data-b="${victim}"]`);
+  const on = await until('the box has power again', (x) => x.boxes[victim].power === 'on', 30_000);
+  await page.fill('#mrIn', 'objects');
+  await page.press('#mrIn', 'Enter');
+  const end = performance.now() + 60_000;
+  let got = null;
+  while (performance.now() < end && !got) {
+    const all = await page.evaluate((i) => window.bramble.room().said[i], victim);
+    const said = all.filter((s) => s.at >= (on?.now ?? 0) - 5_000);
+    const asked = said.find((s) => s.rec === 'in' && s.by === 'you' && s.text === 'objects');
+    const answer = asked ? said.find((s) => s.rec === 'out' && s.at >= asked.at && /^reply command=objects /.test(s.text)) : null;
+    const boot = answer ? all.findLast((s) => s.rec === 'out' && s.text.startsWith('booted ') && s.at <= answer.at) : null;
+    if (answer) got = { asked, answer, boot, sent: said.find((s) => s.rec === 'in' && s.by === 'you' && s.text === 'objects' && !s.held) };
+    else await new Promise((r) => setTimeout(r, 200));
+  }
+  check(!!got && !!got.boot && got.answer.at >= got.boot.at && (!got.asked.held || (got.sent && got.sent.at >= got.boot.at)), 'a line typed to a box started again is answered once it has booted, held until then if it came first', `(${got ? `typed at ${Math.round(got.asked.at)} ms${got.asked.held ? ', held' : ''}; booted at ${got.boot ? Math.round(got.boot.at) : '?'} ms; ${got.answer.text}` : 'no answer'})`);
+  typed.objects = got;
+  await closeDrawer();
+}
 // The way in stays with the box that took it over (decision 0035): the returning box's own
 // `front-holder` names it, and nothing moves, so the story says so and nothing else.
 v = await until('one view again, and the way in kept', (x) => !!said(x, /agree again/, pullAt) && !!said(x, /keeps the way in/, pullAt), 180_000);
@@ -395,6 +672,20 @@ if (v) {
   const across = v.visits.filter((q) => q.site === HOME && sentAt(q) > cutAt && sentAt(q) <= done);
   console.log(`the cut: clicked at the page's ${Math.round(cutAt)} ms, carried out at ${done} ms; requests at home begun between: ${across.map((q) => `${q.id} sent ${Math.round(sentAt(q))} ms, ${q.status || q.failed} by ${v.boxes[q.by]?.name ?? '-'}`).join('; ') || 'none'}`);
 }
+// The machine room during the cut: the cabin's uplink drawn cut, and no tunnel between the places
+// once the boxes' path lines say there is none.
+{
+  await checkWiring('with the cabin cut off');
+  const end = performance.now() + 60_000;
+  let w = await wiring();
+  while (performance.now() < end && w.tunnels.length > 0) {
+    await new Promise((r) => setTimeout(r, 500));
+    w = await wiring();
+  }
+  const none = (await page.evaluate(() => window.bramble.lines())).filter((l) => l.rec === 'out' && l.kind === 'path' && l.f.via === 'none' && l.at > cutAt);
+  check(w.uplinksCut.includes(CABIN) && w.tunnels.length === 0 && none.length > 0, 'the Wiring draws the cabin’s uplink cut, and no tunnel between the places once the boxes’ path lines say none', `(${none.length} path lines with via=none since the cut, from ${[...new Set(none.map((l) => l.device))].join(', ')})`);
+  await closeDrawer();
+}
 // And, separately, that the story told it: from a request begun after the cut, so after it.
 {
   const t = await until('the story says home is served by home', (x) => cutDone(x) !== null && !!said(x, /^A visitor at home is served by home/), 30_000);
@@ -429,6 +720,10 @@ if (v) {
   check((await paneLists((l) => all.every((id) => l.some((n) => n.id === id && n.copied)))).filter((n) => all.includes(n.id)).every((n) => n.copied) && !!said(v, /^The notes caught up/, healAt), 'the cabin’s board lists every note, copied, and the story says the notes caught up', `(${said(v, /caught up/, healAt)?.detail})`);
   const sf = said(v, /^Your note is copied/, healAt);
   console.log(`the cabin’s note copied: ${sf ? `${((sf.at - healAt) / 1000).toFixed(2)} s after the heal [${sf.cause}]` : 'not said'}`);
+  let { w } = await checkWiring('after the heal');
+  for (const end = performance.now() + 60_000; performance.now() < end && w.tunnels.length === 0; w = await wiring()) await new Promise((r) => setTimeout(r, 500));
+  check(w.uplinksCut.length === 0 && w.tunnels.length > 0, 'after the heal the Wiring draws the uplink back and the tunnels between the places again', `(${w.tunnels.join(', ')})`);
+  await closeDrawer();
 }
 const home2 = await stand(HOME);
 v = await until('home’s board has every note, copied', (x) => x.boards[HOME] && x.boards[HOME].at > home2 && all.every((id) => onBoard(x, HOME, id)), 60_000);
@@ -518,6 +813,9 @@ if (REST_S > 0) {
   // A person's window, at the shelf: the tail below is off screen, so no capture is read.
   await page.setViewportSize({ width: 1360, height: 1000 });
   await page.evaluate(() => window.scrollTo(0, 0));
+  // With the machine room open (decision 0038): on Wiring for the first half, on Packets (which
+  // has the run read the captures every wall second) for the second.
+  if (REST_DRAWER) await openDrawer('map');
   const before = await view();
   const m0 = before.memory;
   const p0 = await pageMemory();
@@ -535,6 +833,7 @@ if (REST_S > 0) {
   while (performance.now() - restStart < REST_S * 1000) {
     await new Promise((r) => setTimeout(r, 60_000));
     n += 1;
+    if (REST_DRAWER && n === Math.floor(REST_S / 120)) await openDrawer('pk');
     const x = await view();
     const p = await pageMemory();
     pages.push(p);
@@ -556,7 +855,7 @@ if (REST_S > 0) {
   const base = pages[Math.min(1, pages.length - 1)];
   const end = pages.at(-1);
   const maxHeap = Math.max(...pages.slice(1).map((p) => p.heapMb));
-  check(maxHeap <= base.heapMb * 1.25 + 8 && end.nodes <= base.nodes + 300 && end.kept.story <= 200 && end.kept.tail <= 60 && end.kept.visits <= 60 && end.kept.lines <= 3000 && end.kept.sent <= 8 && end.kept.apart <= 16, 'the page’s own memory stays flat', `(heap ${pages.map((p) => p.heapMb).join(', ')} MiB; nodes ${base.nodes} → ${end.nodes})`);
+  check(maxHeap <= base.heapMb * 1.25 + 8 && end.nodes <= base.nodes + 300 && end.kept.story <= 200 && end.kept.tail <= 60 && end.kept.visits <= 60 && end.kept.lines <= 3000 && end.kept.sent <= 8 && end.kept.apart <= 16 && end.kept.room.said <= 400 * world.boxes.length && end.kept.room.packets <= 200 && end.kept.room.devices <= 64, `the page’s own memory stays flat${REST_DRAWER ? ', with the machine room open on Wiring, then on Packets' : ''}`, `(heap ${pages.map((p) => p.heapMb).join(', ')} MiB; nodes ${base.nodes} → ${end.nodes})`);
   check(await page.evaluate(() => { const t = performance.now(); return new Promise((r) => requestAnimationFrame(() => r(performance.now() - t < 1000))); }), 'the page still draws frames');
   console.log(`after the rest: the simulator ${(after.memory.simulator / 2 ** 20).toFixed(1)} MiB (from ${(m0.simulator / 2 ** 20).toFixed(1)}); the story's last line: ${after.story.at(-1)?.head} ${after.story.at(-1)?.detail}`);
   // Flat (decision 0037): each capture is a ring of its newest packets and the frame log keeps
@@ -568,6 +867,7 @@ if (REST_S > 0) {
   check(sims.length > WARM_MIN && grown <= REST_GROWTH_MIB * Math.max(hours, 0.25), 'the simulator’s memory stays flat after warm-up', `(${grown.toFixed(1)} MiB in ${hours.toFixed(2)} h of the boxes’ clock after minute ${WARM_MIN}; ${sims.map((s) => (s.simulator / 2 ** 20).toFixed(0)).join(', ')} MiB)`);
   // The tail and a followed request still work at the end: the tail on screen again, new frames
   // in it, and a request begun after the rest followed to its journey.
+  await closeDrawer();
   await page.setViewportSize({ width: 1360, height: 3200 });
   await page.evaluate(() => window.scrollTo(0, 0));
   const endAt = (await view()).now;
@@ -590,10 +890,17 @@ if (REST_S > 0) {
 await page.evaluate(() => window.bramble.stop());
 const r0 = performance.now();
 const re = await Promise.race([
-  page.evaluate(([s, a, n]) => window.bramble.replay(s, a, n), ['1', applied, d.step]),
+  page.evaluate(([s, a, n, g]) => window.bramble.replay(s, a, n, 600_000, undefined, g), ['1', applied, d.step, '^members$|reason=members:|^objects$|^reply command=objects ']),
   new Promise((r) => setTimeout(() => r({ error: 'no answer in 300 s' }), 300_000)),
 ]);
 check(re.digest === d.digest && re.entries === d.entries, 'a replay of the seed and the actions gives the same journal', `(${re.entries} entries, ${re.digest?.slice(0, 16)}…, replayed in ${Math.round(performance.now() - r0)} ms${re.error ? `; ${re.error}` : ''})`);
+// The lines typed in the machine room are actions like any other: the replay types them at the
+// same steps, and the node answers the same, at the same instants.
+{
+  const same = (x) => !!x && (re.said ?? []).some((s) => s.at === x.at && s.text === x.text);
+  const pairs = [typed.members, typed.objects].filter(Boolean);
+  check(pairs.length === 2 && pairs.every((p) => same(p.asked) && same(p.answer)), 'the replay types members and objects at the same steps, and the nodes answer the same', `(${pairs.map((p) => `${p.asked.text} at ${Math.round(p.asked.at)} ms: ${p.answer.text.slice(0, 40)}…`).join('; ')}; ${re.said?.length ?? 0} lines matched in the replay)`);
+}
 // Decision 0037: what the simulator keeps of the frames changes nothing the boxes do.
 const r3 = performance.now();
 const whole = await Promise.race([
@@ -611,13 +918,25 @@ const restarts = [
   { step: 1_400, action: { kind: 'add', box: 3 } },
   { step: 1_401, action: { kind: 'invite', box: 3 } },
   ...RESTARTS.flatMap(([box, off, on]) => [{ step: off, action: { kind: 'unplug', box } }, { step: on, action: { kind: 'plug', box } }]),
+  // A line typed to the first box in the step it is started again, before it can say booted
+  // (the machine room's console, decision 0038): held, and typed when it does.
+  { step: RESTARTS[0][2], action: { kind: 'type', box: RESTARTS[0][0], line: 'objects' } },
 ].sort((a, b) => a.step - b.step);
 const RESTARTS_END = 3_620;
 const r2 = performance.now();
 const restarted = await Promise.race([
-  page.evaluate(([s, a, n]) => window.bramble.replay(s, a, n), ['1', restarts, RESTARTS_END]),
+  page.evaluate(([s, a, n, g]) => window.bramble.replay(s, a, n, 600_000, undefined, g), ['1', restarts, RESTARTS_END, '^objects$|^reply command=objects |^booted ']),
   new Promise((r) => setTimeout(() => r({ error: 'no answer in 300 s' }), 300_000)),
 ]);
+{
+  const [box, , on] = RESTARTS[0];
+  const s = (restarted.said ?? []).filter((x) => x.box === box && x.at >= on * 50);
+  const held = s.find((x) => x.rec === 'in' && x.text === 'objects' && x.held);
+  const boot = s.find((x) => x.rec === 'out' && x.text.startsWith('booted '));
+  const sent = s.find((x) => x.rec === 'in' && x.text === 'objects' && !x.held);
+  const answer = s.find((x) => x.rec === 'out' && x.text.startsWith('reply command=objects '));
+  check(!!held && !!boot && !!sent && !!answer && held.at <= boot.at && sent.at >= boot.at && answer.at >= sent.at, 'a line typed to a box in the step it is started again is held until it says booted, then typed and answered', `(${held ? `held at ${held.at} ms` : 'not held'}; booted at ${boot?.at} ms; typed at ${sent?.at} ms; ${answer?.text ?? 'no answer'})`);
+}
 // Each start: when the box said `booted` after it (within 5 s), or null.
 const bootedAfter = RESTARTS.map(([box, , on]) => restarted.booted?.find((b) => b.device === `n${box}` && b.at >= on * 50 && b.at < on * 50 + 5_000)?.at ?? null);
 check(

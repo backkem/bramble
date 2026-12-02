@@ -4,6 +4,9 @@
 //   inputs/simulator.wasm          wasmnet's page simulator with its disks (wasmnet-disk-page)
 //   inputs/components/<key>.wasm   the component bytes the scenarios run, by the page's key
 //   inputs/imports.json            each component's import names
+//   inputs/wit/<key>.wit           each component's interface, as `wasm-tools component wit` prints it
+//   inputs/compositions/<key>.wac  the composition each composed file was made from
+//   inputs/stage.json              each key's file name, and the wasmnet commit
 //   src/network.ts, src/codec.ts   wasmnet's browser binding
 //   vendor/codelib-web-*.tgz       the host kit (its transpiler and browser modules)
 //
@@ -15,7 +18,9 @@
 //   dist/simulator.wasm
 //   dist/components/<key>/         each component transpiled with the kit
 //   dist/cores/<hash>.wasm         their core modules, once per content
-//   dist/assets.json               what the page downloads, with sizes
+//   dist/files/<file>              each staged component file, as it is (the machine room's)
+//   dist/wit/, dist/compositions/  their interfaces and compositions
+//   dist/assets.json               what the page downloads, with sizes; the files' SHA-256
 
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -82,10 +87,30 @@ for (const key of KEYS) {
     coreModules,
     imports: imports[key],
     digest: `sha256:${manifest.component}`,
+    patches: manifest.patches.map((p) => ({ name: p.name, count: p.count })),
   };
   const patches = manifest.patches.map((p) => `${p.name}x${p.count}`).join(' ');
   console.log(`  ${key.padEnd(18)} ${manifest.coreModules.length} core modules, ${Math.round(performance.now() - t0)} ms; patches: ${patches || '(none)'}`);
 }
+// The machine room's Components (decision 0038): each staged file as it is, its SHA-256 from its
+// bytes, its interface as `wasm-tools component wit` printed it at stage time, and the
+// composition it was made from; the files themselves, to download and check.
+const stage = JSON.parse(readFileSync(join(inputs, 'stage.json'), 'utf8'));
+const sha256 = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
+mkdirSync(join(out, 'files'), { recursive: true });
+cpSync(join(inputs, 'wit'), join(out, 'wit'), { recursive: true });
+cpSync(join(inputs, 'compositions'), join(out, 'compositions'), { recursive: true });
+assets.machine = {
+  wasmnet: stage.wasmnet,
+  simulator: { file: 'wasmnet_disk_page.wasm', path: 'simulator.wasm', bytes: statSync(simulator).size, sha256: sha256(simulator) },
+  files: KEYS.map((key) => {
+    const wasm = join(inputs, 'components', `${key}.wasm`);
+    const file = stage.files[key];
+    cpSync(wasm, join(out, 'files', file));
+    const wac = existsSync(join(inputs, 'compositions', `${key}.wac`)) ? `compositions/${key}.wac` : null;
+    return { key, file, path: `files/${file}`, bytes: statSync(wasm).size, sha256: sha256(wasm), wit: `wit/${key}.wit`, wac, cores: assets.components[key].coreModules.map((c) => c.path), patches: assets.components[key].patches };
+  }),
+};
 writeFileSync(join(out, 'assets.json'), `${JSON.stringify(assets, null, 2)}\n`);
 const total = walk(out).reduce((n, f) => n + statSync(f).size, 0);
 console.log(`build: ${KEYS.length} components, ${(total / 1e6).toFixed(1)} MB -> ${relative(web, out)}`);

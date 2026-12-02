@@ -30,7 +30,12 @@
 //! into `<target>/wasmnet/`. A local override of the dependency (a `[patch]` in an uncommitted
 //! `.cargo/config.toml`) is followed the same way.
 //!
-//! **Needs** `wac` and `wasm-tools` on `PATH`; the versions are below and in `AGENTS.md`.
+//! **wasmshim** is found the same way, for a member that asks for a root filesystem image (the
+//! terminal's): `wasmshim.rs` packs the image and builds wasmshim's image provider with it, for
+//! the compositions, and `web` stages the terminal for the page to fetch on demand.
+//!
+//! **Needs** `wac` and `wasm-tools` on `PATH`, and `curl` for the image's downloads; the versions
+//! are below and in `AGENTS.md`.
 
 use std::error::Error;
 use std::ffi::OsStr;
@@ -39,6 +44,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
+
+mod wasmshim;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -188,6 +195,8 @@ struct Workspace {
     wasmnet_source: String,
     /// Our components: the workspace members with `[package.metadata.component]`, by package.
     ours: Vec<Ours>,
+    /// The root filesystem image a workspace member asks for, and where wasmshim is.
+    image: Option<wasmshim::Image>,
     /// The apps of wasmnet's that workspace members ask for, by name, sorted.
     wasmnet_apps: Vec<String>,
 }
@@ -287,6 +296,7 @@ fn workspace() -> Result<Workspace> {
             wasmnet_apps.push(app.to_owned());
         }
     }
+    let image = wasmshim::image(&meta)?;
     ours.sort_by(|a, b| a.package.cmp(&b.package));
     wasmnet_apps.sort();
     wasmnet_apps.dedup();
@@ -297,6 +307,7 @@ fn workspace() -> Result<Workspace> {
         wasmnet_source,
         ours,
         wasmnet_apps,
+        image,
     })
 }
 
@@ -398,7 +409,7 @@ fn check_tools() -> Result<Vec<String>> {
 }
 
 fn build() -> Result<Workspace> {
-    let mut steps = Steps::new(7);
+    let mut steps = Steps::new(8);
     println!("xtask build: components for {TARGET}");
 
     let tools = check_tools()?;
@@ -501,6 +512,7 @@ fn build() -> Result<Workspace> {
         copy(&from, &deps.join(namespace).join(format!("{name}.wasm")))?;
         built.push(to);
     }
+    wasmshim_image(&ws, &deps, &mut steps)?;
 
     let mut wacs: Vec<PathBuf> = fs::read_dir(ws.root.join("compositions"))?
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -565,6 +577,37 @@ fn build() -> Result<Workspace> {
     Ok(ws)
 }
 
+/// The components the tab fetches only when a visitor asks for them, by the page's key, and
+/// their file in `<target>/components/`: the terminal (decision 0039).
+const WEB_ON_DEMAND: [(&str, &str); 1] = [("bramble-terminal", "node-bramble-terminal.wasm")];
+
+/// Stages [`WEB_ON_DEMAND`] in `<inputs>/on-demand/`, stripped, with their import names.
+fn web_on_demand(ws: &Workspace, inputs: &Path) -> Result<()> {
+    for (key, file) in WEB_ON_DEMAND {
+        let bytes = wasmshim::stage_on_demand(&ws.components().join(file), inputs, key)?;
+        println!("xtask web: {key} staged on demand, stripped: {bytes} bytes");
+    }
+    Ok(())
+}
+
+/// The image a member asks for and wasmshim's provider with it, into wac's `deps` (one step).
+fn wasmshim_image(ws: &Workspace, deps: &Path, steps: &mut Steps) -> Result<()> {
+    let Some(image) = &ws.image else {
+        steps.step("no wasmshim image asked for");
+        return Ok(());
+    };
+    println!(
+        "      wasmshim: {}, the image of {} (downloads once)",
+        image.source, image.package
+    );
+    let (tar, bytes) = wasmshim::provide(image, &ws.target, deps)?;
+    steps.step(&format!(
+        "wasmshim's image provider built, with {} ({bytes} bytes)",
+        tar.display()
+    ));
+    Ok(())
+}
+
 fn copy(from: &Path, to: &Path) -> Result<()> {
     fs::copy(from, to)
         .map(|_| ())
@@ -617,14 +660,32 @@ fn web() -> Result<()> {
         fs::remove_dir_all(&inputs)?;
     }
     fs::create_dir_all(inputs.join("components"))?;
+    fs::create_dir_all(inputs.join("wit"))?;
+    fs::create_dir_all(inputs.join("compositions"))?;
     copy(&simulator, &inputs.join("simulator.wasm"))?;
     let mut imports = String::from("{\n");
+    let mut files = serde_json::Map::new();
     for (n, (key, file)) in WEB_COMPONENTS.iter().enumerate() {
         let from = ws.components().join(file);
         copy(
             &from,
             &inputs.join("components").join(format!("{key}.wasm")),
         )?;
+        files.insert((*key).to_owned(), serde_json::Value::from(*file));
+        // The composition it was made from, as `build` composed it (decision 0038: the machine
+        // room says what is plugged into what from it).
+        if let Some(name) = file
+            .strip_prefix("node-")
+            .and_then(|f| f.strip_suffix(".wasm"))
+        {
+            let wac = ws.root.join("compositions").join(format!("{name}.wac"));
+            if wac.is_file() {
+                copy(
+                    &wac,
+                    &inputs.join("compositions").join(format!("{key}.wac")),
+                )?;
+            }
+        }
         // Its import names, so the simulator checks the `wasmnet:infra` grant before the page
         // instantiates it, as natively.
         let out = Command::new("wasm-tools")
@@ -635,6 +696,11 @@ fn web() -> Result<()> {
             return Err(format!("wasm-tools component wit {file} failed").into());
         }
         let wit = String::from_utf8_lossy(&out.stdout);
+        // Its interface as built, for the machine room's Components (decision 0038).
+        fs::write(
+            inputs.join("wit").join(format!("{key}.wit")),
+            wit.as_bytes(),
+        )?;
         let names: Vec<String> = wit
             .lines()
             .filter_map(|l| l.trim().strip_prefix("import ")?.strip_suffix(';'))
@@ -650,6 +716,21 @@ fn web() -> Result<()> {
     }
     imports.push_str("}\n");
     fs::write(inputs.join("imports.json"), imports)?;
+    // The file each key was staged from, and the wasmnet commit the simulator and wasmnet's
+    // components come from: only a public repository's commit, never a local path.
+    let commit = ws
+        .wasmnet_source
+        .strip_prefix("git+https://github.com/")
+        .and_then(|s| s.rsplit_once('#'))
+        .map(|(_, c)| c.to_owned())
+        .filter(|c| c.chars().all(|ch| ch.is_ascii_hexdigit()))
+        .unwrap_or_default();
+    let stage = serde_json::json!({ "files": files, "wasmnet": commit });
+    fs::write(
+        inputs.join("stage.json"),
+        format!("{}\n", serde_json::to_string_pretty(&stage)?),
+    )?;
+    web_on_demand(&ws, &inputs)?;
 
     // wasmnet's browser binding, compiled with the page's own sources (beside them: it imports
     // the kit by a path relative to itself), and its host kit.

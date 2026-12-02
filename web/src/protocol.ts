@@ -32,7 +32,13 @@ export type Action =
   /** Box 0 asked for an invite, and box `box` given `join <invite>` once it is there. */
   | { kind: 'invite'; box: number }
   /** The visitor stands at site `site` from now: its requests go from that place's visitor device, by the app's LAN name. */
-  | { kind: 'move'; site: number };
+  | { kind: 'move'; site: number }
+  /**
+   * A line typed to box `box`'s node, on its stdin, from the machine room's console: one the
+   * page lets a visitor type (`typable`). A box started again and not yet `booted` gets it once
+   * it is (run.ts, `booting`).
+   */
+  | { kind: 'type'; box: number; line: string };
 
 /** An action and the step at whose end the run carried it out. */
 export interface Applied {
@@ -64,6 +70,21 @@ export interface Line {
   f: Record<string, string>;
 }
 
+/**
+ * A line a box printed, or a line typed to its node, as it was: what the machine room's console
+ * shows. `out`: its stdout; `err`: its stderr; `in`: typed to its stdin, by the page playing the
+ * owner (`page`) or by the person (`you`), `held` while the box has not said `booted` since it
+ * started again (run.ts, `booting`).
+ */
+export interface Said {
+  at: number;
+  box: number;
+  rec: 'out' | 'err' | 'in';
+  text: string;
+  by?: 'page' | 'you';
+  held?: boolean;
+}
+
 /** The run's memory now. */
 export interface Memory {
   /** The simulator module's own linear memory (journal, captures, disks, queues), bytes. */
@@ -88,7 +109,7 @@ export interface Frame {
   /** Who sent it and to whom, by name where an address is known (`visitor`, `the way in`, `barn`, `barn’s noticeboard`), else the address. */
   from: string;
   to: string;
-  /** `HTTP`, `TCP`, `link` (TCP to a node's link port), `tunnel` (Geneve), `ARP`, `ND`, `ICMP`, `UDP`, `IPv4`, `IPv6`, `frame`. */
+  /** `HTTP`, `TCP`, `link` (TCP to a node's link port), `tunnel` (Geneve), `STUN` (on the tunnel port), `ARP`, `ND`, `ICMP`, `UDP`, `IPv4`, `IPv6`, `frame`. */
   proto: string;
   /** What was decoded of it, and nothing more. */
   info: string;
@@ -96,6 +117,22 @@ export interface Frame {
   lost: boolean;
   /** The visit it belongs to (`v<n>`), when it is one of a visit's frames. */
   visit?: string;
+  /** Its link's index, and its number in the link's capture (counting the packets the ring dropped before the first it keeps): where its bytes are asked for. */
+  li: number;
+  n: number;
+}
+
+/** One frame's bytes as its link's capture keeps them (the first SNAP_LEN of each), read on demand. */
+export interface FrameBytes {
+  link: string;
+  n: number;
+  /** Virtual time, ns, as text; the interface (`<device>.<port>`) that recorded it, and which way. */
+  at: string;
+  iface: string;
+  dir: 'in' | 'out' | null;
+  /** Its length on the wire, and the bytes kept. */
+  orig: number;
+  bytes: Uint8Array;
 }
 
 /** One visit's frames, cable by cable, once its answer (or its end) is in. */
@@ -118,7 +155,23 @@ export interface Trip {
 /** Run to page. */
 export type FromRun =
   | { type: 'started'; seed: string; stepMs: number; devices: number }
-  | { type: 'step'; step: number; ms: number; lines: Line[]; /** Frames read since the last step, and visits whose frames are complete. */ frames: { tail: Frame[]; trips: Trip[] }; /** When it was posted: epoch ms. */ sent: number }
+  | {
+      type: 'step';
+      step: number;
+      ms: number;
+      lines: Line[];
+      /** The boxes' lines as they printed them, and the lines typed to them, in this step. */
+      said: Said[];
+      /** Frames read since the last step, and visits whose frames are complete; for the machine room's Packets, the newest frames (of the box they are filtered to). */
+      frames: { tail: Frame[]; trips: Trip[]; packets: Frame[] };
+      /** When it was posted: epoch ms. */
+      sent: number;
+    }
+  /** Every link of the network, by index, when that changed (the boxes' fabric wires links while the run goes on). */
+  | { type: 'links'; links: string[] }
+  /** What the page asked: a frame's bytes (null: the ring no longer keeps it), or a link's whole capture. */
+  | { type: 'frame'; id: number; frame: FrameBytes | null }
+  | { type: 'pcap'; id: number; link: string; bytes: Uint8Array }
   | { type: 'applied'; applied: Applied }
   | { type: 'memory'; step: number; memory: Memory }
   | { type: 'digest'; step: number; digest: string; entries: number }
@@ -136,6 +189,11 @@ export type ToRun =
   | { type: 'tail'; want: boolean }
   /** Read the captures at the end of the next step (a visit is being followed). */
   | { type: 'frames' }
+  /** Whether the machine room's Packets are on screen (the run reads the captures while they are, as for the tail), and the box they are filtered to (null: every cable). */
+  | { type: 'packets'; want: boolean; box: number | null }
+  /** A frame's bytes (its link's index and packet number), or a link's whole capture: answered between steps. */
+  | { type: 'frame'; id: number; li: number; n: number }
+  | { type: 'pcap'; id: number; li: number }
   | { type: 'stop' };
 
 /** The run's value when it ends (stopped, or a replay at its last step). */
@@ -145,6 +203,28 @@ export interface Done {
   entries: number;
   applied: Applied[];
   memory: Memory;
+}
+
+/**
+ * What a visitor may type to a node from the machine room (decision 0038). It is the node's own
+ * command line, not a shell: the node answers every line itself. The commands that only read are
+ * passed on, and so is a word the node does not know (it answers with its own list of commands).
+ * The commands that change the mesh, the shared map, the store or the apps are the owner's, and
+ * the page plays the owner: they are refused before they reach the run, so the run stays the one
+ * the page tells.
+ */
+export const READ_COMMANDS = ['map', 'get', 'objects', 'object-list', 'object-get', 'appnet', 'front', 'app-status', 'stats', 'memory'] as const;
+export const OWNER_COMMANDS = ['claim', 'invite', 'join', 'put', 'delete', 'fill', 'object-put', 'object-make', 'object-delete', 'endpoint-put', 'endpoint-delete', 'front-set', 'front-delete', 'app-apply', 'app-delete'] as const;
+/** The longest line the console takes. */
+export const TYPED_MAX = 200;
+/** A typed line as the run takes it (one line of printable ASCII, trimmed), or why it is not taken. */
+export function typable(line: string): { line: string } | { refused: string } {
+  const t = line.trim();
+  if (!t) return { refused: 'nothing typed' };
+  if (t.length > TYPED_MAX || !/^[\x20-\x7e]+$/.test(t)) return { refused: `one line of printable ASCII, at most ${TYPED_MAX} characters` };
+  const word = t.split(' ')[0]!;
+  if ((OWNER_COMMANDS as readonly string[]).includes(word)) return { refused: `${word} changes the mesh: it is the owner’s, and the page plays the owner here` };
+  return { line: t };
 }
 
 /** The length of one step of virtual time: the run's grain, in ms. Actions apply at its end. */

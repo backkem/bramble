@@ -50,6 +50,14 @@ grows only by the journal and the devices' output (7 to 12 KiB per second of the
 and the page pauses the run at 2 GiB as a last resort. A simulator without the bounds (a wasmnet
 revision before them) is run as before, recording everything.
 
+The machine room (decision 0038), a drawer opened beside the controls, shows the run's own
+machinery: the wiring with the addresses the run uses and what each box said of its links,
+tunnels, replicas and way in; each box's console, where a visitor may type the node's reading
+commands (a typed line is an action of the run, like a pulled plug, and a replay types it again);
+the frames on the cables with their layers and bytes, read from the captures on demand, and any
+link's capture saved as a `.pcapng` file; and the files the tab runs, with their sizes, SHA-256,
+interfaces and compositions, which the build copies to `dist/files/` to download and check.
+
 | Path | What |
 |---|---|
 | `src/world.ts` | the network and the app as data, and every address and config key derived from them |
@@ -58,6 +66,8 @@ revision before them) is run as before, recording everything.
 | `src/reader.ts` | folds the run's lines into the view and the story; everything it keeps is bounded |
 | `src/frames.ts` | the packet tail: reads the drawn cables' captures, decodes them, gathers a request's frames into its journey |
 | `src/shelf.ts` | the target's drawing, laid out from the world, drawn from the view |
+| `src/room.ts` | the machine room's records of the run: each box's console, the devices, what each box said of its links, tunnels, paths, replicas and way in; bounded |
+| `src/drawer.ts` | the machine room (decision 0038): Wiring, Node console, Packets, Components and the story whole, in a drawer docked to the bottom |
 | `src/main.ts`, `page/` | loading, the visitor's pane, the controls, the tail, `window.bramble` for tests |
 | `scripts/build.mjs` | `dist/`: tsc, the kit's browser modules, the simulator, each component transpiled with the kit |
 | `scripts/serve.mjs` | a static server for `dist/` under `/bramble/`; also the test's |
@@ -77,10 +87,11 @@ cargo run -p xtask -- web      # components, wasmnet's page simulator with disks
 cd web
 npm ci
 npm run build                  # dist/
-npm test                       # CHROMIUM=/path/to/chromium; SPEED (default: the page's, 4); SHOT=<png>; REST_S=1800 for the memory at rest (flat after 5 minutes)
+npm test                       # CHROMIUM=/path/to/chromium; SPEED (default: the page's, 4); SHOT=<png>; REST_S=1800 for the memory at rest (flat after 5 minutes; with the machine room open, REST_DRAWER=0 to keep it closed)
 npm run serve                  # http://127.0.0.1:8080/bramble/ (?speed=1, ?seed=3)
 ```
 
 `xtask web` writes `inputs/` (the simulator, the six components by the page's key, their
-import names), `src/network.ts`, `src/codec.ts` and `vendor/codelib-web-*.tgz`, all ignored. If
+import names, their interfaces as `wasm-tools component wit` prints them, the compositions the
+composed ones were made from, and each key's file name), `src/network.ts`, `src/codec.ts` and `vendor/codelib-web-*.tgz`, all ignored. If
 the Node step runs on another machine, copy `web/` without `node_modules/` and `dist/`.

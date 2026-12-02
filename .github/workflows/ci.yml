@@ -42,7 +42,7 @@ jobs:
       - name: Lints for wasm32-wasip2
         run: |
           for p in bramble-node bramble-client bramble-fabric bramble-front bramble-disk \
-                   bramble-app-pages bramble-app-noticeboard karyon-wasi; do
+                   bramble-app-pages bramble-app-noticeboard bramble-terminal karyon-wasi; do
             cargo clippy --target wasm32-wasip2 -p "$p" --all-targets -- -D warnings
           done
       - name: Build and validate the components and the composed nodes
@@ -59,7 +59,7 @@ jobs:
         run: |
           for p in bramble-membership bramble-gossip bramble-state bramble-store bramble-apps \
                    bramble-facts bramble-appnet bramble-fabric bramble-front bramble-disk bramble-node \
-                   bramble-client bramble-app-pages bramble-app-noticeboard karyon-wasi; do
+                   bramble-client bramble-app-pages bramble-app-noticeboard bramble-terminal karyon-wasi; do
             cargo test --target wasm32-wasip2 -p "$p"
           done
 
