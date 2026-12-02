@@ -38,7 +38,19 @@ export type Action =
    * page lets a visitor type (`typable`). A box started again and not yet `booted` gets it once
    * it is (run.ts, `booting`).
    */
-  | { kind: 'type'; box: number; line: string };
+  | { kind: 'type'; box: number; line: string }
+  /**
+   * The laptops made, one at each place (`t<s>`, decision 0039): the first time the Terminal tab
+   * is opened, once its component is loaded. Their component reaches the run first (`component`).
+   */
+  | { kind: 'terminal' }
+  /**
+   * A line typed on the laptop at site `site`, to its shell. Nothing is refused (the owner's
+   * decision 19): a laptop on the LAN may do whatever any host there may.
+   */
+  | { kind: 'term'; site: number; line: string }
+  /** Ctrl-C on the laptop at site `site`: the shell's foreground program is interrupted. */
+  | { kind: 'interrupt'; site: number };
 
 /** An action and the step at whose end the run carried it out. */
 export interface Applied {
@@ -177,7 +189,17 @@ export type FromRun =
   | { type: 'digest'; step: number; digest: string; entries: number }
   | { type: 'pace'; speed: number; paused: boolean }
   /** A step has taken longer than two seconds of wall time: where the simulator is, and the costs so far. */
-  | { type: 'slow'; step: number; virtualMs: number; wallMs: number; memory: Memory };
+  | { type: 'slow'; step: number; virtualMs: number; wallMs: number; memory: Memory }
+  /**
+   * The laptop's screen at site `site`: the bytes its console wrote from offset `from` on, while the
+   * Terminal tab is on screen (`screen`); `total` is its whole output so far.
+   */
+  | { type: 'screen'; site: number; from: number; bytes: Uint8Array; total: number }
+  /**
+   * What the run did about a laptop, at virtual time `at` (ms): the guard interrupted a program that
+   * ran too long or printed too much (`stopped`), or the laptop crashed (`crashed`, with why).
+   */
+  | { type: 'laptop'; site: number; at: number; what: 'stopped' | 'crashed' | 'restarted'; why: string };
 
 /** Page to run. */
 export type ToRun =
@@ -194,6 +216,10 @@ export type ToRun =
   /** A frame's bytes (its link's index and packet number), or a link's whole capture: answered between steps. */
   | { type: 'frame'; id: number; li: number; n: number }
   | { type: 'pcap'; id: number; li: number }
+  /** A component loaded after the run began (the terminal's, fetched when its tab is first opened), by its key. */
+  | { type: 'component'; key: string; source: ComponentSource }
+  /** Whether the Terminal tab is on screen, the place whose laptop it shows, and the offset of its screen the page has read to. */
+  | { type: 'screen'; want: boolean; site: number; from: number }
   | { type: 'stop' };
 
 /** The run's value when it ends (stopped, or a replay at its last step). */
@@ -203,6 +229,8 @@ export interface Done {
   entries: number;
   applied: Applied[];
   memory: Memory;
+  /** Each place's laptop's console output, its newest 4 MiB (null: none was made) (decision 0039). */
+  laptops: (string | null)[];
 }
 
 /**
@@ -225,6 +253,17 @@ export function typable(line: string): { line: string } | { refused: string } {
   const word = t.split(' ')[0]!;
   if ((OWNER_COMMANDS as readonly string[]).includes(word)) return { refused: `${word} changes the mesh: it is the owner’s, and the page plays the owner here` };
   return { line: t };
+}
+
+/** The longest line the terminal takes. */
+export const TERM_MAX = 1000;
+/**
+ * A line for the laptop's shell (one line of printable ASCII, at most `TERM_MAX` characters), or
+ * null. Nothing else is refused: the laptop is a host on the LAN (the owner's decision 19).
+ */
+export function termLine(line: string): string | null {
+  const t = line.replace(/\s+$/, '');
+  return t.length <= TERM_MAX && /^[\x20-\x7e]*$/.test(t) ? t : null;
 }
 
 /** The length of one step of virtual time: the run's grain, in ms. Actions apply at its end. */

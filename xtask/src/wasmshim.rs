@@ -170,10 +170,17 @@ pub(crate) fn provide(image: &Image, target: &Path, deps: &Path) -> Result<(Path
     Ok((tar, bytes.len() as u64))
 }
 
-/// The terminal for the page, fetched only when a visitor opens it: the composed node without
-/// its custom sections (names, producers; `wasm-tools strip -a`), and its import names, staged
-/// in `<inputs>/on-demand/<key>.wasm` and `<inputs>/on-demand/<key>.imports.json`.
-pub(crate) fn stage_on_demand(node: &Path, inputs: &Path, key: &str) -> Result<u64> {
+/// The terminal for the page, fetched only when a visitor opens it, staged in
+/// `<inputs>/on-demand/`: the composed node without its custom sections (names, producers;
+/// `wasm-tools strip -a`) as `<key>.wasm`, its import names (`<key>.imports.json`), its interface
+/// (`<key>.wit`) and, when given, the composition it was made from (`<key>.wac`), for the machine
+/// room's Components (decision 0038). Answers the stripped file's size.
+pub(crate) fn stage_on_demand(
+    node: &Path,
+    inputs: &Path,
+    key: &str,
+    wac: Option<&Path>,
+) -> Result<u64> {
     let dir = inputs.join("on-demand");
     fs::create_dir_all(&dir)?;
     let to = dir.join(format!("{key}.wasm"));
@@ -185,27 +192,38 @@ pub(crate) fn stage_on_demand(node: &Path, inputs: &Path, key: &str) -> Result<u
             .arg(&to),
         "stripping the terminal's node",
     )?;
-    let names = import_names(&to)?;
-    fs::write(
-        dir.join(format!("{key}.imports.json")),
-        format!("[{}]\n", names.join(", ")),
-    )?;
-    Ok(fs::metadata(&to)?.len())
-}
-
-/// A component's import names, quoted, as `wasm-tools component wit` prints them.
-fn import_names(component: &Path) -> Result<Vec<String>> {
     let out = Command::new("wasm-tools")
         .args(["component", "wit"])
-        .arg(component)
+        .arg(&to)
         .output()?;
     if !out.status.success() {
-        return Err(format!("wasm-tools component wit {} failed", component.display()).into());
+        return Err(format!("wasm-tools component wit {} failed", to.display()).into());
     }
-    Ok(String::from_utf8_lossy(&out.stdout)
+    let wit = String::from_utf8_lossy(&out.stdout);
+    fs::write(dir.join(format!("{key}.wit")), wit.as_bytes())?;
+    let names: Vec<String> = wit
         .lines()
         .filter_map(|l| l.trim().strip_prefix("import ")?.strip_suffix(';'))
         .filter(|name| name.contains(':') && !name.contains(' '))
         .map(|name| format!("\"{name}\""))
-        .collect())
+        .collect();
+    fs::write(
+        dir.join(format!("{key}.imports.json")),
+        format!("[{}]\n", names.join(", ")),
+    )?;
+    if let Some(wac) = wac {
+        crate::copy(wac, &dir.join(format!("{key}.wac")))?;
+    }
+    Ok(fs::metadata(&to)?.len())
+}
+
+/// The commit of a public wasmshim source (`git+https://github.com/...#<commit>`), else empty:
+/// never a local path.
+pub(crate) fn public_commit(source: &str) -> String {
+    source
+        .strip_prefix("git+https://github.com/")
+        .and_then(|s| s.rsplit_once('#'))
+        .map(|(_, c)| c.to_owned())
+        .filter(|c| c.chars().all(|ch| ch.is_ascii_hexdigit()))
+        .unwrap_or_default()
 }

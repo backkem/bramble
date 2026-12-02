@@ -2122,7 +2122,7 @@ dependencies = [
 [[package]]
 name = "wasmshim-aarch64"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=bae894af105768b2bc2b825009e4a75fb7a9ef88#bae894af105768b2bc2b825009e4a75fb7a9ef88"
+source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
 dependencies = [
  "libm",
  "wasmshim-cpu",
@@ -2131,7 +2131,7 @@ dependencies = [
 [[package]]
 name = "wasmshim-aarch64-engine"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=bae894af105768b2bc2b825009e4a75fb7a9ef88#bae894af105768b2bc2b825009e4a75fb7a9ef88"
+source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
 dependencies = [
  "wasmshim-aarch64",
  "wasmshim-aarch64-translate",
@@ -2144,7 +2144,7 @@ dependencies = [
 [[package]]
 name = "wasmshim-aarch64-translate"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=bae894af105768b2bc2b825009e4a75fb7a9ef88#bae894af105768b2bc2b825009e4a75fb7a9ef88"
+source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
 dependencies = [
  "sha2 0.10.9",
  "wasm-encoder",
@@ -2155,17 +2155,17 @@ dependencies = [
 [[package]]
 name = "wasmshim-cbor"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=bae894af105768b2bc2b825009e4a75fb7a9ef88#bae894af105768b2bc2b825009e4a75fb7a9ef88"
+source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
 
 [[package]]
 name = "wasmshim-cpu"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=bae894af105768b2bc2b825009e4a75fb7a9ef88#bae894af105768b2bc2b825009e4a75fb7a9ef88"
+source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
 
 [[package]]
 name = "wasmshim-cpu-remote"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=bae894af105768b2bc2b825009e4a75fb7a9ef88#bae894af105768b2bc2b825009e4a75fb7a9ef88"
+source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
 dependencies = [
  "wasmshim-cpu",
 ]
@@ -2173,7 +2173,7 @@ dependencies = [
 [[package]]
 name = "wasmshim-debuginfo"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=bae894af105768b2bc2b825009e4a75fb7a9ef88#bae894af105768b2bc2b825009e4a75fb7a9ef88"
+source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
 dependencies = [
  "gimli",
  "object",
@@ -2183,7 +2183,7 @@ dependencies = [
 [[package]]
 name = "wasmshim-image-pack"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=bae894af105768b2bc2b825009e4a75fb7a9ef88#bae894af105768b2bc2b825009e4a75fb7a9ef88"
+source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
 dependencies = [
  "anyhow",
  "flate2",
@@ -2198,7 +2198,7 @@ dependencies = [
 [[package]]
 name = "wasmshim-kernel"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=bae894af105768b2bc2b825009e4a75fb7a9ef88#bae894af105768b2bc2b825009e4a75fb7a9ef88"
+source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
 dependencies = [
  "wasmshim-cpu",
 ]
@@ -2206,7 +2206,7 @@ dependencies = [
 [[package]]
 name = "wasmshim-linux"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=bae894af105768b2bc2b825009e4a75fb7a9ef88#bae894af105768b2bc2b825009e4a75fb7a9ef88"
+source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
 dependencies = [
  "thiserror",
  "wasmshim-cpu",
@@ -2220,12 +2220,12 @@ dependencies = [
 [[package]]
 name = "wasmshim-linux-abi"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=bae894af105768b2bc2b825009e4a75fb7a9ef88#bae894af105768b2bc2b825009e4a75fb7a9ef88"
+source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
 
 [[package]]
 name = "wasmshim-linux-elf"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=bae894af105768b2bc2b825009e4a75fb7a9ef88#bae894af105768b2bc2b825009e4a75fb7a9ef88"
+source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
 dependencies = [
  "wasmshim-cpu",
  "wasmshim-linux-abi",
@@ -2234,7 +2234,7 @@ dependencies = [
 [[package]]
 name = "wasmshim-linux-node"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=bae894af105768b2bc2b825009e4a75fb7a9ef88#bae894af105768b2bc2b825009e4a75fb7a9ef88"
+source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
 dependencies = [
  "wasip3",
  "wasmshim-aarch64",
@@ -2250,7 +2250,7 @@ dependencies = [
 [[package]]
 name = "wasmshim-snapshot"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=bae894af105768b2bc2b825009e4a75fb7a9ef88#bae894af105768b2bc2b825009e4a75fb7a9ef88"
+source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
 dependencies = [
  "miniz_oxide",
  "wasmshim-cbor",
@@ -2259,7 +2259,7 @@ dependencies = [
 [[package]]
 name = "wasmshim-translate"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=bae894af105768b2bc2b825009e4a75fb7a9ef88#bae894af105768b2bc2b825009e4a75fb7a9ef88"
+source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
 dependencies = [
  "sha2 0.10.9",
  "wasm-encoder",

@@ -583,10 +583,29 @@ const WEB_ON_DEMAND: [(&str, &str); 1] = [("bramble-terminal", "node-bramble-ter
 
 /// Stages [`WEB_ON_DEMAND`] in `<inputs>/on-demand/`, stripped, with their import names.
 fn web_on_demand(ws: &Workspace, inputs: &Path) -> Result<()> {
+    let mut files = serde_json::Map::new();
     for (key, file) in WEB_ON_DEMAND {
-        let bytes = wasmshim::stage_on_demand(&ws.components().join(file), inputs, key)?;
+        let wac = file
+            .strip_prefix("node-")
+            .and_then(|f| f.strip_suffix(".wasm"))
+            .map(|name| ws.root.join("compositions").join(format!("{name}.wac")))
+            .filter(|p| p.is_file());
+        let bytes =
+            wasmshim::stage_on_demand(&ws.components().join(file), inputs, key, wac.as_deref())?;
+        files.insert(key.to_owned(), serde_json::Value::from(file));
         println!("xtask web: {key} staged on demand, stripped: {bytes} bytes");
     }
+    // Each on-demand key's file name, and the wasmshim commit it was built from.
+    let wasmshim = ws
+        .image
+        .as_ref()
+        .map(|i| wasmshim::public_commit(&i.source))
+        .unwrap_or_default();
+    let stage = serde_json::json!({ "files": files, "wasmshim": wasmshim });
+    fs::write(
+        inputs.join("on-demand").join("stage.json"),
+        format!("{}\n", serde_json::to_string_pretty(&stage)?),
+    )?;
     Ok(())
 }
 

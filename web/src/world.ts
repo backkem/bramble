@@ -241,6 +241,54 @@ export function visitorConfig(k: number): Record<string, string> {
   return { mac: `02:00:00:00:03:${hex2(k + 1)}`, ipv4: `${visitorIp(k)}/24` };
 }
 
+// ---- the terminal (decision 0039) ----
+
+/** The terminal's component key: `bramble-terminal`, fetched when its tab is first opened. */
+export const TERMINAL = 'bramble-terminal';
+/** The laptop at site `s`: its device (`t<s>`), and its addresses (the same at every place, as in a home). */
+export const laptop = (s: number) => `t${s}`;
+export const LAPTOP_IP = '10.0.0.160';
+export const LAPTOP_IP6 = 'fd00:1a::a0';
+/** The laptop's config: the netstack's addresses and its gateway (`scenarios/tests/terminal.rs`'s laptop). */
+export function laptopConfig(s: number): Record<string, string> {
+  return { mac: `02:00:00:00:05:${hex2(s + 1)}`, ipv4: `${LAPTOP_IP}/24`, 'ipv4-gateway': '10.0.0.254', ipv6: `${LAPTOP_IP6}/64` };
+}
+/** The screen's size, columns and rows, as the laptop's console reports it to its programs. */
+export const SCREEN = { cols: 96, rows: 30 };
+/**
+ * The laptop's console line speed, in bytes a second of the boxes' clock (wasmshim's
+ * `--console-rate`, decision 0039, "The tab"). Without one a console takes any write whole at
+ * once: toybox's `yes`, which writes with large `writev`s, put gigabytes through in one step and
+ * the run stopped. At 256 KiB a second a step of 50 ms carries at most about 13 KB of a laptop's
+ * output (to the journal, a line an entry, and to the screen), `yes` reaches the guard's 1 MiB in
+ * about four seconds of the boxes' clock, and what people type answers at once (a store listing
+ * is a few hundred bytes; `seq 1 20000`, 109 KB, takes under half a second). Still twenty times a
+ * 115200-baud serial line. The native check types `yes` at this rate too
+ * (`scenarios/tests/terminal.rs`, `CONSOLE_RATE`).
+ */
+export const CONSOLE_RATE = 256 * 1024;
+/**
+ * The laptop's node arguments: a console (its shell reads raw keystrokes) at `CONSOLE_RATE`, the
+ * host name, the DNS stub its `/etc/resolv.conf` names, the in-band hint that the shell waits for
+ * input (the run's guard reads it), and toybox's shell. Its CPU is the terminal's own default
+ * (80 ns an instruction, `bramble_terminal::NS_PER_INSN`).
+ */
+export const LAPTOP_ARGS = ['--console', '--console-size', `${SCREEN.cols}x${SCREEN.rows}`, '--console-rate', String(CONSOLE_RATE), '--console-hints', '--hostname', 'laptop', '--dns-stub', '127.0.0.53', '/bin/sh'];
+/** The most linear memory a laptop may use: past it, it crashes alone (decision 0039, "The tab"). */
+export const LAPTOP_MEMORY = 192 * 2 ** 20;
+/**
+ * The laptops' guard (decision 0039, "The tab"): after a line is typed, the shell is busy until it
+ * reads its console again (the node's in-band hint, `--console-hints`). Busy this long, in ms of
+ * the boxes' clock, or having printed this many bytes since the line, its program is interrupted
+ * (Ctrl-C); still busy as long again after that, the laptop is started again. A laptop that
+ * crashes (past `LAPTOP_MEMORY`) is started again too. The run decides it from the device's
+ * output at each step's end, so a replay does the same.
+ */
+export const GUARD_MS = 30_000;
+export const GUARD_BYTES = 1 << 20;
+/** The guard, in words, for the tab. */
+export const GUARD_TEXT = `a program busy ${GUARD_MS / 1000} s of the boxes’ clock, or that prints ${GUARD_BYTES >> 20} MiB, is interrupted (Ctrl-C); if that does not end it, the laptop is started again, as it is if it crashes; it has ${LAPTOP_MEMORY >> 20} MiB`;
+
 /** The Deployment: `replicas` of the app's image, keeping the board in the bucket of the app's name, known on the LAN by its LAN name. */
 export function deployment(app: App): string {
   return JSON.stringify({

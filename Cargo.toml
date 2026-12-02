@@ -116,10 +116,10 @@ wasmnet-wire = { git = "https://github.com/backkem/wasmnet", rev = "1e390cc28b70
 # terminal's image with its packer. It pins the same wit-bindgen and wasip3 as wasmnet.
 # The node, as a library: no `wasi:cli/run` export of its own (`export` off), sockets over
 # `wasi:sockets@0.3` (`net`), its image from a composed provider (`blob-words`).
-wasmshim-linux-node = { git = "https://github.com/backkem/wasmshim", rev = "bae894af105768b2bc2b825009e4a75fb7a9ef88", default-features = false, features = ["net", "blob-words"] }
+wasmshim-linux-node = { git = "https://github.com/backkem/wasmshim", rev = "a3a89089d089571c6eda0088635c519d07a970cb", default-features = false, features = ["net", "blob-words"] }
 # The personality's configuration (the CPU, the interfaces netlink reports).
-wasmshim-linux = { git = "https://github.com/backkem/wasmshim", rev = "bae894af105768b2bc2b825009e4a75fb7a9ef88" }
+wasmshim-linux = { git = "https://github.com/backkem/wasmshim", rev = "a3a89089d089571c6eda0088635c519d07a970cb" }
 # The empty ahead-of-time translation object the node links against.
-wasmshim-aarch64-translate = { git = "https://github.com/backkem/wasmshim", rev = "bae894af105768b2bc2b825009e4a75fb7a9ef88" }
+wasmshim-aarch64-translate = { git = "https://github.com/backkem/wasmshim", rev = "a3a89089d089571c6eda0088635c519d07a970cb" }
 # Root filesystem images from recipes of pinned, hash-checked downloads (xtask).
-wasmshim-image-pack = { git = "https://github.com/backkem/wasmshim", rev = "bae894af105768b2bc2b825009e4a75fb7a9ef88" }
+wasmshim-image-pack = { git = "https://github.com/backkem/wasmshim", rev = "a3a89089d089571c6eda0088635c519d07a970cb" }

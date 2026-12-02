@@ -58,6 +58,18 @@ the frames on the cables with their layers and bytes, read from the captures on 
 link's capture saved as a `.pcapng` file; and the files the tab runs, with their sizes, SHA-256,
 interfaces and compositions, which the build copies to `dist/files/` to download and check.
 
+Its first tab is the Terminal (decision 0039, "The tab"): a laptop on the LAN of the place the
+visitor stands at, running stock Linux programs (toybox's shell, `ping`, `curl`) on wasmshim's
+node. Its component is the one input the page loads only when asked: `xtask web` stages it in
+`inputs/on-demand/`, the build transpiles it like the others and lists it apart
+(`assets.json`'s `onDemand`), and the page fetches it the first time the tab is opened, then
+makes a laptop at each place as an action of the run. A visitor who never opens the tab
+fetches none of it. A line typed is an action; the screen is the laptop's console output, read
+by offset while the tab is on screen (and not journalled). Its console runs at 256 KiB a second
+of the boxes' clock. A program busy 30 s of that clock, or that prints 1 MiB, is interrupted
+(Ctrl-C) by the run, and if that does not end it the laptop is started again; it has 192 MiB,
+past which it crashes alone and is started again. The screen says so above the next prompt.
+
 | Path | What |
 |---|---|
 | `src/world.ts` | the network and the app as data, and every address and config key derived from them |
@@ -67,11 +79,13 @@ interfaces and compositions, which the build copies to `dist/files/` to download
 | `src/frames.ts` | the packet tail: reads the drawn cables' captures, decodes them, gathers a request's frames into its journey |
 | `src/shelf.ts` | the target's drawing, laid out from the world, drawn from the view |
 | `src/room.ts` | the machine room's records of the run: each box's console, the devices, what each box said of its links, tunnels, paths, replicas and way in; bounded |
-| `src/drawer.ts` | the machine room (decision 0038): Wiring, Node console, Packets, Components and the story whole, in a drawer docked to the bottom |
+| `src/drawer.ts` | the machine room (decision 0038): Terminal, Wiring, Node console, Packets, Components and the story whole, in a drawer docked to the bottom |
+| `src/term.ts` | the Terminal's screen: a laptop's console bytes turned into lines (CR, LF, backspace, tabs, erasing a line; other escapes dropped); bounded |
 | `src/main.ts`, `page/` | loading, the visitor's pane, the controls, the tail, `window.bramble` for tests |
 | `scripts/build.mjs` | `dist/`: tsc, the kit's browser modules, the simulator, each component transpiled with the kit |
 | `scripts/serve.mjs` | a static server for `dist/` under `/bramble/`; also the test's |
-| `test/run.mjs` | the check, in headless Chromium: the page used as a person would |
+| `test/run.mjs` | the check, in headless Chromium: the page used as a person would; it never opens the Terminal, and checks that nothing of it was fetched |
+| `test/terminal.mjs` | the Terminal's check: its fetch (and a failed one), lines typed and answered, a note deleted from the laptop, the cabin's laptop, the guard, memory, a replay |
 
 `network.ts` and `codec.ts` (wasmnet's TypeScript binding) and the host kit's tarball are not
 in this tree: `cargo run -p xtask -- web` copies them from the pinned wasmnet revision, with the
@@ -87,11 +101,14 @@ cargo run -p xtask -- web      # components, wasmnet's page simulator with disks
 cd web
 npm ci
 npm run build                  # dist/
-npm test                       # CHROMIUM=/path/to/chromium; SPEED (default: the page's, 4); SHOT=<png>; REST_S=1800 for the memory at rest (flat after 5 minutes; with the machine room open, REST_DRAWER=0 to keep it closed)
+npm test                       # both checks; CHROMIUM=/path/to/chromium; SPEED (default: the page's, 4); SHOT=<png>; REST_S=1800 for the memory at rest (flat after 5 minutes; with the machine room open, REST_DRAWER=0 to keep it closed)
+node test/terminal.mjs         # the Terminal's alone; REST_S (default 20) for its rest with the terminal open
 npm run serve                  # http://127.0.0.1:8080/bramble/ (?speed=1, ?seed=3)
 ```
 
 `xtask web` writes `inputs/` (the simulator, the six components by the page's key, their
 import names, their interfaces as `wasm-tools component wit` prints them, the compositions the
-composed ones were made from, and each key's file name), `src/network.ts`, `src/codec.ts` and `vendor/codelib-web-*.tgz`, all ignored. If
+composed ones were made from, and each key's file name; and in `inputs/on-demand/` the
+terminal, stripped, with its import names, interface, composition and the wasmshim commit it
+was built from), `src/network.ts`, `src/codec.ts` and `vendor/codelib-web-*.tgz`, all ignored. If
 the Node step runs on another machine, copy `web/` without `node_modules/` and `dist/`.

@@ -197,10 +197,16 @@
     <button type="button" id="mrClose" aria-label="Close the machine room">Close</button>
   </div>
   <div class="mrbody">
+    <div class="mrpane" data-p="sh" id="mrPane-sh" role="tabpanel" aria-labelledby="mrTab-sh" hidden>
+      <div class="mrsub" id="shSub"><span id="shWhere">a laptop on the LAN</span><span class="sp"></span><span>try</span><button type="button" data-try="ping -c 2 10.0.0.2">ping 10.0.0.2</button><button type="button" data-try="host noticeboard.local">host noticeboard.local</button><button type="button" data-try="curl http://noticeboard.local/notes">curl the board</button><button type="button" data-try="curl 'http://[fd00:1a::1]:8080/board?list-type=2'">curl shed’s store</button><button type="button" id="shStop" title="Interrupt what runs (Ctrl-C)">Ctrl-C</button></div>
+      <div class="mrsub" id="shState"></div>
+      <pre class="mrlog" id="shLog" tabindex="0" aria-label="The laptop’s screen"></pre>
+      <form class="mrprompt" id="shForm"><label for="shIn" id="shPs">laptop:</label><input id="shIn" autocomplete="off" spellcheck="false" placeholder="a line for the laptop’s shell: ping · host · curl · wget · ifconfig · route -n" aria-describedby="shPs"></form>
+    </div>
     <div class="mrpane" data-p="map" id="mrPane-map" role="tabpanel" aria-labelledby="mrTab-map" hidden>
       <div class="mrsub" id="mapLayers"><span>what is plugged into what<span class="why">, as the run has it · click anything</span> · show</span><button type="button" data-l="addr" aria-pressed="true">addresses</button><button type="button" data-l="mesh" aria-pressed="true">links between nodes</button></div>
       <div class="mrsplit"><div class="mrmap" id="mrMap"></div>
-        <div class="mrinfo"><pre class="mrdetail" id="mapInfo" tabindex="0" aria-label="What it is"></pre><div class="mapact" id="mapAct" hidden><button type="button" id="mapCon">Open its console</button><button type="button" id="mapPk">Its frames</button></div></div></div>
+        <div class="mrinfo"><pre class="mrdetail" id="mapInfo" tabindex="0" aria-label="What it is"></pre><div class="mapact" id="mapAct" hidden><button type="button" id="mapCon">Open its console</button><button type="button" id="mapPk">Its frames</button><button type="button" id="mapSh" hidden>Open the terminal</button></div></div></div>
     </div>
     <div class="mrpane" data-p="con" id="mrPane-con" role="tabpanel" aria-labelledby="mrTab-con" hidden>
       <div class="mrsub" id="mrBoxes"></div>

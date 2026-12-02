@@ -289,6 +289,27 @@ page. Two gaps:
   address (`systemd-resolved`'s `127.0.0.53`) at which the netstack answers DNS queries from its
   resolver, hosts table and mDNS included.
 
+**2026-12-02, decision 0039, "The tab" (the page binding at `1e390cc`).** The Terminal tab makes
+its laptops after the run began, from a component the page fetches only then. Two gaps in the
+page binding (`web/src/network.ts`):
+
+- **52. A component added after `Network.create`.** `NetworkOptions.components` is the only way
+  to name a component an embedder instantiates by key, and `supply` admits only what a
+  controller hands the simulator, by digest. The page sets the binding's private `sources[key]`
+  (`web/src/run.ts`, the laptops). Ask: an extension point, `addComponent(key, source)`, that a
+  `reset` keeps or drops as it does the components of `create` (say which). Who else: any page
+  that loads a heavy device only when a visitor asks for it.
+- **53. A device's output by offset, bounded.** `output(device)` answers everything the device
+  wrote, copied each call, and the simulator keeps all of it (up to its 16 MiB a stream). The
+  page calls it at each step's end while a laptop is busy or its screen is on display, and
+  slices from the offset it has. Past 16 MiB a stream the page no longer hears the device: a
+  laptop goes quiet after about 64 s of output at its line speed, summed over its life. Nor
+  can the page journal the laptop's lines instead: `yes` interrupted after 1 MiB, journalled
+  line by line, took the simulator from about 20 to 570 MiB, so a laptop's output is not
+  journalled. The wasmnet recording work adds `Keep` in bytes per device with a dropped count;
+  the page would switch to it: read from an offset, keep the newest few hundred KiB of a
+  laptop's output, and say how much was dropped.
+
 ## What worked without change
 
 Worth saying, since this list is all asks. The embedder surface carried everything Bramble

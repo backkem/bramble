@@ -91,6 +91,9 @@ const page = await browser.newPage({ viewport: { width: 1360, height: 3200 } });
 const cdp = await page.context().newCDPSession(page);
 await cdp.send('Performance.enable');
 const errors = [];
+/** Every URL the page asked for: a run that never opens the Terminal fetches nothing of it (decision 0039). */
+const requested = [];
+page.on('request', (r) => requested.push(r.url()));
 page.on('pageerror', (e) => errors.push(e.message));
 page.on('requestfailed', (r) => errors.push(`request failed: ${r.url()}`));
 page.on('response', (r) => {
@@ -286,7 +289,10 @@ function readPcapng(buf) {
 const drawerState = () => page.evaluate(() => window.bramble.drawer());
 /** Opens the drawer (on `tab`, if given): it docks to the bottom of the window. */
 async function openDrawer(tab) {
-  if (!(await drawerState())?.open) await page.click('#mrOpen');
+  // Through the page's hook, not the opener: the opener opens the Terminal, its first tab, and
+  // this run never opens it (test/terminal.mjs does).
+  const st = await drawerState();
+  if (!st?.open) await page.evaluate((t) => window.bramble.show(t), tab ?? (st?.tab === 'sh' ? 'map' : st?.tab ?? 'map'));
   if (tab) await page.click(`#mrTab-${tab}`);
   await drawn();
   await page.waitForTimeout(300);
@@ -391,10 +397,10 @@ if (v) {
 // It opens on the first of its tabs, Wiring; what it draws is checked against the boxes' lines.
 let typed = { members: null, map: null };
 {
-  await page.click('#mrOpen');
+  await page.evaluate(() => window.bramble.show('map'));
   await drawn();
   const st = await drawerState();
-  check(st.open && st.tab === 'map' && (await page.getAttribute('#mrOpen', 'aria-expanded')) === 'true' && (await page.getAttribute('#mrTab-map', 'aria-selected')) === 'true' && !(await page.isHidden('#mrPane-map')), 'the machine room opens, docked below, on its first tab: Wiring', `(${JSON.stringify(st)})`);
+  check(st.open && st.tab === 'map' && (await page.getAttribute('#mrOpen', 'aria-expanded')) === 'true' && (await page.getAttribute('#mrTab-map', 'aria-selected')) === 'true' && !(await page.isHidden('#mrPane-map')), 'the machine room opens, docked below, on Wiring (this run never opens the Terminal, its first tab)', `(${JSON.stringify(st)})`);
   const { v: v1, w, lines } = await checkWiring('at the start');
   // A box's addresses: its app subnet as its appnet-net line said; how it reaches each other box as its link-up and path lines said.
   const net0 = lastOf(lines, 'appnet-net')[0];
@@ -955,6 +961,15 @@ check(long.step === LONG_STEP && !long.error, `the boxes’ clock still moves at
 console.log(`chromium RSS after the long replay: ${JSON.stringify(chromiumRss())}; its simulator ${long.memory ? `${(long.memory.simulator / 2 ** 20).toFixed(1)} MiB, devices ${(long.memory.devices / 2 ** 20).toFixed(1)} MiB` : '?'}`);
 
 check(errors.length === 0, 'no page errors', errors.slice(0, 5).join(' | '));
+{
+  // The terminal is fetched only when its tab is opened (decision 0039): its glue, and the core
+  // modules none of the components loaded at start shares.
+  const assets = JSON.parse(fs.readFileSync(path.join(site, 'assets.json'), 'utf8'));
+  const atStart = new Set(Object.values(assets.components).flatMap((c) => c.coreModules.map((m) => m.path)));
+  const demand = Object.values(assets.onDemand ?? {}).flatMap((c) => [c.module, ...c.coreModules.map((m) => m.path).filter((p) => !atStart.has(p))]);
+  const got = requested.filter((u) => demand.some((p) => u.endsWith(`/${p}`)));
+  check(demand.length > 0 && got.length === 0 && !(await page.evaluate(() => window.bramble.terminal().made)), 'a run that never opens the Terminal fetches nothing of it', `(${requested.length} requests; ${demand.length} on-demand files${got.length ? `; fetched ${got.join(', ')}` : ''})`);
+}
 console.log(`chromium RSS at the end: ${JSON.stringify(chromiumRss())}`);
 await browser.close();
 server.close();

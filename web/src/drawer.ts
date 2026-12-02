@@ -9,7 +9,14 @@ import { hexdump, layers } from './frames.js';
 import type { Action, Frame, FrameBytes, Memory } from './protocol.js';
 import { OWNER_COMMANDS, READ_COMMANDS, typable } from './protocol.js';
 import type { Room, Shown } from './room.js';
+import type { Screen } from './term.js';
 import {
+  GUARD_TEXT,
+  LAPTOP_IP,
+  LAPTOP_IP6,
+  TERMINAL,
+  laptop,
+  laptopConfig,
   INTERNET_LATENCY,
   LATENCY,
   LINK_PORT,
@@ -34,11 +41,11 @@ import {
 
 /**
  * The tabs, in the order of the bar; the drawer opens on the first. The terminal on the LAN
- * (rung O13, decision 0039) goes in front of them when it exists: one more entry here, its pane,
- * and in `show` the action that makes its device the first time it is opened (recorded with its
- * step, as a typed line is).
+ * (rung O13, decision 0039) is first: opening it the first time fetches its component and makes
+ * the laptops, as an action of the run (recorded with its step, as a typed line is).
  */
 export const TABS: readonly { id: string; label: string }[] = [
+  { id: 'sh', label: 'Terminal' },
   { id: 'map', label: 'Wiring' },
   { id: 'con', label: 'Node console' },
   { id: 'pk', label: 'Packets' },
@@ -48,15 +55,16 @@ export const TABS: readonly { id: string; label: string }[] = [
 
 /**
  * What the build staged for the Components (scripts/build.mjs): the files the tab loads at start,
- * and the simulator. The terminal's file, which `xtask web` stages on demand
- * (`inputs/on-demand/`), is not listed: the tab does not run it. It joins `files` when its tab
- * exists, as the build's entry for a file the page loads when the tab is first opened, and the
- * Components say so beside it until it is loaded.
+ * the terminal's (`onDemand`: `xtask web` stages it in `inputs/on-demand/`, and the page fetches
+ * it the first time the Terminal tab is opened), and the simulator. The Components list an
+ * on-demand file once the page has loaded it.
  */
 export interface Machine {
   wasmnet: string;
+  /** The wasmshim commit the terminal was built from, when the build has one. */
+  wasmshim?: string;
   simulator: { file: string; path: string; bytes: number; sha256: string };
-  files: { key: string; file: string; path: string; bytes: number; sha256: string; wit: string; wac: string | null; cores: string[]; patches: { name: string; count: number }[] }[];
+  files: { key: string; file: string; path: string; bytes: number; sha256: string; wit: string; wac: string | null; cores: string[]; patches: { name: string; count: number }[]; onDemand?: boolean }[];
 }
 
 /** What the drawer reads from the live run, and how it asks it. */
@@ -69,11 +77,32 @@ export interface Source {
   capture(li: number): Promise<{ link: string; bytes: Uint8Array } | null>;
   /** Whether the Packets are on screen, and their filter: the run reads the captures while they are. */
   packets(want: boolean, box: number | null): void;
+  /** The terminal on the LAN (decision 0039). */
+  terminal: TerminalSource;
+}
+
+/** The terminal as the drawer reads and drives it (main.ts keeps it). */
+export interface TerminalSource {
+  /** Its component: not fetched, being fetched (how many bytes), ready, or failed (why). */
+  load(): { state: 'none' | 'fetching' | 'ready' | 'failed'; bytes?: number; wire?: number | null; error?: string };
+  /** The laptops exist in this run. */
+  made(): boolean;
+  /** The laptop at site `site`'s screen. */
+  screen(site: number): Screen;
+  /** What the run did about the laptops (the guard, a crash). */
+  news(): { site: number; at: number; what: 'stopped' | 'crashed' | 'restarted'; why: string }[];
+  /** The first time: fetch the component and make the laptops. */
+  open(): void;
+  type(site: number, line: string): void;
+  interrupt(site: number): void;
+  /** Whether a screen is on display, and whose: the run reads it while it is. */
+  want(want: boolean, site: number): void;
 }
 
 /** The public tree, for a component's source. */
 const REPO = 'https://github.com/backkem/bramble/tree/main';
 const WASMNET = 'https://github.com/backkem/wasmnet';
+const WASMSHIM = 'https://github.com/backkem/wasmshim';
 /** Where each package a composition names lives in the public trees. */
 const SOURCES: Record<string, string> = {
   'bramble:node': 'components/bramble-node',
@@ -82,6 +111,7 @@ const SOURCES: Record<string, string> = {
   'bramble:client': 'components/bramble-client',
   'bramble:front': 'components/bramble-front',
   'bramble:app-noticeboard': 'apps/noticeboard',
+  'bramble:terminal': 'components/bramble-terminal',
 };
 /** What each staged file is, in a line. */
 const WHAT: Record<string, string> = {
@@ -91,6 +121,7 @@ const WHAT: Record<string, string> = {
   'bramble-front': 'a place’s way in: a device the box holding it makes on the LAN',
   router: 'wasmnet’s router: each home router, and the router each box makes',
   switch: 'wasmnet’s switch: each LAN, the Internet, each box’s two segments',
+  [TERMINAL]: 'a laptop on a LAN: wasmshim’s Linux node with toybox and curl, wasmnet’s netstack, and its files; fetched when the Terminal tab is first opened',
 };
 
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c] ?? c);
@@ -232,6 +263,30 @@ export class Drawer {
       this.type(input.value);
       input.value = '';
     });
+    // Terminal.
+    $('shForm').addEventListener('submit', (e) => {
+      e.preventDefault();
+      const input = $('shIn') as HTMLInputElement;
+      this.termType(input.value);
+      input.value = '';
+    });
+    $('shIn').addEventListener('keydown', (e) => {
+      // Ctrl-C at the prompt, as in a terminal (when nothing is selected to copy).
+      if (e.key === 'c' && e.ctrlKey && !window.getSelection()?.toString()) {
+        e.preventDefault();
+        this.termStop();
+      }
+    });
+    $('shSub').addEventListener('click', (e) => {
+      const b = (e.target as HTMLElement).closest('button') as HTMLElement | null;
+      if (!b) return;
+      if (b.dataset.try) this.termType(b.dataset.try);
+      else if (b.id === 'shStop') this.termStop();
+    });
+    $('shState').addEventListener('click', (e) => {
+      if ((e.target as HTMLElement).closest('#shRetry')) this.src?.terminal.open();
+    });
+    $('mapSh').addEventListener('click', () => this.show('sh'));
     // Packets.
     $('mrPkBoxes').addEventListener('click', (e) => {
       const b = (e.target as HTMLElement).closest('[data-b]') as HTMLElement | null;
@@ -275,6 +330,8 @@ export class Drawer {
     this.pk = null;
     this.pkBytes = null;
     this.wantPackets();
+    this.wantScreen();
+    if (this.open && this.tab === 'sh') src.terminal.open();
     this.draw(true);
   }
 
@@ -284,6 +341,8 @@ export class Drawer {
     $('mrOpen').setAttribute('aria-expanded', String(open));
     document.body.classList.toggle('mropen', open);
     this.wantPackets();
+    this.wantScreen();
+    if (open && this.tab === 'sh') this.src?.terminal.open();
     this.onOpen(open);
     if (open) {
       this.draw(true);
@@ -296,11 +355,35 @@ export class Drawer {
     this.tab = tab;
     if (!this.open) this.toggle(true);
     this.wantPackets();
+    this.wantScreen();
+    if (tab === 'sh') this.src?.terminal.open();
     this.draw(true);
   }
 
   private wantPackets(): void {
     this.src?.packets(this.open && this.tab === 'pk', this.pkBox);
+  }
+  /** The files the Components list: those loaded at start, and an on-demand one once loaded. */
+  private files(): Machine['files'] {
+    const ready = this.src?.terminal.load().state === 'ready';
+    return (this.machine?.files ?? []).filter((f) => !f.onDemand || ready);
+  }
+  /** The laptop the Terminal shows: the one at the place the visitor stands at ("You are at"). */
+  private termSite(): number {
+    return this.src?.reader.view.visitorAt ?? 0;
+  }
+  private wantScreen(): void {
+    const t = this.src?.terminal;
+    if (t) t.want(this.open && this.tab === 'sh' && t.made(), this.termSite());
+  }
+  private termType(line: string): void {
+    const t = this.src?.terminal;
+    if (!t?.made() || !line.trim()) return;
+    t.type(this.termSite(), line);
+  }
+  private termStop(): void {
+    const t = this.src?.terminal;
+    if (t?.made()) t.interrupt(this.termSite());
   }
   private filter(box: number | null): void {
     this.pkBox = box;
@@ -341,9 +424,55 @@ export class Drawer {
     const src = this.src;
     if (this.tab === 'cmp') return this.drawComponents();
     if (this.tab === 'log' || !src) return;
-    if (this.tab === 'map') this.drawWiring(src);
+    if (this.tab === 'sh') this.drawTerminal(src);
+    else if (this.tab === 'map') this.drawWiring(src);
     else if (this.tab === 'con') this.drawConsole(src);
     else if (this.tab === 'pk') this.drawPackets(src);
+  }
+
+  // ---- Terminal ----
+
+  /**
+   * The laptop at the place the visitor stands at: its screen as its console wrote it (read by
+   * offset while this is on screen), the examples, Ctrl-C and the prompt; or, before it exists,
+   * what the page is doing to make it.
+   */
+  private drawTerminal(src: Source): void {
+    const t = src.terminal;
+    this.wantScreen();
+    const s = this.termSite();
+    const place = this.world.sites[s]!.place;
+    const load = t.load();
+    const made = t.made();
+    const mb = (b = 0) => `${(b / 1e6).toFixed(1)} MB`;
+    // Its size: the files' own (assets.json), and once fetched what the browser says went over the wire.
+    const size = load.state === 'ready' ? ` · its code: ${mb(load.bytes)}${load.wire ? `, ${mb(load.wire)} over the wire` : ''}` : '';
+    setHTML($('shWhere'), `a laptop on the LAN at ${esc(place)} · ${LAPTOP_IP} and ${LAPTOP_IP6}<span class="why"> · it follows “You are at”${size}</span>`);
+    let state = '';
+    if (load.state === 'fetching') state = `fetching the terminal: ${mb(load.bytes)} of code, less over the wire where the server compresses it…`;
+    else if (load.state === 'failed') state = `the terminal could not be fetched: ${esc(load.error ?? '?')} <button type="button" id="shRetry">Try again</button>`;
+    else if (!made) state = load.state === 'ready' ? 'making the laptops…' : '';
+    // What the guard last did here: interrupted a program, or started the laptop again.
+    const last = [...t.news()].reverse().find((n) => n.site === s && n.what !== 'crashed');
+    const did = last ? ` · ${last.what === 'stopped' ? 'interrupted' : 'started again'} at ${secs(last.at)} s: ${esc(last.why)}` : '';
+    setHTML(
+      $('shState'),
+      state ||
+        `<span>This run is yours, in this tab: whatever a laptop on the LAN may do, this one may<span class="why"> (the stores have no passwords yet)</span>.</span><span class="sp"></span><span class="why">${esc(GUARD_TEXT)}${did}</span>`,
+    );
+    const log = $('shLog');
+    const atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 24;
+    const screen = t.screen(s);
+    const body = made ? screen.text(400) : '';
+    if (log.textContent !== body) {
+      log.textContent = body;
+      if (atEnd) log.scrollTop = log.scrollHeight;
+    }
+    const ready = made;
+    ($('shIn') as HTMLInputElement).disabled = !ready;
+    ($('shStop') as HTMLButtonElement).disabled = !ready;
+    for (const b of Array.from($('shSub').querySelectorAll('[data-try]')) as HTMLButtonElement[]) b.disabled = !ready;
+    $('shPs').textContent = ready ? (screen.reading ? 'laptop:' : 'laptop (busy):') : 'laptop:';
   }
 
   // ---- Wiring ----
@@ -352,12 +481,12 @@ export class Drawer {
   private fileOf(device: string, src: Source): { key: string; k: number } | null {
     const key = src.room.devices.get(device)?.component;
     if (!key || !this.machine) return null;
-    const k = this.machine.files.findIndex((f) => f.key === key);
+    const k = this.files().findIndex((f) => f.key === key);
     return k < 0 ? null : { key, k };
   }
   private cmpLink(device: string, src: Source): string {
     const f = this.fileOf(device, src);
-    return f ? `<a class="cl" href="#" data-cmp="${f.k}">${esc(this.machine!.files[f.k]!.file)}</a>` : '?';
+    return f ? `<a class="cl" href="#" data-cmp="${f.k}">${esc(this.files()[f.k]!.file)}</a>` : '?';
   }
   private memOf(device: string, src: Source): string {
     const m = src.memory?.each.find((d) => d.name === device);
@@ -408,6 +537,19 @@ export class Drawer {
       const x = vis.site === 0 ? siteX(0) + 16 : siteX(vis.site) + SITE_W - 112;
       const here = v.visitorAt === vis.site;
       o.push(`<path class="wire" d="M${x + 48},102V122"/>`, rect(x, 66, 96, 36, `mdev${here ? ' you' : ''}`, vis.device, `the visitor’s device at ${w.sites[vis.site]!.place}`), tx(x + 48, 82, here ? 'visitor · you' : 'visitor', 'h', 'middle'), tx(x + 48, 95, visitorIp(k), 'ad', 'middle'));
+    }
+    // The laptops (decision 0039), once the Terminal tab made them.
+    for (const [s, site] of w.sites.entries()) {
+      const d = room.devices.get(laptop(s));
+      if (!d) continue;
+      const x = s === 0 ? siteX(0) + 120 : siteX(s) + SITE_W - 186;
+      const here = v.visitorAt === s;
+      o.push(
+        `<path class="wire" d="M${x + 33},102V122"/>`,
+        rect(x, 66, 66, 36, `mdev${here ? ' you' : ''}`, laptop(s), `the laptop at ${site.place}`),
+        tx(x + 33, 82, d.state === 'on' ? 'laptop' : 'laptop ✕', 'h', 'middle'),
+        tx(x + 33, 95, `….${LAPTOP_IP.split('.')[3]}`, 'ad', 'middle'),
+      );
     }
     // The boxes, each opened into the devices it is.
     for (const b of present) {
@@ -465,7 +607,12 @@ export class Drawer {
     setHTML($('mapInfo'), this.mapInfo(src));
     const box = this.selBox();
     const isBox = box !== null && v.boxes[box]?.power !== 'absent';
-    $('mapAct').hidden = !isBox;
+    // The Terminal shows the laptop where the visitor is: the other place's is opened by going there.
+    const isLaptop = this.sel === laptop(v.visitorAt) && room.devices.has(this.sel);
+    $('mapAct').hidden = !isBox && !isLaptop;
+    $('mapCon').hidden = !isBox;
+    $('mapPk').hidden = !isBox;
+    $('mapSh').hidden = !isLaptop;
   }
 
   /** What the selected thing is: its addresses, its file, what is plugged into what, and for a box how it reaches the others. */
@@ -545,6 +692,34 @@ export class Drawer {
         '',
         K('the file it runs'),
         `  ${this.cmpLink(WAN, src)}`,
+      ].join('\n');
+    }
+    if ((m = /^t(\d+)$/.exec(s)) && room.devices.has(s)) {
+      const site = Number(m[1]);
+      const c = laptopConfig(site);
+      return [
+        K(`the laptop at ${w.sites[site]!.place} · ${s}`),
+        v.visitorAt === site ? '  the Terminal shows it: you are here' : `  the Terminal shows it while you are at ${w.sites[site]!.place}`,
+        '',
+        '  stock arm64 Linux programs (toybox’s shell, ping, curl) with no Linux',
+        '  kernel: wasmshim answers their system calls, and its sockets are the',
+        '  wasi:sockets of wasmnet’s netstack, as every component’s here',
+        '',
+        K('addresses'),
+        `  ${pad(c.ipv4!, 18)}its own, on this place’s LAN`,
+        `  ${pad(c.ipv6!, 18)}a box’s store listens on IPv6 only`,
+        `  ${pad('127.0.0.53', 18)}its DNS stub: names by multicast DNS on the LAN`,
+        '',
+        K('what it can reach'),
+        '  whatever is on this LAN: the boxes, their stores on port 8080, the',
+        `  way in at ${SERVICE.replace(/\/24$/, '')}, the home router; the same addresses at the other`,
+        '  place are other boxes',
+        '',
+        K('its guard'),
+        `  ${GUARD_TEXT}`,
+        '',
+        K('the file it runs'),
+        `  ${this.cmpLink(s, src)}${this.memOf(s, src) ? `   ${this.memOf(s, src)}` : ''}`,
       ].join('\n');
     }
     if ((m = /^v(\d+)$/.exec(s))) {
@@ -708,14 +883,21 @@ export class Drawer {
 
   /** What is plugged into what inside a composed file, from its composition as built. */
   private plugsOf(key: string): string {
-    const f = this.machine?.files.find((x) => x.key === key);
+    const f = this.files().find((x) => x.key === key);
     if (!f?.wac) return '';
     const text = this.fetched.get(f.wac);
     if (text === undefined) {
       void this.fetch(f.wac);
       return `\n${K(`what is plugged into what, inside ${f.file}`)}\n  …`;
     }
-    return `\n${K(`what is plugged into what, inside ${f.file} (compositions/${f.file.replace(/^node-|\.wasm$/g, '')}.wac, as built)`)}\n${plugText(readWac(text), (pkg) => (SOURCES[pkg] ? `<a class="cl" href="${REPO}/${SOURCES[pkg]}" target="_blank" rel="noopener">${esc(pkg)}</a>` : esc(pkg)))}`;
+    const shim = this.machine?.wasmshim ? `${WASMSHIM}/tree/${this.machine.wasmshim}` : WASMSHIM;
+    const link = (pkg: string) =>
+      SOURCES[pkg]
+        ? `<a class="cl" href="${REPO}/${SOURCES[pkg]}" target="_blank" rel="noopener">${esc(pkg)}</a>`
+        : pkg.startsWith('wasmshim:')
+          ? `<a class="cl" href="${shim}" target="_blank" rel="noopener">${esc(pkg)}</a>`
+          : esc(pkg);
+    return `\n${K(`what is plugged into what, inside ${f.file} (compositions/${f.file.replace(/^node-|\.wasm$/g, '')}.wac, as built)`)}\n${plugText(readWac(text), link)}`;
   }
   private async fetch(path: string): Promise<void> {
     if (this.fetched.has(path)) return;
@@ -898,14 +1080,14 @@ export class Drawer {
       setHTML($('mrCmp'), '<p>This build lists no files (assets.json has no machine room).</p>');
       return;
     }
-    const all = [...mc.files.map((f) => ({ file: f.file, bytes: f.bytes, sha256: f.sha256, what: WHAT[f.key] ?? '' })), { file: mc.simulator.file, bytes: mc.simulator.bytes, sha256: mc.simulator.sha256, what: 'wasmnet’s simulator with its disks: the network, the clocks, the disks and the power' }];
+    const all = [...this.files().map((f) => ({ file: f.file, bytes: f.bytes, sha256: f.sha256, what: WHAT[f.key] ?? '' })), { file: mc.simulator.file, bytes: mc.simulator.bytes, sha256: mc.simulator.sha256, what: 'wasmnet’s simulator with its disks: the network, the clocks, the disks and the power' }];
     setHTML(
       $('mrCmp'),
       `<table><thead><tr><th>file</th><th>bytes</th><th>sha-256</th><th>what it is</th></tr></thead><tbody>${all
         .map((c, k) => `<tr data-k="${k}" tabindex="0" class="${this.cmp === k ? 'sel' : ''}"><td>${esc(c.file)}</td><td class="num">${c.bytes.toLocaleString('en')}</td><td title="${c.sha256}" data-sha256="${c.sha256}">${c.sha256.slice(0, 16)}…</td><td>${esc(c.what)}</td></tr>`)
         .join('')}</tbody></table>`,
     );
-    const f = mc.files[this.cmp];
+    const f = this.files()[this.cmp];
     const rev = mc.wasmnet ? `${WASMNET}/tree/${mc.wasmnet}` : WASMNET;
     if (!f) {
       setHTML(

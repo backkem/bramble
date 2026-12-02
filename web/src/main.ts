@@ -10,20 +10,35 @@
 import { hasJspi, JSPI_MISSING } from './codelib-web/dist/jspi.js';
 import { runInWorker, type WorkerRun } from './codelib-web/dist/worker/index.js';
 import type { ComponentSource } from './network.js';
-import { Drawer, type Machine, type Source } from './drawer.js';
+import { Drawer, type Machine, type Source, type TerminalSource } from './drawer.js';
+import { Screen } from './term.js';
 import { STEP_MS, type Action, type Applied, type Done, type Frame, type FrameBytes, type FromRun, type Init, type Line, type Memory, type Said, type ToRun, type Trip } from './protocol.js';
 import { Reader, T, type View, type Visit } from './reader.js';
 import { Room } from './room.js';
 import { Shelf, drawBranding } from './shelf.js';
-import { NOTE_MAX, WORLD, lanName } from './world.js';
+import { NOTE_MAX, TERMINAL, WORLD, lanName, laptop } from './world.js';
 
+type AssetComponent = { module: string; moduleBytes: number; componentBytes: number; coreModules: { file: string; path: string; bytes: number }[]; imports: string[]; digest: string };
 interface Assets {
   simulator: { file: string; bytes: number };
-  components: Record<string, { module: string; moduleBytes: number; componentBytes: number; coreModules: { file: string; path: string; bytes: number }[]; imports: string[]; digest: string }>;
+  components: Record<string, AssetComponent>;
+  /** The components the page fetches only when asked (the terminal's: decision 0039), by key. */
+  onDemand?: Record<string, AssetComponent>;
   /** What the machine room's Components list (scripts/build.mjs); absent from an older build. */
   machine?: Machine;
 }
-type Loaded = { simulator: WebAssembly.Module; components: Record<string, ComponentSource>; bytes: number; machine: Machine | null };
+type Loaded = {
+  simulator: WebAssembly.Module;
+  components: Record<string, ComponentSource>;
+  bytes: number;
+  machine: Machine | null;
+  /** The on-demand components, not fetched yet. */
+  onDemand: Record<string, AssetComponent>;
+  /** Compiles a core module once (shared with the components loaded at start). */
+  compile: (path: string) => Promise<WebAssembly.Module>;
+  /** Whether a core module is one of the components loaded at start. */
+  atStart: (path: string) => boolean;
+};
 
 const $ = (id: string) => document.getElementById(id)!;
 const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c] ?? c);
@@ -58,12 +73,17 @@ async function load(): Promise<Loaded> {
   const assets = (await (await fetch('assets.json')).json()) as Assets;
   const cores = new Map<string, { bytes: number; module?: Promise<WebAssembly.Module> }>();
   for (const c of Object.values(assets.components)) for (const f of c.coreModules) cores.set(f.path, { bytes: f.bytes });
+  const startCores = new Set(cores.keys());
   const glue = Object.values(assets.components).reduce((n, c) => n + c.moduleBytes, 0);
   const bytes = assets.simulator.bytes + glue + [...cores.values()].reduce((n, c) => n + c.bytes, 0);
   const simulator = WebAssembly.compileStreaming(fetch(assets.simulator.file));
   const compile = (path: string) => {
     const core = cores.get(path)!;
-    core.module ??= WebAssembly.compileStreaming(fetch(path));
+    // A fetch that fails is not kept: asked again (the terminal's "Try again"), it is fetched again.
+    core.module ??= WebAssembly.compileStreaming(fetch(path)).catch((err: unknown) => {
+      core.module = undefined;
+      throw err;
+    });
     return core.module;
   };
   const entries = await Promise.all(
@@ -72,7 +92,68 @@ async function load(): Promise<Loaded> {
       return [key, { url: new URL(c.module, document.baseURI).href, modules: Object.fromEntries(compiled), imports: c.imports, digest: c.digest }] as const;
     }),
   );
-  return { simulator: await simulator, components: Object.fromEntries(entries), bytes, machine: assets.machine ?? null };
+  return {
+    simulator: await simulator,
+    components: Object.fromEntries(entries),
+    bytes,
+    machine: assets.machine ?? null,
+    onDemand: assets.onDemand ?? {},
+    compile: (path) => {
+      if (!cores.has(path)) cores.set(path, { bytes: 0 });
+      return compile(path);
+    },
+    atStart: (path) => startCores.has(path),
+  };
+}
+
+/**
+ * The terminal's component, fetched and compiled the first time its tab is opened (decision 0039,
+ * "The tab"); shared by every run of the page after that. Nothing of it is fetched before.
+ */
+/**
+ * `bytes`: the files' own sizes (assets.json); `wire`: what the browser says it transferred for
+ * them (Resource Timing's `encodedBodySize`: less where the server compresses them), once known.
+ */
+type TerminalLoad = { state: 'none' } | { state: 'fetching'; bytes: number } | { state: 'ready'; bytes: number; wire: number | null; source: ComponentSource } | { state: 'failed'; bytes: number; error: string };
+let terminalLoad: TerminalLoad = { state: 'none' };
+/** The terminal's own files, in bytes: its glue and the core modules no component loaded at start shares. */
+function terminalBytes(loaded: Loaded): number {
+  const c = loaded.onDemand[TERMINAL];
+  if (!c) return 0;
+  return c.moduleBytes + c.coreModules.filter((f) => !loaded.atStart(f.path)).reduce((n, f) => n + f.bytes, 0);
+}
+async function loadTerminal(loaded: Loaded, changed: () => void): Promise<ComponentSource | null> {
+  if (terminalLoad.state === 'ready') return terminalLoad.source;
+  if (terminalLoad.state === 'fetching') return null;
+  const c = loaded.onDemand[TERMINAL];
+  const bytes = terminalBytes(loaded);
+  if (!c) {
+    terminalLoad = { state: 'failed', bytes, error: 'this build of the page has no terminal' };
+    changed();
+    return null;
+  }
+  terminalLoad = { state: 'fetching', bytes };
+  changed();
+  try {
+    const compiled = await Promise.all(c.coreModules.map(async (f) => [f.file, await loaded.compile(f.path)] as const));
+    const url = new URL(c.module, document.baseURI).href;
+    // The glue too, now: a Worker imports it from there, and a fetch that fails should say so here.
+    const glue = await fetch(url);
+    if (!glue.ok) throw new Error(`${c.module}: ${glue.status}`);
+    const source: ComponentSource = { url, modules: Object.fromEntries(compiled), imports: c.imports, digest: c.digest };
+    // What went over the wire for its own files, as the browser measured it (a cross-origin or
+    // cached file says 0 and is left out).
+    const paths = [c.module, ...c.coreModules.map((f) => f.path).filter((p) => !loaded.atStart(p))].map((p) => new URL(p, document.baseURI).href);
+    const timed = new Map<string, number>();
+    for (const e of performance.getEntriesByType('resource') as PerformanceResourceTiming[]) if (paths.includes(e.name) && e.encodedBodySize > 0) timed.set(e.name, e.encodedBodySize);
+    const wire = timed.size > 0 ? [...timed.values()].reduce((n, b) => n + b, 0) : null;
+    terminalLoad = { state: 'ready', bytes, wire, source };
+    loaded.components[TERMINAL] = source;
+  } catch (err) {
+    terminalLoad = { state: 'failed', bytes, error: err instanceof Error ? err.message : String(err) };
+  }
+  changed();
+  return terminalLoad.state === 'ready' ? terminalLoad.source : null;
 }
 
 const plain = <V>(v: V): V => JSON.parse(JSON.stringify(v, (_k, x: unknown) => (typeof x === 'bigint' ? String(x) : x instanceof Set ? [...x] : x instanceof Map ? Object.fromEntries(x) : x)));
@@ -109,8 +190,19 @@ class Live implements Source {
   private dirty = true;
   outcome: Promise<unknown>;
 
+  // ---- the terminal (decision 0039) ----
+  /** Each place's laptop's screen. */
+  readonly screens: Screen[] = WORLD.sites.map(() => new Screen());
+  /** The laptops were made in this run (the `terminal` action was carried out). */
+  laptops = false;
+  /** The page asked for them (its component fetched, then the action sent). */
+  private laptopsAsked = false;
+  /** What the run did about the laptops (the guard, a crash), the newest last; bounded. */
+  readonly laptopNews: Extract<FromRun, { type: 'laptop' }>[] = [];
+  private screenWant = { want: false, site: -1 };
+
   constructor(
-    loaded: Loaded,
+    private readonly loaded: Loaded,
     readonly seed: string,
     private readonly onChange: (live: Live) => void,
   ) {
@@ -160,7 +252,22 @@ class Live implements Source {
         reload(v.lastVisit);
       }
       this.dirty = true;
+    } else if (m.type === 'screen') {
+      this.screens[m.site]?.write(m.from, m.bytes);
+      this.dirty = true;
+    } else if (m.type === 'laptop') {
+      this.laptopNews.push(m);
+      if (this.laptopNews.length > 20) this.laptopNews.shift();
+      // Said on the screen too, where the visitor is looking.
+      const at = `${(m.at / 1000).toFixed(1)} s`;
+      this.screens[m.site]?.note(m.what === 'stopped' ? `at ${at} the run interrupted this (Ctrl-C): ${m.why}` : m.what === 'restarted' ? `at ${at} the run started the laptop again: ${m.why}` : `at ${at} the laptop crashed: ${m.why}`);
+      this.room.devices.set(laptop(m.site), { component: TERMINAL, state: m.what === 'crashed' ? 'stopped' : 'on', owner: null });
+      this.dirty = true;
     } else if (m.type === 'applied') {
+      if (m.applied.action.kind === 'terminal') {
+        this.laptops = true;
+        for (const s of WORLD.sites.keys()) this.room.devices.set(laptop(s), { component: TERMINAL, state: 'on', owner: null });
+      }
       this.applied.push(m.applied);
       // The run carried it out at the end of its step, one millisecond after the step's deadline.
       this.reader.applied(m.applied, m.applied.step * STEP_MS + 1);
@@ -205,6 +312,38 @@ class Live implements Source {
 
   send(m: ToRun): void {
     this.run.post(m);
+  }
+
+  /** The terminal as the drawer reads and drives it. */
+  readonly terminal: TerminalSource = {
+    load: () => terminalLoad,
+    made: () => this.laptops,
+    screen: (site) => this.screens[site]!,
+    news: () => this.laptopNews,
+    open: () => this.openTerminal(),
+    type: (site, line) => this.act({ kind: 'term', site, line }),
+    interrupt: (site) => this.act({ kind: 'interrupt', site }),
+    want: (want, site) => {
+      if (this.screenWant.want === want && this.screenWant.site === site) return;
+      this.screenWant = { want, site };
+      this.send({ type: 'screen', want, site, from: this.screens[site]!.offset });
+    },
+  };
+  /** The first time the tab is opened: the terminal's component fetched (once per page), handed to the run, and the laptops made, as an action of the run. */
+  private openTerminal(): void {
+    if (this.laptops || this.laptopsAsked) return;
+    this.laptopsAsked = true;
+    void loadTerminal(this.loaded, () => {
+      this.dirty = true;
+    }).then((source) => {
+      if (!source) {
+        this.laptopsAsked = false;
+        return;
+      }
+      if (this.stopped) return;
+      this.send({ type: 'component', key: TERMINAL, source });
+      this.act({ kind: 'terminal' });
+    });
   }
   act(a: Action): void {
     this.send({ type: 'act', action: a });
@@ -255,6 +394,13 @@ class Live implements Source {
   stop(): void {
     this.stopped = true;
     this.run.stop();
+  }
+  /** Asks the run to end after its step, and answers what it ended with (its digest, its actions, the laptops' output). */
+  async finish(): Promise<Done | null> {
+    this.send({ type: 'stop' });
+    const o = await this.run.outcome;
+    this.stopped = true;
+    return o.status === 'ok' ? o.value : null;
   }
 }
 
@@ -583,16 +729,28 @@ async function main(): Promise<void> {
     kept: () => {
       if (!live) return null;
       const v = live.reader.view;
-      return { story: v.story.length, visits: v.visits.length, tail: v.tail.length, trips: v.trips.length, lines: live.lines.length, memoryLog: live.memoryLog.length, applied: live.applied.length, history: $('history').childElementCount, sent: v.sent.length, apart: v.apart.length, room: live.room.kept() };
+      return { story: v.story.length, visits: v.visits.length, tail: v.tail.length, trips: v.trips.length, lines: live.lines.length, memoryLog: live.memoryLog.length, applied: live.applied.length, history: $('history').childElementCount, sent: v.sent.length, apart: v.apart.length, room: live.room.kept(), screens: live.screens.map((s) => s.lines.length), laptopNews: live.laptopNews.length };
     },
     /** The machine room: what the drawer has on screen, and what it holds of the run (decision 0038). */
     drawer: () => drawer?.state() ?? null,
+    /** Opens the machine room on `tab`, as its tab buttons do (a test that must not open the Terminal, the first tab, uses it). */
+    show: (tab: string) => drawer?.show(tab),
     room: () => {
       if (!live) return null;
       const r = live.room;
       return plain({ boxes: r.boxes, devices: r.devices, links: r.links, linkUp: r.linkUp, said: r.said, packets: r.packets.length });
     },
     machine: () => loaded.machine,
+    /** The terminal (decision 0039): its component's load, whether the laptops exist, what the run did about them, and each place's screen as text. */
+    terminal: () => ({
+      load: terminalLoad.state,
+      bytes: 'bytes' in terminalLoad ? terminalLoad.bytes : terminalBytes(loaded),
+      error: terminalLoad.state === 'failed' ? terminalLoad.error : null,
+      wire: terminalLoad.state === 'ready' ? terminalLoad.wire : null,
+      made: live?.laptops ?? false,
+      news: live?.laptopNews ?? [],
+      screens: live?.screens.map((s) => ({ text: s.text(400), offset: s.offset, reading: s.reading, dropped: s.dropped })) ?? [],
+    }),
     memoryLog: () => live?.memoryLog ?? [],
     lines: () => live?.lines ?? [],
     slow: () => ({ lag: live?.lag, slow: live?.slow ?? [] }),
@@ -600,6 +758,8 @@ async function main(): Promise<void> {
     pause: (p: boolean) => live?.pause(p),
     /** Ends the live run and frees its Worker (a replay beside a live run needs room for both). */
     stop: () => live?.stop(),
+    /** Ends the live run after its step and answers what it ended with (a test compares a replay with it). */
+    finish: () => live?.finish() ?? null,
     speed: (s: number) => live?.send({ type: 'speed', speed: s }),
     digest: () => live?.digest(),
     /**

@@ -567,3 +567,90 @@ node's configuration itself.
 broadcast and mask, and `lo`), `route -n` (`10.0.0.0  *  255.255.255.0  U ... eth0`; no default
 route, since the netstack lists no gateway) and then `echo done`, which the shell runs. The build
 used `target/wasmshim-bae894af1057/`.
+
+## The tab (2026-12-02)
+
+The Terminal is the machine room's first tab (decision 0038), so the drawer opens on it.
+
+**The device.** One laptop at each place, `t0` and `t1`, at `10.0.0.160/24` and `fd00:1a::a0/64`
+on the first free port of the place's LAN (as a box the person adds takes its ports), made the
+first time the tab is opened, as an action of the run at its step (`terminal`), so a replay
+makes them at the same instant. The tab shows the laptop at the place the visitor stands at and
+follows "You are at"; the Wiring draws both, each with its detail and, for the one shown,
+"Open the terminal".
+
+**On demand.** The terminal's component is the page's one input it fetches only when asked:
+`xtask web` stages it in `inputs/on-demand/` with its interface, composition and the wasmshim
+commit; the build transpiles it like the others and lists it apart (`assets.json`'s
+`onDemand`); the page fetches and compiles it when the tab is first opened, saying so ("fetching
+the terminal: 8.9 MB of code, less over the wire where the server compresses it") and, if a
+fetch fails, why, with "Try again". The page binding takes components only when the network is
+made, so the run adds it to the binding's table (wasmnet gap 52). Once loaded the Components list
+it with its SHA-256, interface and plugs, and the tab says what went over the wire as the browser
+measured it (Resource Timing): the page does not assume a compression it cannot see. A run that
+never opens the tab fetches none of it: the page's main check asserts so on its requests.
+
+**Typing and the screen.** A line typed is an action (`term`, naming the place), as are the
+tab's Ctrl-C (`interrupt`) and the laptops' making, so a replay types the same lines at the same
+steps. The screen is the laptop's console output, read by offset at each step's end while the tab
+is on screen (`output(device)` sliced from the offset the page has: wasmnet gap 53, where the
+recording work's `Keep` would bound it), and drawn by a small renderer (`web/src/term.ts`: CR,
+LF, backspace, tabs, erasing a line; other escapes dropped; the node's reading hint taken as
+"the shell waits"). It keeps 1,000 lines. A laptop's output is not journalled line by line, as
+the boxes' is: `yes` interrupted after 1 MiB, journalled, took the simulator from about 20 to
+570 MiB. So a replay's journal digest covers everything but the laptops' output, and the check
+compares that output itself, byte for byte, between the live run and its replay.
+
+**Allowed to change things** (the owner's decision 19). The tab says that the run is the
+visitor's own and that a laptop on the LAN may do whatever any host there may; its check deletes
+a note through a box's store from the laptop and sees it gone from the board.
+
+**The guard.** A busy or runaway program cannot hold the run or grow without bound:
+
+- *The CPU*: 80 ns an instruction, quanta of a million (part one): a busy guest slows only
+  itself.
+- *A stop, by the run*: after a line is typed the shell is busy until the node says it reads its
+  console again (`--console-hints`). Busy 30 s of the boxes' clock, or having printed 1 MiB since
+  the line, the program is interrupted (Ctrl-C, on its console). Still busy 30 s after that, the
+  laptop is started again (stop and start, the same device on the same cable). The run decides
+  it from the device's output at each step's end, whatever is on screen, so a replay does the
+  same. The restart is needed: toybox's shell does not leave a loop of its own
+  (`while :; do :; done`) on SIGINT, while it does end a program it runs (`sleep`, `yes`).
+- *Memory*: 192 MiB of linear memory, past which the laptop crashes alone (wasmnet's
+  `crashAlone`) and the run starts it again.
+- *The console's line speed*: 256 KiB a second of the boxes' clock (wasmshim's
+  `--console-rate`, below). Without it the guard could not act: the console took any write
+  whole at once, toybox's `yes` writes with large `writev`s, and one step of the run moved
+  gigabytes and never ended (seen in the tab: the boxes' clock stopped at 5.9 s, Chromium at
+  2.9 GB). The CPU's pace bounds instructions, not bytes, and the bytes left inside one quantum,
+  before the embedder could look. At 256 KiB a second a step of 50 ms carries at most about
+  13 KB of a laptop's output, `yes` reaches the 1 MiB bound in about four seconds of the boxes'
+  clock, and a store listing or `seq 1 20000` still answers within half a second.
+
+**What a visitor sees when the guard acts.** The output stops where the program was cut, the
+console echoes `^C`, and above the shell's next prompt the screen has a line of the page's own,
+`[the page] at 103.4 s the run interrupted this (Ctrl-C): it printed 1 MiB` (or `… ran 30 s of
+the boxes' clock`); when Ctrl-C did not end it, a second line, `… the run started the laptop
+again: Ctrl-C did not stop it in 30 s`, and a fresh shell's prompt. The line under the tab's
+examples says the same, beside what the guard is. The prompt reads again: the next line typed is
+taken.
+
+**Asked of wasmshim, and made** (the owner's approval for wasmshim changes stands). A hook in
+its personality: the console's output may be a bounded queue the embedder drains
+(`set_console_output_capacity`, `drain_console`), a writer blocking while it is full and a
+signal ending the wait, `poll` and `tcdrain` honest about it; by default unbounded and drained
+at once, as before. A baked option of its node, off by default: `--console-rate BYTES`, a token
+bucket on the node's clock, what a serial console's line speed is. Who else would use it: any
+embedder whose console host is slower than its guest (a browser terminal, a recorded run).
+
+**Checked.** `--test terminal` natively (`a_printer_keeps_to_its_line`: 262,554, 262,100 and
+262,100 bytes in the three seconds `yes` ran, Ctrl-C ending it, the other devices' journals equal
+to a run without it), and `web/test/terminal.mjs` in headless Chromium: the fetch and its failure,
+the laptops, the Components and the Wiring, each line above answered, the note deleted, the
+cabin's box at the same address (by the MAC the cabin's laptop resolved), the guard (interrupted
+at 30 s, started again 30 s later, `yes` interrupted after 1 MiB, each said on the screen above
+the next prompt), the rest (the page's heap 3.9 to 4.2 MiB over 20 s, the laptop 10.6 MiB, the
+simulator flat at 21.5 MiB after the printer) and a replay with the same journal and the
+laptops' output byte for byte: 44 checks, 21 runs in a row without a failure. The page's main
+check never opens the tab and asserts that nothing of the terminal was fetched (156 requests,
+none of the 12 on-demand files): 89 checks, passed.
