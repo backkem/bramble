@@ -1,0 +1,17 @@
+[package]
+name = "xtask"
+version = "0.0.0"
+description = "Build tasks for this workspace: wasmnet's and our components, the composed nodes, the WIT copies and the page's inputs."
+# `cargo run -p xtask` runs `src/main.rs`, also where `src/bin/` holds more binaries.
+default-run = "xtask"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Reads `cargo metadata`, which is how the wasmnet checkout is found.
+serde_json = "1"
+
+[lints]
+workspace = true

@@ -1,0 +1,7 @@
+node_modules/
+dist/
+# Staged by `cargo run -p xtask -- web` from the build and the pinned wasmnet checkout.
+inputs/
+vendor/
+src/network.ts
+src/codec.ts

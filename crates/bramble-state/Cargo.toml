@@ -1,0 +1,19 @@
+[package]
+name = "bramble-state"
+version = "0.0.0"
+description = "A small replicated map the members of a Bramble mesh share: one sans-IO state machine per node."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bramble-membership.workspace = true
+# Key hashes and entry hashes.
+sha2.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

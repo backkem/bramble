@@ -1,0 +1,99 @@
+name: ci
+
+# The checks in AGENTS.md, on every push to main and every pull request: the Rust tree (format,
+# lints, the component build, the tests natively and as wasm, the docs), and the page (its build
+# and its test in headless Chromium).
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Reads rust-toolchain.toml (the pinned compiler, both wasm targets, rustfmt, clippy) and
+      # caches ~/.cargo and target/. Its default RUSTFLAGS and build warnings are left unset: the
+      # checks below deny warnings themselves, and wasmnet's components are built with its own.
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          rustflags: ""
+          build-warnings: ""
+
+      - uses: cargo-bins/cargo-binstall@4d49f1d1ac88532b821c23d8f99c7ead3753d536 # v1.29.0
+      - name: wasmtime, wasm-tools and wac, at the versions AGENTS.md names
+        run: cargo binstall --no-confirm --locked wasmtime-cli@50.0.1 wasm-tools@1.261.0 wac-cli@0.12.0
+
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Lints for wasm32-wasip2
+        run: |
+          for p in bramble-node bramble-client bramble-fabric bramble-front bramble-disk \
+                   bramble-app-pages bramble-app-noticeboard karyon-wasi; do
+            cargo clippy --target wasm32-wasip2 -p "$p" --all-targets -- -D warnings
+          done
+      - name: Build and validate the components and the composed nodes
+        run: cargo run -p xtask -- build
+      - name: Tests
+        run: cargo test --workspace
+      - name: Docs
+        run: cargo doc --workspace --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - name: Tests as wasm, inside wasmtime
+        env:
+          CARGO_TARGET_WASM32_WASIP2_RUNNER: wasmtime
+        run: |
+          for p in bramble-membership bramble-gossip bramble-state bramble-store bramble-apps \
+                   bramble-facts bramble-appnet bramble-fabric bramble-front bramble-disk bramble-node \
+                   bramble-client bramble-app-pages bramble-app-noticeboard karyon-wasi; do
+            cargo test --target wasm32-wasip2 -p "$p"
+          done
+
+  page:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          rustflags: ""
+          build-warnings: ""
+      - uses: cargo-bins/cargo-binstall@4d49f1d1ac88532b821c23d8f99c7ead3753d536 # v1.29.0
+      - name: wasm-tools and wac, at the versions AGENTS.md names
+        run: cargo binstall --no-confirm --locked wasm-tools@1.261.0 wac-cli@0.12.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: The components and wasmnet's page simulator, staged in web/
+        run: cargo run -p xtask -- web
+      - name: Build the page
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+      # Playwright's Chromium, at the version playwright-core pins, named for the test so that it
+      # does not pick another Chromium the runner has.
+      - name: Chromium for the test
+        working-directory: web
+        run: |
+          npx playwright-core install --with-deps chromium
+          echo "CHROMIUM=$(node -p "require('playwright-core').chromium.executablePath()")" >> "$GITHUB_ENV"
+      - name: Test the page in headless Chromium
+        working-directory: web
+        run: npm test

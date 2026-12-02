@@ -1,0 +1,722 @@
+//! Build tasks for this workspace, run from anywhere inside it:
+//!
+//! ```text
+//! cargo run -p xtask -- build       build wasmnet's netstack, switch and router (and any app of
+//!                                   wasmnet's a workspace member asks for) from the pinned
+//!                                   wasmnet checkout, build our components for wasm32-wasip2,
+//!                                   compose every compositions/<node>.wac into
+//!                                   node-<node>.wasm with wac, and validate all of them with
+//!                                   wasm-tools
+//! cargo run -p xtask -- wit         copy wasmnet's WIT that our components use into wit/deps
+//! cargo run -p xtask -- web         build, then build wasmnet's page simulator with disks
+//!                                   (`wasmnet-disk-page`, wasm32-unknown-unknown) and stage
+//!                                   everything the tab needs into web/ (`web/README.md`)
+//! ```
+//!
+//! Everything lands in `<target>/components/`: `netstack.wasm`, `switch.wasm`, `router.wasm`;
+//! for each of our components, `<package>.wasm`; and for each composition, `node-<name>.wasm`.
+//!
+//! **Which components are ours** is said by their manifests, not here: a workspace member with
+//! `[package.metadata.component]` is built as a component, and compositions name it by its
+//! `package` (`bramble:node`). A member may also ask for apps of wasmnet's, by name, with
+//! `[package.metadata.wasmnet] apps = [...]`: each is built from wasmnet's package
+//! `wasmnet-<name>` and composed into wasmnet's own node of it (`compositions/<name>.wac` in its
+//! tree), for tests that place them on the fabric.
+//!
+//! **How wasmnet is found.** The root `Cargo.toml` names wasmnet's crates as git dependencies at
+//! one revision. `cargo metadata` reports where cargo checked that revision out; the checkout is
+//! the whole wasmnet repository, with its own `Cargo.lock` and its patched `smoltcp`. wasmnet's
+//! components are built there, as wasmnet's own workspace (`--locked`, its lockfile untouched),
+//! into `<target>/wasmnet/`. A local override of the dependency (a `[patch]` in an uncommitted
+//! `.cargo/config.toml`) is followed the same way.
+//!
+//! **Needs** `wac` and `wasm-tools` on `PATH`; the versions are below and in `AGENTS.md`.
+
+use std::error::Error;
+use std::ffi::OsStr;
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::Instant;
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+const TARGET: &str = "wasm32-wasip2";
+
+/// The dependency through which wasmnet is found: its checkout holds the components too. Any of
+/// wasmnet's crates would do; this one is a dependency of `components/bramble-fabric`.
+const WASMNET_PACKAGE: &str = "wasmnet-det-cbor";
+
+/// A tool `build` runs, the version it was tested with, and how to install that version.
+struct Tool {
+    command: &'static str,
+    version: &'static str,
+    install: &'static str,
+}
+
+const TOOLS: [Tool; 2] = [
+    Tool {
+        command: "wac",
+        version: "0.12.0",
+        install: "cargo install --locked wac-cli@0.12.0",
+    },
+    Tool {
+        command: "wasm-tools",
+        version: "1.261.0",
+        install: "cargo install --locked wasm-tools@1.261.0",
+    },
+];
+
+/// One of wasmnet's components we build: its package, the stem of the artifact cargo writes,
+/// and its name: `<name>.wasm` in `<target>/components/` for a device, `app:<name>` in a
+/// composition for an app.
+struct Theirs {
+    package: String,
+    artifact: String,
+    name: String,
+    app: bool,
+}
+
+impl Theirs {
+    /// One of wasmnet's devices, always built.
+    fn device(package: &str, artifact: &str, name: &str) -> Self {
+        Theirs {
+            package: package.to_owned(),
+            artifact: artifact.to_owned(),
+            name: name.to_owned(),
+            app: false,
+        }
+    }
+
+    /// One of wasmnet's apps, by its name (`http-server`): package `wasmnet-http-server`,
+    /// artifact `http_server`.
+    fn app(name: &str) -> Self {
+        Theirs {
+            package: format!("wasmnet-{name}"),
+            artifact: name.replace('-', "_"),
+            name: name.to_owned(),
+            app: true,
+        }
+    }
+}
+
+/// wasmnet's devices every box and the tab need: the netstack (in every composition), the LAN
+/// switch, and a box's router on the app network (decision 0015).
+fn wasmnet_devices() -> [Theirs; 3] {
+    [
+        Theirs::device("wasmnet-netstack", "netstack", "netstack"),
+        Theirs::device("wasmnet-switch", "switch", "switch"),
+        Theirs::device("wasmnet-router", "router", "router"),
+    ]
+}
+
+/// The wasmnet component the compositions instantiate, as `wasmnet:<name>`.
+const WASMNET_COMPOSED: &str = "netstack";
+
+/// One of our components, from its manifest: its package, the stem of the cdylib cargo writes,
+/// and its package name in a composition (`<namespace>:<name>`). Published in
+/// `<target>/components/` as `<package>.wasm`.
+struct Ours {
+    package: String,
+    artifact: String,
+    wac: (String, String),
+}
+
+/// The WIT we copy from wasmnet: our directory, and the directory in wasmnet's tree.
+const WIT_COPIES: [(&str, &str); 7] = [
+    ("wit/deps/clocks", "wit/deps/clocks"),
+    ("wit/deps/sockets", "wit/deps/sockets"),
+    ("wit/deps/config", "wit/deps/config"),
+    ("wit/deps/sockets-ext", "wit/sockets-ext"),
+    // What `components/bramble-fabric` calls to program a box's router (decision 0015).
+    ("wit/deps/infra", "wit/infra"),
+    // What `components/bramble-disk` calls to serve the node's disks (decision 0020).
+    ("wit/deps/keyvalue", "wit/deps/keyvalue"),
+    ("wit/deps/keyvalue-ext", "wit/keyvalue-ext"),
+];
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let result = match args.as_slice() {
+        ["build"] => build().map(|_| ()),
+        ["wit"] => wit(),
+        ["web"] => web(),
+        _ => Err(USAGE.into()),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("xtask: error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+const USAGE: &str = "usage: cargo run -p xtask -- build | wit | web
+  build      build wasmnet's netstack, switch and router and our components, compose and validate them
+  wit        copy the wasmnet WIT our components use into wit/deps
+  web        build, then stage the tab's inputs in web/ (the page itself needs Node 24)";
+
+/// What `cargo metadata` says about this workspace and the wasmnet checkout.
+struct Workspace {
+    root: PathBuf,
+    target: PathBuf,
+    /// The root of the wasmnet repository cargo checked out (or the local override).
+    wasmnet: PathBuf,
+    /// Where it came from: `git+https://...?rev=...#<commit>`, or a local path.
+    wasmnet_source: String,
+    /// Our components: the workspace members with `[package.metadata.component]`, by package.
+    ours: Vec<Ours>,
+    /// The apps of wasmnet's that workspace members ask for, by name, sorted.
+    wasmnet_apps: Vec<String>,
+}
+
+impl Workspace {
+    fn components(&self) -> PathBuf {
+        self.target.join("components")
+    }
+}
+
+/// Runs `cargo metadata` and finds the wasmnet checkout and our components in it.
+fn workspace() -> Result<Workspace> {
+    let here = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let out = Command::new(cargo())
+        .current_dir(here)
+        .args(["metadata", "--format-version", "1"])
+        .output()
+        .map_err(|e| format!("cannot run `cargo metadata`: {e}"))?;
+    if !out.status.success() {
+        return Err(format!(
+            "`cargo metadata` failed (it fetches the wasmnet git dependency on first use, so \
+             it needs the network once):\n{}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )
+        .into());
+    }
+    let meta: serde_json::Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("cannot read `cargo metadata` output: {e}"))?;
+    let path = |key: &str| {
+        meta[key]
+            .as_str()
+            .map(PathBuf::from)
+            .ok_or_else(|| format!("`cargo metadata` has no `{key}`"))
+    };
+    let root = path("workspace_root")?;
+    let target = path("target_directory")?;
+    let packages = meta["packages"].as_array().map_or(&[][..], Vec::as_slice);
+    let package = packages
+        .iter()
+        .find(|p| p["name"] == WASMNET_PACKAGE)
+        .ok_or_else(|| {
+            format!(
+                "`cargo metadata` lists no `{WASMNET_PACKAGE}`: the workspace should depend on \
+                 it (root Cargo.toml, \"Components and hosts\")"
+            )
+        })?;
+    let manifest = package["manifest_path"]
+        .as_str()
+        .ok_or_else(|| format!("`cargo metadata`: {WASMNET_PACKAGE} has no manifest_path"))?;
+    let wasmnet_source = package["source"]
+        .as_str()
+        .map_or_else(|| format!("local path {manifest}"), str::to_owned);
+    let wasmnet = workspace_root_of(Path::new(manifest))?;
+
+    let members: Vec<&str> = meta["workspace_members"]
+        .as_array()
+        .map_or(&[][..], Vec::as_slice)
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    let mut ours = Vec::new();
+    let mut wasmnet_apps = Vec::new();
+    for p in packages
+        .iter()
+        .filter(|p| p["id"].as_str().is_some_and(|id| members.contains(&id)))
+    {
+        let name = p["name"].as_str().unwrap_or_default();
+        if let Some(wac) = p["metadata"]["component"]["package"].as_str() {
+            let (namespace, wac_name) = wac.split_once(':').ok_or_else(|| {
+                format!("{name}: [package.metadata.component] package `{wac}` is not `<namespace>:<name>`")
+            })?;
+            let artifact = p["targets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|t| {
+                    t["kind"]
+                        .as_array()
+                        .is_some_and(|k| k.iter().any(|k| k == "cdylib"))
+                })
+                .and_then(|t| t["name"].as_str())
+                .ok_or_else(|| format!("{name}: a component, but its lib is not a cdylib"))?;
+            ours.push(Ours {
+                package: name.to_owned(),
+                artifact: artifact.to_owned(),
+                wac: (namespace.to_owned(), wac_name.to_owned()),
+            });
+        }
+        for app in p["metadata"]["wasmnet"]["apps"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let app = app.as_str().ok_or_else(|| {
+                format!("{name}: [package.metadata.wasmnet] apps lists something not a name")
+            })?;
+            wasmnet_apps.push(app.to_owned());
+        }
+    }
+    ours.sort_by(|a, b| a.package.cmp(&b.package));
+    wasmnet_apps.sort();
+    wasmnet_apps.dedup();
+    Ok(Workspace {
+        root,
+        target,
+        wasmnet,
+        wasmnet_source,
+        ours,
+        wasmnet_apps,
+    })
+}
+
+/// The nearest directory above `manifest` whose `Cargo.toml` declares a `[workspace]`.
+fn workspace_root_of(manifest: &Path) -> Result<PathBuf> {
+    let mut dir = manifest.parent();
+    while let Some(d) = dir {
+        let toml = d.join("Cargo.toml");
+        if toml.is_file()
+            && fs::read_to_string(&toml)?
+                .lines()
+                .any(|l| l.trim() == "[workspace]")
+        {
+            if !d.join("Cargo.lock").is_file() {
+                return Err(format!(
+                    "the wasmnet workspace at {} has no Cargo.lock; its components are built \
+                     with wasmnet's own lockfile",
+                    d.display()
+                )
+                .into());
+            }
+            return Ok(d.to_path_buf());
+        }
+        dir = d.parent();
+    }
+    Err(format!("no wasmnet workspace above {}", manifest.display()).into())
+}
+
+fn cargo() -> std::ffi::OsString {
+    std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into())
+}
+
+/// Runs `cmd`, showing its output; fails with `what` if it fails.
+fn run(cmd: &mut Command, what: &str) -> Result<()> {
+    let status = cmd
+        .status()
+        .map_err(|e| format!("{what}: cannot start {:?}: {e}", cmd.get_program()))?;
+    if !status.success() {
+        return Err(format!("{what} failed ({status}); its output is above").into());
+    }
+    Ok(())
+}
+
+/// One numbered step, timed.
+struct Steps {
+    total: usize,
+    done: usize,
+    started: Instant,
+}
+
+impl Steps {
+    fn new(total: usize) -> Self {
+        Steps {
+            total,
+            done: 0,
+            started: Instant::now(),
+        }
+    }
+
+    fn step(&mut self, what: &str) {
+        self.done += 1;
+        println!(
+            "[{}/{}] {what} ({:.1} s)",
+            self.done,
+            self.total,
+            self.started.elapsed().as_secs_f64()
+        );
+    }
+}
+
+/// Checks that every tool is on `PATH`, and says how to install it if not.
+fn check_tools() -> Result<Vec<String>> {
+    let mut found = Vec::new();
+    for tool in &TOOLS {
+        let out = Command::new(tool.command).arg("--version").output();
+        let version = match out {
+            Ok(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+            Ok(_) | Err(_) => {
+                return Err(format!(
+                    "`{}` is not on PATH (or does not run). Install it:\n    {}",
+                    tool.command, tool.install
+                )
+                .into());
+            }
+        };
+        let words: Vec<&str> = version.split_whitespace().collect();
+        if !words.contains(&tool.version) {
+            println!(
+                "      warning: {} is `{}`; this workspace is tested with {} ({})",
+                tool.command,
+                version.trim(),
+                tool.version,
+                tool.install
+            );
+        }
+        found.push(format!("{} {}", tool.command, tool.version));
+    }
+    Ok(found)
+}
+
+fn build() -> Result<Workspace> {
+    let mut steps = Steps::new(7);
+    println!("xtask build: components for {TARGET}");
+
+    let tools = check_tools()?;
+    steps.step(&format!("tools: {}", tools.join(", ")));
+
+    let ws = workspace()?;
+    steps.step(&format!(
+        "wasmnet: {}\n      checkout: {}",
+        ws.wasmnet_source,
+        ws.wasmnet.display()
+    ));
+
+    check_wit(&ws)?;
+    steps.step("WIT: the copies in wit/deps match wasmnet's");
+
+    // wasmnet's components, inside wasmnet's own workspace: its `[patch.crates-io]` (smoltcp)
+    // and its lockfile apply only there.
+    let theirs: Vec<Theirs> = wasmnet_devices()
+        .into_iter()
+        .chain(ws.wasmnet_apps.iter().map(|name| Theirs::app(name)))
+        .collect();
+    let wasmnet_target = ws.target.join("wasmnet");
+    let mut cmd = Command::new(cargo());
+    cmd.current_dir(&ws.wasmnet)
+        .env_remove("CARGO_TARGET_DIR")
+        .args(["build", "--release", "--locked", "--target", TARGET])
+        .arg("--target-dir")
+        .arg(&wasmnet_target);
+    for theirs in &theirs {
+        cmd.args(["-p", &theirs.package]);
+    }
+    println!(
+        "      building wasmnet's {} in its checkout (the first build takes a few minutes)",
+        theirs
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    run(&mut cmd, "building wasmnet's components")?;
+    let wasmnet_out = wasmnet_target.join(TARGET).join("release");
+    steps.step("wasmnet components built");
+
+    let mut cmd = Command::new(cargo());
+    cmd.current_dir(&ws.root)
+        .args(["build", "--release", "--target", TARGET]);
+    for ours in &ws.ours {
+        cmd.args(["-p", &ours.package]);
+    }
+    run(&mut cmd, "building our components")?;
+    let our_out = ws.target.join(TARGET).join("release");
+    steps.step(&format!(
+        "our components built: {}",
+        ws.ours
+            .iter()
+            .map(|o| o.package.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    ));
+
+    // Stage everything: the published files, and wac's `--deps-dir` layout
+    // (`<namespace>/<name>.wasm` for package `<namespace>:<name>`).
+    let components = ws.components();
+    let deps = ws.target.join("wac-deps");
+    for dir in [&components, &deps] {
+        if dir.exists() {
+            fs::remove_dir_all(dir)?;
+        }
+        fs::create_dir_all(dir)?;
+    }
+    let mut built = Vec::new();
+    for theirs in &theirs {
+        let from = wasmnet_out.join(format!("{}.wasm", theirs.artifact));
+        if theirs.app {
+            // Apps go into compositions only.
+            fs::create_dir_all(deps.join("app"))?;
+            copy(
+                &from,
+                &deps.join("app").join(format!("{}.wasm", theirs.name)),
+            )?;
+            continue;
+        }
+        let to = components.join(format!("{}.wasm", theirs.name));
+        copy(&from, &to)?;
+        if theirs.name == WASMNET_COMPOSED {
+            fs::create_dir_all(deps.join("wasmnet"))?;
+            copy(
+                &from,
+                &deps.join("wasmnet").join(format!("{}.wasm", theirs.name)),
+            )?;
+        }
+        built.push(to);
+    }
+    for ours in &ws.ours {
+        let from = our_out.join(format!("{}.wasm", ours.artifact));
+        let to = components.join(format!("{}.wasm", ours.package));
+        copy(&from, &to)?;
+        let (namespace, name) = &ours.wac;
+        fs::create_dir_all(deps.join(namespace))?;
+        copy(&from, &deps.join(namespace).join(format!("{name}.wasm")))?;
+        built.push(to);
+    }
+
+    let mut wacs: Vec<PathBuf> = fs::read_dir(ws.root.join("compositions"))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension() == Some(OsStr::new("wac")))
+        .collect();
+    wacs.sort();
+    // wasmnet's own nodes of the apps asked for, read from its checkout as they are.
+    wacs.extend(
+        ws.wasmnet_apps
+            .iter()
+            .map(|name| ws.wasmnet.join("compositions").join(format!("{name}.wac"))),
+    );
+    for wac in &wacs {
+        let stem = wac
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .ok_or_else(|| format!("{}: not a UTF-8 name", wac.display()))?;
+        let node = components.join(format!("node-{stem}.wasm"));
+        run(
+            Command::new("wac")
+                .arg("compose")
+                .arg(wac)
+                .arg("--deps-dir")
+                .arg(&deps)
+                .arg("-o")
+                .arg(&node),
+            &format!("composing compositions/{stem}.wac"),
+        )?;
+        built.push(node);
+    }
+    steps.step(&format!("composed {} node(s) with wac", wacs.len()));
+
+    let mut invalid = String::new();
+    for path in &built {
+        let out = Command::new("wasm-tools")
+            .arg("validate")
+            .arg(path)
+            .output()?;
+        if !out.status.success() {
+            let _ = writeln!(
+                invalid,
+                "  {}: {}",
+                path.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+    }
+    if !invalid.is_empty() {
+        return Err(format!("`wasm-tools validate` rejected:\n{invalid}").into());
+    }
+    steps.step(&format!(
+        "validated {} component(s) with wasm-tools",
+        built.len()
+    ));
+
+    println!("xtask build: done; in {}:", components.display());
+    for path in &built {
+        let bytes = fs::metadata(path)?.len();
+        let name = path.file_name().and_then(OsStr::to_str).unwrap_or_default();
+        println!("  {name:<28} {:>9} bytes", bytes);
+    }
+    Ok(ws)
+}
+
+fn copy(from: &Path, to: &Path) -> Result<()> {
+    fs::copy(from, to)
+        .map(|_| ())
+        .map_err(|e| format!("copying {} to {}: {e}", from.display(), to.display()).into())
+}
+
+/// The components the tab runs, by the key the page names them with, and their file in
+/// `<target>/components/`. The keys `router`, `bramble-app-noticeboard` and `bramble-front` are
+/// also what a box's fabric asks the network to create devices from (its catalog): the routers,
+/// the noticeboard's replicas (decision 0028) and each site's front (decision 0030). The page
+/// runs the noticeboard and not Pages (decision 0032).
+const WEB_COMPONENTS: [(&str, &str); 6] = [
+    ("switch", "switch.wasm"),
+    ("router", "router.wasm"),
+    ("bramble-node", "node-bramble-node.wasm"),
+    ("bramble-client", "node-bramble-client.wasm"),
+    (
+        "bramble-app-noticeboard",
+        "node-bramble-app-noticeboard.wasm",
+    ),
+    ("bramble-front", "node-bramble-front.wasm"),
+];
+
+/// The tab's inputs (decision 0024): the components as `build` makes them, wasmnet's page
+/// simulator with its disks installed, and wasmnet's browser binding and host kit, all from the
+/// pinned wasmnet checkout. Staged into `web/` (ignored paths); the page is then built and
+/// tested with Node 24 (`web/README.md`).
+fn web() -> Result<()> {
+    let ws = build()?;
+    let web = ws.root.join("web");
+    println!("xtask web: wasmnet's page simulator with disks (wasm32-unknown-unknown)");
+    let wasmnet_target = ws.target.join("wasmnet");
+    run(
+        Command::new(cargo())
+            .current_dir(&ws.wasmnet)
+            .env_remove("CARGO_TARGET_DIR")
+            .args(["build", "--release", "--locked", "--target"])
+            .arg("wasm32-unknown-unknown")
+            .args(["-p", "wasmnet-disk-page", "--target-dir"])
+            .arg(&wasmnet_target),
+        "building wasmnet-disk-page",
+    )?;
+    let simulator = wasmnet_target
+        .join("wasm32-unknown-unknown")
+        .join("release")
+        .join("wasmnet_disk_page.wasm");
+
+    let inputs = web.join("inputs");
+    if inputs.exists() {
+        fs::remove_dir_all(&inputs)?;
+    }
+    fs::create_dir_all(inputs.join("components"))?;
+    copy(&simulator, &inputs.join("simulator.wasm"))?;
+    let mut imports = String::from("{\n");
+    for (n, (key, file)) in WEB_COMPONENTS.iter().enumerate() {
+        let from = ws.components().join(file);
+        copy(
+            &from,
+            &inputs.join("components").join(format!("{key}.wasm")),
+        )?;
+        // Its import names, so the simulator checks the `wasmnet:infra` grant before the page
+        // instantiates it, as natively.
+        let out = Command::new("wasm-tools")
+            .args(["component", "wit"])
+            .arg(&from)
+            .output()?;
+        if !out.status.success() {
+            return Err(format!("wasm-tools component wit {file} failed").into());
+        }
+        let wit = String::from_utf8_lossy(&out.stdout);
+        let names: Vec<String> = wit
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("import ")?.strip_suffix(';'))
+            .filter(|name| name.contains(':') && !name.contains(' '))
+            .map(|name| format!("\"{name}\""))
+            .collect();
+        let comma = if n + 1 < WEB_COMPONENTS.len() {
+            ","
+        } else {
+            ""
+        };
+        let _ = writeln!(imports, "  \"{key}\": [{}]{comma}", names.join(", "));
+    }
+    imports.push_str("}\n");
+    fs::write(inputs.join("imports.json"), imports)?;
+
+    // wasmnet's browser binding, compiled with the page's own sources (beside them: it imports
+    // the kit by a path relative to itself), and its host kit.
+    let binding = web.join("src");
+    for file in ["network.ts", "codec.ts"] {
+        copy(
+            &ws.wasmnet.join("web").join("src").join(file),
+            &binding.join(file),
+        )?;
+    }
+    let vendor = web.join("vendor");
+    fs::create_dir_all(&vendor)?;
+    for entry in fs::read_dir(ws.wasmnet.join("web").join("vendor"))? {
+        let path = entry?.path();
+        if path.extension() == Some(OsStr::new("tgz")) {
+            let name = path.file_name().unwrap_or_default();
+            copy(&path, &vendor.join(name))?;
+        }
+    }
+    println!(
+        "xtask web: staged in {}\n  next, with Node 24 and a Chromium: cd web && npm ci && npm run build && npm test",
+        web.display()
+    );
+    Ok(())
+}
+
+/// The `.wit` files directly in `dir`, by name, with line endings normalised to LF.
+fn wit_files(dir: &Path) -> Result<Vec<(String, String)>> {
+    let mut files = Vec::new();
+    if !dir.is_dir() {
+        return Ok(files);
+    }
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        if path.extension() == Some(OsStr::new("wit")) {
+            let name = path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .unwrap_or_default()
+                .to_owned();
+            files.push((name, fs::read_to_string(&path)?.replace("\r\n", "\n")));
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
+/// Fails unless every WIT copy equals wasmnet's.
+fn check_wit(ws: &Workspace) -> Result<()> {
+    let mut stale = Vec::new();
+    for (ours, theirs) in &WIT_COPIES {
+        let theirs_files = wit_files(&ws.wasmnet.join(theirs))?;
+        if theirs_files.is_empty() {
+            return Err(format!(
+                "wasmnet has no WIT in `{theirs}`; the list of copies in xtask needs updating"
+            )
+            .into());
+        }
+        if wit_files(&ws.root.join(ours))? != theirs_files {
+            stale.push(*ours);
+        }
+    }
+    if !stale.is_empty() {
+        return Err(format!(
+            "these WIT copies differ from the pinned wasmnet revision: {}\n  \
+             Run `cargo run -p xtask -- wit` to copy them again, and commit the result.",
+            stale.join(", ")
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn wit() -> Result<()> {
+    let ws = workspace()?;
+    println!("xtask wit: from {}", ws.wasmnet_source);
+    for (ours, theirs) in &WIT_COPIES {
+        let dir = ws.root.join(ours);
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+        fs::create_dir_all(&dir)?;
+        for (name, text) in wit_files(&ws.wasmnet.join(theirs))? {
+            fs::write(dir.join(&name), text)?;
+            println!("  {ours}/{name}");
+        }
+    }
+    Ok(())
+}

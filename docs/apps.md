@@ -1,6 +1,6 @@
 # Apps and supply chain
 
-Potential direction. See [README.md](README.md) for framing.
+Potential direction, mostly intent. See [README.md](README.md) for framing. *Built* so far: a reconciler on every box that decides from desired state which app replicas it runs, an app host that runs each replica as a device of its own on the box's app network, and two first-party apps (static pages, and a noticeboard). Nothing below about grants, distribution or review is built.
 
 ## Idea
 
@@ -11,7 +11,7 @@ App catalogues are a supply chain risk. Wasm components can change that, if the 
 | Risk | Containers and plugin systems | Components |
 |---|---|---|
 | Ambient authority | Container gets the LAN and outbound internet; plugins share one process and its secrets | A component can only call what it imports; imports are readable before it runs |
-| Network reach | Whole LAN by default | One virtual network per app; default-deny egress, no LAN |
+| Network reach | Whole LAN by default | One virtual network per app; default-deny egress, no LAN. *Built so far:* an app network per box, which the box's apps share |
 | Artifact identity | Mutable tags, one image per architecture | One portable binary, one hash on every node |
 | Malicious update | Runs with existing privileges | Added imports show up as a diff and can require re-consent |
 
@@ -30,7 +30,7 @@ No container lane. GPU inference, codecs and radios become host-provided interfa
 
 ## App manifest
 
-Components, buckets needed, routes, required capabilities (GPU, a radio), config form schema. Stored as an object in the store.
+Components, buckets needed, routes, required capabilities (GPU, a radio), config form schema. Stored as an object in the store. *Built instead, for now:* an app is a Kubernetes-shaped Deployment (an image name the box's host declares, replicas, settings, a LAN name), applied on any box and kept in the shared map.
 
 ## Distribution
 

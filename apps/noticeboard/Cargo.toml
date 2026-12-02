@@ -1,0 +1,48 @@
+[package]
+name = "bramble-app-noticeboard"
+version = "0.0.0"
+description = "The noticeboard, the second app and the first that writes: a shared board of short notes kept in a Bramble mesh's store, each note an object under its own key, a WASI 0.3 component that serves the board and takes notes through its own box's store interface."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A WASI 0.3 component in wasmnet's app shape, as Pages is: it exports `wasi:cli/run@0.3.0` and
+# imports standard WASI 0.3 (`wasi:sockets` TCP, `wasi:clocks`, `wasi:cli` stdout) and
+# `wasi:config/store` for its settings. It runs as an app replica, a device of its own on its
+# box's app segment, started by the box's app host (decisions 0017, 0018, 0028). `src/lib.rs`
+# and its modules are the logic (settings, a note's bytes, HTTP heads, the board's rules), tested
+# natively and inside wasmtime; `src/component.rs` is the glue, compiled for wasm only. Built by
+# `cargo run -p xtask -- build`.
+
+[lib]
+# The artifact is `bramble_app_noticeboard.wasm`.
+name = "bramble_app_noticeboard"
+crate-type = ["cdylib"]
+
+# Built as a component by `cargo run -p xtask -- build`; compositions name it `bramble:app-noticeboard`.
+[package.metadata.component]
+package = "bramble:app-noticeboard"
+
+[dependencies]
+# Request and response heads.
+httparse.workspace = true
+# The SHA-256 a note's `ETag` names, to see that its key still names the note it follows.
+sha2.workspace = true
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async"] }
+# The standard WASI 0.3 bindings: sockets, clocks, stdout, `wasi:cli/run`.
+wasip3 = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+proptest.workspace = true
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
+# wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module
+# (`component.rs`). Our own code stays free of it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

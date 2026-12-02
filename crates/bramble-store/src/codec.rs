@@ -1,0 +1,101 @@
+//! Byte-level helpers: a bounds-checked reader, fixed-width big-endian integers, hashing.
+//!
+//! Copied in small from `bramble-state`, whose helpers are private: every integer that reaches
+//! bytes has a fixed width, so encodings are canonical by construction and identical on 32- and
+//! 64-bit targets.
+
+use alloc::vec::Vec;
+
+use sha2::{Digest as _, Sha256};
+
+/// Bytes that are not a valid encoding. Messages that fail to decode are dropped and index
+/// values that fail are taken as no entry, so the reason is not kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Malformed;
+
+/// The domain prefix of a placement score: ASCII and one zero byte.
+pub(crate) const PLACE: &[u8] = b"bramble-store place\0";
+
+/// SHA-256 over `parts`, in order.
+pub(crate) fn sha256(parts: &[&[u8]]) -> [u8; 32] {
+    let mut h = Sha256::new();
+    for part in parts {
+        h.update(part);
+    }
+    h.finalize().into()
+}
+
+/// Reads a byte slice front to back. Every read is bounds-checked.
+pub(crate) struct Reader<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Reader<'a> {
+    pub(crate) fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    pub(crate) fn take(&mut self, n: usize) -> Result<&'a [u8], Malformed> {
+        let end = self.pos.checked_add(n).ok_or(Malformed)?;
+        let head = self.bytes.get(self.pos..end).ok_or(Malformed)?;
+        self.pos = end;
+        Ok(head)
+    }
+
+    pub(crate) fn array<const N: usize>(&mut self) -> Result<[u8; N], Malformed> {
+        self.take(N)?.try_into().map_err(|_| Malformed)
+    }
+
+    pub(crate) fn u8(&mut self) -> Result<u8, Malformed> {
+        Ok(u8::from_be_bytes(self.array()?))
+    }
+
+    pub(crate) fn u16(&mut self) -> Result<u16, Malformed> {
+        Ok(u16::from_be_bytes(self.array()?))
+    }
+
+    pub(crate) fn u32(&mut self) -> Result<u32, Malformed> {
+        Ok(u32::from_be_bytes(self.array()?))
+    }
+
+    /// A presence byte: `0` for absent, `1` for present. Anything else is malformed, so that
+    /// each value has one encoding.
+    pub(crate) fn flag(&mut self) -> Result<bool, Malformed> {
+        match self.u8()? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Malformed),
+        }
+    }
+
+    /// Succeeds only if every byte was read.
+    pub(crate) fn finish(self) -> Result<(), Malformed> {
+        if self.pos == self.bytes.len() {
+            Ok(())
+        } else {
+            Err(Malformed)
+        }
+    }
+}
+
+/// Appends `n` as a `u16`. Callers keep `n` within range; a value out of range is written as
+/// `u16::MAX`, which the receiving decoder rejects as a count that does not match.
+pub(crate) fn put_u16(out: &mut Vec<u8>, n: usize) {
+    let n = u16::try_from(n).unwrap_or(u16::MAX);
+    out.extend_from_slice(&n.to_be_bytes());
+}
+
+/// Appends `n` as a `u32`, saturating (callers keep it within range).
+pub(crate) fn put_u32(out: &mut Vec<u8>, n: usize) {
+    let n = u32::try_from(n).unwrap_or(u32::MAX);
+    out.extend_from_slice(&n.to_be_bytes());
+}
+
+/// Writes bytes as lowercase hex.
+pub(crate) fn write_hex(f: &mut core::fmt::Formatter<'_>, bytes: &[u8]) -> core::fmt::Result {
+    for b in bytes {
+        write!(f, "{b:02x}")?;
+    }
+    Ok(())
+}

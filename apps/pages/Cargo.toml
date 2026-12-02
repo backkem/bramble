@@ -1,0 +1,46 @@
+[package]
+name = "bramble-app-pages"
+version = "0.0.0"
+description = "Pages, the first app: static pages served from a Bramble mesh's store, a WASI 0.3 component that answers GET and HEAD from a bucket, through its own box's store interface."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A WASI 0.3 component in wasmnet's app shape: it exports `wasi:cli/run@0.3.0` and imports
+# standard WASI 0.3 (`wasi:sockets` TCP, `wasi:clocks`, `wasi:cli` stdout) and
+# `wasi:config/store` for its settings. It runs as an app replica, a device of its own on its
+# box's app segment, started by the box's app host (decision 0017). `src/lib.rs` and its modules
+# are the logic (settings, paths, Pages' rules, the cache, HTTP heads), tested natively and
+# inside wasmtime; `src/component.rs` is the glue, compiled for wasm only. Built by
+# `cargo run -p xtask -- build`.
+
+[lib]
+# The artifact is `bramble_app_pages.wasm`.
+name = "bramble_app_pages"
+crate-type = ["cdylib"]
+
+# Built as a component by `cargo run -p xtask -- build`; compositions name it `bramble:app-pages`.
+[package.metadata.component]
+package = "bramble:app-pages"
+
+[dependencies]
+# Request and response heads.
+httparse.workspace = true
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async"] }
+# The standard WASI 0.3 bindings: sockets, clocks, stdout, `wasi:cli/run`.
+wasip3 = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+proptest.workspace = true
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
+# wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module
+# (`component.rs`). Our own code stays free of it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

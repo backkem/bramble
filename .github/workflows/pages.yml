@@ -1,0 +1,76 @@
+name: pages
+
+# Builds the playground (web/: the components, wasmnet's page simulator and the page), tests it
+# in headless Chromium, and publishes it to the repository's GitHub Pages, from main. The page
+# loads everything by paths relative to itself, so it works under the repository's path
+# (https://<owner>.github.io/<repository>/), and it needs no headers GitHub Pages cannot set.
+#
+# Repository settings: Pages > Build and deployment > Source: GitHub Actions.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# One deployment at a time; a newer push waits for the one in progress.
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          rustflags: ""
+          build-warnings: ""
+      - uses: cargo-bins/cargo-binstall@4d49f1d1ac88532b821c23d8f99c7ead3753d536 # v1.29.0
+      - name: wasm-tools and wac, at the versions AGENTS.md names
+        run: cargo binstall --no-confirm --locked wasm-tools@1.261.0 wac-cli@0.12.0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: The components and wasmnet's page simulator, staged in web/
+        run: cargo run -p xtask -- web
+      - name: Build the page
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+      - name: Chromium for the test
+        working-directory: web
+        run: |
+          npx playwright-core install --with-deps chromium
+          echo "CHROMIUM=$(node -p "require('playwright-core').chromium.executablePath()")" >> "$GITHUB_ENV"
+      # Nothing is published that does not pass the test.
+      - name: Test the page in headless Chromium
+        working-directory: web
+        run: npm test
+
+      - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: web/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

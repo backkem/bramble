@@ -1,0 +1,180 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!--
+  The playground (decision 0022), wired to the node (decision 0027): the shelf, the visitor's
+  browser and the story are drawn from a run of the node's components in this tab. Its design
+  is the target's, docs/target/playground.html.
+-->
+<title>Bramble Playground</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="main.js"></script>
+</head>
+<body data-state="loading">
+
+<header class="wrap top">
+  <div class="brandrow">
+    <span class="brand"><svg id="mark" viewBox="-27 -8 54 76" aria-hidden="true"></svg>Bramble</span>
+    <nav><a href="#idea-act">the bigger idea</a><a href="#inside">on this page</a></nav>
+  </div>
+  <h1>The computers you own, working as one.</h1>
+  <p class="sub">A personal compute mesh with no master. Below, one noticeboard lives on three boxes at two places, home and the cabin, joined over the internet. Each box runs Bramble’s own components, here in this tab. Pull a plug, or cut the places apart, and it keeps working.</p>
+  <ol class="steps" id="steps">
+    <li data-n="1"><b>1</b><span>Write a note and add it.</span></li>
+    <li data-n="2"><b>2</b><span>Pull the plug on a box that serves it.</span></li>
+    <li data-n="3"><b>3</b><span id="step3">See if it is still there.</span></li>
+  </ol>
+  <p class="more" id="more" hidden>Keep going: cut the places apart, move to the cabin and add a note there, then join them again. Or pull a network cable, add a box at the cabin and invite it, or pull every plug at one place.</p>
+</header>
+
+<div class="beadbar"><div class="wrap"><span id="barstat"></span><div class="tape" id="tape2"></div></div></div>
+
+<main class="wrap stage">
+  <section class="room" aria-labelledby="caproom">
+    <p class="cap" id="caproom">The boxes</p>
+    <div class="now" aria-live="polite"><p class="nowh" id="nowh">Starting three boxes…</p><p class="nowd" id="nowd">Loading Bramble’s components into this tab.</p><p class="prev" id="prev"></p></div>
+    <div class="gscroll" id="gscroll">
+      <svg id="g" viewBox="0 -46 900 598" role="group" aria-label="Three boxes at two places, home and the cabin. Each place has its network and a router, and the two are joined over the internet. A power strip runs below.">
+        <g id="cords"></g>
+        <g id="shelves"></g>
+        <path id="vcable" class="vcable"/>
+        <g id="wans"></g>
+        <g id="nets"></g>
+        <g id="switches"></g>
+        <g id="ports"></g>
+        <g class="vis" id="visg"><rect class="case" x="-18" y="-40" width="36" height="25" rx="4"/><rect class="screen" x="-14" y="-36" width="28" height="17" rx="2"/><rect class="case" x="-25" y="-15" width="50" height="6" rx="3"/><text class="vlab" id="vlab" x="34" y="-20">visitor, at home</text></g>
+        <g id="devs"></g>
+        <g id="cards"></g>
+        <rect class="strip" id="strip" y="470" height="46" rx="12"/>
+        <rect class="rocker" id="rocker" y="484" width="16" height="18" rx="4"/>
+        <g id="sockets"></g>
+        <g id="plugs"></g>
+        <g id="pulses"></g>
+        <g id="note"><text class="hand" id="handt" y="504">Pull a plug.</text><path class="handarrow" id="handa"/></g>
+      </svg>
+    </div>
+    <ul class="key" aria-label="Legend">
+      <li><svg viewBox="0 0 28 12" aria-hidden="true"><path d="M2,6H26" style="stroke:var(--cane);stroke-width:3.6;stroke-linecap:round"/></svg>network</li>
+      <li><svg viewBox="0 0 28 12" aria-hidden="true"><path d="M2,6H26" style="stroke:var(--cord);stroke-width:2.6;stroke-linecap:round"/></svg>power</li>
+      <li><svg viewBox="0 0 28 12" aria-hidden="true"><rect x="1" y="1" width="26" height="10" rx="3" style="fill:var(--paper-2);stroke:var(--case-edge)"/></svg>the way in to a place</li>
+      <li><svg viewBox="0 0 28 12" aria-hidden="true"><rect x="1" y="1" width="26" height="10" rx="3" style="fill:var(--you)"/></svg>your notes</li>
+      <li><svg viewBox="0 0 28 12" aria-hidden="true"><circle cx="14" cy="6" r="4.6" style="fill:var(--you)"/></svg>a visitor’s request</li>
+      <li><svg viewBox="0 0 28 12" aria-hidden="true"><circle cx="14" cy="6" r="4.6" style="fill:var(--led-on)"/></svg>serving visitors</li>
+    </ul>
+    <div class="controls">
+      <button id="pause" type="button">Pause</button>
+      <label class="small" for="speed">speed</label>
+      <select id="speed" aria-label="How fast the boxes’ time runs"><option value="0.5">½×</option><option value="1">1×</option><option value="2">2×</option><option value="4">4×</option></select>
+      <button id="reset" type="button">Start over</button>
+    </div>
+    <p class="runline small" id="runline"></p>
+    <details class="history"><summary>Everything that happened</summary><ol id="history"></ol></details>
+  </section>
+
+  <aside class="visitor" aria-labelledby="capvis">
+    <p class="cap" id="capvis">What a visitor sees</p>
+    <div class="win">
+      <div class="winbar"><span class="dots"><i></i><i></i><i></i></span><span class="addr" id="addr">http://web/</span></div>
+      <div class="loadtrack"><div class="loadbar" id="loadbar"></div></div>
+      <div class="where" id="where" role="group" aria-label="Where you are"><span>You are at</span><button type="button" data-s="0">home</button><button type="button" data-s="1">the cabin</button></div>
+      <div class="nbhead"><h2>Our noticeboard</h2><p>Notes kept at home and at the cabin.</p></div>
+      <form class="owner cur" id="owner">
+        <div class="row"><input id="note-text" type="text" maxlength="120" autocomplete="off" placeholder="Write a note…" aria-label="A note for the noticeboard"><button type="submit" id="add" disabled>Add</button></div>
+        <p class="sent" id="sent" aria-live="polite"></p>
+      </form>
+      <div class="page wait" id="page"><p>Waiting for the boxes…</p></div>
+      <div class="statusbar"><span class="live bad" id="live"><i></i><span id="livet">Offline</span></span><span id="by"></span></div>
+    </div>
+    <p class="verdict" id="verdict" aria-live="polite"></p>
+    <p class="since" id="since"></p>
+    <div class="tape" id="tape" aria-hidden="true"></div>
+    <p class="tapekey"><i style="background:var(--led-on)"></i>answered<i style="background:var(--led-warn)"></i>answered after a retry<i style="background:var(--turn)"></i>failed</p>
+  </aside>
+</main>
+
+<div class="down"><a href="#under">the bigger idea · on this page · real packets ↓</a></div>
+
+<section class="under" id="under">
+  <div class="wrap">
+    <div class="two act" id="idea-act">
+      <div>
+        <p class="cap">01 / The bigger idea</p>
+        <h2 class="reveal">One mesh. Across devices and places.</h2>
+        <p class="lede">Bramble joins the computers you own into one personal compute mesh, whether they sit in the same room or across the internet. Your apps and data belong to the mesh, not to any single machine.</p>
+        <p class="lede">Built from portable WebAssembly components and connected by wasmnet, the mesh can grow across home servers, laptops, phones and browser tabs.</p>
+      </div>
+      <div>
+        <svg id="idea" class="idea" viewBox="0 0 560 312" role="img" aria-label="A home server, a laptop, a phone and a browser tab as equal peers, each linked to every other by the fabric, together forming one mesh that holds your apps and your data"></svg>
+      </div>
+    </div>
+
+    <div class="usec act two" id="inside">
+      <div>
+        <p class="cap">02 / On this page</p>
+        <h2 class="reveal">The world is simulated. The nodes aren’t.</h2>
+        <p class="lede">The shelf above is not an animation. Each box runs Bramble’s actual components, the same bytes the project’s tests run. Only what surrounds them is virtual: the network, the disks, the clocks and the power. Pull a plug and the nodes respond for themselves.</p>
+        <p class="lede">The page only reads what the boxes print and what the network records, and types what an owner would: claim, invite, join, the app and each place’s address for its way in. Everything you read above the shelf comes from a line one of them wrote.</p>
+      </div>
+      <div>
+        <p class="cap">Inside a box</p>
+        <div class="world">
+          <div class="stack">
+            <div class="devbox"><span>the node · Bramble’s own components</span>
+              <div class="comp">bramble-node<small>gossip · shared map · store · apps · layer 7 router</small></div>
+              <div class="comps"><div class="comp">bramble-fabric</div><div class="comp">bramble-disk</div><div class="comp">netstack<small>wasmnet’s TCP/IP</small></div></div></div>
+            <div class="devbox"><span>the noticeboard, where the box runs one · a device of its own</span><div class="comps"><div class="comp">bramble-app-noticeboard<small>the board and its notes, kept in the store</small></div><div class="comp">netstack</div></div></div>
+            <div class="devbox"><span>the way in, while the box holds its place’s · a device of its own</span><div class="comps"><div class="comp">bramble-front<small>noticeboard.local by mDNS · relays visitors to the box</small></div><div class="comp">netstack</div></div></div>
+          </div>
+          <span class="wl">supplied by wasmnet, simulated here</span>
+          <div class="worldrow"><span>cables and switches</span><span>two disks</span><span>a clock</span><span>power</span></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="usec act two" id="trail">
+      <div>
+        <p class="cap">03 / See for yourself</p>
+        <h2 class="reveal">Every cable carries real packets.</h2>
+        <p class="lede">When a visitor asks for the noticeboard, the request crosses the network as real packets: to the way in at their place, into the box that holds it, on to a box that runs the noticeboard, and back, across the internet when that box is at the other place. Pull a plug and you can watch a request go unanswered, then find another way.</p>
+        <p class="lede">The network records the cables you see on the shelf. On the right is the tail of this run, read from those records and decoded as far as the page can: addresses, ports, the first line of a web request. Click a visit to follow its journey, then watch it cross the shelf.</p>
+      </div>
+      <div>
+        <div class="term"><div class="termbar"><span class="dots"><i></i><i></i><i></i></span><span id="tailcap">tail of every cable · live</span><button id="pinbtn" type="button">Follow the latest request</button></div><p class="trip hint" id="trip"></p><pre class="pcap" id="pcap" aria-label="The latest packets on the network"></pre><p class="trips" id="trips" aria-label="The last visits, to follow"></p><div class="tripact" id="tripact" hidden><button id="watch" type="button">Watch it on the shelf ↑</button></div></div>
+      </div>
+    </div>
+
+    <div class="usec">
+      <h3 style="margin-bottom:16px">Built on two projects you can try on their own</h3>
+      <div class="two cards">
+        <article class="proj">
+          <div class="phead">
+            <svg class="pic" viewBox="0 0 48 48" aria-hidden="true"><path d="M24,11 L10,36 H38 Z"/><circle class="dot" cx="24" cy="11" r="5"/><circle class="dot" cx="10" cy="36" r="5"/><circle class="dot" cx="38" cy="36" r="5"/></svg>
+            <div><p class="cap">The network fabric</p><h4>wasmnet</h4></div>
+          </div>
+          <p class="tag">One network. Any machine.</p>
+          <p>The portable fabric that connects servers, laptops, phones and browser tabs. It is built from WebAssembly components, so the same network can also run as a fully reproducible simulation. That is how Bramble is tested.</p>
+          <p class="links"><a class="btn fill" href="https://backkem.github.io/wasmnet/">Explore wasmnet</a><a class="btn" href="https://github.com/backkem/wasmnet">Source code</a></p>
+        </article>
+        <article class="proj shim">
+          <div class="phead">
+            <svg class="pic" viewBox="0 0 48 48" aria-hidden="true"><path d="M9,13 L21,24 L9,35"/><path d="M25,36 H40"/></svg>
+            <div><p class="cap">Linux compatibility</p><h4>wasmshim</h4></div>
+          </div>
+          <p class="tag">Linux programs. No Linux required.</p>
+          <p>Brings unmodified ARM64 Linux programs onto the fabric as WebAssembly components, with no Linux kernel and no Linux host. Bramble’s own node needs none of it. This is for the software you already have.</p>
+          <p class="links"><a class="btn fill" href="https://backkem.github.io/wasmshim/">Try wasmshim</a><a class="btn" href="https://github.com/backkem/wasmshim">Source code</a></p>
+        </article>
+      </div>
+    </div>
+  </div>
+</section>
+
+<footer class="foot">
+  <svg id="fsvg" viewBox="0 0 1000 150" preserveAspectRatio="xMidYMid meet" aria-hidden="true"></svg>
+  <div class="wrap"><span>Bramble · a mesh of home servers with no master</span></div>
+</footer>
+</body>
+</html>

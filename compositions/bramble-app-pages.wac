@@ -1,0 +1,21 @@
+// node-bramble-app-pages = wasmnet's netstack + our bramble-app-pages component: Pages, the first app
+// replica that a box's app host starts as a device of its own on the box's app segment
+// (decision 0018).
+//
+// As in bramble-client.wac: the netstack's `wasi:sockets` exports satisfy the app's socket
+// imports; every other import of both (clocks, stdout, `wasi:config`, and the netstack's
+// wasmnet:link wire and log) is forwarded to the host with `...`. The device exports the
+// netstack's device side and the app's `wasi:cli/run`, renamed `app-bramble-app-pages`.
+package bramble:node-bramble-app-pages;
+
+let net = new wasmnet:netstack { ... };
+
+let pages = new bramble:app-pages {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    ...
+};
+
+export net["wasmnet:link/device@0.1.0"];
+export net["wasmnet:link/lifecycle@0.1.0"];
+export net["wasmnet:link/counters@0.1.0"];
+export pages["wasi:cli/run@0.3.0"] as "app-bramble-app-pages";

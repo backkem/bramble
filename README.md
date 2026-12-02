@@ -7,76 +7,166 @@
 
 # Bramble
 
-**A zero-config, patchwork personal compute mesh.**
+**The computers you own, working as one: a personal compute mesh with no master.**
 
-Bramble is a distributed computing engine designed for the homestead, the local network, and the off-grid enclosure. It turns a random assortment of mismatched hardware into a single, self-healing, hardware-agnostic cluster.
+Bramble joins mismatched machines into one mesh: home servers, an old laptop, later a phone or a
+browser tab, in one room or at two places joined over the internet. Your apps and data belong
+to the mesh, not to any one machine. Pull a plug, or cut the places apart, and what is left
+keeps working, then catches up when it is back.
 
-No cloud dependencies. No YAML hell. No central master nodes. Just throw your boxes in a shed, power them on, and they figure it out.
+> [!NOTE]
+> **Bramble runs in a browser tab, and nowhere else yet.** The node is built and tested, but
+> only on a simulated network; nothing has run on real hardware, and there is nothing to
+> install. What it does not do yet is listed [below](#what-is-not-there-yet), once.
 
-## Project Status & Disclaimer
+## Try it
 
-> [!WARNING]
-> **Bramble is currently a hypothetical architecture and design concept.** There is no runtime to install yet.
->
-> It represents an exploration into the endgame of personal infrastructure and digital sovereignty. To see the foundational primitives and philosophy that lead to this concept, check out previous experiments in browser-based, local-first computing: the [Local Peer-to-Peer API](https://github.com/WICG/local-peer-to-peer), [go-lp2p](https://github.com/backkem/go-lp2p), [SETTLE](https://github.com/michaelrsweet/settle), the [Open Screen Protocol](https://github.com/w3c/openscreenprotocol), and [CodeCAD](https://github.com/backkem/codecad). Adjacent non-browser prior art is worth studying too: notably [Matter](https://github.com/backkem/matter), whose [mDNS discovery](https://github.com/pion/mdns) and [PAKE secure channels](https://github.com/backkem/spake2-go) [overlap](https://github.com/w3c/openscreenprotocol/issues/308) with these web standards.
->
-> Some of the building blocks already exist as standalone libraries (see [Related Work](#related-work)), and the current thinking is written up in the [design notes](docs/README.md).
->
-> Have thoughts on the design? Come poke holes in it over in [Discussions](https://github.com/backkem/bramble/discussions).
+**[Open the playground](https://backkem.github.io/bramble/)** in a Chromium-based browser
+(Chrome, Edge, Brave and the like: the page needs WebAssembly's JSPI, which other browsers do
+not have yet).
 
-## The Ethos
+## The ethos
 
-Modern infrastructure relies on centralizing power, both physically and computationally. The "smart home" is a brittle leash tethered to a megacorp's servers. The traditional "homelab" is a fragile stack of static IPs, subnets, and strict-consensus clusters that panic the moment a router reboots.
+Modern infrastructure relies on centralizing power, both physically and computationally. The
+"smart home" is a brittle leash tethered to a megacorp's servers. The traditional "homelab" is a
+fragile stack of static IPs, subnets, and strict-consensus clusters that panic the moment a
+router reboots.
 
-Bramble is designed for digital permaculture. It assumes networks will partition, power will fluctuate, and hardware will be whatever you could scavenge or buy cheap. It gives you localized, zero-maintenance compute sovereignty, so you can spend less time fixing servers and more time tending to your garden.
+Bramble is designed for digital permaculture. It assumes networks will partition, power will
+fluctuate, and hardware will be whatever you could scavenge or buy cheap. No cloud, no central
+master, no quorum to lose: each box decides for itself from what the mesh shares, and the mesh
+heals around what is missing.
 
-## Core Architecture
+**Bramble is meant to be:** a self-hosted place for your own automation, data and apps, on
+hardware you own, of any kind; with no central servers and no phoning home.
 
-Bramble is built on four core primitives:
+**Bramble is not:** an incentivized global network or a community grid on someone else's
+hardware; a global CDN or a replacement for AWS; a system for strict, microsecond consensus. And
+it is not going to text you asking to update your subscription.
 
-### 1. The Universal Binary
-Bramble doesn't use heavy containers. It uses a lightweight, architecture-agnostic bytecode format. You don't need to know or care if your node is an old x86 laptop, an ARM-based Raspberry Pi, or a weird RISC-V board you bought on AliExpress. If a node joins the mesh, Bramble can execute your workloads on it. Cold starts take milliseconds.
+The design notes in [`docs/`](docs/README.md) say where it is going, and mark what is still
+intent.
 
-### 2. The Self-Healing Mesh
-There is no DNS to configure, no subnets to map, and no VPNs to manage. Bramble nodes use local peer-to-peer protocols to automatically discover each other over Ethernet, Wi-Fi, or whatever transport they share. They form a flat, encrypted virtual network. If node A needs to talk to node C, the mesh routes it through node B automatically.
+## What is built
 
-### 3. Eventual Consistency
-Traditional orchestrators require a strict quorum. If the network splits, the cluster freezes. Bramble embraces the chaos of the physical world. It uses gossip protocols and eventual consistency. If the node in your solar-powered barn loses Wi-Fi, it keeps running its local workloads. When it reconnects, the mesh quietly synchronizes state. It acts like mycelium, routing resources and data wherever the network is healthy.
+All of it is WebAssembly components on WASI 0.3 and Rust crates beneath them, built and tested
+on [wasmnet](https://github.com/backkem/wasmnet)'s simulated network; the playground runs the
+same components in a tab and shows most of it:
 
-### 4. Cloudless Ingress
-You don't need to expose ports to the internet or run a reverse proxy to check your dashboards. Bramble natively uses direct browser-to-peer protocols to create an encrypted connection between your web browser and the nearest physical node on your property. You just open a local web page, and you are securely connected to your entire mesh.
+- **Membership.** Each node has its own key. The first box is claimed and founds the mesh; others
+  join with an invite from any member. Who is in is a set of signed grants that every member
+  resolves the same way. No node is in charge.
+- **Gossip.** Grants spread, and every member knows who is up, suspect or down, also through
+  others.
+- **A shared map.** A small replicated map the members share, last writer wins, repaired after a
+  split. Desired state lives here.
+- **A store.** Whole objects by content, kept on at least two boxes and readable from any, copied
+  again when a box is lost; served to apps over HTTP in the shape of S3, with a second answer,
+  `safe`, once two boxes hold the object.
+- **Apps.** An owner applies an app as a Kubernetes-shaped Deployment on any box; every box's
+  reconciler works out the same placement on its own, and its app host runs each replica as a
+  device of its own, on an app network with a subnet per box and a layer 7 router in every node.
+  Two apps: Pages (static pages from the store) and the noticeboard (the first that writes).
+- **Places.** Boxes at two places behind home routers reach each other over tunnels, directly
+  or through a member both can reach; an app's replicas and an object's copies are spread over
+  the places, so each side keeps working when they are cut apart.
+- **A way in.** A visitor on a place's LAN reaches an app by its name, `noticeboard.local`, at an
+  address that moves to a live box when the one holding it goes.
+- **Devices that come and go.** A box may say it is low power or may disappear (a phone, a tab);
+  it is then used only when its place has nothing else.
 
-## Getting Started
+| Crate | What it is |
+|---|---|
+| [`bramble-membership`](crates/bramble-membership) | Who is in: node keys, signed grants, and the member set they resolve to. |
+| [`bramble-gossip`](crates/bramble-gossip) | How grants spread and who is alive: one sans-IO state machine per node. |
+| [`bramble-state`](crates/bramble-state) | The replicated map the members share: last writer wins, owned keys, repair by digest tree. |
+| [`bramble-store`](crates/bramble-store) | Whole objects by content on at least two boxes: placement by rendezvous hashing, copies pulled, the index in the map. |
+| [`bramble-apps`](crates/bramble-apps) | Which app replicas each box runs, from Deployment-shaped desired state: one reconciler per node, no master. |
+| [`components/bramble-node`](components/bramble-node) | The node: the machines above on links between nodes (`karyon_p2p`), the store's HTTP interface, the app network and its layer 7 router, the app host, a place's way in; commands on stdin, events on stdout. |
+| [`components/bramble-disk`](components/bramble-disk) | A box's two disks as the node asks for them, over wasmnet's disks. |
+| [`components/bramble-fabric`](components/bramble-fabric) | The box's router and devices as the node asks for them, over wasmnet's interface for controllers. |
+| [`components/bramble-front`](components/bramble-front) | A place's way in: answers apps' LAN names by Multicast DNS and relays each visitor to its box. |
+| [`components/bramble-facts`](components/bramble-facts), [`bramble-appnet`](components/bramble-appnet) | What a box says about itself, and the app network's records, in the shared map, with their bytes. |
+| [`components/bramble-client`](components/bramble-client) | A client device for the store's interface; the visitor's browser on the page. |
+| [`components/karyon-wasi`](components/karyon-wasi) | [karyon](https://github.com/karyontech/karyon)'s runtime and TCP transport inside a WASI 0.3 component, and a transport by which peers prove their node ids. |
+| [`apps/pages`](apps/pages), [`apps/noticeboard`](apps/noticeboard) | The two apps, `bramble-app-pages` and `bramble-app-noticeboard`. |
+| [`web/`](web) | The playground: the components above, in a tab. |
 
-> **TODO:** Implementation is in the design phase.
-> *Instructions for building from source, starting the daemon, and deploying your first workload will go here once the initial runtime is functional.*
+The protocol crates are sans-IO and `no_std`: the caller supplies time, randomness and storage,
+so the same code runs in a component and in a test, and its bytes are fixed by hand-written,
+versioned encodings with golden vectors. [`docs/protocol.md`](docs/protocol.md) has the wire
+formats, [`docs/glossary.md`](docs/glossary.md) the words, and
+[`docs/decisions/`](docs/decisions) why each part is as it is, with what was measured.
 
-## What Bramble Is (and Isn't)
+## What is not there yet
 
-**Bramble IS:**
-*   A localized, self-hosted orchestrator for automation, data processing, and IoT.
-*   Hardware and architecture agnostic.
-*   Fundamentally anti-authoritarian. No central servers, no phoning home.
+Said once, here:
 
-**Bramble IS NOT:**
-*   An incentivized global network or public community grid running on someone else's hardware.
-*   A global CDN or replacement for AWS.
-*   Designed for massive, high-frequency financial trading systems that require strict microsecond consensus.
-*   Going to text you asking to update your subscription.
+- **Nothing has run on real hardware.** There is no host program for a real machine yet; the
+  node runs only on wasmnet's simulated network, in tests and in a tab. One command that starts
+  a node of your own is the next step, not a promise.
+- **Links are not encrypted.** Each end proves its node id when a link opens; after that the
+  traffic has no encryption and no integrity.
+- **The store's HTTP interface has no authentication.** Anything that can reach it can read and
+  write. The noticeboard has none either.
+- **A member cannot be removed.** Membership only grows for now.
+- **Boxes do not find each other on their own.** A new box is told a member's address when it is
+  set up; discovery on the LAN (mDNS between nodes) is not built.
+- **A request in flight when a place is cut off is lost**; the visitor's next one is answered.
+- **The tab is for looking, not for keeping.** Left at rest at the default pace, its run is
+  paused after about five minutes and offers to start over: the simulated network keeps a record
+  of every frame, and the page stops before the tab runs out of memory. It runs in
+  Chromium-based browsers only.
+- **The seeded simulator and the scenario tests are not published yet.** They are the strongest
+  evidence that the protocols hold, and still changing; the decision records cite what they
+  measured.
 
-## The Technology Stack
-For the engineers wanting to look under the hood, Bramble aggressively cannibalizes existing standards:
-*   **Compute:** Industry-standard WebAssembly (WASM) runtimes (Bytecode Alliance compatible) providing secure, sandboxed execution.
-*   **Orchestration:** Lightweight, distributed scheduling inspired by clustering APIs (like K3s), but backed by partition-tolerant data structures (CRDTs/gossip).
-*   **Networking:** Seamless P2P routing and browser-to-mesh standards (like the [Local Peer-to-Peer API](https://github.com/WICG/local-peer-to-peer) and [WebRTC](https://github.com/pion/webrtc)) for native ingress.
+## How it fits with wasmnet and wasmshim
 
-## Related Work
-Bramble has no runtime yet, but some of the pieces it would stand on are already open source as standalone libraries. Each one also runs in a browser tab.
-*   **[wasmnet](https://github.com/backkem/wasmnet):** A deterministic virtual IP network made of WebAssembly components. Real protocols on real frames, on virtual time, in one process. The basis for giving each app its own network, and for testing a whole mesh without a desk full of boxes. ([demo](https://backkem.github.io/wasmnet/))
-*   **[wasmshim](https://github.com/backkem/wasmshim):** A Linux userspace personality on an emulated AArch64 CPU, packaged as a WebAssembly component. Unmodified Linux binaries, no kernel, wherever components run. ([demo](https://backkem.github.io/wasmshim/))
-*   **[codelib](https://github.com/backkem/codelib):** Sandboxed JavaScript on WebAssembly, with allowlisted egress and credentials that never leave the host. A working example of the narrow grants Bramble apps would get. ([demo](https://backkem.github.io/codelib/))
+Bramble is built on two projects you can try on their own:
+
+- **[wasmnet](https://github.com/backkem/wasmnet)** is the network fabric: links, switches,
+  routers and a TCP/IP stack, all WebAssembly components, on virtual or paced time. A Bramble
+  node always sits on wasmnet's network; in the tab and in the tests the whole network is
+  simulated, and a real host would wire that network to a real one. It is also how Bramble is
+  tested, with every run reproducible. ([demo](https://backkem.github.io/wasmnet/))
+- **[wasmshim](https://github.com/backkem/wasmshim)** brings unmodified ARM64 Linux programs onto
+  the fabric as components, with no kernel. Bramble's own node needs none of it; it is for the
+  software you already have. ([demo](https://backkem.github.io/wasmshim/))
+
+The page loads the components with the web kit of
+[codelib](https://github.com/backkem/codelib), which transpiles them for the browser.
+
+## Build and check
+
+You need Rust (the version in `rust-toolchain.toml`, which `rustup` installs) and three tools at
+the versions the pinned wasmnet uses:
+
+```sh
+cargo install --locked wasmtime-cli@50.0.1 wasm-tools@1.261.0 wac-cli@0.12.0
+cargo run -p xtask -- build     # wasmnet's network components and ours, composed and validated
+cargo test --workspace
+```
+
+[`AGENTS.md`](AGENTS.md) lists every check (lints, the tests run as wasm inside wasmtime, the
+docs) and the rules the code follows. The page needs Node 24 and a Chromium as well:
+
+```sh
+cargo run -p xtask -- web       # the components and wasmnet's page simulator, staged in web/
+cd web && npm ci && npm run build && npm test
+npm run serve                   # http://127.0.0.1:8080/bramble/
+```
+
+The first build fetches wasmnet at its pinned revision and builds its components, which takes a
+few minutes.
 
 ## Contribute
-If you want to help build the infrastructure for the post-scarcity homestead, PRs are welcome. We value simplicity, offline-first reliability, and code that doesn't wake us up at 3 AM.
+
+Ideas, questions and holes in the design are welcome in
+[Discussions](https://github.com/backkem/bramble/discussions), and pull requests in the usual
+way; [`AGENTS.md`](AGENTS.md) has the rules for both. We value simplicity, offline-first
+reliability, and code that doesn't wake us up at 3 AM.
+
+Licensed under either of [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
 
 *Plant the seed. Let the bramble grow.*

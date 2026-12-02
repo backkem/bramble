@@ -1,0 +1,277 @@
+// The network the page runs, as data: places, boxes, visitors and the app, with every address
+// and config key derived from them here and nowhere else in the page.
+//
+// It is a copy of what the scenario harness builds for the noticeboard and front scenarios
+// (`scenarios/src/sites.rs`, decisions 0026, 0028 and 0030): two places, each a LAN behind a
+// home router, the routers joined by a switch that stands for the Internet; box 0 reachable
+// through its home router's port forward, every other box joining with box 0 as its contact;
+// site labels; the app network, the store over HTTP, the layer 7 router and a front on every
+// box; the image `board:1` and the Deployment of `scenarios/tests/front.rs`, with its LAN name.
+// Decision 0024 asks that the harness and the page read one description; decision 0029 says what
+// that description should be. Until then a change to the harness's network is made here too.
+//
+// Where the page differs from the harness, it says so: the boxes' keys are their own (the
+// harness fixes them; here box 0's node id is read from its `booted` line before the others are
+// made, since their contact names it), a box may be added by the person (`WORLD.boxes` with
+// `added`), and there is no owner's client: the owner only types on box 0.
+//
+// What the shelf needs to draw is here as well (a box's name and its drawing), so another place,
+// another box or another app is a change to this file, not to the drawing code.
+
+/** A place: one LAN behind one home router, on the Internet. */
+export interface Site {
+  /** The LAN switch's device name. */
+  lan: string;
+  /** The home router's device name. */
+  gw: string;
+  /** The site label every box here states in its facts (decision 0026): a DNS label. */
+  label: string;
+  /** What the page calls the place. */
+  place: string;
+}
+
+/** The drawing a box gets on the shelf (the target's kinds, and a plain one). */
+export type Drawing = 'mini' | 'board' | 'tower' | 'plain';
+
+/** A box: a composed `bramble-node` device. */
+export interface Box {
+  /** The device's name, `n<i>`; also the key of its router `r<i>`, app segment `a<i>`, system segment `s<i>` and front `f<i>`. */
+  device: string;
+  /** What the page calls it. */
+  name: string;
+  drawing: Drawing;
+  /** Index into `WORLD.sites`. */
+  site: number;
+  /**
+   * Made by the person (Add a box), not at the start. Its kind is data: today every added
+   * device is a plain box; labels for a phone or a tab are rung O5's.
+   */
+  added?: { kind: 'box' };
+}
+
+/**
+ * A visitor's device (`bramble-client`) on a place's LAN, configured with an IPv4 address and
+ * nothing else (decision 0030's `v<k>`): it knows the app by its LAN name alone.
+ */
+export interface Visitor {
+  device: string;
+  site: number;
+}
+
+export interface App {
+  /** The Deployment's name, and the bucket the board is kept in. */
+  name: string;
+  image: string;
+  replicas: number;
+  /** Its LAN name, `<lanName>.local`: the annotation `bramble/lan-name` (decision 0030). */
+  lanName: string;
+}
+
+export interface World {
+  sites: Site[];
+  boxes: Box[];
+  visitors: Visitor[];
+  app: App;
+  /** The place the visitor stands at when the page opens. */
+  visitorAt: number;
+}
+
+export const WORLD: World = {
+  sites: [
+    { lan: 'lan0', gw: 'gw0', label: 'home', place: 'home' },
+    { lan: 'lan1', gw: 'gw1', label: 'cabin', place: 'the cabin' },
+  ],
+  boxes: [
+    { device: 'n0', name: 'shed', drawing: 'mini', site: 0 },
+    { device: 'n1', name: 'barn', drawing: 'board', site: 0 },
+    { device: 'n2', name: 'attic', drawing: 'tower', site: 1 },
+    { device: 'n3', name: 'porch', drawing: 'plain', site: 1, added: { kind: 'box' } },
+  ],
+  visitors: [
+    { device: 'v0', site: 0 },
+    { device: 'v1', site: 1 },
+  ],
+  app: { name: 'board', image: 'board:1', replicas: 2, lanName: 'noticeboard' },
+  visitorAt: 0,
+};
+
+// ---- addresses and config, as the harness derives them ----
+
+/** Every cable at a place, one way (ns): the harness's `LAN_LATENCY` and `LATENCY`. */
+export const LATENCY = 500_000n;
+/** Each home router's cable to the Internet, one way (ns): `Sites::new`'s. */
+export const INTERNET_LATENCY = 10_000_000n;
+/** The ports of each place's LAN switch (16 with fronts, as the harness has them), each box's app segment and system segment. */
+export const LAN_PORTS = 16;
+export const SEGMENT_PORTS = 16;
+export const SYSTEM_PORTS = 2;
+/** The LAN switch port of a place's home router; a visitor `k` is on port `VISITOR_PORT + k`. The fronts take the first free ports. */
+export const GW_PORT = 6;
+export const VISITOR_PORT = 8;
+/** The Internet switch. */
+export const WAN = 'wan';
+/** The node's link port, its store interface's, the layer 7 router's and the routers' tunnels'. */
+export const LINK_PORT = 7000;
+export const HTTP_PORT = 8080;
+export const INGRESS_PORT = 80;
+export const TUNNEL_PORT = 6081;
+/** Each place's service address, which the owner sets (`front-set`): the harness's `SERVICE`. */
+export const SERVICE = '10.0.0.250/24';
+export const serviceIp = SERVICE.split('/')[0]!;
+/** The app's name on a place's LAN, and the address a visitor asks for. */
+export const lanName = (app: App) => `${app.lanName}.local`;
+/**
+ * A note's `at` is ms since the Unix epoch on the boxes' wall clock, which in the simulator is
+ * 2026-01-01 at the run's start (decision 0028): `at - WALL_EPOCH_MS` is the run's own time.
+ */
+export const WALL_EPOCH_MS = Date.UTC(2026, 0, 1);
+/**
+ * A box's disk quotas in the tab (decision 0024): the disks live in the simulator's wasm32
+ * memory, and wasmnet-disk-page keeps a total of 1 GiB over every disk.
+ */
+export const STATE_QUOTA = 64 << 20;
+export const OBJECTS_QUOTA = 256 << 20;
+
+const hex2 = (n: number) => n.toString(16).padStart(2, '0');
+
+/** Box `i`'s host number at its place, from 1 (the harness's `Sites::host_of`). */
+export function hostOf(world: World, i: number): number {
+  const s = world.boxes[i]!.site;
+  return world.boxes.slice(0, i + 1).filter((b) => b.site === s).length;
+}
+/** The boxes at site `s`, by index. */
+export const atSite = (world: World, s: number) => world.boxes.flatMap((b, i) => (b.site === s ? [i] : []));
+/** The outer (public) address of site `s`'s home router. */
+export const outerIp = (s: number) => `203.0.113.${s + 1}`;
+/** The system address the host gives box `i` (decision 0019). */
+export const systemAddress = (i: number) => `fd62:7261:6d00::${(i + 1).toString(16)}`;
+/** Box `i`'s node on its LAN, and its layer 7 router as its front dials it. */
+export const ipv4 = (world: World, i: number) => `10.0.0.${hostOf(world, i)}`;
+export const ingressAddr = (world: World, i: number) => `${ipv4(world, i)}:${INGRESS_PORT}`;
+export const storeAddr = (world: World, i: number) => `[fd00:1a::${hostOf(world, i).toString(16)}]:${HTTP_PORT}`;
+/** Visitor `k`'s IPv4 address on its LAN. */
+export const visitorIp = (k: number) => `10.0.0.${150 + k}`;
+export const segment = (i: number) => `a${i}`;
+export const router = (i: number) => `r${i}`;
+export const systemSegment = (i: number) => `s${i}`;
+/** Box `i`'s front device, which its fabric makes while it holds its place's front. */
+export const front = (i: number) => `f${i}`;
+/**
+ * Box `i`'s node and router ports on its place's LAN switch: `2(h-1)` and `2(h-1)+1`, as the
+ * harness has them. A box the person adds comes after the fronts, which take the first free ports
+ * of their LAN switch, so the run gives it the first two ports free when it is made instead
+ * (`ports` of `boxConfig`).
+ */
+export const nodePort = (world: World, i: number) => 2 * (hostOf(world, i) - 1);
+export const routerPort = (world: World, i: number) => 2 * (hostOf(world, i) - 1) + 1;
+
+/**
+ * The two devices a link joins, from its name as the simulator gives it: `<device>.<port>-
+ * <device>.<port>`, with `-<n>` after it for the `n`th link between the same two ports (a
+ * device's name holds no `.`, but may hold `-`). Decision 0029: O7 read these with `:` and so
+ * never matched one.
+ */
+export function linkEnds(name: string): [string, string] {
+  const m = /^([^.]+)\.\d+-([^.]+)\.\d+(?:-\d+)?$/.exec(name);
+  return m ? [m[1]!, m[2]!] : ['', ''];
+}
+
+/** Box 0's contact, for every other box: its node id, system address and link port, and outer address. */
+export const contact = (node0: string) => `${node0}@[${systemAddress(0)}]:${LINK_PORT} via ${outerIp(0)}:${TUNNEL_PORT}`;
+
+/**
+ * Box `i`'s config: the harness's `box_config` for the sites scenarios with `fronts` on. Box 0
+ * is reachable (`outer`); every other box has box 0 as its contact, so its config needs box 0's
+ * node id.
+ */
+export function boxConfig(world: World, i: number, node0: string | null, ports: [node: number, router: number] = [nodePort(world, i), routerPort(world, i)]): Record<string, string> {
+  const h = hostOf(world, i);
+  const site = world.sites[world.boxes[i]!.site]!;
+  const transit = `fd00:1a::1:${h.toString(16)}`;
+  const config: Record<string, string> = {
+    mac: `02:00:00:00:00:${hex2(i + 1)}`,
+    ipv4: `10.0.0.${h}/24`,
+    ipv6: `fd00:1a::${h.toString(16)}/64`,
+    'ipv6-gateway': transit,
+    'port1.mac': `02:00:00:00:01:${hex2(i + 1)}`,
+    'port1.ipv6': `${systemAddress(i)}/128`,
+    // The system network and every app network, through the box router's system port.
+    routes: 'fd00::/8 via fe80::1 port 1',
+    'app.bramble-node.listen': `0.0.0.0:${LINK_PORT}`,
+    'app.bramble-node.net-transit': `${transit}/64`,
+    'app.bramble-node.system': `[${systemAddress(i)}]:${LINK_PORT}`,
+    'app.bramble-node.http': `[::]:${HTTP_PORT}`,
+    'app.bramble-node.apps-store': storeAddr(world, i),
+    'app.bramble-node.ingress': `0.0.0.0:${INGRESS_PORT}`,
+    'app.bramble-node.site': site.label,
+    // It may hold its place's front, which relays to its layer 7 router (decision 0030).
+    'app.bramble-node.front': ingressAddr(world, i),
+    'app.bramble-fabric.router': router(i),
+    'app.bramble-fabric.uplink': `${site.lan}:${ports[1]}`,
+    'app.bramble-fabric.segment': segment(i),
+    'app.bramble-fabric.system': systemSegment(i),
+    'app.bramble-fabric.mac': `02:00:00:02:${hex2(i + 1)}:00`,
+    'app.bramble-fabric.latency': String(LATENCY),
+    'app.bramble-fabric.ipv4': `10.0.0.${200 + h}/24`,
+    'app.bramble-fabric.ipv4-gateway': '10.0.0.254',
+    'app.bramble-fabric.front': front(i),
+    'app.bramble-fabric.front-uplink': site.lan,
+    'app.bramble-fabric.image.board:1': 'bramble-app-noticeboard app.bramble-app-noticeboard.listen=[::]:{port} app.bramble-app-noticeboard.instance={replica}',
+  };
+  if (i === 0) config['app.bramble-node.outer'] = `${outerIp(0)}:${TUNNEL_PORT}`;
+  else if (node0 !== null) config['app.bramble-node.contact'] = contact(node0);
+  return config;
+}
+
+/** Site `s`'s home router: the LAN on port 0, the Internet on port 1, translating; site 0 forwards the tunnel port to box 0's router. */
+export function homeConfig(s: number): Record<string, string> {
+  const config: Record<string, string> = {
+    ports: '2',
+    mac: `02:00:00:04:${hex2(s + 1)}:00`,
+    'port0.ipv4': '10.0.0.254/24',
+    'port1.ipv4': `${outerIp(s)}/24`,
+    'port1.nat': 'masquerade',
+  };
+  if (s === 0) config['nat.forwards'] = `udp ${TUNNEL_PORT} to 10.0.0.201:${TUNNEL_PORT} port 1`;
+  return config;
+}
+
+/** Visitor `k`'s config: an address of its own and nothing else (the harness's `v<k>`). */
+export function visitorConfig(k: number): Record<string, string> {
+  return { mac: `02:00:00:00:03:${hex2(k + 1)}`, ipv4: `${visitorIp(k)}/24` };
+}
+
+/** The Deployment: `replicas` of the app's image, keeping the board in the bucket of the app's name, known on the LAN by its LAN name. */
+export function deployment(app: App): string {
+  return JSON.stringify({
+    apiVersion: 'apps/v1',
+    kind: 'Deployment',
+    metadata: { name: app.name, labels: { app: app.name }, annotations: { 'bramble/lan-name': app.lanName } },
+    spec: {
+      replicas: app.replicas,
+      selector: { matchLabels: { app: app.name } },
+      template: {
+        metadata: { labels: { app: app.name } },
+        spec: { containers: [{ name: 'board', image: app.image, env: [{ name: 'app.bramble-app-noticeboard.bucket', value: app.name }], ports: [{ containerPort: 8080 }] }] },
+      },
+    },
+  });
+}
+
+/** Bytes in the node's text form: printable ASCII but `%`, `"`, `\` and `@` as they are, every other byte `%XX`. */
+export function valueText(bytes: Uint8Array): string {
+  if (bytes.length === 0) return '""';
+  let out = '';
+  for (const b of bytes) {
+    const graphic = b > 0x20 && b < 0x7f;
+    if (graphic && b !== 0x25 && b !== 0x22 && b !== 0x5c && b !== 0x40) out += String.fromCharCode(b);
+    else out += `%${b.toString(16).toUpperCase().padStart(2, '0')}`;
+  }
+  return out;
+}
+export const text = (s: string) => valueText(new TextEncoder().encode(s));
+
+/** A note id as the noticeboard takes it (decision 0028): 32 lower-case hex digits, chosen by the page, so a resend names the same note. */
+export const NOTE_ID = /^[a-z0-9-]{8,64}$/;
+/** The longest note the form takes (the app takes 500 bytes; the target's form 48 characters). */
+export const NOTE_MAX = 120;

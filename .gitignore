@@ -1,3 +1,6 @@
-target/
+/target/
+*.wasm
 *.exe
 .DS_Store
+# Local overrides for co-developing a dependency. Never committed.
+/.cargo/config.toml

@@ -1,0 +1,22 @@
+// node-bramble-client = wasmnet's netstack + our bramble-client component: a client device of
+// the store interface, on the fabric beside the nodes (decision 0013).
+//
+// As in bramble-node.wac: the netstack's `wasi:sockets` exports, its name lookup among them (a
+// `.local` name by one-shot mDNS, decision 0030), satisfy the client's socket
+// imports; every other import of both (clocks, stdin, stdout, and the netstack's wasmnet:link
+// wire and log) is forwarded to the host with `...`. The device exports the netstack's device
+// side and the client's `wasi:cli/run`, renamed `app-bramble-client`.
+package bramble:node-bramble-client;
+
+let net = new wasmnet:netstack { ... };
+
+let client = new bramble:client {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    "wasi:sockets/ip-name-lookup@0.3.0": net["wasi:sockets/ip-name-lookup@0.3.0"],
+    ...
+};
+
+export net["wasmnet:link/device@0.1.0"];
+export net["wasmnet:link/lifecycle@0.1.0"];
+export net["wasmnet:link/counters@0.1.0"];
+export client["wasi:cli/run@0.3.0"] as "app-bramble-client";

@@ -1,0 +1,41 @@
+// node-bramble-node = wasmnet's netstack + our bramble-disk, bramble-fabric and bramble-node: one
+// simulated box.
+//
+// The netstack is instantiated once. Its `wasi:sockets` exports satisfy the node's socket
+// imports. bramble-disk serves the node's `bramble:node/state` and `bramble:node/objects` over
+// the box's two disks, `state` and `objects` (decision 0020), which the host serves as
+// `wasi:keyvalue` and `wasmnet:keyvalue-ext`. bramble-fabric serves the node's
+// `bramble:node/fabric` (the box's router, decision 0015) over `wasmnet:infra`, so the box must be
+// granted that interface (`DeviceOptions::infra`). Besides the sockets, the node takes the
+// netstack's `wasmnet:sockets-ext/tcp`, for `TCP_NODELAY` on its link sockets (decision 0021):
+// its one wasmnet-specific import. Every other import (clocks, random, stdin, stdout,
+// wasi:config, bramble-disk's disk interfaces, bramble-fabric's wasmnet:infra, and the
+// netstack's wasmnet:link wire and log) is forwarded to the host with `...`.
+//
+// The node exports the netstack's device side and our `wasi:cli/run`, renamed `app-<name>`;
+// the wasmnet host calls each `app-*` run after the netstack's `start`.
+//
+// Built by `cargo run -p xtask -- build`: `wasmnet:netstack` resolves to the netstack built
+// from the pinned wasmnet revision, `bramble:node` to components/bramble-node, `bramble:disk`
+// to components/bramble-disk and `bramble:fabric` to components/bramble-fabric.
+package bramble:node-bramble-node;
+
+let net = new wasmnet:netstack { ... };
+
+let disk = new bramble:disk { ... };
+
+let fabric = new bramble:fabric { ... };
+
+let node = new bramble:node {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    "wasmnet:sockets-ext/tcp@0.1.0": net["wasmnet:sockets-ext/tcp@0.1.0"],
+    "bramble:node/state@0.1.0": disk["bramble:node/state@0.1.0"],
+    "bramble:node/objects@0.1.0": disk["bramble:node/objects@0.1.0"],
+    "bramble:node/fabric@0.1.0": fabric["bramble:node/fabric@0.1.0"],
+    ...
+};
+
+export net["wasmnet:link/device@0.1.0"];
+export net["wasmnet:link/lifecycle@0.1.0"];
+export net["wasmnet:link/counters@0.1.0"];
+export node["wasi:cli/run@0.3.0"] as "app-bramble-node";

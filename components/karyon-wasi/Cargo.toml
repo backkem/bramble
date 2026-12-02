@@ -1,0 +1,42 @@
+[package]
+name = "karyon-wasi"
+version = "0.0.0"
+description = "karyon's embedder hooks inside a WASI 0.3 component: its Runtime on the component's one thread, its Transport over wasi:sockets TCP, and a transport wrapper by which peers prove their node ids."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A library shared by the components that run karyon (`karyon-probe`, `bramble-node`); not a
+# component itself. `src/runtime.rs` and `src/auth.rs` are portable and tested natively and inside
+# wasmtime; `src/transport.rs` and `src/bounds.rs` are compiled for wasm only. Decisions 0005
+# (the adapters) and 0021 (the proof of node ids) say what they were built to answer.
+
+[dependencies]
+karyon_core = { workspace = true, features = ["crypto"] }
+karyon_net.workspace = true
+tokio.workspace = true
+# The link handshake (`src/auth.rs`): node ids and their link proofs.
+bramble-membership.workspace = true
+# The certificate a stream hands karyon (`ByteStream::peer_certificates`).
+rustls-pki-types.workspace = true
+async-trait.workspace = true
+# `async-spawn`: the transport pumps each socket in a task of the component's own.
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async", "async-spawn"] }
+wasip3 = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+proptest.workspace = true
+# Parses the certificate as karyon does, to check its shape.
+x509-parser = "=0.18.1"
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
+# wit-bindgen generates for `wasmnet:sockets-ext/tcp` needs `unsafe`, and only `deny` can be
+# lifted for that one module (`transport.rs`, `ext`). Our own code stays free of it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

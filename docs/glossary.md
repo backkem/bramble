@@ -1,0 +1,308 @@
+# Glossary
+
+The words used in code, docs and messages. One word per thing; if a new thing needs a name, add it here first.
+
+Register: plain technical names. The one garden word is **seed**.
+
+## Membership
+
+| Word | In code | Meaning |
+|---|---|---|
+| **Node** | | One running instance of the Bramble software, with one key. |
+| **Node id** | `NodeId` | The node's Ed25519 public key, 32 bytes. |
+| **Secret key** | `SecretKey` | The node's Ed25519 private key. Never called a "seed". |
+| **Mesh** | | The nodes that share one seed grant. |
+| **Mesh id** | `MeshId` | The id of the mesh's seed grant. |
+| **Grant** | `Grant` | A signed statement about membership. Immutable; identified by its hash. |
+| **Seed** | `GrantKind::Seed` | The grant that founds a mesh. It has no parents. `claim` creates it. |
+| **Add** | `GrantKind::Add` | A grant that admits a node. It carries the invite that was presented. |
+| **Remove** | `GrantKind::Remove` | A grant that removes a node. |
+| **Grant id** | `GrantId` | SHA-256 over a grant, 32 bytes. |
+| **Parents** | | The heads the issuer held when it signed a grant. They put grants in causal order. |
+| **Heads** | | The grants in a set that no other grant in the set names as a parent. |
+| **Grant set** | `GrantSet` | The grants a node holds for one mesh, always closed under parents. Merging two is a set union. |
+| **Members** | `Members` | Who is in, derived from a grant set by one pure function. |
+| **Invite** | `Invite` | A one-time token signed by a member. A new node presents it to any member. |
+| **Issuer** | | The node that signed a grant or an invite. |
+| **Subject** | | The node a grant is about. |
+| **Nonce** | | Bytes the caller supplies in a seed, so that every mesh id is unique. |
+| **Token** | `Invite::token` | What makes an invite one-time. Identified by the invite's issuer and its 16-byte token id. |
+| **Causal past** | | A grant's ancestors: its parents, their parents, and so on back to the seed. |
+| **Conflict** | `Conflict` | One token used to admit two or more different nodes, by `Add`s that did not see each other. Only reported: every node it admitted stays, and the owner decides. |
+| **Grant set digest** | `Digest` | SHA-256 over a grant set's ids in ascending order, for comparing two sets cheaply. |
+
+A grant is **admissible** if it is well-formed, correctly signed, and its issuer was a member in the grant's own causal past. Admissibility depends only on a grant's ancestors, so it never changes. A grant is **effective** if it still counts after the whole set is resolved; that can change as the set grows.
+
+## Protocol
+
+| Word | Meaning |
+|---|---|
+| **Input** / **Output** | What goes into a sans-IO state machine, and what comes out. |
+| **Command** | An input from the owner: `claim`, `invite`, `join`, `remove`. |
+| **Event** | An output meant for people and tests: `member-added`, `peer-down`, and so on. |
+| **Peer** | A node this node has a link to right now. |
+| **Link** | An authenticated, ordered, reliable connection between two nodes. |
+| **Health** | What a node believes about another's reachability: `up`, `suspect`, `down`. Health never changes membership. |
+| **Unclaimed** | A node with a key and no grant set. |
+| **Machine** | The sans-IO state machine of one node, `bramble_gossip::Node`: grant sync, health and joining. |
+| **Reply** | The one output that answers a command, such as the invite. |
+| **Hello** | The first message on a link, each way: the mesh the sender is in or is joining, and its digest. |
+| **Of this mesh** | Said of a peer whose last hello named this node's mesh, member or not. Grants are synced with such peers. |
+| **Beat** | A member's (incarnation, counter) pair. Beats are ordered; a beat **rises** when its member raises it, and a node holds the moment it rose, as best it knows. |
+| **Incarnation** | The part of a beat raised at every boot and persisted, so a restarted node is never taken for its past. |
+| **Counter** | The part of a beat raised every heartbeat interval, and reset at boot. |
+| **Heartbeat** | The message a member sends its member peers every interval: its digest and a vector of beats, each with its age. |
+| **Age** (of a beat) | How long ago, on the sender's clock, a beat in a heartbeat rose: zero for the sender's own. A receiver takes the beat as risen that long ago. |
+| **Candidate** | The grants of the invite's mesh that a joining node gathers before it is a member. |
+| **Proven** | Said of a peer whose node id is a member of the joining node's candidate. Only proven peers are shown the invite. |
+| **Refusal** | Why a member did not admit a joining node: token used, inviter unknown, wrong mesh, not a member, other. |
+| **Stored state** | The one blob a node persists and boots from: key, incarnation, and the grant set or a pending invite. |
+
+## Shared state
+
+| Word | In code | Meaning |
+|---|---|---|
+| **Shared map** | | The small replicated map the members share: node facts, desired state, the store's index. |
+| **Replica** | `Replica` | One node's copy of the shared map, with its links and repair: a sans-IO state machine. |
+| **Entry** | `Entry` | A key of the map as a node holds it: a value or a tombstone, and a version. |
+| **Tombstone** | | An entry whose value is gone: the key was deleted. It wins and spreads like any version, and is kept. |
+| **Version** | `Version` | A counter and the node that wrote it. The greater version wins; on equal counters, the greater writer id. The counter is a hybrid logical clock. Not a beat's counter. |
+| **Logical clock** | | The greatest version counter a replica has taken in or written. A local write takes more: see *hybrid logical clock*. |
+| **Hybrid logical clock** | `Wall` | How a writer picks a version's counter (decision 0033): the least counter greater than its logical clock and at least its wall reading in ms times 2^16. The top 48 bits count milliseconds, the low 16 writes within one. Of two writes to one key on boxes whose clocks agree, the later by the wall clock wins. |
+| **Wall reading** | `Wall` | The writer's wall clock, in ms since the Unix epoch, passed with each write to the shared map. Zero, or 2^47 and more, is no reading. |
+| **Owned key** | `owned_key` | A key that starts with `0x00` and a node id. Only that node may write it. |
+| **Shared key** | | Any other valid key. Any member may write it. |
+| **Node facts** | | What a box says about itself, under its owned keys: capacity, labels, whether to count on it. |
+| **Map digest** | `MapDigest` | The XOR of the entry hashes of a map's entries. Equal digests, equal maps. |
+| **Keyed store** | | The **state store** (see "Node"), as the replica sees it: records by key, written entry by entry and read back at boot. |
+| **Push** | | The message that carries a local write to every member peer at once. |
+| **Root** | | The message that tells a peer a replica's map digest and count. |
+| **Branch** | | The key hashes that start with given nibbles: a part of the tree that repair walks. |
+| **Session** | | One repair run of a replica against one peer: asks about branches until nothing differs. One at a time. |
+| **Ask** / **Answer** | | A session's question (what the asker holds in some branches) and its one reply (which children differ, which entries the asker lacks). |
+
+## Node
+
+| Word | In code | Meaning |
+|---|---|---|
+| **Box** | | One machine that runs a node. In the simulator, one device: wasmnet's netstack composed with the node component, with a disk. |
+| **Site** | | Boxes that share a LAN: a home, a cabin. Boxes at different sites reach each other across the internet. The playground says "place". |
+| **Playground** | `docs/target/`, `web/` | The public page on which a visitor runs a small mesh in a browser tab. Its mock-up is the target (decision 0022); `web/` is the page wired to a run (decision 0027). |
+| **Shelf** | `web/src/shelf.ts` | The playground's drawing of the boxes: computers on a shelf, their cables to a switch, their plugs in a power strip, a card under each with its status, the notes it holds and whether it holds its place's way in. |
+| **Story** | `Story`, `web/src/reader.ts` | The playground's plain-language lines above the shelf, each written from one line of the run, which it names (its cause). |
+| **Pace** | `speed`, `web/src/run.ts` | How fast the playground's run moves against the wall clock: virtual seconds per wall second, in steps of 50 ms of virtual time. Four by default (the owner's decision 8). |
+| **Packet tail** | `web/src/frames.ts` | The playground's last frames on the cables it draws, read from the captures the simulator records and decoded as far as is honest (decision 0029). |
+| **Journey** | `Trip`, `web/src/frames.ts` | A visitor's request's frames, cable by cable, from the request to its answer: the way in, the box it relayed to, each replica that box tried, the store reads; an unanswered attempt (a replica that never answered, a SYN sent again while no box held the way in) marked. "Watch it on the shelf" lights the cables it crossed. |
+| **Drawn cable** | `cable`, `web/src/frames.ts` | A link the shelf draws, by the shelf's name for it: a visitor's (`visitor:<k>`), a box's (`box:<i>`: its own cable, its router's uplink and its front's cable, drawn as one), a place's home router's (`router:<s>`) and its uplink (`uplink:<s>`). |
+| **Way in** | `way`, `web/src/reader.ts` | The playground's word for a place's front: the name and address at which a visitor there reaches the noticeboard, and the box that holds it (decision 0032). |
+| **Host loop** | `Host` | The node's framework: it feeds the machine and the other consumers their inputs and carries out their outputs in order. No I/O of its own; the component's glue does that. |
+| **Consumer** | `Consumer` | A part of the node that speaks to other nodes over links, with a channel of its own and a prefix in the state store. Gossip, the shared map and the object store. |
+| **Note** | `Note` | What one consumer tells the others through the host: the members, a health change, changed map entries, a write to the map and its answer. Delivered to every other consumer in channel order. |
+| **Channel** | `Channel` | The byte in front of every frame on a link that says which consumer it is for. `0` is the link's own control channel. |
+| **Frame** | | One message on a link: a channel byte and a payload, one karyon message of the `bramble` protocol. |
+| **Link proof** | `SecretKey::sign_link_proof` | A node's signature over both ends' challenges and node ids, sent in the authenticated transport's exchange so the other end knows it holds the key of its node id. |
+| **State store** | `StateStore`, `bramble:node/state` | The node's keyed store: records (values by key, both bytes), written in batches that are all or none and durable when the write returns, read back a page at a time. |
+| **Node package** | `wit/node.wit`, `bramble:node@0.1.0` | Bramble's own WIT package: the interfaces the node imports beyond standard WASI (`state`, `objects`, `fabric`) and the worlds of the node, its adapters and its apps. Versioned as a whole; a change that breaks an interface or a world takes the next minor version while it is `0.x` (decision 0036). |
+| **Record** | | One value under one key in the state store. Each consumer's records share its prefix (`gossip/`, `state/`). |
+| **Queue** | `QUEUE_BYTES` | One channel's frames waiting on one link, at most 1 MiB. Each channel has its own, and they are served in turn. |
+| **Window** | `WINDOW` | The frames of one link the host has handed the glue and karyon has not yet written (as the transport counts bytes): at most two. |
+| **Ticket** | `Ticket` | Room for one received frame of a link, taken before the frame is taken from karyon and given back once the host has handled it: at most four per link. |
+| **Channel reset** | `Control::Reset` | What a full queue does: the frame that did not fit is dropped, the consumer on both ends hears the link go down and come up again, and repairs what was lost. The link stays up. |
+| **Byte text** | `text` | Keys and values of the shared map as text: printable bytes as they are, others as `%XX`, an owned key as `@<node id>/<name>`. One text per byte string. |
+| **Facts record** | `bramble_facts::Facts` | A box's node facts as one record in the shared map, under its owned key `facts`: a version (2), its site label, the front field and its labels if it states them, room for more. |
+| **Label** | `Facts::low_power`, `Facts::ephemeral`; config `low-power`, `ephemeral` | What a device may state of itself in its facts so that placement can take it into account, and nothing else (decision 0031): **low power** (it runs on a battery or is otherwise short of power: a phone) and **ephemeral** (it comes and goes, and may come back without what it held: a browser tab). A label makes no second kind of member. Replaces version 1's *intermittent* flag. |
+| **In reserve** | `Facts::reserve` | Said of a member that states a label. Placement takes it after the members of its site that are not, and uses it where there is no other; the front's ranking puts it last; its `health` line says `away=yes` when it goes quiet (decision 0031). |
+| **Away** | `health … away=yes` | Said of a member in reserve that health has `suspect` or `down`: it said it comes and goes, so this is normal, not a fault. |
+| **Site label** | `bramble_facts::Site`, config `site` | The name a box states in its facts for the site it is at: a DNS label (`home`, `cabin`). Boxes that state the same label are at one site. Placement reads it to spread copies and replicas; it makes no other kind of member (decision 0026). |
+| **Disk** | `wasmnet_disk::Disks`, `bramble_scenarios::disk` | A box's state store and object disk in the simulator: two of wasmnet's disks per box, `state` and `objects` (decision 0020), ordered maps under string keys that survive the box being stopped, started or crashing. A scenario can lose, corrupt or tear them with wasmnet's faults. Each has a **quota** in bytes. |
+| **Disk adapter** | `bramble-disk` | The component composed in front of the node that serves `bramble:node/state` and `bramble:node/objects` over the box's two disks, writing byte keys as string keys (Latin-1: each byte as the code point of that number). |
+| **Invite text** | `invite_text` | An invite as an owner carries it: `BRAMBLE-INVITE:` and the invite's bytes in base32. |
+
+## Simulation
+
+| Word | Meaning |
+|---|---|
+| **Seeded** | Driven by one random-number seed. Written "RNG seed" wherever it could be read as the seed grant. |
+| **Scenario** | A topology, a script of operations, and assertions. |
+| **Topology** | The nodes of a scenario and how they are wired. |
+| **Lab** | The built components and the simulator host that runs them, loaded once per test binary. |
+| **Run** | One execution of a scenario with one RNG seed, up to a virtual time. |
+| **Journal** | The time-stamped record of a run: the simulator's events and each node's output lines. |
+| **Capture** | The frames one link carried in a run, as a pcap-ng file. |
+| **Replay** | Running a scenario twice with the same RNG seed and requiring identical journals and captures. |
+| **Invariant** | A property checked during and after every run. |
+| **Happening** | One timed entry in a run's schedule of the seeded simulator (`bramble-sim`): a delivery, a link change, a tick, a command, a fault. Ordered by (virtual time, sequence). |
+| **Trace hash** | SHA-256 over everything that happened in a run, in order. Equal scenario and RNG seed give equal trace hashes (I6). |
+| **Matrix** | The named scenarios of `bramble-sim`, run together over a range of RNG seeds. |
+| **Asleep** | Said of a simulated node that is frozen: no inputs, links down, memory kept. It wakes to a later clock. |
+| **Crash** | A simulated node loses its memory, and any write in progress; it restarts from its disk. On wasmnet a crash inside a write is the disk's `crash-at` fault (decision 0020). |
+| **Quiet** | No link, power, grant or command change anywhere for a stated bound. Convergence and idle traffic are judged on quiet stretches. |
+| **Settle** | The last stretch of a run, in which random faults stop: sleepers wake, crashed nodes restart, links heal. |
+| **Mutation check** | Breaking the protocol on purpose, one change at a time, to show that some invariant catches each break. |
+| **Measure** | A named stretch of a run over which the simulator counts state traffic: from a script's `Measure` until the members agree. |
+| **Cross-level check** | One scenario script run in both simulators, `bramble-sim` (machines) and wasmnet (components over frames), which must end with the same members on every node. |
+
+## Links (karyon)
+
+| Word | In code | Meaning |
+|---|---|---|
+| **Runtime adapter** | `LocalRuntime` | karyon's `Runtime` on a component's one thread: a run queue and a timer table, drained by one future the component polls (its **driver**). |
+| **Transport adapter** | `WasiTcp` | karyon's `Transport` over `wasi:sockets` TCP. |
+| **Pump** | | The component task that copies one connection's bytes between its socket and the in-memory pipe karyon reads and writes. |
+| **Probe** | `karyon-probe` | A spike component that exercises a library inside the simulator; not part of the node. |
+| **Stand-in link** | | The node's links before decision 0021: karyon's framing over TCP, a handshake of the node's own with link proofs, no TLS. Replaced by karyon sessions. |
+| **karyon session** | `karyon_p2p` `PeerSession` | karyon's one connection with a peer, from its handshake until it ends: one per peer, kept alive by karyon's ping. The node's link with a peer is the peer's current karyon session. Not a replica's repair **session**. |
+| **Authenticated transport** | `karyon_wasi::auth::Authenticated` | A karyon `Transport` wrapped with the exchange by which each end proves the key of its node id (hellos and link proofs) before karyon reads a byte. |
+| **Link certificate** | `karyon_wasi::auth::certificate` | The X.509 certificate in karyon's shape that the authenticated transport rebuilds for a peer from its node id and two signatures in its hello, and hands karyon, which then refuses a claim of another id. Proves nothing alone: anyone may copy it. |
+| **Admission** | `links::Admission`, `Host::frame` | Who may speak on a link: karyon's access control holds a claimed id to the proven one; the host lets a non-member speak only gossip's channel (D8). |
+
+## Store
+
+| Word | In code | Meaning |
+|---|---|---|
+| **Object** | | Bytes stored whole, up to a cap, named by an object key and addressed by their hash. |
+| **Object key** | | The name an owner puts an object under: 1 to 250 bytes. |
+| **Object hash** | `ObjectHash` | SHA-256 over an object's bytes, with no prefix: its content address. |
+| **Index** | | The part of the shared map under `store/`: for each object key, the hash, size and content type of the object that is current. |
+| **Object disk** | `ObjectDisk`, `bramble:node/objects` | A box's store of whole objects by hash, kept by the host (in the simulator its `objects` disk). Survives a crash; gone with a wiped or destroyed box. |
+| **Copies** | `Config::copies` | How many boxes should hold each object: 2 by default. |
+| **Eligible** | | Said of a member that placement may choose: since decision 0031, every member. |
+| **Reserve set** | `Input::Reserve` | The members in reserve, from their facts, as the store and the reconciler are given them. Placement ranks them after the others before the spread over sites (decision 0031). Replaced the avoid set, which left members out. |
+| **Placement** | | Which boxes hold an object: the eligible members ranked by a rendezvous score of the object hash and the node id, the same on every node. |
+| **Spread** | `place::walk` | Placement over sites (decision 0026): the ranking split into one queue per site label, taken in rounds, the next box of each site in turn, so the first copies or replicas go one to each site. Boxes that state no site are one site together. |
+| **Chosen** | | The first `copies` boxes of an object's placement. |
+| **Stand in** | `Config::stand_in` | Hold a copy for a chosen box that this node has seen `down` for the stand-in interval: the next box in placement order does. |
+| **Active** | | The first `copies` boxes of an object's placement that this node has not seen down for the stand-in interval. |
+| **Holder** | | A chosen or active box of an object, as a node sees it. A holder keeps a copy. |
+| **Offer** | | A store message from a box that holds objects it is not a holder of: "I hold these; which do you?" |
+| **Status** | | The answer to an offer, and a holder's word that it took a copy: per object, held or not. |
+| **Confirmation** | | A peer's word, over the current link, that it holds an object durably. Forgotten when the link goes down. |
+| **Fetch** | | A store message asking for pieces of objects; answered by exactly one **data** message. |
+| **Piece** | | Up to 32 KiB of an object from an offset: what one fetch item asks for. |
+| **Transfer** | | One object being fetched: its bytes so far, its source, the sources that lacked it. |
+| **Stored** | `Reply::Stored` | A put's first acknowledgement: the bytes are durable here and the index names them. |
+| **Safe** | `Event::Safe` | A put's second acknowledgement: `copies` boxes, the putting one counted, confirmed a durable copy. |
+| **Unavailable** | `Reply::Unavailable` | The index names an object, and no linked box could give its bytes. Not the same as not found. |
+| **Grace period** | `Config::grace` | How long bytes no index entry names are kept before they are dropped. |
+| **Destroyed** | `Action::Destroy` | Said of a simulated box that is gone for good, with its disks. Its node id stays a member. |
+| **Rot** | `Action::Rot` | A simulated fault: a box's object disk silently changes a byte of every object. |
+| **Stat** | `Input::Stat` | What the index names under an object key (hash, size and content type), answered at once without reading or fetching the bytes. |
+| **Content type** | `ContentType` | What an object is, as a media type (`text/html; charset=utf-8`): part of its index entry, kept as given, `application/octet-stream` by default. |
+| **Listing** | `Input::List`, `Store::list` | The current objects whose keys start with a prefix, as this node's index names them, in key order, a page at a time. |
+| **Page** | `Listing` | One answer of a listing: at most 1,000 entries, and where the next page starts. |
+| **Common prefix** | `Listed::Prefix` | In a listing with a delimiter, the keys that hold it after the prefix, rolled up into one entry: the key up to and including the first delimiter. |
+| **Continuation token** | `NextContinuationToken` | Over HTTP, where the next page of a listing starts: the hex of that key. |
+
+## Store interface
+
+| Word | In code | Meaning |
+|---|---|---|
+| **Store interface** | `clients.rs`, `s3.rs`, config `http` | A node's HTTP interface to its store, in the shape of S3: `PUT`, `GET`, `HEAD` and `DELETE` on `/<bucket>/<key>`, and `GET /<bucket>?list-type=2` for a listing. A way in to the store consumer beside the owner's commands, not a protocol among nodes. No authentication. |
+| **Bucket** | | The first segment of an object key, named as S3 names buckets. `/<bucket>/<key>` is the object key `<bucket>/<key>`. Nothing is stored about a bucket; one that no key names lists empty. |
+| **Client** | | A device or program that speaks to a store interface. One TCP connection to it is a **client connection** (`ClientId`). |
+| **Client device** | `bramble-client` | Our component that runs as a device of its own on the fabric and makes the requests it reads on stdin: the stand-in for an app. |
+| **Wait for safe** | `x-bramble-wait: safe` | A `PUT` that is answered only once the object is safe (`200`, `x-bramble-ack: safe`), or once its wait is over (`202`, `x-bramble-ack: stored`). |
+| **Room** | `MAX_BODIES` | One of the four places for a request that holds object bytes in the interface: a `PUT` until its body is handed to the store, a `GET` until its answer is written. A request without one waits, unread. |
+
+## Apps
+
+| Word | In code | Meaning |
+|---|---|---|
+| **App** | `bramble-app-<name>`, `apps/<name>/` | A stateless component the mesh runs on several boxes, named by a DNS label. An app's crate and component are `bramble-app-<name>` in `apps/<name>/`, apart by name and place from the system's `bramble-<subject>`; `bramble-apps` is the subject (the reconciler), `bramble-app-<name>` one app. |
+| **Desired state** | `apps/<name>` | What the owner wants run: an app's Deployment, as JSON text under a shared key of the map. |
+| **Deployment** | `Deployment` | The Kubernetes `apps/v1` object that describes an app, in the subset `bramble-apps` reads; other fields are refused by path. |
+| **Template** | `Template` | What each replica of an app runs: one container's name, image, arguments, environment and ports. |
+| **Template id** | `TemplateId` | SHA-256 over a prefix and a template's canonical encoding. A changed id replaces replicas; a changed count does not. |
+| **Image** | `Template::image`, `app.bramble-fabric.image.<name>` | A name the host resolves to component bytes. On the node: a component of the fabric's catalog and the settings it starts with, declared by the embedder in `bramble-fabric`'s config; nothing is fetched. |
+| **App replica** | `ReplicaId` | One running instance of an app on a box: its own device on the fabric. In `bramble-apps` simply a replica; not the map's `Replica`. |
+| **Reconciler** | `Reconciler` | The sans-IO machine on every box that decides from desired state which app replicas the box runs. No messages of its own. |
+| **App host** | `apphost.rs` | The part of a node (or the simulator) that starts and stops app replicas and says when one is ready or has failed. On the node it asks `bramble:node/fabric` for each replica as a device on the box's app segment. |
+| **Ready** (app replica) | `ReplicaEvent::Ready`, `replica-ready` | On the node: a TCP connection to the template's first port was accepted, through the box's router. |
+| **Orphan** (app replica) | `replica-orphan` | A replica device the fabric still runs for a box that does not know it: left from before the box crashed. Removed at once. |
+| **Placed** | `AppStatus::placed` | The boxes that should run an app now, in a node's view: the first `replicas` of the ranking that it does not skip (down, or without a valid endpoint, for the stand-in interval). |
+| **Owed** | | Said of an app replica a box runs because it is placed in its own view. |
+| **Step back** | `Event::StepBack` | Stop a ready replica a box no longer owes, once every placed box has a ready replica of the current template. |
+| **Endpoint** | `Output::Publish` | A box's record in the shared map, under its own key, of its ready replica of an app: the template, its incarnation, and an address for the router. |
+| **Valid endpoint** | | An endpoint published in the incarnation a node's gossip holds for its box now. One from an earlier boot counts as none. |
+| **Backoff** | `Config::backoff` | The wait before an app replica that failed is started again; doubled at each failure in a row. |
+| **Replica facts** | `app.bramble.*`, `apphost::FACTS` | What a box's app host tells every app replica it starts, as config keys after the template's environment: the app, the replica's name, the box's node id, where the box's store interface is (`app.bramble.store`), and the site label the box states (`app.bramble.site`), if any. A template may not set them. |
+| **Store for apps** | config `apps-store` | The address at which a box's app replicas reach its store interface: the node's IPv6 address on the LAN and the interface's port. |
+| **Pages** | `bramble-app-pages`, `apps/pages/` | The first app: serves static pages from one bucket of the store, through each replica's own box's store interface. First called `bramble-site`. |
+| **Index document** | `app.bramble-app-pages.index` | The object Pages serves for a path that ends in `/`: `index.html` in that folder. |
+| **Not-found document** | `app.bramble-app-pages.not-found` | The object Pages serves, with status `404`, for a path that names nothing: `404.html` under its prefix. |
+| **Noticeboard** | `bramble-app-noticeboard`, `apps/noticeboard/` | The second app, and the first that writes: a shared board of short notes kept in the store, each note an object under its own key (decision 0028). |
+| **Note** | `note::Note`, `notes/<id>` | One entry of the noticeboard: a text, the site label of the box that took it and when, stored under a key whose id the visitor chose. |
+| **Mark** | `copied/<id>` | An empty object the noticeboard writes for a note once the store has answered `safe` to a write of it; the board shows a note as copied exactly when its mark is listed. |
+| **Follow** | `board::Follow` | What a noticeboard replica does with a note the store answered only `stored`: write the same bytes again, waiting for `safe`, until it comes, then write the mark. |
+
+## App network
+
+| Word | In code | Meaning |
+|---|---|---|
+| **App network** | `net.rs`, `bramble-appnet` | The IPv6 network a mesh's apps live on, apart from the one nodes link over: an app segment and subnet per box, routes between boxes, a layer 7 router on every node. |
+| **App replica** | `Placed`, the `<replica>` of an endpoint | One running copy of an app: a device of its own on a box's app segment. Always "app replica" where the shared map's replica could be meant. |
+| **App segment** | `a<i>` in the scenarios | A box's own Ethernet segment for its app replicas: a switch on the fabric, behind the box's router. |
+| **App subnet** | `box_subnet` | A box's /96 of the mesh's prefix, derived from the mesh id and its node id; every address on its app segment is in it. |
+| **Mesh prefix** | `mesh_prefix` | The /48 in `fd00::/8` that holds every app subnet of a mesh, derived from the mesh id. |
+| **Box router** | `r<i>`, `RouterPlan` | wasmnet's router on the fabric, one per box: port 0 on the link between boxes, port 1 on the box's app segment. Its routes are decided by its node and programmed through `bramble:node/fabric`. |
+| **Transit address** | `net-transit` | A box router's address on the link between boxes: where other boxes send packets for that box's subnet. |
+| **Network record** | `bramble_appnet::Net`, owned key `net` | What a box publishes about its network: its app subnet, its transit address and, if it has one, its system address. |
+| **Endpoint** | `bramble_appnet::Endpoint`, owned key `ep/<app>/<replica>` | One app replica as its box publishes it: HTTP or socket, address, port, the incarnation it was written in, and, for the reconciler's, the template. |
+| **Managed endpoint** | `ep/<app>/managed`, `MANAGED` | The reconciler's endpoint of an app on a box: one per box and app, with its template. Endpoints placed by hand use any other replica name. |
+| **Live** (endpoint) | `Net::pick` | Said of an endpoint the layer 7 router may choose: its owner is up and has a network record that holds its address, it was written in its owner's current incarnation, it has not failed here in the last 5 s, and, if it names a template, its app is wanted and it names the wanted template or none that does is live. |
+| **Replaced** (endpoint) | `replaced` in `endpoint-live` | Said of a managed endpoint of an older template while one of the wanted template is live: the router skips it. |
+| **Layer 7 router** | `ingress.rs`, config `ingress` | The part of every node that sends an HTTP request for an app (named by `Host`) to a live replica on any box, in turn. |
+| **Fabric adapter** | `bramble-fabric` | The component in every box that serves `bramble:node/fabric` over `wasmnet:infra`, so the node imports nothing wasmnet-specific. |
+
+## Between sites
+
+Words for boxes that do not share a LAN (decision 0019).
+
+| Word | In code | Meaning |
+|---|---|---|
+| **Site** | the `wan` and `sites` scenarios | A place whose boxes share a LAN, behind its own router (the home router). Boxes at two sites reach each other only across the Internet. Not an app. A box may name its site with a **site label** in its facts. |
+| **System network** | `system_prefix`, `fd62:7261:6d00::/48` | The IPv6 network nodes link over across sites, apart from the app network and from every LAN: a prefix reserved for it. |
+| **System address** | config `system` | A box's one address in the system network, where its node takes links: assigned by its host when the box is made (drawn once at install on a real host), published in its network record and looked up there by node id. Not derived from the mesh. |
+| **System interface** | `port1` of the box device | The node's second network port, which holds its system address as a /128. |
+| **System segment** | `s<i>` in the scenarios | A box's own switch between its node's system interface and its router's system port. |
+| **System port** | port 2 of the box router, `fe80::1` | The box router's port on its system segment: the node's next hop to the system network. |
+| **Tunnel** | `TunnelSpec`, `bramble:node/fabric` `tunnel` | A port of a box's router without a cable, whose packets cross the network in UDP to another box's router (wasmnet's tunnel port: Geneve for data, STUN for its checks). Keyless in this rung. |
+| **Outer address** | config `outer` | Where a box's router's tunnel port is reached from other sites: its home router's address and a port it forwards, or a public address. A box that has one is **reachable**. |
+| **Entry tunnel** | `entry`, `entry_tunnel_id` | The tunnel a reachable box keeps waiting on its router, with no peer, for newcomers from other sites: its id comes from the box's node id, and the first check that reaches it brings it up. |
+| **Contact** | config `contact`, `Contact` | A reachable box as a newcomer is told of it beside its invite: its node id, its system address and link port, and its outer address, `<node id>@[<system address>]:<port> via <outer address>`. |
+| **Contact tunnel** | `contact` | A newcomer's tunnel to its contact's entry tunnel: the same id, the contact's outer address as its one candidate. |
+| **Home router** | `gw<i>` in the scenarios | The router between a site's LAN and the Internet, which may translate addresses (`masquerade`) and forward ports. Not the box's router. |
+| **Routes by command** | `routes-replace` | Changing a box's router's static routes in place with the router's own command, instead of recreating the router. |
+| **Reach record** | `bramble_appnet::Reach`, owned key `reach` | What a box between sites publishes about where it can be reached from other sites: its outer address (**given**) and its **reflexive** endpoint, as another box's router saw it. |
+| **Reflexive endpoint** | `reflexive` in `reach`, `tunnel-reflexive` | A box router's address and port as another box's router saw them answering a check: where the box's home router put it. Reached only by a box that checks it while the box checks back (hole punching), and only if the home router maps one endpoint for every destination. |
+| **Pair tunnel** | `p-<id>`, `pair_tunnel_id` | The tunnel between two members at different sites, one per pair, its id drawn from both node ids. Both ends check each other's reach endpoints at once. |
+| **Path** | `path` lines | Which way a box sends to a member at another site: `direct` over the pair tunnel, through a **relay**, or `none`. |
+| **Relay** | `via=relay` | A reachable member through whose pair tunnels two other members' traffic goes when their own pair tunnel is not up; its router forwards between its tunnels. |
+| **At one place** | `Reach::same_place` | Said of two members whose reach records share an address: one router in front of both, so one site; no tunnel between them. |
+| **Uplink** | the cable `gw<i>`–`wan` in the scenarios | A site's home router's cable to the Internet. Pulling it cuts the site off from every other (decision 0026's cut). |
+| **System port route** | `fd00::/8 via fe80::1 port 1` | The host's route on a box's node for the unique local range through its router's system port: the system network and every app network, so the layer 7 router reaches a replica from the system address (decision 0026). |
+
+## Visitors
+
+Words for devices that use the mesh's apps without being members (decision 0023).
+
+| Word | In code | Meaning |
+|---|---|---|
+| **Visitor** | | A device on a site's LAN that is not a member and has nothing of the mesh installed or configured: a laptop or phone with a browser. |
+| **Front** | `bramble-front`; `set-front` | The device on a site's LAN at which visitors reach the mesh's apps: it holds the site's service address, answers the site's LAN names and relays each connection to its own box's layer 7 router. One per site, held by one box at a time: the box with the oldest live front claim among those the deciding box sees `up`, else the first of a ranking (decisions 0030 and 0035: `front_holder`, the facts' front field). |
+| **Service address** | `ServiceAddress`, `front/<site>` | A site's front's IPv4 address on the LAN and its MAC, the same whichever box holds the front, so a visitor's cached name and link-layer entry stay right when it moves. |
+| **LAN name** | `Deployment::lan_name`, `bramble/lan-name` | The name visitors give an app on a site's LAN, `<name>.local`, answered by Multicast DNS with the site's service address. Stated in the app's desired state (the annotation `bramble/lan-name`); an app that states none is known by its own name (decision 0030). On a conflict the front holds `<name>-2.local` and says so. |
+| **Settle time** | `SETTLE_MS` | How long a box that has just become a member waits before it takes its site's front, unless it has heard every other box of its site that may hold it first: gossip's `suspect`, 5 s (decision 0030). |
+| **Front claim** | `FrontClaim`, owned key `front` | A box's record in the shared map that it holds its site's front: its incarnation, written when it takes the front and deleted when it lets go. Live while the incarnation is its owner's now; the oldest live claim keeps the front, so a holder keeps it until it fails (decision 0035). |
+| **Tier** (of a site's front) | | The candidates a site's holder is chosen from: those `up` and not in reserve if any is, else those `up` and in reserve. A box in reserve that holds the front gives way when a box not in reserve is up (decision 0035). |
+| **Claim wait** | `CLAIM_WAIT_MS` | How long a box that does not hold its site's front waits after a candidate of its site comes `up`, before it takes the front: 2 s, for that candidate's claim to arrive by repair (decision 0035). |
+
+## Opening up
+
+Words for the two trees and how one is cut from the other (decision 0036).
+
+| Word | In code | Meaning |
+|---|---|---|
+| **Development tree** | | The repository Bramble is built in. It holds everything: the simulator, the scenarios and the measures among it, and the plan. |
+| **Public tree** | | What a stranger gets: the protocol crates, the components, the apps, `wit/`, the page, the design record and the checks that run on them. Cut from the development tree by the export. |
+| **Export** | `cargo run -p xtask --bin dev -- export <dir>` | Writes the public tree from a commit of the development tree: its tracked files but for what stays, the files of `public/` at the root, a manifest and lockfile without the members that stay, and a scan of the result. The same commit gives the same bytes. |

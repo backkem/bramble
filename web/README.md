@@ -1,0 +1,79 @@
+# The playground
+
+Boxes at two places and the noticeboard in a browser tab, from the same component bytes the
+scenario tests run, on wasmnet's browser simulator, with the shelf, the visitor's browser, the
+story and the packet tail drawn from what the run reports. The design is decisions 0027, 0029
+and 0032, the spike it grew from decision 0024, and why this page at all decision 0022. The
+scenario tests, the plan's rungs (O7, O8, O8b) and the page's mock-up (`docs/target/`) are in
+the development tree (`docs/decisions/README.md`).
+
+**Chromium only**: the component runtime needs WebAssembly JSPI.
+
+## What runs
+
+`src/run.ts`, in a Worker, builds the network of `src/world.ts` (a copy of what the scenario
+harness builds for the front scenarios, `scenarios/src/sites.rs` in the development tree) and runs it, paced to the
+wall clock, four seconds of the boxes' time per wall second unless the person changes it:
+
+```text
+  home: lan0, gw0 203.0.113.1                      the cabin: lan1, gw1 203.0.113.2
+  n0 shed  n1 barn  v0 visitor                     n2 attic  (n3 porch, when added)  v1 visitor
+                gw0 ── wan, the Internet, 10 ms a cable ── gw1
+  each box: a composed node with two disks, its system segment s<i> and app segment a<i>; its
+  router r<i>, the noticeboard's replicas and, while it holds its place's way in, its front f<i>
+  (10.0.0.250, noticeboard.local) are made by the box itself through wasmnet:infra
+```
+
+The owner types what an owner would, once what it waits for has been printed: `claim` on shed;
+then the other boxes are made, with shed as their contact, and each is given `join <invite>`;
+then the noticeboard's Deployment (with its LAN name) and each place's service address
+(`front-set`). The visitor at the place the person stands at has nothing configured but an
+address: it asks `noticeboard.local` for the board every 2 s, and sends the notes the person
+adds. What the person does (add a note, pull a plug or a network cable, cut a place off from the
+internet, stand at the other place, add a box and invite it) the run carries out as a visitor's
+request or as operator events. Nothing in the page decides what a box does. A box plugged back
+in is typed nothing until it says `booted`: a workaround for wasmnet's page binding, where a line
+typed in the instant a device starts again can reach its stopped instance (decision 0032, "The
+restart fault found").
+
+What the boxes do with the way in is theirs, and the page tells it from their lines (decision
+0032, and its section on 0034 and 0035): a place's first way in comes about 2 s after its boxes
+start (they wait for claims); the box holding it answers the name as soon as its front is made;
+when that box loses power another takes it over about 4 s later, and when the box comes back the
+way in stays where it is ("Barn keeps the way in."). A visitor is answered by a replica at their
+own place while one runs there.
+
+| Path | What |
+|---|---|
+| `src/world.ts` | the network and the app as data, and every address and config key derived from them |
+| `src/run.ts` | the run (a Worker): the network, the owner, the visitor's requests, pacing, the person's actions |
+| `src/protocol.ts` | what crosses between the page and the run; how a line is read |
+| `src/reader.ts` | folds the run's lines into the view and the story; everything it keeps is bounded |
+| `src/frames.ts` | the packet tail: reads the drawn cables' captures, decodes them, gathers a request's frames into its journey |
+| `src/shelf.ts` | the target's drawing, laid out from the world, drawn from the view |
+| `src/main.ts`, `page/` | loading, the visitor's pane, the controls, the tail, `window.bramble` for tests |
+| `scripts/build.mjs` | `dist/`: tsc, the kit's browser modules, the simulator, each component transpiled with the kit |
+| `scripts/serve.mjs` | a static server for `dist/` under `/bramble/`; also the test's |
+| `test/run.mjs` | the check, in headless Chromium: the page used as a person would |
+
+`network.ts` and `codec.ts` (wasmnet's TypeScript binding) and the host kit's tarball are not
+in this tree: `cargo run -p xtask -- web` copies them from the pinned wasmnet revision, with the
+inputs below.
+
+## Build and test
+
+Two steps: the Rust inputs wherever the workspace builds, then the page in a Linux environment
+with Node 24 and Chromium.
+
+```sh
+cargo run -p xtask -- web      # components, wasmnet's page simulator with disks, staged in web/
+cd web
+npm ci
+npm run build                  # dist/
+npm test                       # CHROMIUM=/path/to/chromium; SPEED (default: the page's, 4); SHOT=<png>; REST_S=600 for the memory at rest
+npm run serve                  # http://127.0.0.1:8080/bramble/ (?speed=1, ?seed=3)
+```
+
+`xtask web` writes `inputs/` (the simulator, the six components by the page's key, their
+import names), `src/network.ts`, `src/codec.ts` and `vendor/codelib-web-*.tgz`, all ignored. If
+the Node step runs on another machine, copy `web/` without `node_modules/` and `dist/`.

@@ -1,0 +1,21 @@
+[package]
+name = "bramble-apps"
+version = "0.0.0"
+description = "Decides on every box of a Bramble mesh which app replicas it runs, from Kubernetes-shaped desired state in the shared map: one sans-IO state machine per node."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bramble-membership.workspace = true
+# Desired state is written to the shared map: its write type, its time and its value cap.
+bramble-state.workspace = true
+# Template ids and placement scores.
+sha2.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

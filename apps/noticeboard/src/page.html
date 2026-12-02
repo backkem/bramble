@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Our noticeboard</title>
+<style>
+  body { font: 16px/1.4 system-ui, sans-serif; max-width: 36rem; margin: 2rem auto; padding: 0 1rem; color: #222; background: #fbfaf7; }
+  h1 { font-size: 1.4rem; }
+  form { display: flex; gap: .5rem; margin-bottom: 1rem; }
+  textarea { flex: 1; font: inherit; padding: .4rem; min-height: 2.5rem; }
+  button { font: inherit; padding: .4rem .9rem; }
+  ul { list-style: none; padding: 0; }
+  li { background: #fff; border: 1px solid #ddd; border-radius: 4px; padding: .6rem .8rem; margin: .5rem 0; white-space: pre-wrap; }
+  .meta { color: #666; font-size: .85rem; margin-top: .3rem; white-space: normal; }
+  .pending { color: #a15c00; }
+  .status { color: #666; font-size: .9rem; min-height: 1.2rem; }
+</style>
+</head>
+<body>
+<h1>Our noticeboard</h1>
+<form id="add">
+  <textarea id="text" maxlength="500" placeholder="Write a note" required></textarea>
+  <button>Add</button>
+</form>
+<p class="status" id="status"></p>
+<ul id="notes"></ul>
+<script>
+// The board as the boxes this replica reaches know it: GET /notes. A note is added with
+// PUT /notes/<id>, an id chosen here, so sending it again after a lost answer is safe.
+const $ = (id) => document.getElementById(id);
+const place = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : "somewhere");
+function newId() {
+  const b = new Uint8Array(16);
+  crypto.getRandomValues(b);
+  return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+}
+function show(board) {
+  const ul = $("notes");
+  ul.textContent = "";
+  for (const n of board.notes.slice().reverse()) {
+    const li = document.createElement("li");
+    li.textContent = n.text;
+    const meta = document.createElement("div");
+    meta.className = "meta" + (n.copied ? "" : " pending");
+    const when = new Date(n.at).toLocaleString();
+    meta.textContent = `Written at ${place(n.site)}, ${when}` +
+      (n.copied ? "" : " · saved here, not yet copied to a second box");
+    li.appendChild(meta);
+    ul.appendChild(li);
+  }
+  const missing = board.unavailable + board.unread;
+  $("status").textContent = missing ? `${missing} note(s) cannot be read right now.` : "";
+}
+async function load() {
+  try {
+    const r = await fetch("/notes", { cache: "no-store" });
+    if (r.ok) show(await r.json());
+    else $("status").textContent = "The board cannot be read right now.";
+  } catch (e) {
+    $("status").textContent = "The board cannot be reached right now.";
+  }
+}
+async function add(text, id, tries) {
+  try {
+    const r = await fetch(`/notes/${id}`, {
+      method: "PUT",
+      headers: { "Content-Type": "text/plain; charset=utf-8" },
+      body: text,
+    });
+    if (r.status === 503 && tries > 0) return add(text, id, tries - 1);
+    if (!r.ok) $("status").textContent = await r.text();
+  } catch (e) {
+    if (tries > 0) return add(text, id, tries - 1);
+    $("status").textContent = "The note may not have been saved.";
+  }
+}
+$("add").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const text = $("text").value.trim();
+  if (!text) return;
+  await add(text, newId(), 2);
+  $("text").value = "";
+  load();
+});
+load();
+setInterval(load, 5000);
+</script>
+</body>
+</html>

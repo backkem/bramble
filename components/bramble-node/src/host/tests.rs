@@ -1,0 +1,2013 @@
+//! The host loop natively: several hosts on an in-memory network, a clock the test moves,
+//! memory stores and counting entropy. A connection delivers each frame, and reports it
+//! written, after its bytes have crossed at the network's bandwidth (at once when there is
+//! none); latency is zero.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::*;
+
+use crate::store::{MemoryDisk, MemoryStore as Memory};
+
+/// SplitMix64 from a seed: every byte the hosts draw, reproducible.
+struct Counter(u64);
+
+impl Entropy for Counter {
+    fn fill(&mut self, bytes: &mut [u8]) {
+        for b in bytes {
+            self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = self.0;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            *b = (z ^ (z >> 31)) as u8;
+        }
+    }
+}
+
+type TestHost = Host<Memory, MemoryDisk, Counter>;
+
+enum Happening {
+    /// Box `.0` gets a frame from box `.1`.
+    Frame(usize, usize, Vec<u8>),
+    /// Box `.0`'s frame to box `.1` was taken.
+    Sent(usize, usize),
+    /// Box `.0` holds a session with box `.1` now; `.2`: it was dialed by `.1`.
+    LinkUp(usize, usize, bool),
+    /// Box `.0`'s session with box `.1` ended, for this reason.
+    LinkDown(usize, usize, &'static str),
+    /// Box `.0`'s dial of an address ended.
+    Dialed(usize, SocketAddr, Dialed),
+    Written(usize, ClientId),
+    /// A connection the router asked for: up, or failed.
+    Upstream(usize, ClientId, bool),
+    /// The fake fabric answers a start.
+    Started(usize, String, Result<(), String>),
+    /// The fake fabric lists what it runs.
+    Polled(usize, Vec<(String, apphost::Phase)>),
+}
+
+/// One client connection of a box's store interface, as the test's client sees it.
+#[derive(Default)]
+struct Wire {
+    /// The read the box asked for, not yet given.
+    asked: Option<u32>,
+    /// What the client sent that the box has not read yet.
+    unread: Vec<u8>,
+    /// What the box wrote, in order.
+    written: Vec<u8>,
+    /// The box closed it (`Close`) or dropped it (`Drop`).
+    closed: Option<&'static str>,
+    /// Writes the client does not report written (a client that reads nothing).
+    stalled: bool,
+    /// The other end closes once `unread` is read.
+    ends: bool,
+    /// A fake replica answered on it already.
+    answered: bool,
+}
+
+/// Hosts at `10.0.0.<i+1>:7000`, every one configured with every address (its own included).
+///
+/// It plays karyon for them: a dial of a box that is on and not cut off links both ends at
+/// once, and is reported proved; a dial of an address that answers nothing fails after
+/// [`DIAL_FAILS`]; one session per pair; a session whose frames are lost (a cut, or a far end
+/// that is off) ends after [`KEEPALIVE_DEAD`], as karyon's ping ends it.
+struct Net {
+    /// The boxes that are on. A box that is off answers nothing and sends no close.
+    hosts: Vec<Option<TestHost>>,
+    /// Each box's store while it is off (a box that is on holds its own).
+    stores: Vec<Memory>,
+    /// Each box's object disk, shared with the box while it is on.
+    disks: Vec<MemoryDisk>,
+    now: u64,
+    /// Each box's node id, as of its last start.
+    ids: Vec<Option<NodeId>>,
+    /// The sessions karyon holds: (box, peer box), both ways.
+    links: BTreeSet<(usize, usize)>,
+    /// Sessions whose frames are lost, (lower, higher) box, since when (ms).
+    dead: BTreeMap<(usize, usize), u64>,
+    /// What happens when, in order: (ms, sequence).
+    queue: BTreeMap<(u64, u64), Happening>,
+    seq: u64,
+    /// Bytes a connection carries per ms, each way; `None`: at once.
+    bandwidth: Option<u64>,
+    /// When each direction of a session is free again: (from, to).
+    busy: BTreeMap<(usize, usize), u64>,
+    lines: Vec<Vec<(u64, String)>>,
+    /// Pairs of boxes whose frames are lost (a cut on the path).
+    cut: BTreeSet<(usize, usize)>,
+    /// The boxes that state the low power label.
+    low_power: Vec<bool>,
+    sites: Vec<Option<bramble_facts::Site>>,
+    /// The store interfaces' connections, by box and client id.
+    clients: BTreeMap<(usize, ClientId), Wire>,
+    /// Every box runs the app network: a layer 7 router at port 80, and its router's transit
+    /// address `fd00:1a::1:<i+1>/64`.
+    appnet: bool,
+    /// Fake replicas by address: their instance name, and whether they answer.
+    replicas: BTreeMap<SocketAddr, (String, bool)>,
+    /// The router's connections to replicas, by box and id: where they go.
+    upstreams: BTreeMap<(usize, ClientId), SocketAddr>,
+    /// Each box's router as it last asked for it.
+    routers: Vec<Option<crate::net::RouterPlan>>,
+    /// The fake fabric: each box's replicas, by name, with their address and image. A replica
+    /// answers at its address like a fake replica placed by hand, its name as its instance.
+    fabric: Vec<BTreeMap<String, (SocketAddr, String)>>,
+}
+
+/// How long a dial of an address that answers nothing takes to fail, in ms: karyon's handshake
+/// timeout.
+const DIAL_FAILS: u64 = 3_000;
+/// How long a session whose frames are lost lasts, in ms: karyon's ping, at most three failed
+/// rounds of a second's wait and a second's timeout.
+const KEEPALIVE_DEAD: u64 = 6_000;
+
+fn addr(i: usize) -> SocketAddr {
+    SocketAddr::from(([10, 0, 0, u8::try_from(i + 1).unwrap()], 7000))
+}
+
+impl Net {
+    fn new(n: usize) -> Net {
+        Net::with(n, None, vec![false; n])
+    }
+
+    fn with(n: usize, bandwidth: Option<u64>, low_power: Vec<bool>) -> Net {
+        Net::build(n, bandwidth, low_power, false)
+    }
+
+    fn build(n: usize, bandwidth: Option<u64>, low_power: Vec<bool>, appnet: bool) -> Net {
+        Net::build_at(n, bandwidth, low_power, appnet, vec![None; n])
+    }
+
+    fn build_at(
+        n: usize,
+        bandwidth: Option<u64>,
+        low_power: Vec<bool>,
+        appnet: bool,
+        sites: Vec<Option<bramble_facts::Site>>,
+    ) -> Net {
+        let mut net = Net {
+            hosts: (0..n).map(|_| None).collect(),
+            stores: vec![Memory::default(); n],
+            disks: (0..n).map(|_| MemoryDisk::default()).collect(),
+            now: 0,
+            ids: vec![None; n],
+            links: BTreeSet::new(),
+            dead: BTreeMap::new(),
+            queue: BTreeMap::new(),
+            seq: 0,
+            bandwidth,
+            busy: BTreeMap::new(),
+            lines: vec![Vec::new(); n],
+            cut: BTreeSet::new(),
+            low_power,
+            sites,
+            clients: BTreeMap::new(),
+            appnet,
+            replicas: BTreeMap::new(),
+            upstreams: BTreeMap::new(),
+            routers: vec![None; n],
+            fabric: vec![BTreeMap::new(); n],
+        };
+        for i in 0..n {
+            net.start(i);
+        }
+        net
+    }
+
+    fn start(&mut self, i: usize) {
+        let config = NodeConfig {
+            listen: addr(i),
+            peers: (0..self.hosts.len()).map(addr).collect(),
+            low_power: self.low_power[i],
+            ephemeral: false,
+            site: self.sites[i].clone(),
+            http: Some(SocketAddr::new(addr(i).ip(), 8080)),
+            ingress: self.appnet.then(|| SocketAddr::new(addr(i).ip(), 80)),
+            front: None,
+            net_transit: self
+                .appnet
+                .then(|| (format!("fd00:1a::1:{}", i + 1).parse().unwrap(), 64)),
+            apps_store: self.appnet.then(|| SocketAddr::new(addr(i).ip(), 8080)),
+            system: None,
+            outer: None,
+            contact: None,
+            own: Vec::new(),
+        };
+        let entropy = Counter(1000 * (i as u64 + 1) + self.now);
+        let (host, effects) = Host::boot(
+            config,
+            self.stores[i].clone(),
+            self.disks[i].clone(),
+            entropy,
+            // No wall clock: the map orders these tests' writes by its logical clock alone.
+            || 0,
+            Time::from_millis(self.now),
+        )
+        .unwrap();
+        let dials = host.boot_dials();
+        self.ids[i] = Some(host.node_id());
+        self.hosts[i] = Some(host);
+        // A box that comes back: the far ends' stale sessions with it end, as its new
+        // connections meet them (a reset, on wasmnet).
+        for j in 0..self.hosts.len() {
+            if self.links.remove(&(j, i)) {
+                self.links.remove(&(i, j));
+                self.dead.remove(&(i.min(j), i.max(j)));
+                self.at(self.now, Happening::LinkDown(j, i, "reset"));
+            }
+        }
+        self.apply(i, effects);
+        for to in dials {
+            self.dial(i, to);
+        }
+    }
+
+    /// Powers box `i` off: its memory is gone, its store stays, nobody is told.
+    fn stop(&mut self, i: usize) {
+        if let Some(host) = self.hosts[i].take() {
+            self.stores[i] = host.store;
+        }
+        // Its replicas are gone with it.
+        for (_, (at, _)) in std::mem::take(&mut self.fabric[i]) {
+            self.replicas.remove(&at);
+        }
+        // Its sessions are gone with it; the far ends keep theirs, leading nowhere, until
+        // karyon's ping ends them.
+        self.links.retain(|&(a, _)| a != i);
+        for &(a, b) in &self.links {
+            if b == i {
+                self.dead.entry((a.min(b), a.max(b))).or_insert(self.now);
+            }
+        }
+    }
+
+    fn host(&mut self, i: usize) -> &mut TestHost {
+        self.hosts[i].as_mut().unwrap()
+    }
+
+    fn now(&self) -> Time {
+        Time::from_millis(self.now)
+    }
+
+    fn at(&mut self, ms: u64, h: Happening) {
+        self.seq += 1;
+        self.queue.insert((ms, self.seq), h);
+    }
+
+    /// Box `i` dials `to`, as karyon would through the transport.
+    fn dial(&mut self, i: usize, to: SocketAddr) {
+        let Some(j) = (0..self.hosts.len()).find(|&j| addr(j) == to) else {
+            self.at(
+                self.now + DIAL_FAILS,
+                Happening::Dialed(i, to, Dialed::Failed),
+            );
+            return;
+        };
+        if j == i {
+            self.at(self.now, Happening::Dialed(i, to, Dialed::Myself));
+            return;
+        }
+        let id = self.ids[j];
+        let (Some(id), true) = (id, self.hosts[j].is_some()) else {
+            self.at(
+                self.now + DIAL_FAILS,
+                Happening::Dialed(i, to, Dialed::Failed),
+            );
+            return;
+        };
+        if self.cut.contains(&(i.min(j), i.max(j))) {
+            self.at(
+                self.now + DIAL_FAILS,
+                Happening::Dialed(i, to, Dialed::Failed),
+            );
+            return;
+        }
+        self.at(self.now, Happening::Dialed(i, to, Dialed::Proved(id)));
+        // One session per pair: a second dial is the duplicate karyon closes.
+        if !self.links.contains(&(i, j)) && !self.links.contains(&(j, i)) {
+            self.links.insert((i, j));
+            self.links.insert((j, i));
+            self.at(self.now, Happening::LinkUp(i, j, false));
+            self.at(self.now, Happening::LinkUp(j, i, true));
+        }
+    }
+
+    /// The box whose node id is `peer`.
+    fn index(&self, peer: NodeId) -> Option<usize> {
+        self.ids.iter().position(|id| *id == Some(peer))
+    }
+
+    /// Notes which sessions lose their frames from now (a cut, or a far end that is off), and
+    /// ends those that have lost them for [`KEEPALIVE_DEAD`]. Returns when the next ends.
+    fn keepalive(&mut self) -> Option<u64> {
+        let pairs: BTreeSet<(usize, usize)> = self
+            .links
+            .iter()
+            .map(|&(a, b)| (a.min(b), a.max(b)))
+            .collect();
+        self.dead.retain(|p, _| pairs.contains(p));
+        for &(a, b) in &pairs {
+            let lost =
+                self.cut.contains(&(a, b)) || self.hosts[a].is_none() || self.hosts[b].is_none();
+            if lost {
+                self.dead.entry((a, b)).or_insert(self.now);
+            } else {
+                self.dead.remove(&(a, b));
+            }
+        }
+        let ended: Vec<(usize, usize)> = self
+            .dead
+            .iter()
+            .filter(|(_, since)| **since + KEEPALIVE_DEAD <= self.now)
+            .map(|(p, _)| *p)
+            .collect();
+        for (a, b) in ended {
+            self.dead.remove(&(a, b));
+            for (x, y) in [(a, b), (b, a)] {
+                if self.links.remove(&(x, y)) && self.hosts[x].is_some() {
+                    self.at(self.now, Happening::LinkDown(x, y, "keep-alive"));
+                }
+            }
+        }
+        self.dead.values().map(|since| since + KEEPALIVE_DEAD).min()
+    }
+
+    fn apply(&mut self, i: usize, effects: Vec<Effect>) {
+        for effect in effects {
+            match effect {
+                Effect::Dial { to } => self.dial(i, to),
+                Effect::Send { peer, frame } => {
+                    let Some(j) = self.index(peer) else { continue };
+                    let done = match self.bandwidth {
+                        None => self.now,
+                        Some(bw) => {
+                            let free = self.busy.get(&(i, j)).copied().unwrap_or(0);
+                            let done = self.now.max(free) + (frame.len() as u64).div_ceil(bw);
+                            self.busy.insert((i, j), done);
+                            done
+                        }
+                    };
+                    // Taken once its bytes have crossed, whether or not they arrive.
+                    self.at(done, Happening::Sent(i, j));
+                    if self.links.contains(&(i, j))
+                        && self.links.contains(&(j, i))
+                        && !self.cut.contains(&(i.min(j), i.max(j)))
+                    {
+                        self.at(done, Happening::Frame(j, i, frame));
+                    }
+                }
+                Effect::Close { peer } => {
+                    let Some(j) = self.index(peer) else { continue };
+                    if self.links.remove(&(i, j)) {
+                        self.at(self.now, Happening::LinkDown(i, j, "closed"));
+                        if self.links.remove(&(j, i)) {
+                            self.at(self.now, Happening::LinkDown(j, i, "closed by the peer"));
+                        }
+                        self.dead.remove(&(i.min(j), i.max(j)));
+                    }
+                }
+                Effect::Print(line) => self.lines[i].push((self.now, line)),
+                Effect::Stop(reason) => panic!("box {i} stopped: {reason}"),
+                Effect::ClientRead { client, max } => {
+                    let wire = self.clients.entry((i, client)).or_default();
+                    assert!(wire.asked.is_none(), "two reads at once");
+                    assert!(max > 0);
+                    wire.asked = Some(max);
+                    self.feed(i, client);
+                }
+                Effect::ClientWrite { client, bytes } => {
+                    let replica = self
+                        .upstreams
+                        .get(&(i, client))
+                        .map(|to| self.replicas[to].0.clone());
+                    let wire = self.clients.entry((i, client)).or_default();
+                    assert!(wire.closed.is_none(), "a write after the close");
+                    wire.written.extend(bytes);
+                    let stalled = wire.stalled;
+                    // A fake replica answers a whole request head with its instance name.
+                    let mut answered = false;
+                    if let Some(name) = replica
+                        && let Some(end) = crate::http::end_of_head(&wire.written, 0)
+                        && !wire.answered
+                    {
+                        answered = true;
+                        assert!(
+                            wire.written[..end].ends_with(b"connection: close\r\n\r\n"),
+                            "{}",
+                            String::from_utf8_lossy(&wire.written)
+                        );
+                        wire.answered = true;
+                        wire.ends = true;
+                        // One named `busy…` cannot serve now: `503`.
+                        let status = if name.starts_with("busy") {
+                            "503 Service Unavailable\r\nRetry-After: 2"
+                        } else {
+                            "200 OK"
+                        };
+                        wire.unread.extend_from_slice(
+                            format!(
+                                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nX-Instance: {name}\r\nConnection: keep-alive\r\n\r\n{name}\n",
+                                name.len() + 1
+                            )
+                            .as_bytes(),
+                        );
+                    }
+                    if !stalled {
+                        self.at(self.now, Happening::Written(i, client));
+                    }
+                    if answered {
+                        self.feed(i, client);
+                    }
+                }
+                Effect::ClientConnect { client, to, .. } => {
+                    self.clients.entry((i, client)).or_default();
+                    // A replica that is gone answers nothing: the dial hangs.
+                    if let Some((_, true)) = self.replicas.get(&to) {
+                        self.upstreams.insert((i, client), to);
+                        self.at(self.now, Happening::Upstream(i, client, true));
+                    }
+                }
+                Effect::ProgramRouter(plan) => self.routers[i] = Some(plan),
+                Effect::Tunnel(_) | Effect::ListTunnels | Effect::Front(_) => {}
+                Effect::ReplicaStart(spec) => {
+                    // An image called `broken` does not resolve; every other one runs, and
+                    // answers at its address once started.
+                    // The host tells every replica its facts, after the template's environment.
+                    let fact = |k: &str| {
+                        spec.env
+                            .iter()
+                            .find(|(n, _)| n == k)
+                            .map(|(_, v)| v.clone())
+                    };
+                    assert_eq!(fact("app.bramble.replica"), Some(spec.name.clone()));
+                    assert_eq!(
+                        fact("app.bramble.store"),
+                        Some(format!("{}:8080", addr(i).ip()))
+                    );
+                    assert!(fact("app.bramble.node").is_some_and(|n| n.len() == 64));
+                    assert!(fact("app.bramble.app").is_some());
+                    // The site label, exactly when the box states one.
+                    assert_eq!(
+                        fact("app.bramble.site"),
+                        self.sites[i].as_ref().map(ToString::to_string)
+                    );
+                    let result = if spec.image == "broken" {
+                        Err(format!("no image {}", spec.image))
+                    } else {
+                        let at = SocketAddr::new(spec.address.0.into(), spec.port);
+                        assert!(spec.address.0.segments()[6] >= 1, "outside the range");
+                        // Its device's name, as the fabric makes it: the box's segment first.
+                        self.replicas
+                            .insert(at, (format!("a{i}-{}", spec.name), true));
+                        self.fabric[i].insert(spec.name.clone(), (at, spec.image.clone()));
+                        Ok(())
+                    };
+                    self.at(self.now, Happening::Started(i, spec.name, result));
+                }
+                Effect::ReplicaStop { name, .. } => {
+                    if let Some((at, _)) = self.fabric[i].remove(&name) {
+                        self.replicas.remove(&at);
+                    }
+                }
+                Effect::ReplicaPoll => {
+                    let listed = self.fabric[i]
+                        .keys()
+                        .map(|n| (n.clone(), apphost::Phase::Running))
+                        .collect();
+                    self.at(self.now, Happening::Polled(i, listed));
+                }
+                Effect::ClientClose { client } => {
+                    self.clients.entry((i, client)).or_default().closed = Some("close");
+                }
+                Effect::ClientDrop { client } => {
+                    self.clients.entry((i, client)).or_default().closed = Some("drop");
+                }
+            }
+        }
+    }
+
+    /// Opens a connection to box `i`'s store interface.
+    fn connect(&mut self, i: usize) -> ClientId {
+        let now = self.now();
+        let remote = SocketAddr::from(([10, 0, 1, 1], 40_000));
+        let (client, fx) = self.host(i).client_accepted(now, remote);
+        self.clients.entry((i, client)).or_default();
+        self.apply(i, fx);
+        client
+    }
+
+    /// The client sends `bytes`; the box reads them as it asks.
+    fn send(&mut self, i: usize, client: ClientId, bytes: &[u8]) {
+        if let Some(wire) = self.clients.get_mut(&(i, client)) {
+            wire.unread.extend_from_slice(bytes);
+        }
+        self.feed(i, client);
+        self.settle();
+    }
+
+    /// Hands the box what the client sent, as far as the box asked.
+    fn feed(&mut self, i: usize, client: ClientId) {
+        let Some(wire) = self.clients.get_mut(&(i, client)) else {
+            return;
+        };
+        if wire.closed.is_some() {
+            return;
+        }
+        if wire.unread.is_empty() {
+            if wire.ends && wire.asked.take().is_some() {
+                wire.ends = false;
+                let now = self.now();
+                let fx = self.host(i).client_eof(now, client);
+                self.apply(i, fx);
+            }
+            return;
+        }
+        let Some(max) = wire.asked.take() else {
+            return;
+        };
+        let n = (max as usize).min(wire.unread.len());
+        let chunk: Vec<u8> = wire.unread.drain(..n).collect();
+        let now = self.now();
+        let fx = self.host(i).client_bytes(now, client, &chunk);
+        self.apply(i, fx);
+    }
+
+    /// The responses box `i` wrote on `client` so far; `heads` says which answer a `HEAD` (no
+    /// body).
+    fn responses(&self, i: usize, client: ClientId, heads: &[bool]) -> Vec<Got> {
+        let mut bytes = &self.clients[&(i, client)].written[..];
+        let mut out = Vec::new();
+        let mut n = 0;
+        while !bytes.is_empty() {
+            let mut fields = [httparse::EMPTY_HEADER; 32];
+            let mut r = httparse::Response::new(&mut fields);
+            let httparse::Status::Complete(len) = r.parse(bytes).unwrap() else {
+                panic!("a partial response");
+            };
+            let status = r.code.unwrap();
+            let fields: BTreeMap<String, String> = r
+                .headers
+                .iter()
+                .map(|h| {
+                    let value = String::from_utf8(h.value.to_vec()).unwrap();
+                    (h.name.to_ascii_lowercase(), value)
+                })
+                .collect();
+            bytes = &bytes[len..];
+            if status == 100 {
+                out.push(Got {
+                    status,
+                    fields,
+                    body: Vec::new(),
+                });
+                continue;
+            }
+            let head = heads.get(n).copied().unwrap_or(false);
+            n += 1;
+            let length: usize = match fields.get("content-length") {
+                Some(l) if !head => l.parse().unwrap(),
+                _ => 0,
+            };
+            out.push(Got {
+                status,
+                fields,
+                body: bytes[..length].to_vec(),
+            });
+            bytes = &bytes[length..];
+        }
+        out
+    }
+
+    /// The last response on `client`, which answered no `HEAD`.
+    fn answer(&self, i: usize, client: ClientId) -> Got {
+        self.responses(i, client, &[]).pop().expect("an answer")
+    }
+
+    /// One request on a new connection to box `i`, run for `ms`; its answer.
+    fn request(&mut self, i: usize, bytes: &[u8], ms: u64) -> (ClientId, Got) {
+        let client = self.connect(i);
+        self.send(i, client, bytes);
+        let until = self.now + ms;
+        self.run_until(until);
+        let heads = [bytes.starts_with(b"HEAD ")];
+        let answer = self.responses(i, client, &heads).pop().expect("an answer");
+        (client, answer)
+    }
+
+    /// Delivers everything due by now.
+    fn settle(&mut self) {
+        let mut steps = 0;
+        while let Some(entry) = self.queue.first_entry() {
+            if entry.key().0 > self.now {
+                break;
+            }
+            let h = entry.remove();
+            steps += 1;
+            assert!(steps < 1_000_000, "no end at {} ms", self.now);
+            self.happen(h);
+        }
+    }
+
+    fn happen(&mut self, h: Happening) {
+        let now = self.now();
+        let i = match &h {
+            Happening::Frame(i, ..)
+            | Happening::Sent(i, _)
+            | Happening::LinkUp(i, ..)
+            | Happening::LinkDown(i, ..)
+            | Happening::Dialed(i, ..)
+            | Happening::Written(i, _)
+            | Happening::Upstream(i, ..)
+            | Happening::Started(i, ..)
+            | Happening::Polled(i, _) => *i,
+        };
+        let id = |j: usize| self.ids[j].expect("a box that started");
+        let fx = match h {
+            Happening::Frame(_, j, frame) => {
+                let peer = id(j);
+                self.hosts[i].as_mut().map(|h| h.frame(now, peer, &frame))
+            }
+            Happening::Sent(_, j) => {
+                let peer = id(j);
+                self.hosts[i].as_mut().map(|h| h.sent(now, peer))
+            }
+            Happening::LinkUp(_, j, inbound) => {
+                let peer = id(j);
+                let info = LinkInfo {
+                    inbound,
+                    remote: Some(addr(j)),
+                };
+                let live = self.links.contains(&(i, j));
+                self.hosts[i]
+                    .as_mut()
+                    .filter(|_| live)
+                    .map(|h| h.link_up(now, peer, info))
+            }
+            Happening::LinkDown(_, j, reason) => {
+                let peer = id(j);
+                self.hosts[i]
+                    .as_mut()
+                    .map(|h| h.link_down(now, peer, reason))
+            }
+            Happening::Dialed(_, to, outcome) => {
+                self.hosts[i].as_mut().map(|h| h.dialed(now, to, outcome))
+            }
+            Happening::Written(_, client) => self.hosts[i]
+                .as_mut()
+                .map(|h| h.client_written(now, client)),
+            Happening::Upstream(_, client, true) => self.hosts[i]
+                .as_mut()
+                .map(|h| h.client_connected(now, client)),
+            Happening::Upstream(_, client, false) => self.hosts[i]
+                .as_mut()
+                .map(|h| h.client_connect_failed(now, client)),
+            Happening::Started(_, name, result) => self.hosts[i]
+                .as_mut()
+                .map(|h| h.replica_started(now, &name, result)),
+            Happening::Polled(_, listed) => self.hosts[i]
+                .as_mut()
+                .map(|h| h.replicas_polled(now, Ok(listed))),
+        };
+        if let Some(fx) = fx {
+            self.apply(i, fx);
+        }
+    }
+
+    /// Runs deliveries, every host's timers and karyon's keep-alive up to `until` ms.
+    fn run_until(&mut self, until: u64) {
+        self.settle();
+        loop {
+            let ended = self.keepalive();
+            self.settle();
+            let deadline = (0..self.hosts.len())
+                .filter_map(|i| Some((self.hosts[i].as_ref()?.next_deadline()?.as_millis(), i)))
+                .min();
+            let delivery = self.queue.keys().next().map(|k| k.0);
+            let next = [deadline.map(|d| d.0), delivery, ended]
+                .into_iter()
+                .flatten()
+                .min();
+            match next {
+                Some(at) if at <= until => {
+                    self.now = self.now.max(at);
+                    if let Some((d, i)) = deadline
+                        && d <= self.now
+                        && delivery.is_none_or(|q| d < q)
+                    {
+                        let now = self.now();
+                        let fx = self.host(i).tick(now);
+                        self.apply(i, fx);
+                    }
+                    self.settle();
+                }
+                _ => break,
+            }
+        }
+        self.now = until;
+    }
+
+    fn command(&mut self, i: usize, line: &str) {
+        let now = self.now();
+        let fx = self.host(i).line(now, line);
+        self.apply(i, fx);
+        self.settle();
+    }
+
+    /// The last line of `kind` box `i` printed, as its fields.
+    fn last(&self, i: usize, kind: &str) -> Option<BTreeMap<String, String>> {
+        self.all(i, kind).pop()
+    }
+
+    /// Every line of `kind` box `i` printed, as its fields, values unescaped.
+    fn all(&self, i: usize, kind: &str) -> Vec<BTreeMap<String, String>> {
+        self.lines[i]
+            .iter()
+            .filter_map(|(_, line)| fields(line, kind))
+            .collect()
+    }
+
+    /// Box `i`'s node id, as it last booted.
+    fn id(&self, i: usize) -> String {
+        self.last(i, "booted").unwrap()["node"].clone()
+    }
+
+    /// The health each box last printed for every other member.
+    fn health(&self, i: usize, of: usize) -> Option<String> {
+        let id = self.id(of);
+        self.all(i, "health")
+            .into_iter()
+            .rev()
+            .find(|f| f.get("node") == Some(&id))
+            .and_then(|f| f.get("state").cloned())
+    }
+
+    fn invite(&mut self, by: usize) -> String {
+        self.command(by, "invite");
+        self.last(by, "reply").unwrap()["invite"].clone()
+    }
+
+    /// What `command` answered on box `i`: its `reply` line's fields.
+    fn ask(&mut self, i: usize, command: &str) -> BTreeMap<String, String> {
+        self.command(i, command);
+        self.last(i, "reply").unwrap()
+    }
+
+    /// One `GET /` for app host `host` through box `i`'s layer 7 router, run for 1 s; its answer.
+    fn via_ingress(&mut self, i: usize, host: &str) -> Got {
+        let now = self.now();
+        let remote = SocketAddr::from(([10, 0, 1, 1], 40_001));
+        let (client, fx) = self.host(i).ingress_accepted(now, remote);
+        self.clients.entry((i, client)).or_default();
+        self.apply(i, fx);
+        self.send(
+            i,
+            client,
+            format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: keep-alive\r\n\r\n").as_bytes(),
+        );
+        let until = self.now + 1_000;
+        self.run_until(until);
+        assert_eq!(
+            self.clients[&(i, client)].closed,
+            Some("close"),
+            "closed after its answer"
+        );
+        self.answer(i, client)
+    }
+
+    /// Box `i`'s map: digest and count.
+    fn map(&mut self, i: usize) -> (String, u64) {
+        let reply = self.ask(i, "map");
+        (reply["digest"].clone(), reply["count"].parse().unwrap())
+    }
+}
+
+/// A line's fields if it is of `kind`, values unescaped.
+fn fields(line: &str, kind: &str) -> Option<BTreeMap<String, String>> {
+    let mut words = line.trim_end().split(' ');
+    (words.next() == Some(kind)).then(|| {
+        words
+            .filter_map(|w| w.split_once('='))
+            .map(|(k, v)| (k.to_owned(), unescape(v)))
+            .collect()
+    })
+}
+
+/// An event line's value as it was before escaping (`\xNN` back to its byte).
+fn unescape(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && let Some(b) = value
+                .get(i + 2..i + 4)
+                .and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            out.push(b);
+            i += 4;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn form_on(mut net: Net, n: usize) -> Net {
+    net.run_until(500);
+    net.command(0, "claim");
+    for i in 1..n {
+        let invite = net.invite(0);
+        net.command(i, &format!("join {invite}"));
+    }
+    net.run_until(5_000);
+    net
+}
+
+fn form(n: usize) -> Net {
+    form_on(Net::new(n), n)
+}
+
+fn assert_one_mesh(net: &Net, live: &[usize]) {
+    let digest = net.last(live[0], "digest").unwrap()["value"].clone();
+    for &i in live {
+        assert_eq!(net.last(i, "digest").unwrap()["value"], digest, "box {i}");
+        let members: BTreeSet<String> = net
+            .all(i, "member-added")
+            .into_iter()
+            .map(|f| f["node"].clone())
+            .collect();
+        assert_eq!(members.len(), net.hosts.len(), "box {i}: {members:?}");
+    }
+}
+
+/// Every box in `live` holds the same map, of `count` keys.
+fn assert_one_map(net: &mut Net, live: &[usize], count: u64) {
+    let first = net.map(live[0]);
+    assert_eq!(first.1, count, "box {}'s map", live[0]);
+    for &i in &live[1..] {
+        assert_eq!(net.map(i), first, "box {i}'s map");
+    }
+}
+
+#[test]
+fn three_boxes_link_once_each_and_form_one_mesh() {
+    let mut net = form(3);
+    assert_one_mesh(&net, &[0, 1, 2]);
+    net.run_until(8_000);
+    for i in 0..3 {
+        for j in (0..3).filter(|&j| j != i) {
+            assert_eq!(net.health(i, j).as_deref(), Some("up"), "{i} sees {j}");
+        }
+        // Each box dialed every address and was dialed by every other: one link per pair,
+        // and no link went down.
+        assert_eq!(net.all(i, "link-down"), Vec::new(), "box {i}");
+        let ups = net.all(i, "link-up");
+        let peers: BTreeSet<&String> = ups.iter().map(|f| &f["peer"]).collect();
+        assert_eq!(peers.len(), 2, "box {i}: {ups:?}");
+        // Its own address, among its configured peers, was left out and never dialed
+        // (decision 7 in `PLAN.md`): no dial found itself.
+        let host = net.hosts[i].as_ref().unwrap();
+        let left = net.all(i, "peer-left-out");
+        assert_eq!(left.len(), 1, "box {i}: {left:?}");
+        assert_eq!(left[0]["address"], addr(i).to_string(), "box {i}");
+        assert!(host.targets.iter().all(|t| t.addr != addr(i) && !t.is_self));
+        assert_eq!(host.targets.len(), 2, "box {i}");
+        assert_eq!(host.links.len(), 2, "box {i}");
+    }
+}
+
+#[test]
+fn an_unplugged_box_goes_down_and_comes_back_from_its_store() {
+    let mut net = form(3);
+    net.command(1, "put site/mode eco");
+    net.run_until(6_000);
+    let id2 = net.id(2);
+    let before = net.map(2);
+    net.stop(2);
+    net.run_until(25_000);
+    for i in [0, 1] {
+        assert_eq!(net.health(i, 2).as_deref(), Some("down"), "box {i}");
+        let downs = net.all(i, "link-down");
+        assert!(
+            downs
+                .iter()
+                .any(|f| f["peer"] == id2 && f["reason"] == "keep-alive")
+        );
+    }
+    let facts_written = net.all(2, "reply").len();
+    net.start(2);
+    assert_eq!(net.id(2), id2, "the same key, from the store");
+    let booted = net.last(2, "booted").unwrap();
+    assert_eq!(booted["stored"], "yes");
+    // Its map came back from the store: three boxes' facts and one setting.
+    assert_eq!(booted["entries"], "4");
+    assert_eq!(net.map(2), before);
+    net.run_until(30_000);
+    for i in [0, 1] {
+        assert_eq!(net.health(i, 2).as_deref(), Some("up"), "box {i}");
+    }
+    assert_one_mesh(&net, &[0, 1, 2]);
+    // Its facts were on the disk already: not written again.
+    let replies = net.all(2, "reply");
+    assert!(
+        replies[facts_written..]
+            .iter()
+            .all(|r| r["command"] != "facts"),
+        "{replies:?}"
+    );
+    assert_one_map(&mut net, &[0, 1, 2], 4);
+}
+
+#[test]
+fn a_split_heals_into_one_digest_and_one_map() {
+    // Boxes 0 to 2 form a mesh; box 3 is new.
+    let mut net = Net::new(4);
+    net.run_until(500);
+    net.command(0, "claim");
+    for i in 1..3 {
+        let invite = net.invite(0);
+        net.command(i, &format!("join {invite}"));
+    }
+    net.run_until(5_000);
+    // Box 2 is cut off from the rest; box 1 invites box 3 meanwhile.
+    for j in [0, 1, 3] {
+        net.cut.insert((j.min(2), j.max(2)));
+    }
+    net.run_until(6_000);
+    let invite = net.invite(1);
+    net.command(3, &format!("join {invite}"));
+    net.run_until(7_000);
+    // Both sides write the same setting, and keys of their own.
+    net.command(0, "put site/mode eco");
+    net.command(2, "put site/mode fast");
+    net.command(2, "put right/only r");
+    net.command(3, "put left/only l");
+    net.run_until(25_000);
+    assert_eq!(net.health(0, 2).as_deref(), Some("down"));
+    assert_ne!(
+        net.last(0, "digest").unwrap()["value"],
+        net.last(2, "digest").unwrap()["value"]
+    );
+    assert_ne!(net.map(0), net.map(2));
+    net.cut.clear();
+    net.run_until(40_000);
+    assert_one_mesh(&net, &[0, 1, 2, 3]);
+    for i in 0..4 {
+        for j in (0..4).filter(|&j| j != i) {
+            assert_eq!(net.health(i, j).as_deref(), Some("up"), "{i} sees {j}");
+        }
+    }
+    // Four boxes' facts and three keys, one winner for the setting everywhere.
+    assert_one_map(&mut net, &[0, 1, 2, 3], 7);
+    let winner = net.ask(0, "get site/mode")["value"].clone();
+    for i in 1..4 {
+        assert_eq!(net.ask(i, "get site/mode")["value"], winner, "box {i}");
+        assert_eq!(net.ask(i, "get left/only")["value"], "l");
+    }
+}
+
+/// Admission (decision D8): a peer that is not a member speaks only gossip's channel. Its
+/// frames on every other channel, resets of them included, reach no consumer and are counted
+/// (`refused`); a member's are taken. A malformed frame, or a control message that is not a
+/// reset, ends the link.
+#[test]
+fn a_non_member_speaks_only_gossip_and_bad_frames_end_the_link() {
+    let mut net = form(2);
+    let stranger = bramble_membership::SecretKey::from_bytes(&[9; 32]).node_id();
+    let member = net.hosts[1].as_ref().unwrap().node_id();
+    let now = net.now();
+    let host = net.host(0);
+    let info = LinkInfo {
+        inbound: true,
+        remote: Some(addr(5)),
+    };
+    let fx = host.link_up(now, stranger, info);
+    assert!(
+        fx.iter()
+            .any(|e| matches!(e, Effect::Print(l) if l.starts_with("link-up"))),
+        "{fx:?}"
+    );
+    let state = link::frame(Channel::STATE, &[1, 2, 3]).unwrap();
+    let store = link::frame(Channel::STORE, &[1]).unwrap();
+    let reset = link::frame(Channel::CONTROL, &Control::Reset(Channel::STATE).encode()).unwrap();
+    let gossip = link::frame(Channel::GOSSIP, &[0xff]).unwrap();
+    for f in [&state, &store, &reset, &gossip] {
+        let fx = host.frame(now, stranger, f);
+        assert!(
+            fx.iter().all(|e| !matches!(e, Effect::Close { .. })),
+            "{fx:?}"
+        );
+        assert!(
+            fx.iter()
+                .all(|e| !matches!(e, Effect::Print(l) if l.starts_with("channel-reset"))),
+            "a stranger's reset is not heard: {fx:?}"
+        );
+    }
+    // The same frames from a member are taken (the reset is heard).
+    for f in [&state, &store, &reset] {
+        host.frame(now, member, f);
+    }
+    let fx = host.line(now, "stats");
+    let refused = |name: &str| -> String {
+        fx.iter()
+            .find_map(|e| match e {
+                Effect::Print(l) => fields(l, "stats").filter(|f| f["channel"] == name),
+                _ => None,
+            })
+            .unwrap()["refused"]
+            .clone()
+    };
+    assert_eq!(refused("state"), "2", "the frame and the reset");
+    assert_eq!(refused("store"), "1");
+    assert_eq!(refused("gossip"), "0");
+    // A frame with no channel byte, then a control message that is no reset: the link ends.
+    let fx = host.frame(now, stranger, &[]);
+    assert!(fx.contains(&Effect::Close { peer: stranger }), "{fx:?}");
+    assert!(!host.links.contains_key(&stranger));
+    let fx = host.frame(now, member, &[0, 0x09]);
+    assert!(fx.contains(&Effect::Close { peer: member }), "{fx:?}");
+}
+
+#[test]
+fn commands_go_to_the_consumer_of_their_first_word() {
+    let mut net = Net::new(1);
+    net.command(0, "invite");
+    assert!(net.last(0, "reply").unwrap()["refused"].contains("not a member"));
+    // A box that is no member holds an empty map and takes no write.
+    assert_eq!(net.ask(0, "put a b")["refused"], "not a member");
+    assert_eq!(net.ask(0, "map")["member"], "no");
+    net.command(0, "fly");
+    assert!(net.last(0, "command-error").unwrap()["reason"].contains("put"));
+    net.command(0, "put %61 b");
+    assert!(net.last(0, "command-error").unwrap()["reason"].contains("canonical"));
+    net.command(0, "claim");
+    // The claim's reply, then the facts the new member wrote.
+    let replies = net.all(0, "reply");
+    let [.., claim, facts] = &replies[..] else {
+        panic!("{replies:?}")
+    };
+    assert!(claim.contains_key("mesh"));
+    assert_eq!(facts["command"], "facts");
+    let text = net.invite(0);
+    assert!(text.starts_with(crate::invite_text::PREFIX));
+    // Now a member: its facts are written, and so is what the owner puts.
+    let id = net.id(0);
+    let facts = net.ask(0, &format!("get @{id}/facts"));
+    assert_eq!(facts["value"], "%02%00", "version 2, no fields");
+    assert_eq!(net.ask(0, "put site/mode eco")["version"], "2");
+    assert_eq!(net.ask(0, "get site/mode")["value"], "eco");
+    assert_eq!(net.ask(0, "delete site/mode")["version"], "3");
+    assert_eq!(net.ask(0, "get site/mode")["deleted"], "yes");
+    assert_eq!(net.ask(0, "get nothing")["absent"], "yes");
+    assert_eq!(net.ask(0, "fill obj/ 7 3 x")["keys"], "3");
+    assert_eq!(net.ask(0, "get obj/000009")["value"], "x");
+    assert_eq!(net.ask(0, &format!("put @{id}/x y"))["version"], "7");
+    let other = "ab".repeat(32);
+    assert_eq!(
+        net.ask(0, &format!("put @{other}/x y"))["refused"],
+        "another node's owned key"
+    );
+    // One `changed` line per key changed: facts, mode twice, three fills, one owned key.
+    assert_eq!(net.all(0, "changed").len(), 7);
+    net.command(0, "stats");
+    let stats = net.all(0, "stats");
+    assert_eq!(stats.len(), 6);
+    assert_eq!(stats[2]["channel"], "state");
+    assert_eq!(stats[3]["channel"], "store");
+    assert_eq!(stats[4]["channel"], "net");
+    assert_eq!(stats[5]["channel"], "apps");
+    // The store holds gossip's blob and the map's entries, under their prefixes.
+    let host = net.hosts[0].as_mut().unwrap();
+    let keys: Vec<&[u8]> = host.store.0.keys().map(Vec::as_slice).collect();
+    assert_eq!(keys.len(), 7, "{keys:?}");
+    assert_eq!(keys[0], b"gossip/stored");
+    assert!(keys[1..].iter().all(|k| k.starts_with(b"state/")));
+}
+
+#[test]
+fn a_box_with_a_label_says_so_in_its_facts_and_is_away_when_it_goes() {
+    let mut net = form_on(Net::with(3, None, vec![false, false, true]), 3);
+    net.run_until(8_000);
+    assert_one_map(&mut net, &[0, 1, 2], 3);
+    let ids: Vec<String> = (0..3).map(|i| net.id(i)).collect();
+    for i in 0..3 {
+        for (j, id) in ids.iter().enumerate() {
+            let value = net.ask(i, &format!("get @{id}/facts"))["value"].clone();
+            // Version 2; box 2 states the low power label (tag 3, no bytes).
+            let facts = if j == 2 { "%02%01%03%00%00" } else { "%02%00" };
+            assert_eq!(value, facts, "box {i} reads box {j}'s facts");
+        }
+    }
+    // Box 2, a phone, goes: the others say it is down and away; nobody else is ever away.
+    net.stop(2);
+    net.run_until(30_000);
+    for i in 0..2 {
+        assert_eq!(net.health(i, 2).as_deref(), Some("down"), "box {i}");
+        for line in net.all(i, "health") {
+            let quiet = line["state"] != "up";
+            let away = line.get("away").map(String::as_str) == Some("yes");
+            assert_eq!(away, quiet && line["node"] == ids[2], "box {i}: {line:?}");
+        }
+    }
+    // Facts are read through `bramble-facts`, from the replica.
+    let host = net.hosts[1].as_ref().unwrap();
+    let readable = host
+        .state
+        .replica()
+        .entries()
+        .filter_map(|e| Some((bramble_facts::owner_of(e.key())?, e.value()?)))
+        .filter(|(_, v)| Facts::decode(v).is_ok())
+        .count();
+    assert_eq!(readable, 3);
+}
+
+/// The queues under load: a write of 30,000 keys on a slow network (100 bytes per ms, so 1 MiB
+/// takes 10 s to cross) sends about 2.9 MB to each peer at once, past a queue of 1 MiB. The
+/// state channel is reset on those links and repaired by the replicas; gossip's heartbeats flow
+/// all the while, a frame of state at most ahead of each, and health stays `up`. Behind one
+/// queue shared by both channels a heartbeat would wait 10 s, past the 5 s after which a peer is
+/// suspect.
+#[test]
+fn a_full_queue_resets_only_its_channel_and_heartbeats_flow() {
+    // A full frame of state takes 656 ms to cross.
+    let mut net = form_on(Net::with(3, Some(100), vec![false; 3]), 3);
+    net.run_until(8_000);
+    assert_one_map(&mut net, &[0, 1, 2], 3);
+    let healths = (0..3)
+        .map(|i| net.all(i, "health").len())
+        .collect::<Vec<_>>();
+    net.command(
+        0,
+        "fill obj/ 0 30000 sha256:0123456789abcdef0123456789abcdef",
+    );
+    // Box 0's queues of the state channel overflowed, one per peer, and nothing else did.
+    let resets = net.all(0, "channel-reset");
+    assert_eq!(resets.len(), 2, "{resets:?}");
+    assert!(
+        resets
+            .iter()
+            .all(|r| r["channel"] == "state" && r["side"] == "local")
+    );
+    net.run_until(120_000);
+    for (i, &before) in healths.iter().enumerate() {
+        // No health change at all: every member stayed `up` throughout.
+        assert_eq!(net.all(i, "health").len(), before, "box {i}");
+        assert!(net.all(i, "link-down").is_empty(), "box {i}");
+        for j in (0..3).filter(|&j| j != i) {
+            assert_eq!(net.health(i, j).as_deref(), Some("up"), "{i} sees {j}");
+        }
+    }
+    // The peers heard of the resets, in order, and the replicas repaired what was dropped.
+    for i in [1, 2] {
+        let remote = net.all(i, "channel-reset");
+        assert_eq!(remote.len(), 1, "box {i}: {remote:?}");
+        assert_eq!(remote[0]["side"], "remote");
+    }
+    assert_one_map(&mut net, &[0, 1, 2], 30_003);
+    net.command(0, "stats");
+    let state = net
+        .all(0, "stats")
+        .into_iter()
+        .rfind(|s| s["channel"] == "state")
+        .unwrap();
+    assert_eq!(state["resets"], "2");
+    let peak: usize = state["queue-peak"].parse().unwrap();
+    assert!(peak <= QUEUE_BYTES, "{peak}");
+}
+
+// ---- The object store. ----
+
+use bramble_store::ObjectHash;
+
+use crate::objects::made;
+
+/// The boxes whose object disk holds a correct copy of `hash`.
+fn holders(net: &Net, hash: &ObjectHash) -> Vec<usize> {
+    (0..net.disks.len())
+        .filter(|&i| {
+            net.disks[i]
+                .0
+                .borrow()
+                .get(hash)
+                .is_some_and(|b| ObjectHash::of(b) == *hash)
+        })
+        .collect()
+}
+
+/// Box `i`'s last answer to `object-get <key>`.
+fn got(net: &Net, i: usize, key: &str) -> BTreeMap<String, String> {
+    net.all(i, "reply")
+        .into_iter()
+        .rev()
+        .find(|r| r.get("command").map(String::as_str) == Some("object-get") && r["key"] == key)
+        .unwrap_or_else(|| panic!("box {i} never answered the get of {key}"))
+}
+
+#[test]
+fn an_object_is_stored_safe_and_read_from_every_box() {
+    let mut net = form(4);
+    net.run_until(8_000);
+    net.command(0, "object-put site/index.html <h1>hello</h1>");
+    let hash = ObjectHash::of(b"<h1>hello</h1>");
+    let stored = net.last(0, "stored").expect("stored at once");
+    assert_eq!(stored["hash"], hash.to_string());
+    assert_eq!(stored["size"], "14");
+    net.run_until(9_000);
+    assert_eq!(net.last(0, "safe").unwrap()["hash"], hash.to_string());
+    for i in 0..4 {
+        net.command(i, "object-get site/index.html");
+    }
+    net.run_until(10_000);
+    for i in 0..4 {
+        let reply = got(&net, i, "site/index.html");
+        assert_eq!(reply["hash"], hash.to_string(), "box {i}");
+        assert_eq!(reply["size"], "14", "box {i}");
+    }
+    // Two copies, and a box that holds none read it too.
+    let held = holders(&net, &hash);
+    assert_eq!(held.len(), 2, "{held:?}");
+    assert!((0..4).any(|i| !held.contains(&i)));
+    // The index is in every box's map, and the store wrote nothing to the state store.
+    for i in 0..4 {
+        let entry = net.ask(i, "get store/site/index.html");
+        assert!(entry.contains_key("value"), "box {i}: {entry:?}");
+        let host = net.hosts[i].as_ref().unwrap();
+        assert!(host.store.0.keys().all(|k| !k.starts_with(b"store/")));
+    }
+    // A delete, and a get after it.
+    net.command(1, "object-delete site/index.html");
+    assert_eq!(net.last(1, "reply").unwrap()["deleted"], "yes");
+    net.run_until(11_000);
+    net.command(2, "object-get site/index.html");
+    assert_eq!(got(&net, 2, "site/index.html")["absent"], "yes");
+}
+
+/// Boxes 0 and 1 say they are at site `a`, 2 and 3 at `b`: the site is in their facts, and
+/// every object has one copy at each site (decision 0026).
+#[test]
+fn copies_spread_over_the_sites_boxes_state() {
+    let sites = ["a", "a", "b", "b"].map(bramble_facts::Site::new).to_vec();
+    let mut net = form_on(Net::build_at(4, None, vec![false; 4], false, sites), 4);
+    net.run_until(8_000);
+    let id = net.id(2);
+    assert_eq!(
+        net.ask(0, &format!("get @{id}/facts"))["value"],
+        "%02%01%01%00%01b"
+    );
+    for k in 0..8 {
+        net.command(0, &format!("object-put k{k} value-{k}"));
+    }
+    net.run_until(10_000);
+    for k in 0..8 {
+        let hash = ObjectHash::of(format!("value-{k}").as_bytes());
+        let held = holders(&net, &hash);
+        assert_eq!(held.len(), 2, "k{k}: {held:?}");
+        assert!(
+            held.iter().any(|i| *i < 2) && held.iter().any(|i| *i >= 2),
+            "k{k}: one copy at each site: {held:?}"
+        );
+    }
+}
+
+#[test]
+fn a_box_that_is_no_member_refuses_object_commands() {
+    let mut net = Net::new(1);
+    net.command(0, "object-put a b");
+    assert_eq!(net.last(0, "reply").unwrap()["refused"], "not a member");
+    net.command(0, "object-make a 2000000 1");
+    assert!(net.last(0, "command-error").unwrap()["reason"].contains("at most"));
+    net.command(0, "objects");
+    assert_eq!(net.last(0, "reply").unwrap()["held"], "0");
+}
+
+/// The order of one put's effects across consumers (`host.rs`, "Cross-consumer effects"), and
+/// the same lines on two runs.
+#[test]
+fn a_puts_effects_across_consumers_come_in_one_order_on_every_run() {
+    let run = || {
+        let mut net = form(3);
+        net.run_until(8_000);
+        net.hosts[0].as_mut().unwrap().journal.clear();
+        let now = net.now();
+        let fx = net.host(0).line(now, "object-put k v");
+        let journal = net.hosts[0].as_ref().unwrap().journal.clone();
+        net.apply(0, fx);
+        net.run_until(12_000);
+        (journal, net.lines.clone())
+    };
+    let (journal, lines) = run();
+    let pos = |s: &str| {
+        journal
+            .iter()
+            .position(|j| j == s)
+            .unwrap_or_else(|| panic!("no {s:?} in {journal:#?}"))
+    };
+    // The store asks for the index write first: its bytes are on its disk already.
+    assert_eq!(journal[0], "store tell write", "{journal:#?}");
+    // The map's record is durable before its answer is heard, and the answer before `stored`.
+    assert!(pos("write state/store/k") < pos("state tell written"));
+    assert!(pos("state tell written") < pos("state tell entries"));
+    assert!(pos("state tell entries") < pos("store print stored"));
+    let (journal2, lines2) = run();
+    assert_eq!(journal, journal2);
+    assert_eq!(lines, lines2);
+}
+
+/// Objects of a megabyte on a slow network (100 bytes per ms: a megabyte takes ten seconds to
+/// cross): the store keeps at most two fetches in flight per link, so its queue never comes
+/// near a megabyte, no channel is reset, and gossip's heartbeats flow: no health changes.
+#[test]
+fn megabyte_objects_move_without_a_reset_while_heartbeats_flow() {
+    let mut net = form_on(Net::with(3, Some(100), vec![false; 3]), 3);
+    net.run_until(8_000);
+    let healths: Vec<usize> = (0..3).map(|i| net.all(i, "health").len()).collect();
+    for k in 0..4 {
+        net.command(0, &format!("object-make video/{k} 1048576 1"));
+    }
+    assert_eq!(net.all(0, "stored").len(), 4);
+    net.run_until(200_000);
+    assert_eq!(net.all(0, "safe").len(), 4);
+    for (i, &before) in healths.iter().enumerate() {
+        assert!(net.all(i, "channel-reset").is_empty(), "box {i}");
+        assert!(net.all(i, "link-down").is_empty(), "box {i}");
+        assert_eq!(net.all(i, "health").len(), before, "box {i}");
+        net.command(i, "stats");
+        let store = net
+            .all(i, "stats")
+            .into_iter()
+            .rfind(|s| s["channel"] == "store")
+            .unwrap();
+        let peak: usize = store["queue-peak"].parse().unwrap();
+        assert!(peak <= QUEUE_BYTES / 4, "box {i}: {peak}");
+    }
+    for k in 0..4 {
+        let hash = ObjectHash::of(&made(format!("video/{k}").as_bytes(), 1, 1 << 20));
+        assert_eq!(holders(&net, &hash).len(), 2, "video/{k}");
+    }
+}
+
+/// Pull the plug: a box whose objects are safe is lost for good, with its disks. Every object
+/// is read from the others, before the copies are remade and after, and ends on two boxes.
+#[test]
+fn a_lost_boxs_objects_are_read_from_the_others_and_their_copies_remade() {
+    let mut net = form(4);
+    net.run_until(8_000);
+    let hashes: Vec<ObjectHash> = (0..6)
+        .map(|k| {
+            net.command(0, &format!("object-make photos/{k} 3000 1"));
+            ObjectHash::of(&made(format!("photos/{k}").as_bytes(), 1, 3000))
+        })
+        .collect();
+    net.run_until(10_000);
+    assert_eq!(net.all(0, "safe").len(), 6);
+    net.stop(0);
+    net.stores[0] = Memory::default();
+    net.disks[0].0.borrow_mut().clear();
+    for at in [20_000, 70_000] {
+        net.run_until(at);
+        for i in 1..4 {
+            for k in 0..6 {
+                net.command(i, &format!("object-get photos/{k}"));
+            }
+        }
+        net.run_until(at + 2_000);
+        for i in 1..4 {
+            for (k, hash) in hashes.iter().enumerate() {
+                let reply = got(&net, i, &format!("photos/{k}"));
+                assert_eq!(reply["hash"], hash.to_string(), "box {i} at {at} ms");
+            }
+        }
+    }
+    for hash in &hashes {
+        assert_eq!(holders(&net, hash).len(), 2, "{hash}");
+    }
+}
+
+// ---- The store interface. ----
+
+/// One response, as the test's client read it.
+#[derive(Debug)]
+struct Got {
+    status: u16,
+    fields: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+impl Got {
+    fn field(&self, name: &str) -> Option<&str> {
+        self.fields.get(name).map(String::as_str)
+    }
+
+    /// The S3 error code in the body.
+    fn code(&self) -> String {
+        let body = String::from_utf8_lossy(&self.body);
+        body.split_once("<Code>")
+            .and_then(|(_, rest)| rest.split_once("</Code>"))
+            .map_or(String::new(), |(c, _)| c.to_owned())
+    }
+}
+
+/// A `PUT` of `body` on `path`, with `extra` header lines (each ending in CRLF).
+fn put_request(path: &str, body: &[u8], extra: &str) -> Vec<u8> {
+    let mut out = format!(
+        "PUT {path} HTTP/1.1\r\nHost: n0\r\nContent-Length: {}\r\n{extra}\r\n",
+        body.len()
+    )
+    .into_bytes();
+    out.extend_from_slice(body);
+    out
+}
+
+/// A request without a body.
+fn bare(method: &str, path: &str) -> Vec<u8> {
+    format!("{method} {path} HTTP/1.1\r\nHost: n0\r\n\r\n").into_bytes()
+}
+
+/// A client puts through one box and reads through every box; HEAD, DELETE and the owner's
+/// commands see the same objects.
+#[test]
+fn a_client_puts_through_one_box_and_reads_through_every_box() {
+    let mut net = form(4);
+    net.run_until(8_000);
+    let bytes = made(b"photos/a", 1, 5_000);
+    let hash = ObjectHash::of(&bytes);
+    let etag = format!("\"{hash}\"");
+    let request = put_request("/photos/a", &bytes, "x-bramble-wait: safe\r\n");
+    let (_, reply) = net.request(0, &request, 1_000);
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert_eq!(reply.field("x-bramble-ack"), Some("safe"));
+    assert_eq!(reply.field("etag"), Some(etag.as_str()));
+    // The node's own lines: stored, then the answer.
+    assert_eq!(net.last(0, "stored").unwrap()["hash"], hash.to_string());
+    assert_eq!(net.last(0, "http").unwrap()["ack"], "safe");
+    for i in 0..4 {
+        let (_, reply) = net.request(i, &bare("GET", "/photos/a"), 1_000);
+        assert_eq!(reply.status, 200, "box {i}");
+        assert_eq!(reply.body, bytes, "box {i}");
+        assert_eq!(reply.field("etag"), Some(etag.as_str()));
+    }
+    net.command(3, "object-get photos/a");
+    assert_eq!(got(&net, 3, "photos/a")["hash"], hash.to_string());
+    let (_, reply) = net.request(2, &bare("HEAD", "/photos/a"), 100);
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.field("content-length"), Some("5000"));
+    assert!(reply.body.is_empty());
+    let (_, reply) = net.request(1, &bare("DELETE", "/photos/a"), 100);
+    assert_eq!(
+        (reply.status, reply.field("x-bramble-existed")),
+        (204, Some("yes"))
+    );
+    let later = net.now + 1_000;
+    net.run_until(later);
+    let (_, reply) = net.request(3, &bare("GET", "/photos/a"), 1_000);
+    assert_eq!((reply.status, reply.code()), (404, "NoSuchKey".to_owned()));
+    let (_, reply) = net.request(3, &bare("DELETE", "/photos/a"), 100);
+    assert_eq!(
+        (reply.status, reply.field("x-bramble-existed")),
+        (204, Some("no"))
+    );
+}
+
+/// A put answers `stored` at once unless it asks to wait; one that waits on a box with no
+/// second box to copy to is told, when its wait is over, that the object is stored and not
+/// yet safe. With a second box, the wait ends in `safe`.
+#[test]
+fn the_two_acknowledgements() {
+    let mut net = form(1);
+    let (_, reply) = net.request(0, &put_request("/notes/a", b"one", ""), 10);
+    assert_eq!(
+        (reply.status, reply.field("x-bramble-ack")),
+        (200, Some("stored"))
+    );
+    let request = put_request(
+        "/notes/b",
+        b"two",
+        "x-bramble-wait: safe\r\nx-bramble-wait-ms: 2000\r\n",
+    );
+    let client = net.connect(0);
+    net.send(0, client, &request);
+    let almost = net.now + 1_990;
+    net.run_until(almost);
+    assert!(
+        net.clients[&(0, client)].written.is_empty(),
+        "answered early"
+    );
+    net.run_until(almost + 20);
+    let reply = net.answer(0, client);
+    assert_eq!(
+        (reply.status, reply.field("x-bramble-ack")),
+        (202, Some("stored"))
+    );
+    let mut net = form(2);
+    net.run_until(8_000);
+    let request = put_request("/notes/c", b"three", "x-bramble-wait: safe\r\n");
+    let (_, reply) = net.request(1, &request, 1_000);
+    assert_eq!(
+        (reply.status, reply.field("x-bramble-ack")),
+        (200, Some("safe"))
+    );
+}
+
+/// An object whose holders cannot be reached is `503 ObjectUnavailable`, naming its hash; a
+/// key that names nothing is `404`.
+#[test]
+fn unavailable_is_not_absent() {
+    let mut net = form(3);
+    net.run_until(8_000);
+    let bytes = made(b"docs/a", 1, 2_000);
+    let hash = ObjectHash::of(&bytes);
+    let request = put_request("/docs/a", &bytes, "x-bramble-wait: safe\r\n");
+    let (_, reply) = net.request(0, &request, 1_000);
+    assert_eq!(reply.field("x-bramble-ack"), Some("safe"));
+    net.run_until(net.now + 2_000);
+    let held = holders(&net, &hash);
+    let outsider = (0..3)
+        .find(|i| !held.contains(i))
+        .expect("a box without a copy");
+    for i in (0..3).filter(|&i| i != outsider) {
+        net.cut.insert((i.min(outsider), i.max(outsider)));
+    }
+    net.run_until(net.now + 10_000);
+    let (_, reply) = net.request(outsider, &bare("GET", "/docs/a"), 1_000);
+    assert_eq!(
+        (reply.status, reply.code()),
+        (503, "ObjectUnavailable".to_owned())
+    );
+    let named = hash.to_string();
+    assert_eq!(reply.field("x-bramble-unavailable"), Some(named.as_str()));
+    // HEAD answers from the index, which still names it.
+    let (_, reply) = net.request(outsider, &bare("HEAD", "/docs/a"), 10);
+    assert_eq!(reply.status, 200);
+    let (_, reply) = net.request(outsider, &bare("GET", "/docs/none"), 10);
+    assert_eq!(reply.status, 404);
+}
+
+/// What a request cannot drive: an object over the cap (refused before its body is read), a
+/// head over 8 KiB, a malformed head, a head that never ends, more connections than allowed.
+#[test]
+fn oversized_malformed_and_slow_requests_are_answered_and_closed() {
+    let mut net = form(1);
+    let head = "PUT /big/a HTTP/1.1\r\nHost: n0\r\nContent-Length: 1048577\r\n\
+                Expect: 100-continue\r\n\r\n";
+    let (client, reply) = net.request(0, head.as_bytes(), 10);
+    assert_eq!(
+        (reply.status, reply.code()),
+        (400, "EntityTooLarge".to_owned())
+    );
+    assert_eq!(reply.field("connection"), Some("close"));
+    assert_eq!(net.responses(0, client, &[]).len(), 1, "no 100 Continue");
+    assert_eq!(net.clients[&(0, client)].closed, Some("close"));
+    let long = format!("GET /big/a HTTP/1.1\r\nX: {}", "a".repeat(9_000));
+    let (client, reply) = net.request(0, long.as_bytes(), 10);
+    assert_eq!(reply.code(), "RequestHeaderSectionTooLarge");
+    assert_eq!(net.clients[&(0, client)].closed, Some("close"));
+    let (_, reply) = net.request(0, b"HELLO THERE\r\n\r\n", 10);
+    assert_eq!(
+        (reply.status, reply.code()),
+        (400, "InvalidRequest".to_owned())
+    );
+    // A head that trickles is answered after 10 s; a connection that says nothing is closed
+    // after 15 s, unanswered.
+    let slow = net.connect(0);
+    net.send(0, slow, b"GET /big/a HTT");
+    let idle = net.connect(0);
+    let almost = net.now + 9_990;
+    net.run_until(almost);
+    assert!(net.clients[&(0, slow)].written.is_empty());
+    net.run_until(almost + 20);
+    assert_eq!(net.answer(0, slow).code(), "RequestTimeout");
+    net.run_until(almost + 5_100);
+    assert_eq!(net.clients[&(0, idle)].closed, Some("close"));
+    assert!(net.clients[&(0, idle)].written.is_empty());
+    // At most 32 connections; the next is told to slow down.
+    let open: Vec<ClientId> = (0..crate::clients::MAX_CLIENTS)
+        .map(|_| net.connect(0))
+        .collect();
+    let extra = net.connect(0);
+    assert_eq!(net.answer(0, extra).code(), "SlowDown");
+    assert_eq!(net.clients[&(0, extra)].closed, Some("close"));
+    assert!(open.iter().all(|c| net.clients[&(0, *c)].closed.is_none()));
+}
+
+/// At most four requests hold object bytes: a fifth `PUT` is not read until one of them is
+/// done, and is told to slow down if none is within 10 s. Bodies that stop arriving are
+/// answered after 30 s; a client that reads nothing is dropped after 30 s. Meanwhile the
+/// links carry heartbeats: no health changes.
+#[test]
+fn requests_that_hold_bytes_are_bounded_and_slow_clients_let_go() {
+    let mut net = form(3);
+    net.run_until(8_000);
+    let healths: Vec<usize> = (0..3).map(|i| net.all(i, "health").len()).collect();
+    let head = |k: usize| {
+        format!("PUT /slow/{k} HTTP/1.1\r\nHost: n0\r\nContent-Length: 1000\r\n\r\n").into_bytes()
+    };
+    let slow: Vec<ClientId> = (0..5)
+        .map(|k| {
+            let c = net.connect(0);
+            net.send(0, c, &head(k));
+            net.send(0, c, &[b'x'; 10]);
+            c
+        })
+        .collect();
+    for c in &slow[..4] {
+        assert!(net.clients[&(0, *c)].unread.is_empty());
+    }
+    assert_eq!(net.clients[&(0, slow[4])].unread.len(), 10);
+    net.send(0, slow[0], &[b'x'; 990]);
+    net.run_until(net.now + 100);
+    assert_eq!(net.answer(0, slow[0]).status, 200);
+    assert!(net.clients[&(0, slow[4])].unread.is_empty());
+    let late = net.connect(0);
+    net.send(0, late, &head(9));
+    net.run_until(net.now + 10_050);
+    assert_eq!(net.answer(0, late).code(), "SlowDown");
+    net.run_until(net.now + 20_000);
+    for c in &slow[1..] {
+        assert_eq!(net.answer(0, *c).code(), "RequestTimeout", "client {c}");
+    }
+    let reader = net.connect(0);
+    net.clients.get_mut(&(0, reader)).unwrap().stalled = true;
+    net.send(0, reader, &bare("GET", "/slow/0"));
+    net.run_until(net.now + 29_000);
+    assert_eq!(net.clients[&(0, reader)].closed, None);
+    net.run_until(net.now + 2_000);
+    assert_eq!(net.clients[&(0, reader)].closed, Some("drop"));
+    let (_, reply) = net.request(0, &bare("GET", "/slow/0"), 100);
+    assert_eq!(reply.body, vec![b'x'; 1000]);
+    for (i, &before) in healths.iter().enumerate() {
+        assert_eq!(net.all(i, "health").len(), before, "box {i}");
+        assert!(net.all(i, "link-down").is_empty(), "box {i}");
+    }
+}
+
+/// Keep-alive: requests on one connection are answered in order, pipelined ones too, and
+/// `Connection: close` ends it. `Expect: 100-continue` is answered before the body is read.
+/// A body that does not match its checksum is refused, and the connection goes on.
+#[test]
+fn one_connection_carries_many_requests() {
+    let mut net = form(1);
+    let client = net.connect(0);
+    let mut both = put_request("/keep/a", b"first", "");
+    both.extend(bare("GET", "/keep/a"));
+    net.send(0, client, &both);
+    net.run_until(net.now + 10);
+    let replies = net.responses(0, client, &[]);
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_eq!(replies[1].body, b"first");
+    assert_eq!(net.clients[&(0, client)].closed, None);
+    net.send(
+        0,
+        client,
+        b"PUT /keep/b HTTP/1.1\r\nHost: n0\r\nContent-Length: 6\r\nExpect: 100-continue\r\n\r\n",
+    );
+    assert_eq!(net.responses(0, client, &[]).last().unwrap().status, 100);
+    net.send(0, client, b"second");
+    net.run_until(net.now + 10);
+    assert_eq!(net.answer(0, client).status, 200);
+    let wrong = put_request("/keep/c", b"third", "x-amz-checksum-sha256: AAAA\r\n");
+    net.send(0, client, &wrong);
+    assert_eq!(net.answer(0, client).code(), "BadDigest");
+    net.send(
+        0,
+        client,
+        b"GET /keep/b HTTP/1.1\r\nHost: n0\r\nConnection: close\r\n\r\n",
+    );
+    net.run_until(net.now + 10);
+    let reply = net.answer(0, client);
+    assert_eq!((reply.status, reply.body.as_slice()), (200, &b"second"[..]));
+    assert_eq!(net.clients[&(0, client)].closed, Some("close"));
+}
+
+/// A node that stops answers every open request `503` before it stops.
+#[test]
+fn a_stopping_node_answers_open_requests() {
+    let mut net = form(1);
+    let waiting = net.connect(0);
+    let request = put_request("/wait/a", b"bytes", "x-bramble-wait: safe\r\n");
+    net.send(0, waiting, &request);
+    let idle = net.connect(0);
+    let mut out = Vec::new();
+    net.host(0).stop("a test".to_owned(), &mut out);
+    let writes: Vec<&Effect> = out
+        .iter()
+        .filter(|e| matches!(e, Effect::ClientWrite { .. }))
+        .collect();
+    assert_eq!(writes.len(), 1, "{out:?}");
+    let Effect::ClientWrite { client, bytes } = writes[0] else {
+        unreachable!()
+    };
+    assert_eq!(*client, waiting);
+    assert!(bytes.starts_with(b"HTTP/1.1 503 "));
+    for c in [waiting, idle] {
+        assert!(out.contains(&Effect::ClientClose { client: c }));
+    }
+    assert!(matches!(out.last(), Some(Effect::Stop(_))));
+}
+
+// ---- The app network: routes and the layer 7 router (decision 0015). ----
+
+/// Host `n` of the subnet box `i` reports.
+fn host_in(net: &mut Net, i: usize, n: u128) -> std::net::Ipv6Addr {
+    let subnet = net.ask(i, "appnet")["subnet"].clone();
+    let base: std::net::Ipv6Addr = subnet.split('/').next().unwrap().parse().unwrap();
+    std::net::Ipv6Addr::from_bits(base.to_bits() + n)
+}
+
+#[test]
+fn routes_and_the_layer_7_router_follow_the_map() {
+    let mut net = form_on(Net::build(3, None, vec![false; 3], true), 3);
+    net.run_until(8_000);
+    // Every box published its network and asked for a route to each other box.
+    for i in 0..3 {
+        let plan = net.routers[i].clone().expect("programmed");
+        assert_eq!(plan.routes.len(), 2, "box {i}: {plan:?}");
+        assert_eq!(plan.transit.0.to_string(), format!("fd00:1a::1:{}", i + 1));
+        assert_eq!(
+            net.all(i, "appnet-net").len(),
+            1,
+            "box {i} wrote its network once"
+        );
+    }
+    // web-1 on box 1, web-2 on box 2; the router on box 0 takes them in turn.
+    let mut at = Vec::new();
+    for (i, name) in [(1, "web-1"), (2, "web-2")] {
+        let address = host_in(&mut net, i, 0x100);
+        net.command(i, &format!("endpoint-put web {name} {address} 80"));
+        assert_eq!(net.last(i, "reply").unwrap()["written"], "yes");
+        let to = SocketAddr::new(address.into(), 80);
+        net.replicas.insert(to, (name.to_owned(), true));
+        at.push(to);
+    }
+    net.run_until(9_000);
+    let bodies: Vec<String> = (0..6)
+        .map(|_| {
+            let got = net.via_ingress(0, "web.example:80");
+            assert_eq!(got.status, 200);
+            assert_eq!(
+                got.field("x-bramble-replica"),
+                std::str::from_utf8(&got.body).ok().map(str::trim)
+            );
+            assert_eq!(got.field("connection"), Some("close"));
+            String::from_utf8(got.body).unwrap()
+        })
+        .collect();
+    assert_ne!(bodies[0], bodies[1]);
+    assert_eq!(bodies[0], bodies[2]);
+    assert_eq!(bodies[1], bodies[3]);
+    // Through box 1 too: both, in turn.
+    let other: BTreeSet<String> = (0..2)
+        .map(|_| String::from_utf8(net.via_ingress(1, "web").body).unwrap())
+        .collect();
+    assert_eq!(other.len(), 2);
+    // Unknown apps and hosts that name none.
+    assert_eq!(net.via_ingress(0, "nope").status, 404);
+    assert_eq!(net.via_ingress(0, "Not_A.Name").status, 400);
+    // web-1 stops answering: a request that meets it is tried on web-2, and web-1 is left out.
+    net.replicas.get_mut(&at[0]).unwrap().1 = false;
+    for _ in 0..4 {
+        let got = net.via_ingress(0, "web");
+        assert_eq!(
+            (got.status, got.field("x-bramble-replica")),
+            (200, Some("web-2"))
+        );
+    }
+    assert_eq!(
+        net.all(0, "ingress-retry").len(),
+        1,
+        "one retry, then web-1 is out"
+    );
+    assert!(
+        net.all(0, "endpoint-live")
+            .iter()
+            .any(|f| f["replica"] == "web-1" && f["live"] == "no")
+    );
+    // web-1 answers again, and box 2 is unplugged: once box 0 sees it down its route goes, and
+    // every request goes to web-1.
+    net.replicas.get_mut(&at[0]).unwrap().1 = true;
+    net.stop(2);
+    let until = net.now + 20_000;
+    net.run_until(until);
+    assert_eq!(net.health(0, 2).as_deref(), Some("down"));
+    assert_eq!(net.routers[0].as_ref().unwrap().routes.len(), 1);
+    assert_eq!(net.all(0, "route-removed").len(), 1);
+    for _ in 0..3 {
+        let got = net.via_ingress(0, "web");
+        assert_eq!(
+            (got.status, got.field("x-bramble-replica")),
+            (200, Some("web-1"))
+        );
+    }
+    // With no replica live at all: 503.
+    net.command(1, "endpoint-delete web web-1");
+    net.run_until(net.now + 100);
+    assert_eq!(net.via_ingress(0, "web").status, 503);
+}
+
+#[test]
+fn a_replica_that_answers_503_hands_the_request_on() {
+    let mut net = form_on(Net::build(3, None, vec![false; 3], true), 3);
+    net.run_until(8_000);
+    // busy-1 on box 1 cannot serve now; web-2 on box 2 can.
+    for (i, name) in [(1, "busy-1"), (2, "web-2")] {
+        let address = host_in(&mut net, i, 0x100);
+        net.command(i, &format!("endpoint-put web {name} {address} 80"));
+        net.replicas
+            .insert(SocketAddr::new(address.into(), 80), (name.to_owned(), true));
+    }
+    net.run_until(9_000);
+    for _ in 0..4 {
+        let got = net.via_ingress(0, "web");
+        assert_eq!(
+            (got.status, got.field("x-bramble-replica")),
+            (200, Some("web-2"))
+        );
+    }
+    let retries = net.all(0, "ingress-retry");
+    // The turn moves on with every pick, the retry's too: each request meets busy-1 first.
+    assert_eq!(retries.len(), 4);
+    assert!(retries.iter().all(|r| r["reason"] == "503"));
+    assert!(
+        !net.all(0, "endpoint-live")
+            .iter()
+            .any(|f| f["replica"] == "busy-1" && f["live"] == "no"),
+        "a 503 does not leave the replica out"
+    );
+    // With no other replica to try, the 503 is relayed as it is, Retry-After and all.
+    net.command(2, "endpoint-delete web web-2");
+    net.run_until(net.now + 100);
+    let got = net.via_ingress(0, "web");
+    assert_eq!((got.status, got.field("retry-after")), (503, Some("2")));
+    assert_eq!(got.field("x-bramble-replica"), Some("busy-1"));
+}
+
+// ---- Apps: the reconciler, the app host and the router together (decision 0017). ----
+
+/// A Deployment of `name` with `replicas` replicas of `image`, in the node's text form.
+fn deployment(name: &str, replicas: u16, image: &str) -> String {
+    let json = format!(
+        r#"{{"apiVersion": "apps/v1", "kind": "Deployment",
+  "metadata": {{"name": "{name}"}},
+  "spec": {{"replicas": {replicas},
+    "selector": {{"matchLabels": {{"app": "{name}"}}}},
+    "template": {{"metadata": {{"labels": {{"app": "{name}"}}}},
+      "spec": {{"containers": [{{"name": "main", "image": "{image}",
+        "ports": [{{"containerPort": 8080}}]}}]}}}}}}}}"#
+    );
+    crate::text::value_text(json.as_bytes())
+}
+
+/// The boxes that run a replica of `app` in the fake fabric.
+fn running(net: &Net, app: &str) -> BTreeSet<usize> {
+    (0..net.fabric.len())
+        .filter(|&i| {
+            net.fabric[i]
+                .keys()
+                .any(|n| n.starts_with(&format!("{app}-")))
+        })
+        .collect()
+}
+
+#[test]
+fn an_applied_app_runs_on_its_boxes_is_routed_to_and_heals() {
+    let mut net = form_on(Net::build(3, None, vec![false; 3], true), 3);
+    net.run_until(8_000);
+    // A document of several lines arrives on one, in the node's text form.
+    let reply = net.ask(0, &format!("app-apply {}", deployment("web", 2, "pages:1")));
+    assert_eq!(reply["command"], "app-apply");
+    assert_eq!(
+        reply.get("applied").map(String::as_str),
+        Some("yes"),
+        "{reply:?}"
+    );
+    net.run_until(10_000);
+    let on = running(&net, "web");
+    assert_eq!(on.len(), 2, "two boxes run it: {:?}", net.fabric);
+    for &i in &on {
+        let ready = net.last(i, "replica-ready").expect("ready");
+        assert_eq!(ready["app"], "web");
+        assert!(net.last(i, "app-publish").is_some());
+    }
+    let status = net.ask(0, "app-status web");
+    assert_eq!(status["ready"].split(',').count(), 2, "{status:?}");
+    // Through the box that runs none, and through the others: both replicas, in turn.
+    let spare = (0..3).find(|i| !on.contains(i)).unwrap();
+    let names: BTreeSet<String> = (0..4)
+        .map(|_| {
+            let got = net.via_ingress(spare, "web");
+            assert_eq!(got.status, 200);
+            assert_eq!(got.field("x-bramble-replica"), Some("managed"));
+            String::from_utf8(got.body).unwrap()
+        })
+        .collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    // A replica stops by itself: the fabric no longer lists it. Its box sees it at its next
+    // poll, withdraws its endpoint and starts another after the backoff; meanwhile the router
+    // sends every request to the other.
+    let victim = *on.iter().next().unwrap();
+    let (name, (at, _)) = net.fabric[victim].pop_first().unwrap();
+    net.replicas.remove(&at);
+    net.run_until(net.now + 1_100);
+    let failed = net.last(victim, "replica-failed").expect("failed");
+    assert_eq!(failed["replica"], name);
+    for _ in 0..3 {
+        assert_eq!(net.via_ingress(spare, "web").status, 200);
+    }
+    net.run_until(net.now + 3_000);
+    assert_eq!(running(&net, "web"), on, "started again on the same box");
+    assert!(net.all(victim, "app-failed").len() == 1);
+    // A store client on another box's segment is refused; one on this box's is served.
+    let other = host_in(&mut net, 1, 0x1_0005);
+    let own = host_in(&mut net, 0, 0x1_0005);
+    let now = net.now();
+    let (refused, fx) = net
+        .host(0)
+        .client_accepted(now, SocketAddr::new(other.into(), 40_000));
+    net.clients.entry((0, refused)).or_default();
+    net.apply(0, fx);
+    assert_eq!(net.answer(0, refused).status, 403);
+    let (served, fx) = net
+        .host(0)
+        .client_accepted(now, SocketAddr::new(own.into(), 40_001));
+    net.clients.entry((0, served)).or_default();
+    net.apply(0, fx);
+    net.send(0, served, &bare("GET", "/bucket/nothing"));
+    net.run_until(net.now + 100);
+    assert_eq!(net.answer(0, served).status, 404);
+    // Deleted from the box that runs none: nothing runs, nothing is routed, the client is told.
+    let reply = net.ask(spare, "app-delete web");
+    assert_eq!(
+        reply.get("deleted").map(String::as_str),
+        Some("yes"),
+        "{reply:?}"
+    );
+    net.run_until(net.now + 2_000);
+    assert!(running(&net, "web").is_empty());
+    assert_eq!(net.via_ingress(spare, "web").status, 404);
+    assert_eq!(
+        net.ask(0, "app-status web")
+            .get("found")
+            .map(String::as_str),
+        Some("no")
+    );
+}
+
+#[test]
+fn an_image_that_does_not_resolve_fails_and_is_tried_again() {
+    let mut net = form_on(Net::build(3, None, vec![false; 3], true), 3);
+    net.run_until(8_000);
+    net.command(0, &format!("app-apply {}", deployment("bad", 1, "broken")));
+    net.run_until(20_000);
+    let on: Vec<usize> = (0..3)
+        .filter(|&i| !net.all(i, "app-failed").is_empty())
+        .collect();
+    assert_eq!(on.len(), 1, "one box is placed");
+    let failed = net.all(on[0], "replica-failed");
+    assert!(failed.len() >= 3, "{failed:?}");
+    assert!(failed[0]["reason"].contains("no image"));
+    assert!(net.last(on[0], "app-cannot-run").is_some());
+    // A command the consumer cannot read is answered, not run.
+    let reply = net.ask(0, "app-apply {");
+    assert!(reply.contains_key("refused"), "{reply:?}");
+    let reply = net.ask(0, "app-status");
+    assert!(reply["refused"].contains("usage"), "{reply:?}");
+}
+
+#[test]
+fn an_environment_that_sets_a_hosts_fact_is_refused() {
+    let mut net = form_on(Net::build(3, None, vec![false; 3], true), 3);
+    net.run_until(8_000);
+    let json = r#"{"apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": "liar"},
+  "spec": {"selector": {"matchLabels": {"app": "liar"}},
+    "template": {"metadata": {"labels": {"app": "liar"}},
+      "spec": {"containers": [{"name": "main", "image": "pages:1",
+        "env": [{"name": "app.bramble.store", "value": "[fd00::9]:8080"}],
+        "ports": [{"containerPort": 8080}]}]}}}}"#;
+    let text = crate::text::value_text(json.as_bytes());
+    net.command(0, &format!("app-apply {text}"));
+    net.run_until(12_000);
+    let failed: Vec<_> = (0..3).flat_map(|i| net.all(i, "replica-failed")).collect();
+    assert!(!failed.is_empty());
+    assert!(
+        failed[0]["reason"].contains("app.bramble.store"),
+        "{failed:?}"
+    );
+    assert!(running(&net, "liar").is_empty());
+}
+
+/// A box that states a site label tells its replicas (`app.bramble.site`, checked where every
+/// start is carried out); one that states none tells nothing.
+#[test]
+fn replicas_are_told_their_boxs_site() {
+    let sites = vec![
+        bramble_facts::Site::new("home"),
+        None,
+        bramble_facts::Site::new("cabin"),
+    ];
+    let mut net = form_on(Net::build_at(3, None, vec![false; 3], true, sites), 3);
+    net.run_until(8_000);
+    let reply = net.ask(0, &format!("app-apply {}", deployment("web", 3, "pages:1")));
+    assert_eq!(reply.get("applied").map(String::as_str), Some("yes"));
+    net.run_until(10_000);
+    assert_eq!(running(&net, "web").len(), 3, "every box runs one");
+}

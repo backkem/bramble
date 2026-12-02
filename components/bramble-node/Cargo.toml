@@ -1,0 +1,69 @@
+[package]
+name = "bramble-node"
+version = "0.0.0"
+description = "The Bramble node as a WASI 0.3 component: the bramble-gossip machine, a replica of the shared map, the object store and the app reconciler on links between nodes; the store's HTTP interface, the app network, the app host and its site's front; their state in a keyed store, objects on an object disk, and their owner on stdin and stdout."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A WASI 0.3 component in wasmnet's app shape: it exports `wasi:cli/run@0.3.0`, imports
+# standard WASI 0.3 (`wasi:sockets`, `wasi:clocks`, `wasi:random`, `wasi:cli` stdin and stdout),
+# `wasi:config/store`, `bramble:node/state` and `bramble:node/objects`. The logic is portable and
+# tested natively and inside wasmtime: `src/host.rs` (the host loop and its queues), `src/link.rs`
+# (the link's wire), `src/links.rs` (karyon_p2p: its protocol, discovery and access control),
+# `src/consumer.rs` (the seam), `src/gossip.rs`, `src/state.rs`
+# and `src/objects.rs` (the consumers), `src/inbound.rs` (the receive side's bound),
+# `src/config.rs`, `src/lines.rs`, `src/text.rs`, `src/invite_text.rs`, `src/store.rs`.
+# `src/component.rs` is the glue, compiled for wasm only. Built by `cargo run -p xtask -- build`.
+
+[lib]
+# The artifact is `bramble_node.wasm`.
+name = "bramble_node"
+crate-type = ["cdylib"]
+
+# Built as a component by `cargo run -p xtask -- build`; compositions name it `bramble:node`.
+[package.metadata.component]
+package = "bramble:node"
+
+[dependencies]
+bramble-membership.workspace = true
+bramble-gossip.workspace = true
+# The second consumer: a replica of the shared map, and the node facts it holds.
+bramble-state.workspace = true
+bramble-facts.workspace = true
+# The third consumer: the object store.
+bramble-store.workspace = true
+# The fourth: the app network's records (decision 0015).
+bramble-appnet.workspace = true
+# The fifth: the app reconciler (decisions 0016 and 0017).
+bramble-apps.workspace = true
+# karyon: the peer-to-peer layer (sessions, handshake, keep-alive, discovery), its network layer
+# and executor on our runtime and transport (decision 0021).
+karyon_core.workspace = true
+karyon_net.workspace = true
+karyon_p2p.workspace = true
+karyon-wasi.workspace = true
+# karyon's `Protocol` and `Discovery` are `#[async_trait]` traits.
+async-trait.workspace = true
+# Channels between the node's tasks.
+tokio.workspace = true
+# Request heads of the store interface (`src/http.rs`).
+httparse.workspace = true
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async"] }
+# The standard WASI 0.3 bindings: sockets, clocks, random, stdin and stdout, `wasi:cli/run`.
+wasip3 = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+proptest.workspace = true
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
+# wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module
+# (`component.rs`). Our own code stays free of it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

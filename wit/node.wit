@@ -1,0 +1,455 @@
+/// Bramble's node: what the node component imports beyond standard WASI 0.3: a keyed store for
+/// its state, and an object disk for the store's objects.
+///
+/// The standard interfaces the node uses (`wasi:sockets`, `wasi:clocks`, `wasi:random`,
+/// `wasi:cli` stdin and stdout, and the `wasi:cli/run` export) come from the `wasip3` crate's
+/// bindings and are not listed here.
+package bramble:node@0.1.0;
+
+/// The node's keyed store, served by whatever embeds the node: in the simulator one of
+/// wasmnet's disks per box, through `components/bramble-disk` (decision 0020), which survives a
+/// stop and a start; on a real box a directory or a database file.
+///
+/// Records are values by key; keys and values are bytes, and keys are ordered bytewise. Each
+/// part of the node keeps its records under a prefix of its own (`gossip/` for membership,
+/// `state/` for the shared map). Every limit is per call. How much a store holds in all is the
+/// host's, as a quota of bytes (in the simulator: key and value bytes, plus 64 per record), and
+/// it says `full` when a write would take it past it; there is no limit on records as such.
+interface state {
+    /// Why the store did not do what was asked.
+    variant error {
+        /// This call is over one of its limits: a key or a scan's prefix over 1,024 bytes, a
+        /// value over 1 MiB, a write of more than 4,096 changes or 8 MiB of keys and values, a
+        /// scan limit of 0 or over 4,096.
+        too-large,
+        /// The store has no room for what the write adds. Nothing was changed.
+        full,
+        /// The store failed; the text says how, for people.
+        failed(string),
+    }
+
+    /// One record.
+    record entry {
+        key: list<u8>,
+        value: list<u8>,
+    }
+
+    /// One change in a write.
+    variant change {
+        /// Store the value under the key, replacing what was there.
+        set(entry),
+        /// Remove the key. Removing a key that is not there is no error.
+        delete(list<u8>),
+    }
+
+    /// The value stored under `key`, if there is one.
+    get: func(key: list<u8>) -> result<option<list<u8>>, error>;
+
+    /// Applies `changes` in order, all or none. Durable when it returns `ok`: a node stopped at
+    /// any moment after finds every change when it starts again, and a node stopped during the
+    /// call finds all of them or none.
+    write: func(changes: list<change>) -> result<_, error>;
+
+    /// The records whose keys start with `prefix` and come after `after` (all of them if
+    /// `none`), in ascending key order: at most `limit` of them, and at most 8 MiB of keys and
+    /// values, but always at least one if there is one. An empty list means there are no more:
+    /// to read a whole prefix, call again with the last key returned until the list is empty.
+    scan: func(prefix: list<u8>, after: option<list<u8>>, limit: u32) -> result<list<entry>, error>;
+}
+
+/// The node's object disk, served by whatever embeds the node: whole objects by their hash,
+/// kept apart from the keyed store, since object bytes do not belong among small records. In
+/// the simulator a second of wasmnet's disks per box, through `components/bramble-disk`; on a
+/// real box a directory of files named by hash.
+///
+/// An object is 0 to 16 MiB of bytes under a 32-byte hash. The node names every object by the
+/// SHA-256 of its bytes and checks what it reads against it; the disk need not check anything.
+/// Calls are synchronous: "durable before anything after it" is a matter of call order, as in
+/// `state`. Every limit is per call; how much a disk holds in all is the host's, as a quota of
+/// bytes, and it says `full` when it has no room.
+interface objects {
+    /// Why the disk did not do what was asked.
+    variant error {
+        /// This call is over one of its limits: a hash that is not 32 bytes, an object or a
+        /// read of more than 16 MiB, a `held` limit of 0 or over 4,096.
+        too-large,
+        /// The disk has no room for the object. Nothing was changed.
+        full,
+        /// The disk failed; the text says how, for people.
+        failed(string),
+    }
+
+    /// One object on the disk: its hash and its size in bytes.
+    record object {
+        hash: list<u8>,
+        size: u32,
+    }
+
+    /// Writes `bytes` under `hash`, replacing what was there. Durable when it returns `ok`: a
+    /// node stopped at any moment after finds the object whole when it starts again, and a node
+    /// stopped during the call finds it whole or not at all.
+    keep: func(hash: list<u8>, bytes: list<u8>) -> result<_, error>;
+
+    /// Up to `len` bytes of the object `hash` from `offset`: fewer if the object ends first,
+    /// none from its end on. `none` if the disk holds no object under `hash`.
+    read: func(hash: list<u8>, offset: u32, len: u32) -> result<option<list<u8>>, error>;
+
+    /// Drops the object `hash`. Dropping an object that is not there is no error.
+    remove: func(hash: list<u8>) -> result<_, error>;
+
+    /// The objects whose hashes come after `after` (all of them if `none`), in ascending order
+    /// of hash: at most `limit` of them. An empty list means there are no more.
+    held: func(after: option<list<u8>>, limit: u32) -> result<list<object>, error>;
+}
+
+/// The fabric the box runs on, as the node asks things of it: its router, and its app
+/// replicas.
+///
+/// The node decides the app network's routes from the shared map (decision 0015) and which
+/// replicas the box runs (decisions 0016 and 0017); the fabric's devices forward and run them.
+/// In every wiring the fabric is wasmnet, and `components/bramble-fabric` serves this over
+/// wasmnet's interface for in-world controllers. The node's one wasmnet-specific import is
+/// `wasmnet:sockets-ext/tcp`, for `TCP_NODELAY` on its link sockets (decision 0021).
+interface fabric {
+    /// An IPv6 address: eight 16-bit groups, as `wasi:sockets` writes one.
+    type ipv6-address = tuple<u16, u16, u16, u16, u16, u16, u16, u16>;
+
+    /// An address and a prefix length.
+    record prefix {
+        address: ipv6-address,
+        length: u8,
+    }
+
+    /// Packets for `destination` go to the neighbour `via`, on the link between boxes.
+    record route {
+        destination: prefix,
+        via: ipv6-address,
+    }
+
+    /// The box's router as the node wants it: a device of two ports.
+    record router {
+        /// Port 0's address on the link between boxes, with that link's prefix length.
+        transit: prefix,
+        /// Port 1's address on the box's app segment, with the box's subnet's length; none
+        /// while the box does not know its subnet (a newcomer that needs its tunnel first).
+        segment: option<prefix>,
+        /// One route per other box's subnet, in the order the node gives them.
+        routes: list<route>,
+        /// The node's system address (decision 0019), if the box has one: reached on the
+        /// router's system port, which the fabric cables to the node's system interface.
+        system: option<ipv6-address>,
+        /// Routes over tunnels the node added (decision 0025): each member at another site's
+        /// system address over the tunnel to it, or over the tunnel to a member that relays.
+        /// Each names a tunnel on the router; a route over a tunnel that is not up answers
+        /// unreachable.
+        tunnel-routes: list<tunnel-route>,
+    }
+
+    /// Packets for `destination` go over the tunnel `tunnel`.
+    record tunnel-route {
+        destination: prefix,
+        tunnel: string,
+    }
+
+    /// Makes the box's router what `router` says, creating it if there is none. Its routes
+    /// change in place; a new address on a port recreates it, and the tunnels added through
+    /// this interface are added to it again. The same router twice changes nothing. Fails,
+    /// with a reason for people, if the fabric has no router to program for this box or
+    /// refuses.
+    program-router: func(router: router) -> result<_, string>;
+
+    /// An IPv4 or IPv6 address.
+    variant ip-address {
+        ipv4(tuple<u8, u8, u8, u8>),
+        ipv6(ipv6-address),
+    }
+
+    /// An address and a UDP port: where a tunnel's outer packets go, or come from.
+    record endpoint {
+        address: ip-address,
+        port: u16,
+    }
+
+    /// A tunnel on the box's router (decision 0019): a port without a cable whose packets
+    /// cross the network in UDP to the other end's router, through address-translating routers
+    /// on the way. Keyless.
+    record tunnel {
+        /// Its name on the router: `a-z`, `0-9` and `-`, 1 to 32, starting with a letter.
+        name: string,
+        /// Its id, 1 to 2^24 - 1: the same at both ends.
+        id: u32,
+        /// This end's address inside the tunnel, with its length.
+        local: prefix,
+        /// Where the other end may be; none for a tunnel that waits to be found.
+        peers: list<endpoint>,
+        /// What the router sends over this tunnel: one route per prefix, kept with the tunnel
+        /// (they go when it is removed).
+        routes: list<prefix>,
+        /// If any, packets that arrive through the tunnel pass only as one of these allows (and
+        /// as the answers of flows that left through it): the router drops the rest. None:
+        /// everything passes.
+        inbound: list<allow>,
+        /// How it notices that its peer went silent; the router's defaults (a check every 25 s
+        /// once up, down after 80 s of silence) if none.
+        liveness: option<liveness>,
+    }
+
+    /// What a tunnel lets in.
+    variant allow {
+        /// TCP to a destination prefix and port.
+        tcp-to(tcp-to),
+        /// Any packet to a destination prefix (decision 0026: app traffic).
+        any-to(prefix),
+    }
+
+    /// TCP to a destination prefix and port.
+    record tcp-to {
+        destination: prefix,
+        port: u16,
+    }
+
+    /// A tunnel's checks once it is up, and the silence that takes it down.
+    record liveness {
+        /// A check to its peer this often, in ms.
+        keepalive-ms: u32,
+        /// Down after this long without hearing its peer, in ms; more than `keepalive-ms`.
+        dead-ms: u32,
+    }
+
+    /// Adds `tunnel` to the box's router, which must have been programmed. The same tunnel
+    /// twice changes nothing; the same tunnel with other inbound rules has its rules changed in
+    /// place. Fails, with a reason for people, for a malformed tunnel or if the fabric refuses;
+    /// a tunnel of that name with other settings is refused by the router later, which
+    /// `tunnel-events` does not report.
+    add-tunnel: func(tunnel: tunnel) -> result<_, string>;
+
+    /// Removes the tunnel `name` and every route over it. Removing one that is not there is no
+    /// error.
+    remove-tunnel: func(name: string) -> result<_, string>;
+
+    /// Gives the tunnel `name` one more place where its other end may be; a tunnel that is
+    /// waiting or failed checks it at once.
+    add-tunnel-peer: func(name: string, peer: endpoint) -> result<_, string>;
+
+    /// What happened to a tunnel.
+    variant tunnel-change {
+        /// It was added.
+        added,
+        /// It was removed.
+        removed,
+        /// It came up, with this peer.
+        up(endpoint),
+        /// Its peer moved to this endpoint.
+        roamed(endpoint),
+        /// Its peer went silent: it looks for it again.
+        down,
+        /// No place it was given answered.
+        failed,
+        /// Its outer endpoint, as the other end saw it.
+        reflexive(endpoint),
+        /// One more place its other end may be, learnt or given.
+        candidate(endpoint),
+    }
+
+    /// One thing that happened to a tunnel, and when (virtual ns).
+    record tunnel-event {
+        at: u64,
+        tunnel: string,
+        change: tunnel-change,
+    }
+
+    /// What `tunnel-events` found.
+    record tunnel-page {
+        /// The tunnels' events after the cursor given, oldest first.
+        events: list<tunnel-event>,
+        /// The cursor to give next.
+        next: u64,
+        /// How many of the router's events were lost before they were read: not 0 means that
+        /// some of the tunnels' may be missing, and `tunnels` says how they are now.
+        missed: u64,
+    }
+
+    /// Waits until the box's router has a tunnel event after `since` (0: from its first), or
+    /// lost events, and returns them. It does not poll: it returns in the instant the router
+    /// says something. Fails, with a reason for people, if the box has no router yet.
+    tunnel-events: async func(since: u64) -> result<tunnel-page, string>;
+
+    /// A tunnel's state now.
+    enum tunnel-phase {
+        /// It waits to be found.
+        idle,
+        /// It is checking where its other end may be.
+        probing,
+        /// It is up.
+        up,
+        /// No place it was given answered.
+        failed,
+    }
+
+    /// One tunnel of the box's router, as it is now.
+    record tunnel-state {
+        name: string,
+        id: u32,
+        phase: tunnel-phase,
+        /// Its peer, once it has one.
+        peer: option<endpoint>,
+        /// Its outer endpoint as the other end saw it, if known.
+        reflexive: option<endpoint>,
+    }
+
+    /// Every tunnel of the box's router and its state now, by name. Answered once the router
+    /// has answered (in the same virtual instant).
+    tunnels: async func() -> result<list<tunnel-state>, string>;
+
+    /// One app replica, as the node asks for it: a device on the box's app segment.
+    record replica {
+        /// Its name on this box, unique across the box's boots (`<app>-<incarnation>-<n>`).
+        name: string,
+        /// What it runs: a name the fabric resolves to a component and its settings, from the
+        /// images its embedder declares.
+        image: string,
+        /// Its address in the box's subnet, with the subnet's length.
+        address: prefix,
+        /// Its gateway: the box's router on the segment.
+        gateway: ipv6-address,
+        /// The first port it listens on, for the image's settings.
+        port: u16,
+        /// Its environment, in order: settings for the replica.
+        env: list<tuple<string, string>>,
+        /// Its arguments.
+        args: list<string>,
+    }
+
+    /// What a replica is doing, as the fabric sees it.
+    variant replica-phase {
+        /// Asked for, not running yet.
+        starting,
+        /// Running.
+        running,
+        /// It does not run any more (it trapped, its program returned, it was stopped from
+        /// outside): the reason, for people.
+        failed(string),
+    }
+
+    /// One replica the fabric runs for this box.
+    record replica-state {
+        name: string,
+        phase: replica-phase,
+    }
+
+    /// Starts `replica` on the box's app segment. Fails, with a reason for people, if the box
+    /// has no segment, the image does not resolve, or the fabric refuses; nothing was started
+    /// then. The replica is not yet serving when this returns.
+    start-replica: func(replica: replica) -> result<_, string>;
+
+    /// Stops the replica `name` after `grace-ms` (0: at once) and removes it. Stopping one
+    /// that is not there is no error.
+    stop-replica: func(name: string, grace-ms: u32) -> result<_, string>;
+
+    /// The replicas the fabric runs for this box, by name, and their phases. One being removed
+    /// is not listed.
+    replicas: func() -> result<list<replica-state>, string>;
+
+    /// The box's front as the node wants it while the box holds its site's front (decision
+    /// 0030): a device on the site's LAN with the site's service address and MAC, answering the
+    /// apps' LAN names by mDNS and passing each TCP connection to this box's layer 7 router.
+    record front {
+        /// The service address.
+        address: tuple<u8, u8, u8, u8>,
+        /// The LAN's prefix length.
+        length: u8,
+        /// The front's MAC, the same whichever box holds it.
+        mac: tuple<u8, u8, u8, u8, u8, u8>,
+        /// Where it passes each connection: this box's layer 7 router, on the LAN.
+        relay: endpoint,
+        /// The LAN names it answers, each a DNS label, without `.local`.
+        names: list<string>,
+    }
+
+    /// Makes the box's front what `front` says, creating it if there is none; `none` removes it.
+    /// The same front twice changes nothing; another one replaces it, and the connections it
+    /// relays are cut. Removing a front that is not there is no error. Fails, with a reason for
+    /// people, if the box's fabric has no place for a front (its embedder named none) or refuses.
+    set-front: func(front: option<front>) -> result<_, string>;
+
+    /// A LAN name the box's front holds on its LAN.
+    record front-name {
+        /// The LAN name it was asked to answer.
+        asked: string,
+        /// The name it holds for it, with `.local`: `noticeboard-2.local` after a conflict.
+        held: string,
+    }
+
+    /// What `front-events` found.
+    record front-page {
+        /// The names the front said it holds after the cursor given, oldest first.
+        names: list<front-name>,
+        /// The cursor to give next.
+        next: u64,
+        /// How many of the front's events were lost before they were read.
+        missed: u64,
+    }
+
+    /// Waits until the box's front says it holds a name, after `since` (0: from its first), and
+    /// returns what it said. It does not poll. Fails, with a reason for people, if the box has
+    /// no front.
+    front-events: async func(since: u64) -> result<front-page, string>;
+}
+
+/// The node (`components/bramble-node`).
+world node {
+    /// The node's config: the keys under `app.bramble-node.`.
+    import wasi:config/store@0.2.0-rc.1;
+    /// Where the node keeps its key, its grants and its replica of the shared map.
+    import state;
+    /// Where the node keeps the objects of the store.
+    import objects;
+    /// The box's router, which the node programs with the app network's routes, and its app
+    /// replicas, which the node starts and stops.
+    import fabric;
+    /// `TCP_NODELAY` on link sockets, which WASI 0.3 lacks: Nagle's algorithm would hold a
+    /// small frame behind an unacknowledged one for a delayed ACK (decision 0021). Served by
+    /// the box's netstack, as `wasi:sockets` is.
+    import wasmnet:sockets-ext/tcp@0.1.0;
+}
+
+/// The box's fabric (`components/bramble-fabric`): `fabric` over wasmnet's interface for
+/// in-world controllers. Composed into the box beside the netstack and the node.
+world fabric-adapter {
+    /// Where the router goes: the keys under `app.bramble-fabric.`.
+    import wasi:config/store@0.2.0-rc.1;
+    /// Creating the router device and changing its routes and tunnels by command; creating,
+    /// watching and removing replicas.
+    import wasmnet:infra/devices@0.1.2;
+    /// Waiting for the router's tunnel events, and for its answers.
+    import wasmnet:infra/changes@0.1.2;
+    /// Reading the router's tunnel events.
+    import wasmnet:infra/events@0.1.2;
+    export fabric;
+}
+
+/// The box's disks (`components/bramble-disk`, decision 0020): `state` and `objects` over two of
+/// wasmnet's disks, named `state` and `objects`. Composed into the box in front of the node, it
+/// is the only part of a box that names the disk interfaces.
+world disk-adapter {
+    /// Opening the disks, and reading one record.
+    import wasi:keyvalue/store@0.2.0-draft2;
+    /// Ordered writes and scans, and ranged reads of an object.
+    import wasmnet:keyvalue-ext/ordered@0.1.0;
+    export state;
+    export objects;
+}
+
+/// Pages, the first app (`apps/pages`), an app replica: its settings, the keys under
+/// `app.bramble-app-pages.` and the facts its box's app host tells it under `app.bramble.`.
+/// Everything else it uses is standard WASI 0.3.
+world app-pages {
+    import wasi:config/store@0.2.0-rc.1;
+}
+
+/// The noticeboard, the second app (`apps/noticeboard`), an app replica: its settings, the keys
+/// under `app.bramble-app-noticeboard.` and the facts its box's app host tells it under
+/// `app.bramble.`. Everything else it uses is standard WASI 0.3.
+world app-noticeboard {
+    import wasi:config/store@0.2.0-rc.1;
+}

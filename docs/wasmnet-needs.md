@@ -1,0 +1,265 @@
+# What Bramble needs from wasmnet
+
+One ranked list, drawn from the gaps recorded in `docs/decisions/` while building on the public
+library. Written 2026-11-22 against wasmnet at revision `f9040d8`.
+
+**Status, 2026-11-25.** wasmnet answered this list at revision `16b98ce`, which this tree now
+depends on. wasmnet reports all of it served except items 26, 34 and 35; item 15
+(pause and resume) is an operator event only, not a verb of `wasmnet:infra`. Tunnels (3b) can
+be keyed and run over either outer family. What Bramble has checked itself is that it builds
+and that every scenario passes at that revision; it does not use the new features yet, so
+the "Today" columns below still describe this tree. New asks, from the move:
+
+- **A disk for a device, served by the library on both backends.** A box's keyed store and
+  object disk are host extensions here (`scenarios/src/disk.rs`), and host extensions are not
+  served in a page, so a node cannot run in a tab without a second implementation of its disks.
+- **Fuel, or another cost measure, in a page.** A page meters nothing, so a runaway replica is
+  bounded by its memory limit only.
+
+**2026-11-26, decision 0020: the disk ask is met.** This tree depends on wasmnet at `29a0b49`,
+and a box's two disks are wasmnet's (`wasmnet-disk`), served to the node by a component of ours
+(`components/bramble-disk`) that keeps the node's own storage contracts. `scenarios/src/disk.rs`
+serves nothing any more: no host extension of Bramble's own remains. The move also meets item 19
+for disks (a wipe or a rot is an operator event at its instant) and item 28 (`wasmnet-host`
+re-exports wasmtime, so this tree pins none), and gives the first crash inside a disk call
+(item 18, for disks; `DeviceOptions::crash_alone` contains it). The SYN past a full backlog is
+dropped now (item 34) and captures name what a link's ports carry (item 35); no scenario's
+numbers moved. What was awkward or missing (0020, gaps 37 to 40):
+
+- **A disk fault by device name**: `Op::extension_at` takes a `DeviceId` where the other device
+  ops take a name.
+- **Disarming a fault, and a crash at a device's next write to any disk**: an armed `crash-at`
+  cannot be taken back, and it is armed on one disk, while `bramble-sim`'s crash during a write
+  is at the next write of any kind.
+- **`disk.md` on `crash_alone`**: a `crash-at` on a device the embedder made fails the whole
+  network unless the device crashes alone; only `DeviceOptions`' docs say so.
+- **Choosing the quota total natively**: the default total (1 GiB over every disk) is below one
+  box of two ordinary disks, and the refusal comes when the device is made. A line in the docs.
+
+Still open from the last list: fuel, or another cost measure, in a page.
+
+**2026-11-25, decision 0019.** Bramble now uses item 1 (routes by `routes-replace` through
+`devices.control`), item 3 (tunnel ports, address translation and port forwards in the router)
+and item 8 (`changes.wait-any` and `events.read` for the router's tunnel events), and item 12
+(a second netstack port, the node's system interface). One gap was found and is not needed:
+
+- **An address on a running netstack** (0019, gap 36): a netstack takes its addresses from its
+  config when the device is created, and nothing composed with it can add one later. Not needed
+  by Bramble after the address decision of 0019 (a box's system address is assigned by its host
+  when the box is made); still absent.
+
+**2026-11-30, decision 0023** (a design, read against `29a0b49`, nothing run). A site's front, a
+device that holds a service address and a LAN name and moves between boxes, uses what is there:
+the netstack's `mac` and one-shot mDNS for `.local` names, the switch's MAC moves, `mdns-responder`,
+and `wasmnet:infra` devices cabled to the LAN. Item 36 is met upstream (`wasmnet-app-kit`'s
+`mdns::Browser` and the `service-browse` app), not yet used here. Item 9 matters more: a front whose
+node crashed alone keeps answering for the shared MAC (0023, gap 42). New (gaps 41 and 43):
+
+- **A responder for several names**: `mdns-responder` claims one host name per instance, so a
+  front for several apps needs a `hostnames` list, or a responder of Bramble's own.
+- **A gratuitous ARP updating a neighbour entry**: smoltcp takes ARP only for its own addresses
+  and keeps an entry 60 s unchecked. Not needed while the front's MAC moves with its address; needed
+  to simulate a front with each box's own MAC.
+
+The real-host list below gains a frame-level edge with a second MAC, and multicast across it.
+
+**2026-12-01, decision 0027 finding 3** (read against `29a0b49`, reproduced natively and in a
+page). The playground's clock stopped at 123 s because each box dialled its own address, a
+mistake of Bramble's page, now fixed. What it exposed in the netstack (`components/netstack`)
+is wasmnet's, on both backends:
+
+- **A TCP orphan that cannot finish keeps the netstack awake every microsecond.** A connection
+  to the netstack's own unicast address never leaves: there is no unicast loopback, and no one
+  answers ARP for that address. When the socket is dropped it becomes an orphan; at
+  `ORPHAN_LIMIT_NS` (120 s) `TcpSockets::after_poll` aborts it and keeps it, with its old
+  `since`. The abort's RST waits for the same neighbour, so smoltcp keeps the socket's tuple,
+  `finished` never holds, and `TcpSockets::next_deadline` stays at `since + ORPHAN_LIMIT_NS`,
+  in the past. `Stack::next_wakeup` answers a past deadline with `now + STALE_GUARD_NS` (1 µs),
+  and the driver arms that timer on every pass, for ever. Natively a lone box that dials its own
+  address goes from 4,303 polls at 122.9 s to 34,318 at 123.01 s and 304,321 at 123.1 s (508
+  at both without the dial); in a page the simulator moves about 1 µs per step and stops
+  keeping time. Smallest reproduction: one netstack, a TCP `connect` to its own address, the
+  socket dropped, run past 120 s. Asks, any of which ends it: when the limit passes, remove the
+  smoltcp socket (count it aborted) instead of keeping it until the RST is out; or leave an
+  aborted orphan out of `next_deadline`; and let `next_wakeup` back off, or count, when the
+  same stale deadline comes back pass after pass, so a missed case shows as a counter rather
+  than a stopped clock. Separately, deliver unicast to the netstack's own addresses by loopback,
+  as an OS does, so a connection to oneself connects.
+
+**2026-12-01, decision 0030** (the front built and run against `29a0b49`). Used as they are: the
+netstack's `mac` and `ipv4` for a device of a controller's, its one-shot mDNS for `.local` names
+(the visitor), `wasmnet:sockets-ext/multicast` and `wasmnet:link/log` through
+`wasmnet-app-kit`, `wasmnet-wire`'s DNS codec, the switch moving a MAC between fronts that hold it
+in turn, a cable to the first free port of a switch, `changes.wait-any` and `events.read` on the
+front's events, and `mdns-responder` as a host that already holds a name. Gap 41 (several names)
+is met on Bramble's side: the front has a responder of its own. Gap 42 stands; the scenarios stop
+a box's front with it. New (0030, finding 4):
+
+- **A netstack that takes a changed config while it runs** (`wasmnet:reconfigure`): the front's
+  netstack has no such export, so a changed set of LAN names recreates the front device, cutting
+  the connections it relays and taking its names away for about a second. Either the netstack
+  takes changes of keys it does not own (the apps' `app.*` keys) in place and passes them to the
+  apps composed with it, or an app composed with a netstack can export `reconfigure` itself.
+
+**2026-12-01, decision 0032** (the front and the noticeboard in a tab, against `29a0b49`). The
+browser binding ran all of 0030's pieces unchanged: a controller's front device on a page's LAN
+switch, mDNS between a visitor's netstack and the front, the MAC moving between fronts, and
+`ip-name-lookup` in the client. New, and small:
+
+- **A device a controller makes while the operator holds its parent's cable out comes up
+  cabled.** The page models a box's network cable as every link from the box's devices to its
+  place's switch; a front the box makes while that cable is out gets a fresh live link, which the
+  page can only take down at the end of the step it sees it in (50 ms of the boxes' time at most).
+  The binding also cannot say whether a link is up (`links()` gives names only). Asks, either of
+  which ends it: a link's state readable by the binding, and an operator "unplug" of a device
+  that the devices it makes inherit (their cables made down until it is plugged back), as gap 42
+  asks for stopping.
+- **A stopped device's instance can still run in a page, and reach its next life** (0032,
+  findings 7 and 8; found 2026-12-02 in its section "The restart fault found"). In a page, a box started again after a stop
+  faulted in its first instant (`disk: wasmnet:keyvalue-ext/ordered@0.1.0#write: no bucket 0`),
+  every time it started in the instant a line was typed to it. Mechanism, from the pinned source
+  and a traced run: the binding's stdin read waits on a resolver kept by device index
+  (`web/src/network.ts`, `stdinWaiters`), and `js_release` forgets the instance but not the
+  resolver. The first line typed to the device before its new instance reads stdin wakes the
+  stopped instance, which takes the line, handles it, and calls the device's current disk server
+  by index with its own bucket handles (`runtime.rs` `import`, `import_drop`: no generation is
+  checked, though `DeviceState` has one). Had the new instance opened its disks first, the write
+  would land in its disk silently. Smallest reproduction: any device whose guest has a stdin read
+  pending, stopped, started again, with a line typed to it in the start's instant and a disk call
+  in its handling. Not on wasmtime (the store is dropped). Bramble today: the page types nothing
+  to a box started again until it says `booted` (`web/src/run.ts`, `booting`). Ask: on release,
+  drop the device's pending stdin read (and anything else kept by device index), and serve a
+  device's imports, drops and output only from its current instance (the generation the registry
+  already keeps), so a stopped instance can never reach the next one.
+- **A free switch port is the operator's guess.** A front takes the first free port of its LAN
+  switch, so a box the page adds later must find free ports by reading every link's name. A
+  binding call that names a switch's free ports (or cables to the next free one, as the fabric's
+  front does) would replace that.
+
+Each item says what is missing, what Bramble does today instead, and what to ask for. The
+"Source" column names the decision record and its gap number, where the detail and the evidence
+are.
+
+## The five that matter most
+
+| # | Need | What it blocks |
+|---|---|---|
+| 1 | Change a router's routes while it runs | Every route change recreates the box's router today. Tunnels between sites will change routes far more often than boxes join. |
+| 2 | `wasmnet:infra` usable in a multi-site network | The app network and the app host cannot be simulated across two sites at all. |
+| 3 | An address-translation device, and a tunnel between two fabrics | Boxes at different sites: the next rung has nothing to stand on. |
+| 4 | Create a device from component bytes, not only a catalog name | An app's component cannot come from the store, so an author cannot ship an app. |
+| 5 | Links with a rate, loss and jitter | Virtual time says nothing about moving real bytes, so the store cannot be judged for speed. |
+
+## 1. Blocks the next rungs
+
+| # | Need | Today | Ask | Source |
+|---|---|---|---|---|
+| 1 | **Router routes at run time.** The router reads its routes once and has no control interface. | The box's router is recreated through `wasmnet:infra` on every route change. Frames in flight are lost, neighbours forgotten, links renamed and captures split. | A control export on the router (`add-route`, `remove-route`), reachable as a `Control` op and as a `control` verb in `wasmnet:infra` on a device the caller owns. | 0015, gap 18 |
+| 2 | **`wasmnet:infra` in multi-site networks.** Every mutation is denied once a network has a remote device. | Splits are simulated as a partition on one site. | Allow mutations of devices on the caller's own site. | 0015, gap 22; 0017, gap 31 |
+| 3a | **An address-translation device.** There is none in the public library. | Not attempted. | A NAT device (or the router with a NAT mode), with the usual mapping and filtering behaviours selectable, so that hole punching can be tested against each. | 0015, "Toward other sites" |
+| 3b | **A tunnel between two fabrics.** `wan-port` bridges two segments at layer 2, and site sync runs one network in lockstep; neither is a box-to-box tunnel over UDP or WebRTC. | Not attempted. | A carrier device for packets between two fabrics, whose outer traffic is ordinary UDP on the simulated network, so it can cross the NAT devices. | 0015, "Toward other sites" |
+| 4 | **A device from bytes.** A device is created from a catalog name only; a controller cannot supply a component it fetched. | Images are names the embedder declares. | A spec `component` given as a content digest for which the controller supplies bytes: checked by the host, compiled once, cached per digest. | 0017, gap 26 |
+| 5a | **A rate on links.** A link has latency and an MTU; a frame of any size crosses in the same virtual time. | Virtual times count round trips only. Queue behaviour under load is tested on an in-memory network of our own. | Bandwidth per link: a serialisation delay per byte and a bounded transmit queue with drops. | 0010, gap 8 |
+| 5b | **Seeded loss and jitter on links.** | The scenario harness drops frames in the transmit hook. | Loss and jitter per link, seeded. | `PLAN.md` |
+| 6 | **Wire and unwire a cable, and change a running device, through `wasmnet:infra`.** Both are recreations. | Recreation. | `wire`, `unwire` and an in-place config change as verbs. | 0015, gap 23 |
+
+## 2. Makes the platform honest for apps
+
+| # | Need | Today | Ask | Source |
+|---|---|---|---|---|
+| 7 | **Arguments and environment for a device.** Every device's WASI context has neither. | A Deployment's `env` becomes `wasi:config` keys, with wasmnet's `app.<name>.` prefix showing through; `args` are refused. | `args` and `env` in a device spec and in `DeviceConfig`. | 0017, gap 25 |
+| 8 | **A change feed that wakes a controller.** `watch` is a feed to poll. | The app host polls once a second while a box has replicas, so a crash is seen up to a second late. | A pollable or a stream that is ready when a device the caller owns changes phase. | 0017, gap 27 |
+| 9 | **Owned devices stop with their owner.** A box that is stopped leaves its replicas running. | The app host removes leftovers at boot. | An option to stop or remove a controller's devices with it, as a power cut does. | 0017, gap 29; 0023, gap 42 |
+| 10 | **Limits per controller and per device.** Fuel is the only quota. | The app host bounds itself (8 replicas); a replica that does not bound its memory is not stopped by anything. | A limit of devices per controller, and memory per device, in the spec. | 0017, gap 30; 0018, gap 33 |
+| 11 | **A device's last lines, for its controller.** They are in the journal only. | `app-status` cannot show why a replica failed. | `logs` for a device the caller owns returning its recent stdio. | 0018, gap 34 |
+| 12 | **More than one interface per netstack.** | A node cannot be on the LAN and on its own app segment; it reaches its apps through its router like any LAN host. | Several ports in the netstack (`port<N>.ipv6`, as the router has). | 0015, gap 19 |
+| 13 | **Static routes in the netstack.** It has one default gateway per family. | A node cannot have the home router as its gateway and the app network behind its box router. | `routes` in the netstack's config, in the router's syntax. | 0015, gap 20 |
+| 14 | **A packet filter in the router.** | Who may reach a node's store interface is enforced in the node, not in the fabric. | An allow list per port: source prefix, destination, port. | 0015, gap 21 |
+
+## 3. Makes faults testable
+
+| # | Need | Today | Ask | Source |
+|---|---|---|---|---|
+| 15 | **Pause and resume a device.** `StopDevice` drops its memory. | A sleeping laptop cannot be played on wasmnet; it is tested in our own simulator only. | `Op::PauseDevice` and `ResumeDevice`, with the clock jumped on resume. | 0008, gap 2 |
+| 16 | **Reachability per pair on a switch.** A link's carrier cuts a box off from everyone. | Cuts between two boxes and partitions into groups are done in the transmit hook, by source MAC. | An op or switch config that blocks traffic between port sets, and latency per port pair. | 0008, gap 1 |
+| 17 | **A device that is gone for good.** `StopDevice` keeps it startable, and extensions are not told. | A lost box is a device stopped for ever, with its disks wiped by the harness. | `Op::RemoveDevice`, or a `destroyed` flag on stop, that extensions hear in a hook. | 0012, gap 12 |
+| 18 | **A crash at a chosen call, and a trap from outside.** A device cannot be stopped inside an import call, and no op makes a device trap. An extension's trap fails the whole network for a device the network created. | A crash during a disk write cannot be played; a replica crash is played as an operator stop and is reported `stopped`, not `crashed`. | Contain any device's trap as a crash, so an extension can crash it at a chosen call; and an operator op that makes a device trap. | 0008, gap 3; 0017, gap 28 |
+| 19 | **An embedder action at an instant.** | Disks are wiped between two `run_until` calls, a nanosecond before the scripted instant. | An op that calls an embedder closure or a network extension at a `Placement`, ordered with the instant's other ops. | 0012, gap 13 |
+
+## 4. Makes runs measurable
+
+| # | Need | Today | Ask | Source |
+|---|---|---|---|---|
+| 20 | **Peak fuel per instant.** Fuel is added to a device's meter at its next poll, so the peak cannot be read from outside. | Bounds only, from sampling at every instant. Budgets are set by trial: boxes run with 80 times the default. | `DeviceCost::peak_fuel_per_instant` and its instant; a note in the docs on what cryptography costs. | 0008, gap 4; 0010, gap 9 |
+| 21 | **Memory per device.** `DeviceCost` has none. | The node reports its own linear memory; the netstack's share is invisible. | Linear memory, current and peak, per device, summed over its instances. | 0010, gap 10 |
+| 22 | **Traffic in a window.** `LinkStats` holds whole-run totals, and both NICs of a link record every frame. | Measurements parse captures, and compare the debug text of a direction whose type is not re-exported. | `LinkStats` at a point in time or per interval; re-export `wasmnet_wire::Direction` beside `wasmnet_host::pcap`. | 0010, gap 11 |
+| 23 | **A cap on what captures keep.** Every byte of every frame is kept, twice, in memory. | Runs that move megabytes hold all of them; scenarios stay short. | A snap length per link, and a switch to turn recording off. | 0012, gap 14; `PLAN.md` |
+| 24 | **Captures that follow a device across recreations.** A recreated device's links get new names. | A router's capture is split across files. | The link's device and port in each capture's header, or one capture per device port. | 0015, gap 24 |
+
+## 5. Using wasmnet from another repository
+
+| # | Need | Today | Ask | Source |
+|---|---|---|---|---|
+| 25 | **WIT that can be used from outside the tree.** `app_bindings!` expands to paths relative to wasmnet's own `components/apps/`, and the WIT is published in no package. | Five WIT packages are copied into this repository; the build fails if they drift. | Ship the WIT in a crate whose build script exports its path, or publish the packages; make the macro usable from any crate. | 0001, gap 1 |
+| 26 | **The netstack as an artifact.** It does not build as a plain dependency, because of the smoltcp patch, and no `.wasm` is published. | Our build finds cargo's checkout of wasmnet and builds the netstack and switch there. | Release assets per revision with hashes, or upstream the two smoltcp patches. | 0001, gap 2 |
+| 27 | **A reusable build.** wasmnet's `xtask build` cannot pick components or an output directory. | Our `xtask` repeats its logic and hard-codes its package and artifact names. | `build --only <names> --out-dir <dir>`, or a documented list of component packages. | 0001, gap 3 |
+| 28 | **`wasmnet-host` re-exporting wasmtime.** | An embedder pins wasmtime's exact version and features by hand, just to name `Component`. | `pub use wasmtime;`. | 0001, gap 4 |
+| 29 | **Tool versions a tool can read.** They are in prose only. | Copied into this repository's docs. | One machine-readable place. | 0001, gap 6 |
+| 30 | **Starting a stopped device without a catalog.** | The embedder installs a resolver and names the component again, though the network already has it. | `StartDevice` reuses the component the device was made with. | 0008, gap 5 |
+
+## 6. Documentation and small behaviours
+
+| # | Need | Ask | Source |
+|---|---|---|---|
+| 31 | **An app in another repository.** `writing-an-app.md` assumes the app lives inside wasmnet. | A section on which WIT to vendor, how to build the netstack, how to compose. | 0001, gap 5 |
+| 32 | **Examples for the extension points.** `NetworkExtension` and a `HostExtension` with `init_device` had none upstream. They worked as documented. | Met: `wasmnet-disk` is one, a portable extension; Bramble's own example of the two together is gone (0020). | 0008, gap 6; 0012, gap 15 |
+| 33 | **Seeded random bytes.** WASI 0.3 says a deterministic environment must omit `get-random-bytes`; wasmnet serves it from the seed, which is what makes keys replay. | Say so in the docs, as a deliberate departure. | 0008, gap 7 |
+| 34 | **A listen backlog of 8, and a reset past it.** Linux drops such a SYN, and the retransmission gets in. | Document it, or drop the SYN. | 0013, gap 16 |
+| 35 | **What a port carries, in a capture.** | A comment per link naming its ports' protocols. Minor. | 0013, gap 17 |
+| 36 | **mDNS service browsing.** Met upstream at `29a0b49`: `wasmnet-app-kit`'s `mdns::Browser`, the `service-browse` app. Not used yet. | Nothing; use it when discovery is built. | `PLAN.md`; 0023 |
+
+## Later: real hosts
+
+Not needed until the simulation work is done, and listed so it is not forgotten (`PLAN.md`,
+"What Bramble will need from the libraries"):
+
+- a run paced by the wall clock;
+- an edge that carries frames or packets between the fabric and a real network;
+- a carrier for links between two fabrics on real machines;
+- for a site's front (0023): a frame-level edge on which a box sends and receives with a second
+  MAC (macvlan or promiscuous mode, on wired Ethernet), and multicast for mDNS across the edge.
+
+## Not wasmnet's to fix
+
+- Every IPv6 socket is v6-only, and a server listens on one address per socket. That is WASI's
+  rule. It means a server that should take both families opens two listeners (0018, gap 32).
+
+**From decision 0024 (2026-11-30), the node in a tab.** Four gaps, numbered 44 to 47 there:
+the simulator's memory grows by about 0.34 MiB per virtual second in a page, which looks like
+frame and capture records on the links the boxes wire themselves, and a page cannot turn those
+off (44); a page run cannot be paced to the wall clock (45); the transmit hook that cuts by
+MAC pair is a Rust closure, so a page has to cut with link state (46); and the TypeScript
+binding and the host kit are not published as a package an outside page can depend on (47).
+
+**From decision 0029 (2026-12-01), the page's controls and packets.** Two sites ran in a tab
+unchanged: home routers translating and forwarding, the routers' tunnels, link state on any
+link, devices added while the run goes on. Two gaps, numbered 48 and 49 there:
+
+- **48. Reading frames as they come, in a page.** The browser binding hands out a link's whole
+  capture (`Network.pcap`), so a page that shows the last frames copies and walks everything
+  the link carried so far, every time it looks. The core already keeps the frame log with an
+  index (`Network::frames_from`); the binding offers no way to it. A page needs the frames
+  since a given index, for chosen links, with each record's link, ends, time, fate and bytes.
+- **49. Capture options for the links a device makes.** A box's fabric wires its router's
+  uplink and segments through `wasmnet:infra`; those links take the default capture (every
+  frame whole) and the embedder cannot change it. The core has `Network::set_capture_defaults`;
+  the page cannot reach it. This is the capture half of gap 44, met by exposing the defaults.
+
+## What worked without change
+
+Worth saying, since this list is all asks. The embedder surface carried everything Bramble
+built: a per-box keyed store and an object disk through `NetworkExtension` and `HostExtension`
+(until wasmnet served disks itself, decision 0020),
+operator events for commands, `wasmnet:infra` for routers and app replicas, and the transmit
+hook for cuts. Every scenario replays byte for byte at every seed tried, and the two simulators
+agree wherever they were compared.

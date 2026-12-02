@@ -1,0 +1,561 @@
+// The playground (decisions 0022, 0027 and 0029): downloads and compiles the simulator and the
+// components once, starts a run in a Worker (run.ts) on load, reads what it reports (reader.ts)
+// and draws it (shelf.ts, the visitor's pane and the packet tail below). What the person does
+// goes to the run as an action. The page decides nothing a box does.
+//
+// `window.bramble` is for tests and the curious: the view, the story, the actions the run
+// carried out, a digest of its journal, and a replay of a seed and its actions in a Worker of
+// its own.
+
+import { hasJspi, JSPI_MISSING } from './codelib-web/dist/jspi.js';
+import { runInWorker, type WorkerRun } from './codelib-web/dist/worker/index.js';
+import type { ComponentSource } from './network.js';
+import { STEP_MS, type Action, type Applied, type Done, type Frame, type FromRun, type Init, type Line, type Memory, type ToRun, type Trip } from './protocol.js';
+import { Reader, T, type View, type Visit } from './reader.js';
+import { Shelf, drawBranding } from './shelf.js';
+import { NOTE_MAX, WORLD, lanName } from './world.js';
+
+interface Assets {
+  simulator: { file: string; bytes: number };
+  components: Record<string, { module: string; moduleBytes: number; componentBytes: number; coreModules: { file: string; path: string; bytes: number }[]; imports: string[]; digest: string }>;
+}
+type Loaded = { simulator: WebAssembly.Module; components: Record<string, ComponentSource>; bytes: number };
+
+const $ = (id: string) => document.getElementById(id)!;
+const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c] ?? c);
+const params = new URLSearchParams(location.search);
+/** The speed a run starts at: virtual seconds per wall second (`?speed=`). Four to one by the owner's decision 8. */
+const SPEED = Number(params.get('speed') ?? 4) || 4;
+const SEED = params.get('seed') ?? '1';
+/**
+ * The simulator's memory at which the page pauses the run and asks to start over (decision
+ * 0027): wasmnet keeps every frame's record for the whole run (0024, gap 44), and the
+ * simulator's wasm32 memory, which also holds the disks, ends at 4 GiB. The page's own
+ * history is pruned (decision 0029); this is the last resort for the simulator's.
+ */
+const MEMORY_CAP = 2 * 1024 ** 3;
+/** A step's wall time past which the page takes the simulator to have stopped keeping time. */
+const STALL_MS = 6_000;
+/** What the page keeps of the run for tests and the curious: the last lines, the memory reports, the slow steps. */
+const KEEP_LINES = 3_000;
+const KEEP_MEMORY = 600;
+/** The frames the tail shows. */
+const TAIL_LINES = 14;
+/** The notes the visitor's pane lists, the newest first (the target shows four). */
+const SHOWN_NOTES = 5;
+
+function setState(state: string): void {
+  document.body.dataset.state = state;
+}
+
+/** Fetches and compiles everything; each distinct core module once (every box embeds a netstack). */
+async function load(): Promise<Loaded> {
+  const assets = (await (await fetch('assets.json')).json()) as Assets;
+  const cores = new Map<string, { bytes: number; module?: Promise<WebAssembly.Module> }>();
+  for (const c of Object.values(assets.components)) for (const f of c.coreModules) cores.set(f.path, { bytes: f.bytes });
+  const glue = Object.values(assets.components).reduce((n, c) => n + c.moduleBytes, 0);
+  const bytes = assets.simulator.bytes + glue + [...cores.values()].reduce((n, c) => n + c.bytes, 0);
+  const simulator = WebAssembly.compileStreaming(fetch(assets.simulator.file));
+  const compile = (path: string) => {
+    const core = cores.get(path)!;
+    core.module ??= WebAssembly.compileStreaming(fetch(path));
+    return core.module;
+  };
+  const entries = await Promise.all(
+    Object.entries(assets.components).map(async ([key, c]) => {
+      const compiled = await Promise.all(c.coreModules.map(async (f) => [f.file, await compile(f.path)] as const));
+      return [key, { url: new URL(c.module, document.baseURI).href, modules: Object.fromEntries(compiled), imports: c.imports, digest: c.digest }] as const;
+    }),
+  );
+  return { simulator: await simulator, components: Object.fromEntries(entries), bytes };
+}
+
+const plain = <V>(v: V): V => JSON.parse(JSON.stringify(v, (_k, x: unknown) => (typeof x === 'bigint' ? String(x) : x instanceof Set ? [...x] : x instanceof Map ? Object.fromEntries(x) : x)));
+
+/** One live run: its Worker, its reader, and what the page draws from it. */
+class Live {
+  readonly reader = new Reader(WORLD);
+  readonly applied: Applied[] = [];
+  /** The run's last lines, as it reported them (for tests and the curious); bounded. */
+  readonly lines: Line[] = [];
+  readonly timings: Record<string, { virtualMs: number; wallMs: number }> = {};
+  memory: Memory | null = null;
+  memoryLog: { step: number; wallMs: number; memory: Memory }[] = [];
+  step = 0;
+  speed = SPEED;
+  paused = false;
+  errors: string[] = [];
+  /** How long the last step's report waited for the page to read it, in ms. */
+  lag = 0;
+  /** Steps that took the run more than two seconds (`slow`). */
+  readonly slow: Extract<FromRun, { type: 'slow' }>[] = [];
+  /** The trip the person follows, and whether it is lit on the shelf. */
+  pinned: Trip | null = null;
+  watching = false;
+  private run: WorkerRun<Done>;
+  private digestWaiters: ((d: { step: number; digest: string; entries: number }) => void)[] = [];
+  private seenVisit: Visit | null = null;
+  private t0 = performance.now();
+  private dirty = true;
+  outcome: Promise<unknown>;
+
+  constructor(
+    loaded: Loaded,
+    readonly seed: string,
+    private readonly onChange: (live: Live) => void,
+  ) {
+    this.run = runInWorker<Init, Done>(new URL('run.js', import.meta.url), {
+      init: { seed, simulator: loaded.simulator, components: loaded.components, speed: SPEED },
+      onMessage: (p) => this.message(p as FromRun),
+    });
+    this.outcome = this.run.outcome.then((o) => {
+      if (o.status === 'error') this.errors.push(o.error.message);
+      this.onChange(this);
+      return o;
+    });
+    const frame = () => {
+      if (this.dirty) {
+        this.dirty = false;
+        this.onChange(this);
+      }
+      if (!this.stopped) requestAnimationFrame(frame);
+    };
+    requestAnimationFrame(frame);
+  }
+  stopped = false;
+
+  private mark(name: string, at: number): void {
+    this.timings[name] ??= { virtualMs: Math.round(at), wallMs: Math.round(performance.now() - this.t0) };
+  }
+
+  private message(m: FromRun): void {
+    const v = this.reader.view;
+    if (m.type === 'step') {
+      this.step = m.step;
+      this.lag = Math.round(performance.timeOrigin + performance.now() - m.sent);
+      for (const l of m.lines) this.reader.line(l);
+      this.reader.frames(m.frames);
+      this.lines.push(...m.lines);
+      if (this.lines.length > KEEP_LINES) this.lines.splice(0, this.lines.length - KEEP_LINES);
+      v.now = m.ms;
+      if (WORLD.boxes.every((b, i) => b.added || v.boxes[i]!.member)) this.mark('three-members', m.ms);
+      if (v.boards.some((b) => b !== null)) this.mark('first-board', v.lastVisit?.at ?? m.ms);
+      if (v.lastVisit && v.lastVisit !== this.seenVisit) {
+        this.seenVisit = v.lastVisit;
+        shelf?.request(v.lastVisit);
+        loadbar(v.lastVisit);
+      }
+      this.dirty = true;
+    } else if (m.type === 'applied') {
+      this.applied.push(m.applied);
+      // The run carried it out at the end of its step, one millisecond after the step's deadline.
+      this.reader.applied(m.applied, m.applied.step * STEP_MS + 1);
+      this.dirty = true;
+    } else if (m.type === 'memory') {
+      this.memory = m.memory;
+      this.memoryLog.push({ step: m.step, wallMs: Math.round(performance.now() - this.t0), memory: m.memory });
+      if (this.memoryLog.length > KEEP_MEMORY) this.memoryLog.splice(0, this.memoryLog.length - KEEP_MEMORY);
+      if (m.memory.simulator > MEMORY_CAP && !this.paused) {
+        this.pause(true);
+        this.reader.view.story.push({ at: v.now, head: 'This run has filled its memory.', detail: 'The network keeps a record of every frame it carried. Start over to begin a fresh run.', cause: 'run memory' });
+      }
+      this.dirty = true;
+    } else if (m.type === 'digest') {
+      for (const w of this.digestWaiters.splice(0)) w(m);
+    } else if (m.type === 'pace') {
+      this.speed = m.speed;
+      this.paused = m.paused;
+      this.dirty = true;
+    } else if (m.type === 'slow') {
+      this.slow.push(m);
+      if (this.slow.length > 20) this.slow.shift();
+      // One step of 50 ms has taken the simulator this long: it has stopped keeping time (decision
+      // 0027, finding 3). Say so, and stop the run rather than let it spin.
+      if (m.wallMs >= STALL_MS && !this.stopped) {
+        const at = `${Math.floor(m.virtualMs / 60_000)}:${String(Math.floor((m.virtualMs / 1000) % 60)).padStart(2, '0')}`;
+        this.errors.push(`the simulator stopped advancing at ${at}`);
+        v.story.push({ at: v.now, head: 'The boxes’ clock has stopped.', detail: `The simulator in this tab stopped advancing at ${at} of the boxes’ time, a fault of the tab and not of the boxes. Start over to begin a fresh run.`, cause: 'run slow' });
+        this.stop();
+        this.onChange(this);
+      }
+    } else if (m.type === 'started') {
+      this.mark('devices', 0);
+    }
+  }
+
+  send(m: ToRun): void {
+    this.run.post(m);
+  }
+  act(a: Action): void {
+    this.send({ type: 'act', action: a });
+  }
+  pause(p: boolean): void {
+    this.paused = p;
+    this.send({ type: 'pause', paused: p });
+    this.dirty = true;
+  }
+  pin(id: string | null): void {
+    this.pinned = id === null ? null : (this.reader.view.trips.find((t) => t.id === id) ?? null);
+    this.watching = false;
+    shelf?.light([]);
+    this.dirty = true;
+  }
+  digest(): Promise<{ step: number; digest: string; entries: number }> {
+    return new Promise((r) => {
+      this.digestWaiters.push(r);
+      this.send({ type: 'digest' });
+    });
+  }
+  stop(): void {
+    this.stopped = true;
+    this.run.stop();
+  }
+}
+
+let shelf: Shelf | null = null;
+let live: Live | null = null;
+
+function loadbar(v: Visit): void {
+  const lb = $('loadbar');
+  lb.className = 'loadbar';
+  void lb.offsetWidth;
+  lb.className = `loadbar go${v.status === 200 && v.retried.length ? ' retry' : ''}`;
+}
+
+function sec(ms: number): string {
+  const s = Math.floor(ms / 1000);
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+const pad = (s: string, n: number) => (s.length >= n ? `${s.slice(0, n - 1)} ` : s + ' '.repeat(n - s.length));
+/** The shelf's name for a drawn cable, short: the same frame is seen on each cable it crosses. */
+function cableName(cable: string): string {
+  const [kind = '', n = ''] = cable.split(':');
+  const k = Number(n);
+  if (kind === 'box') return WORLD.boxes[k]?.name ?? cable;
+  if (kind === 'visitor') return `visitor@${WORLD.sites[WORLD.visitors[k]?.site ?? 0]!.label}`;
+  if (kind === 'router') return `${WORLD.sites[k]?.label ?? '?'} router`;
+  if (kind === 'uplink') return `${WORLD.sites[k]?.label ?? '?'} uplink`;
+  return cable;
+}
+function frameLine(f: Frame, pinnable: boolean): string {
+  const cls = [f.lost ? 'lost' : '', f.visit ? 'vis' : '', f.visit && pinnable ? 'pl' : ''].filter(Boolean).join(' ');
+  const at = (f.at / 1000).toFixed(3).padStart(8);
+  return `<span class="${cls}"${f.visit ? ` data-r="${esc(f.visit)}"` : ''}><span class="tm">${at} ${esc(pad(cableName(f.cable), 13))}</span> ${esc(pad(`${f.from} → ${f.to}`, 30))}${esc(pad(f.proto, 7))}${esc(f.info)}</span>`;
+}
+/**
+ * A trip as a chain of who handed it to whom, from the frames that open a connection or carry
+ * an HTTP line: visitor → barn → shed’s web server ✕ → barn → attic’s web server → barn → visitor.
+ */
+function tripLine(t: Trip): string {
+  const hops: [string, string][] = [];
+  for (const f of t.frames) {
+    const opens = /\bSYN\b/.test(f.info) && !/SYN, ACK/.test(f.info);
+    if (!opens && f.proto !== 'HTTP' && !/: HTTP /.test(f.info)) continue;
+    const hop: [string, string] = [f.from, f.to + (f.lost ? ' ✕' : '')];
+    const prev = hops[hops.length - 1];
+    if (!prev || prev[0] !== hop[0] || prev[1] !== hop[1]) hops.push(hop);
+  }
+  const c: string[] = [];
+  for (const [from, to] of hops) {
+    if (c[c.length - 1]?.replace(' ✕', '') !== from) c.push(from);
+    if (c[c.length - 1] !== to) c.push(to);
+  }
+  return `${t.id}: ${c.join(' → ')}${t.status ? ` · ${t.status}` : ''}`;
+}
+
+/** The packet tail: the latest frames on the cables, or the trip the person follows. */
+function drawTail(l: Live): void {
+  const v = l.reader.view;
+  const done = new Set(v.trips.map((t) => t.id));
+  const pn = l.pinned;
+  const rows = pn ? pn.frames : v.tail.slice(-TAIL_LINES);
+  // Rebuilt only when it changed, so a click lands on what was drawn.
+  const set = (id: string, html: string) => {
+    const e = $(id);
+    if (e.dataset.html !== html) {
+      e.dataset.html = html;
+      e.innerHTML = html;
+    }
+  };
+  set('pcap', rows.map((f) => frameLine(f, !pn && !!f.visit && done.has(f.visit))).join('\n'));
+  $('tailcap').textContent = pn ? `one visit, cable by cable · ${pn.frames.length} frames` : 'tail of every cable · live';
+  $('pinbtn').textContent = pn ? 'Back to live' : 'Follow the latest request';
+  const tr = $('trip');
+  tr.textContent = pn ? tripLine(pn) : 'Click a visit to follow its journey.';
+  tr.className = `trip${pn ? '' : ' hint'}`;
+  $('tripact').hidden = !pn;
+  // The last visits, and those among the kept ones that were retried or failed, which are worth following.
+  const answered = (t: Trip) => t.status >= 200 && t.status < 300;
+  const odd = v.trips.filter((t) => t.unanswered.length > 0 || !answered(t)).slice(-4);
+  const chips = v.trips.filter((t) => odd.includes(t) || v.trips.indexOf(t) >= v.trips.length - 6);
+  // A request with no answer is "failed" (its unanswered request is marked); one answered after an unanswered attempt, "retried".
+  const kind = (t: Trip) => (!answered(t) ? 'failed' : t.unanswered.length ? 'retried' : '');
+  set('trips', chips.length
+    ? `last visits ${chips.map((t) => `<button type="button" data-r="${esc(t.id)}" class="${kind(t)}">${esc(t.id)}${!answered(t) ? ` · ${t.status || 'no answer'}` : t.unanswered.length ? ' · retried' : ''}</button>`).join('')}`
+    : '');
+}
+
+/** The visitor's pane, the story, the steps, the verdict and the tail, from the view. */
+function draw(l: Live): void {
+  const v: View = l.reader.view;
+  shelf?.render(v, l.reader);
+  // The story: the latest line, and the two before it.
+  const story = v.story;
+  const last = story[story.length - 1];
+  if (last) {
+    $('nowh').textContent = last.head;
+    $('nowd').textContent = last.detail;
+    $('prev').textContent = story.length > 1 ? `Before that: ${story.slice(-3, -1).reverse().map((s) => s.head).join(' ')}` : '';
+  }
+  const hist = $('history');
+  const lastAt = story.length ? `${story.length}:${story[story.length - 1]!.at}` : '';
+  if (hist.dataset.last !== lastAt) {
+    hist.dataset.last = lastAt;
+    hist.innerHTML = story.map((s) => `<li value="${Math.round(s.at / 1000)}"><span>${esc(s.head)}</span> ${esc(s.detail)}</li>`).join('');
+  }
+  // The steps above.
+  for (const li of Array.from($('steps').children) as HTMLElement[]) {
+    const n = Number(li.dataset.n);
+    const done = v.step > n || (n === 3 && v.step === 4);
+    li.className = done ? 'done' : v.step === n ? 'cur' : '';
+    li.firstElementChild!.textContent = done ? '✓' : String(n);
+  }
+  const box = v.stepBox !== null ? T(WORLD.boxes[v.stepBox]!.name) : '';
+  $('step3').textContent = v.step === 4 ? (v.stepFailed ? 'It was gone for a moment, and it is back.' : v.stepWaited > 2_000 ? `Still there. ${box} is off; the browser waited ${Math.round(v.stepWaited / 1000)} s while the way in moved.` : `Still there. ${box} is off and the noticeboard did not notice.`) : 'See if it is still there.';
+  $('more').hidden = v.step !== 4;
+  $('owner').className = `owner${v.step === 1 ? ' cur' : ''}`;
+  ($('add') as HTMLButtonElement).disabled = !v.lastVisit;
+  for (const b of Array.from($('where').querySelectorAll('button')) as HTMLButtonElement[]) b.setAttribute('aria-pressed', String(Number(b.dataset.s) === v.visitorAt));
+  // The visitor's browser: what the noticeboard served at the place the visitor stands, and nothing else.
+  const site = v.visitorAt;
+  const place = WORLD.sites[site]!.place;
+  const way = v.way[site] ?? null;
+  $('addr').textContent = `http://${lanName(WORLD.app)}/`;
+  $('addr').title = way !== null ? `The way in at ${place} is ${T(WORLD.boxes[way]!.name)}` : `No box holds the way in at ${place}`;
+  const lv = [...v.visits].reverse().find((q) => q.site === site) ?? null;
+  const board = v.boards[site];
+  const page = $('page');
+  const liveEl = $('live');
+  const by = $('by');
+  const ok = (q: Visit | null) => !!q && q.status >= 200 && q.status < 300;
+  const name = (i: number | null) => (i !== null ? T(WORLD.boxes[i]?.name ?? '?') : '?');
+  let html: string;
+  if (lv && !ok(lv)) {
+    const off = l.reader.unreachable(lv);
+    const others = WORLD.sites.map((_, s) => s).filter((s) => s !== site && v.way[s] !== null);
+    const why = off
+      ? `The noticeboard cannot be reached from ${place}: every box here is off.${others.length ? ` ${T(others.map((s) => WORLD.sites[s]!.place).join(' and '))} ${others.length > 1 ? 'are' : 'is'} not affected.` : ''}`
+      : lv.failed
+        ? `The request ended: ${lv.failed}.`
+        : 'No box could answer it.';
+    html = `<h2>${lv.status ? `${lv.status} ${lv.status === 503 ? 'Service Unavailable' : lv.status === 504 ? 'Gateway Timeout' : lv.status === 502 ? 'Bad Gateway' : lv.status === 404 ? 'Not Found' : ''}` : 'This site can’t be reached'}</h2><p>${esc(why)}</p><span class="pfoot">${lv.entry !== null ? `asked through ${esc(name(lv.entry))}` : `asked ${esc(lanName(WORLD.app))}`}</span>`;
+    page.className = 'page err';
+    liveEl.className = 'live bad';
+    $('livet').textContent = 'Offline';
+    by.textContent = '';
+  } else if (board) {
+    const notes = [...board.notes].sort((a, b) => b.at - a.at || (a.id < b.id ? 1 : -1));
+    const age = (at: number) => {
+      const s = Math.max(0, (v.now - at) / 1000);
+      return s < 6 ? 'just now' : s < 120 ? `${Math.floor(s / 5) * 5} s ago` : `${Math.floor(s / 60)} min ago`;
+    };
+    const items = notes.slice(0, SHOWN_NOTES).map((n) => {
+      const apart = l.reader.apartAt(n.at);
+      const from = T(WORLD.sites.find((x) => x.label === n.site)?.label ?? n.site ?? '?');
+      return `<li data-id="${esc(n.id)}" data-copied="${n.copied}" data-apart="${apart}"><span class="np${n.site === WORLD.sites[1]?.label ? ' cabin' : ''}">${esc(from)}</span><span class="nt">${esc(n.text)}${apart ? '<small>added while the places were apart</small>' : ''}${n.copied ? '' : '<small>saved here, not yet copied to a second box</small>'}</span><span class="nw">${age(n.at)}</span></li>`;
+    });
+    const caught = v.caught && v.caught.site === site && v.now - v.caught.at < 60_000;
+    const foot = [`${notes.length === 1 ? '1 note' : `${notes.length} notes`} here${notes.length > SHOWN_NOTES ? `, the newest ${SHOWN_NOTES} shown` : ''}`];
+    if (caught) foot.push('caught up after the places were joined again');
+    if (board.unavailable) foot.push(`${board.unavailable} more that no box here can give now`);
+    html = `${items.length ? `<ol class="notes">${items.join('')}</ol>` : '<p class="empty">No notes yet. Write the first one.</p>'}<span class="pfoot">${esc(foot.join(' · '))}</span>`;
+    page.className = 'page';
+    liveEl.className = 'live';
+    $('livet').textContent = 'Online';
+    const retried = !!lv && lv.retried.length > 0;
+    by.textContent = retried ? `${[...new Set(lv!.retried)].map((i) => name(i)).join(', ')} did not answer → ${name(lv!.by)}` : `${way !== null ? `in through ${name(way)} · ` : ''}answered by ${name(board.by)}`;
+    by.classList.toggle('retry', retried);
+  } else {
+    html = `<p>${!v.boxes.every((b) => b.member || b.power === 'absent') ? 'Waiting for the boxes…' : lv ? 'Asking for the board…' : `Waiting for ${esc(lanName(WORLD.app))}…`}</p>`;
+    page.className = 'page wait';
+  }
+  if (page.dataset.html !== html) {
+    page.dataset.html = html;
+    page.innerHTML = html;
+  }
+  // The person's last note, as the app answered it.
+  const sent = v.sent.at(-1);
+  const st = $('sent');
+  const said = !sent
+    ? ''
+    : sent.state === 'sending'
+      ? 'Sending your note…'
+      : sent.state === 'safe'
+        ? 'Added, and copied to a second box.'
+        : sent.state === 'stored'
+          ? 'Added. Saved here, not yet copied to a second box.'
+          : sent.state === 'failed'
+            ? 'No answer yet. Sending it again, under the same id.'
+            : 'The noticeboard refused it.';
+  if (st.textContent !== said) st.textContent = said;
+  // The verdict, and the requests since the last thing done.
+  const inc = v.incident;
+  let vt = '';
+  let vc = '';
+  if (inc) {
+    const who = inc.what === 'place' ? WORLD.sites[inc.site!]!.place : T(WORLD.boxes[inc.box!]!.name);
+    const what = inc.what === 'place' ? `${T(who)} is cut off` : inc.what === 'cable' ? `${who}’s cable is out` : `${who} lost power`;
+    if (!inc.total) [vt, vc] = [`${what}. Is the noticeboard still up?`, 'ask'];
+    else if (inc.ok === inc.total) [vt, vc] = [inc.what === 'place' ? `Still online at ${place}.` : `Still online without ${who}.`, 'ok'];
+    else if (lv && !ok(lv)) [vt, vc] = [`The noticeboard is down at ${place}.`, 'bad'];
+    else [vt, vc] = ['Back online. Some requests went unanswered.', 'warn'];
+  }
+  const ve = $('verdict');
+  if (ve.textContent !== vt) {
+    ve.textContent = vt;
+    ve.className = `verdict ${vc}`;
+  }
+  $('since').textContent = v.since.total || v.since.label ? `${v.since.ok} of ${v.since.total} requests answered${v.since.label ? ` ${v.since.label}` : ''}.` : '';
+  const tape = (n: number) => v.visits.slice(-n).map((q) => `<span class="tick${ok(q) ? (q.retried.length ? ' retried' : '') : ' fail'}"></span>`).join('');
+  $('tape').innerHTML = tape(44);
+  $('tape2').innerHTML = tape(26);
+  $('barstat').textContent = lv && ok(lv) ? `Online at ${place} · ${name(lv.by)}` : lv ? `Offline at ${place}` : '';
+  drawTail(l);
+  // The run's own line.
+  $('pause').textContent = l.paused ? 'Resume' : 'Pause';
+  ($('speed') as HTMLSelectElement).value = String(l.speed);
+  const mem = l.memory ? ` · memory ${Math.round(l.memory.simulator / 2 ** 20)} MiB` : '';
+  $('runline').textContent = `the boxes’ clock ${sec(v.now)}${l.paused ? ', paused' : ` · ${l.speed}× real time`}${mem}${l.errors.length ? ` · stopped: ${l.errors[0]}` : ''}`;
+}
+
+async function main(): Promise<void> {
+  drawBranding();
+  if (!hasJspi()) {
+    setState('unsupported');
+    $('nowh').textContent = 'This browser cannot run the boxes.';
+    $('nowd').textContent = `${JSPI_MISSING} The playground runs in Chromium-based browsers for now.`;
+    return;
+  }
+  const t0 = performance.now();
+  let loaded: Loaded;
+  try {
+    loaded = await load();
+  } catch (err) {
+    setState('error');
+    $('nowh').textContent = 'Loading failed.';
+    $('nowd').textContent = err instanceof Error ? err.message : String(err);
+    return;
+  }
+  const loadMs = Math.round(performance.now() - t0);
+  const box = (i: number) => live?.reader.view.boxes[i];
+  shelf = new Shelf(WORLD, {
+    plug: (i) => live && box(i)?.power !== 'absent' && live.act(box(i)!.power === 'off' ? { kind: 'plug', box: i } : { kind: 'unplug', box: i }),
+    cable: (i) => live && box(i) && live.act({ kind: 'cable', box: i, up: !box(i)!.cable }),
+    uplink: (s) => live && live.act({ kind: 'uplink', site: s, up: !live.reader.view.uplinks[s] }),
+    add: (i) => live?.act({ kind: 'add', box: i }),
+    invite: (i) => live?.act({ kind: 'invite', box: i }),
+  });
+  // The run reads the cables' captures only while the tail is on screen (frames.ts says why).
+  let tailSeen = false;
+  const start = () => {
+    live?.stop();
+    live = new Live(loaded, SEED, draw);
+    live.send({ type: 'tail', want: tailSeen });
+    setState('running');
+    draw(live);
+  };
+  start();
+  new IntersectionObserver((seen) => {
+    tailSeen = seen.some((e) => e.isIntersecting);
+    live?.send({ type: 'tail', want: tailSeen });
+  }).observe($('trail'));
+  $('owner').addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const input = $('note-text') as HTMLInputElement;
+    const t = input.value.trim().slice(0, NOTE_MAX);
+    if (!t || !live) return input.focus();
+    // The note's id is the page's: 32 lower-case hex digits, so sending it again names the same note.
+    const id = crypto.randomUUID().replace(/-/g, '');
+    live.act({ kind: 'note', id, text: t });
+    input.value = '';
+  });
+  $('where').addEventListener('click', (ev) => {
+    const b = (ev.target as HTMLElement).closest('button[data-s]') as HTMLElement | null;
+    if (b && live) live.act({ kind: 'move', site: Number(b.dataset.s) });
+  });
+  const follow = (ev: Event) => {
+    const b = (ev.target as HTMLElement).closest('[data-r]') as HTMLElement | null;
+    if (b && live && !live.pinned && live.reader.view.trips.some((t) => t.id === b.dataset.r)) live.pin(b.dataset.r!);
+  };
+  $('pcap').addEventListener('click', follow);
+  $('trips').addEventListener('click', follow);
+  $('pinbtn').addEventListener('click', () => {
+    if (!live) return;
+    if (live.pinned) live.pin(null);
+    else if (live.reader.view.trips.length) live.pin(live.reader.view.trips.at(-1)!.id);
+    else live.send({ type: 'frames' });
+  });
+  $('watch').addEventListener('click', () => {
+    const t = live?.pinned;
+    if (!t || !live || !shelf) return;
+    live.watching = true;
+    shelf.light(t.cables);
+    document.querySelector('.room')?.scrollIntoView({ behavior: 'auto', block: 'center' });
+    shelf.watch(t.cables, [...new Set(t.frames.filter((f) => f.lost).map((f) => f.cable))]);
+    draw(live);
+  });
+  $('pause').addEventListener('click', () => live?.pause(!live.paused));
+  $('speed').addEventListener('change', (e) => live?.send({ type: 'speed', speed: Number((e.target as HTMLSelectElement).value) }));
+  $('reset').addEventListener('click', start);
+
+  (window as unknown as { bramble: unknown }).bramble = {
+    loadMs,
+    world: WORLD,
+    bytes: loaded.bytes,
+    seed: () => live?.seed,
+    /** The view as plain data. */
+    view: () => {
+      if (!live) return null;
+      const v = live.reader.view;
+      const r = live.reader;
+      const held = r.notesHeld();
+      return plain({ ...v, boxes: v.boxes.map((b, i) => ({ ...b, status: r.status(b), notes: held[i] })), step: v.step, applied: live.applied, timings: live.timings, memory: live.memory, runStep: live.step, errors: live.errors, pinned: live.pinned?.id ?? null });
+    },
+    /** The page's own bookkeeping: how much of each kept history it holds now (decisions 0029 and 0032). */
+    kept: () => {
+      if (!live) return null;
+      const v = live.reader.view;
+      return { story: v.story.length, visits: v.visits.length, tail: v.tail.length, trips: v.trips.length, lines: live.lines.length, memoryLog: live.memoryLog.length, applied: live.applied.length, history: $('history').childElementCount, sent: v.sent.length, apart: v.apart.length };
+    },
+    memoryLog: () => live?.memoryLog ?? [],
+    lines: () => live?.lines ?? [],
+    slow: () => ({ lag: live?.lag, slow: live?.slow ?? [] }),
+    act: (a: Action) => live?.act(a),
+    pause: (p: boolean) => live?.pause(p),
+    /** Ends the live run and frees its Worker (a replay beside a live run needs room for both). */
+    stop: () => live?.stop(),
+    speed: (s: number) => live?.send({ type: 'speed', speed: s }),
+    digest: () => live?.digest(),
+    /** Runs `seed` with `script` in a Worker of its own, as fast as it can, to `untilStep`; answers its digest, and when each box said `booted`. */
+    replay: async (seed: string, script: Applied[], untilStep: number, timeoutMs = 600_000) => {
+      const seen: { slow: FromRun[]; step: number; booted: { at: number; device: string }[] } = { slow: [], step: 0, booted: [] };
+      const run = runInWorker<Init, Done>(new URL('run.js', import.meta.url), {
+        init: { seed, simulator: loaded.simulator, components: loaded.components, speed: 0, script, untilStep },
+        timeoutMs,
+        onMessage: (p) => {
+          const m = p as FromRun;
+          if (m.type === 'step') {
+            seen.step = m.step;
+            for (const l of m.lines) if (l.rec === 'out' && l.kind === 'booted') seen.booted.push({ at: l.at, device: l.device });
+          }
+          if (m.type === 'slow') seen.slow.push(m);
+        },
+      });
+      const o = await run.outcome;
+      return o.status === 'ok' ? { ...o.value, slow: seen.slow, booted: seen.booted } : { error: o.status === 'error' ? o.error.message : o.status, step: seen.step, slow: seen.slow, booted: seen.booted };
+    },
+  };
+}
+
+void main();

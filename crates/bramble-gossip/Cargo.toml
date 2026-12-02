@@ -1,0 +1,17 @@
+[package]
+name = "bramble-gossip"
+version = "0.0.0"
+description = "How grants spread and who is alive in a Bramble mesh: one sans-IO state machine per node."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bramble-membership.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

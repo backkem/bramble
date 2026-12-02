@@ -1,0 +1,42 @@
+[package]
+name = "bramble-disk"
+version = "0.0.0"
+description = "A box's disks as the node asks for them: a component that serves bramble:node/state and bramble:node/objects over two of wasmnet's disks (wasi:keyvalue and wasmnet:keyvalue-ext), and the key encoding the two sides share."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A component composed in front of the node (`compositions/bramble-node.wac`, decision 0020): it
+# exports `bramble:node/state` and `bramble:node/objects` and imports `wasi:keyvalue/store` and
+# `wasmnet:keyvalue-ext/ordered` over the box's disks `state` and `objects`. It is the only part
+# of a box that names the disk interfaces, so the node keeps its own. `src/lib.rs` is the logic
+# (the key encoding, the per-call limits), tested natively and inside wasmtime; the scenario
+# harness reads the boxes' disks back through the same encoding. `src/component.rs` is the
+# glue, compiled for wasm only.
+
+[lib]
+# The artifact is `bramble_disk.wasm`; the scenario harness uses the library.
+name = "bramble_disk"
+crate-type = ["cdylib", "rlib"]
+
+# Built as a component by `cargo run -p xtask -- build`; compositions name it `bramble:disk`.
+[package.metadata.component]
+package = "bramble:disk"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wit-bindgen = { workspace = true, features = ["macros", "realloc"] }
+
+[dev-dependencies]
+proptest.workspace = true
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
+# wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module
+# (`component.rs`). Our own code stays free of it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

@@ -1,39 +1,39 @@
 # Node and connectivity
 
-Potential direction. See [README.md](README.md) for framing.
+Potential direction, partly built. See [README.md](README.md) for framing. *Built* marks what exists today; the rest is intent.
 
 ## What runs on a node
 
-One static binary on any existing Linux. A bootable image comes later. Rust is the likely language, since Wasmtime, smoltcp and Commonware are Rust. go-lp2p stays the spec playground.
+A set of WebAssembly components on WASI 0.3, the same bytes on every host, always on [wasmnet](https://github.com/backkem/wasmnet)'s virtual network, whose TCP/IP stack serves the node's sockets. What differs per host is only how that network is wired to real infrastructure: in tests and in a browser tab, not at all (everything is simulated); on a real box, by a small host program, one static binary on any existing Linux, which wires the fabric to the box's network and keeps its disks. *Built:* the components, on the simulated network. *Intent:* the host program for real boxes, and a bootable image later. Rust is the language.
 
 | Layer | Job | Possible source |
 |---|---|---|
-| Identity | Per-node key generated at first boot; signed member list | New; LP2P pairing as the ceremony |
-| Links | mDNS discovery, mutually authenticated QUIC | Open Screen Protocol (openscreen-rs as a starting point) |
-| Gossip | Membership, health, desired state | New, written against simulation-friendly runtime traits |
-| Store | Independent disks, replicated objects, S3 API | See [storage.md](storage.md) |
-| Host | Wasmtime, one virtual network per app | [wasmnet](https://github.com/backkem/wasmnet) |
-| Reconciler | Runs whatever desired state assigns to this node | New |
-| Gateway | Serves the dashboard, routes HTTP to apps | New |
+| Identity | Per-node key generated at first boot; signed member list | *Built:* an Ed25519 key per node and a set of signed grants (`bramble-membership`); the first box is claimed, others join by an invite from any member |
+| Links | Discovery, mutually authenticated links | *Built:* [karyon](https://github.com/karyontech/karyon)'s `karyon_p2p` over TCP, whose transport proves each end's node id; not encrypted yet. *Intent:* encryption, and mDNS discovery |
+| Gossip | Membership, health, desired state | *Built:* `bramble-gossip` (grants and health) and `bramble-state` (a replicated map for desired state), sans-IO state machines |
+| Store | Independent disks, replicated objects, S3 API | *Built:* `bramble-store` and an S3-shaped HTTP interface; see [storage.md](storage.md) |
+| Host | Wasmtime, one virtual network per app | wasmnet. *Built:* an app network with a segment and a subnet per box, which every app on the box shares, and a router per box |
+| Reconciler | Runs whatever desired state assigns to this node | *Built:* `bramble-apps` and the node's app host, which runs each replica as a device of its own |
+| Gateway | Serves the dashboard, routes HTTP to apps | *Built:* a layer 7 router in every node, and a front per place that answers apps' LAN names. *Intent:* the dashboard |
 
 ## Node to node
 
-- **Same LAN:** mDNS finds peers, QUIC connects them, the member list says which keys to accept.
-- **First node:** advertises as unclaimed; the first browser to reach it claims it.
-- **Later nodes:** "add a node" in the dashboard produces an install one-liner or image carrying the mesh public key and a one-time join token. The box boots and joins without a ceremony.
-- **Across sites:** relay through any node with two interfaces first. NAT traversal through a signalling server later.
+- **Same LAN:** mDNS finds peers, links connect them, the member list says which keys to accept. *Built:* links and the member list; a new box is given a member's address instead of finding it.
+- **First node:** advertises as unclaimed; the first browser to reach it claims it. *Built:* the `claim` command on the node; a browser that claims is intent.
+- **Later nodes:** "add a node" in the dashboard produces an install one-liner or image carrying the mesh public key and a one-time join token. The box boots and joins without a ceremony. *Built:* the token (an invite from any member, presented to any member it can reach); the dashboard and the installer are intent.
+- **Across sites:** *Built:* boxes at two places behind home routers reach each other over tunnels between those routers, directly where one side is reachable and otherwise through a member both can reach. NAT traversal through a signalling server later.
 
 ## Browser to mesh
 
 A ladder, because LP2P and Local HTTPS are not in browsers yet.
 
-1. **Plain `http://bramble.local`.** Served by whichever node answers. Enough for a dashboard. Not a secure context: no passkeys, no service worker.
+1. **Plain `http://<app>.local`.** Served by whichever node holds the place's way in. *Built:* a front per place that answers each app's LAN name (`noticeboard.local`) by mDNS at an address that moves to a live box. Not a secure context: no passkeys, no service worker.
 2. **PWA on a real HTTPS origin.** Connects to the local node over WebTransport with a pinned certificate hash. Gives passkeys and offline use after the first load. The PWA must be loaded once from the internet. Local network permission prompts and Safari support need testing.
-3. **LP2P and Local HTTPS.** Free once browsers ship them, since the node already speaks OSP.
+3. **LP2P and Local HTTPS.** Free once browsers ship them. The Open Screen Protocol, once the plan for links between nodes, would be the browser-facing listener only: nodes speak karyon to each other.
 
 ## Later
 
-- **Browser tab or phone as a node:** component host and network stack in a tab, a data channel or WebTransport as the link, a service worker mapping fetches onto mesh sockets. Prior art: [wasmnet](https://github.com/backkem/wasmnet) already runs its network in a tab, and [codelib-web](https://github.com/backkem/codelib/tree/main/web) hosts components in a Worker.
+- **Browser tab or phone as a node:** component host and network stack in a tab, a data channel or WebTransport as the link, a service worker mapping fetches onto mesh sockets. *Built:* the node's components run in a tab on wasmnet's network there (the [playground](https://backkem.github.io/bramble/)), and a box may say it is low power or ephemeral, so that it holds copies and serves only when its place has nothing else. A tab as a member of a real mesh is intent.
 - **Phone as witness:** a vote-only member for two-node meshes (see [coordination.md](coordination.md)).
-- **Multi-hop overlay:** open whether identity-addressed streams are enough or an IP overlay with a routing protocol is needed.
+- **Multi-hop overlay:** open whether identity-addressed streams are enough or an IP overlay with a routing protocol is needed. *Built so far:* an IP overlay of wasmnet's: system addresses for the boxes, app subnets routed between them, tunnels between places.
 - **Passkey as the owner credential.**

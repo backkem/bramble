@@ -1,0 +1,36 @@
+[package]
+name = "bramble-fabric"
+version = "0.0.0"
+description = "The box's fabric as the node asks things of it: a component that serves bramble:node/fabric (program the box's router) over wasmnet's in-world controller interface, wasmnet:infra."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A component composed into the box beside the netstack and the node (`compositions/bramble-node.wac`):
+# it exports `bramble:node/fabric` and imports `wasmnet:infra/devices` and `wasi:config/store`.
+# It is the only part of a box that names wasmnet's interfaces, so the node imports nothing
+# wasmnet-specific. `src/lib.rs` is the logic (its config, the router's device spec), tested
+# natively and inside wasmtime; `src/component.rs` is the glue, compiled for wasm only.
+
+[lib]
+# The artifact is `bramble_fabric.wasm`.
+name = "bramble_fabric"
+crate-type = ["cdylib"]
+
+# Built as a component by `cargo run -p xtask -- build`; compositions name it `bramble:fabric`.
+[package.metadata.component]
+package = "bramble:fabric"
+
+[dependencies]
+# The deterministic CBOR of wasmnet:infra's device specs, from the same wasmnet revision.
+wasmnet-det-cbor.workspace = true
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async"] }
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

@@ -1,0 +1,110 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/*",
+    "components/bramble-appnet",
+    "components/bramble-client",
+    "components/bramble-disk",
+    "components/bramble-fabric",
+    "components/bramble-front",
+    "components/bramble-facts",
+    "components/bramble-node",
+    "components/karyon-wasi",
+    # Apps: `bramble-app-<name>` in `apps/<name>/`.
+    "apps/pages",
+    "apps/noticeboard",
+    "xtask",
+]
+# Plain `cargo build` and `cargo test` stay native and fast: the protocol crates. Components
+# are wasm32-wasip2 artifacts built by `cargo run -p xtask -- build`; `--workspace` checks and
+# tests every member natively.
+default-members = ["crates/*"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.98"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# Keep target/ small: line tables still give useful backtraces.
+[profile.dev]
+debug = "line-tables-only"
+
+# Optimised dependencies in dev builds: property tests and wasmtime are far slower without.
+[profile.dev.package."*"]
+opt-level = 3
+
+# Protocol crates. Pure Rust, no ambient I/O. Keep this list short: a little copying is
+# better than a small dependency.
+[workspace.dependencies]
+# The crates of this workspace that others build on.
+bramble-membership = { path = "crates/bramble-membership" }
+bramble-gossip = { path = "crates/bramble-gossip" }
+bramble-state = { path = "crates/bramble-state" }
+bramble-store = { path = "crates/bramble-store" }
+bramble-apps = { path = "crates/bramble-apps" }
+# Ed25519 for node keys and grant signatures. `zeroize` wipes secret keys on drop. No
+# randomness features: keys are made from bytes the caller supplies.
+ed25519-dalek = { version = "3.0", default-features = false, features = ["zeroize"] }
+sha2 = { version = "0.11", default-features = false }
+# Property tests, native and inside wasmtime. No fork or timeout features: those need processes.
+proptest = { version = "1.11", default-features = false, features = ["std"] }
+
+# Components. Exact pins, matching the wasmnet revision this tree depends on: guest and host
+# must agree on the async ABI. Every wasmnet dependency names the same revision, and
+# `cargo run -p xtask -- build` builds wasmnet's own components (netstack, switch, router) from
+# that checkout, with wasmnet's own lockfile; it finds the checkout through `wasmnet-det-cbor`.
+#
+# Guest bindings, as wasmnet pins them: wit-bindgen 0.61.1 and the WASI 0.3 bindings of
+# wasip3 0.8.0 run unchanged on wasmtime 50.
+wit-bindgen = { version = "=0.61.1", default-features = false }
+wasip3 = { version = "=0.8.0", default-features = false }
+#
+# karyon, for node-to-node links (decisions 0005 and 0021). From crates.io, exact versions,
+# without a rustls provider: both providers need a C compiler that targets wasm, and a node's
+# transport brings its own peer authentication. The `tokio` feature gives karyon its locks and
+# I/O traits; its tasks and timers come from the component (`Executor::from(runtime)`).
+karyon_core = { version = "=2.0.1", default-features = false, features = ["tokio"] }
+# `tls` only for `ByteStream::peer_certificates`, by which the transport hands karyon the
+# certificate it proved; no TLS is run.
+karyon_net = { version = "=2.5.1", default-features = false, features = ["tokio", "framing", "tls"] }
+# The peer-to-peer layer: handshake and protocol negotiation, one session per peer, the `Ping`
+# keep-alive, peer events, `AccessControl` and `Discovery`. On wasm it has no transports of its
+# own: it dials and listens only through the node's.
+karyon_p2p = { version = "=2.1.1", default-features = false, features = ["tokio"] }
+# The certificate type of `ByteStream::peer_certificates`, at the version karyon's tree has.
+rustls-pki-types = { version = "=1.16.0", default-features = false, features = ["alloc"] }
+# The I/O traits of karyon's `ByteStream` on its `tokio` feature, and the in-memory pipe a
+# transport hands karyon. No runtime features: nothing here drives a tokio runtime.
+tokio = { version = "=1.54.1", default-features = false, features = ["io-util", "sync"] }
+# karyon's `Transport` and `TransportListener` are `#[async_trait]` traits.
+async-trait = "=0.1.92"
+# karyon's `Runtime` and `Transport` inside a WASI 0.3 component (decision 0005), shared by the
+# components that run karyon.
+karyon-wasi = { path = "components/karyon-wasi" }
+# The node facts record (decision 0010): written by the node, read by the store and the
+# reconciler.
+bramble-facts = { path = "components/bramble-facts" }
+# The app network's records in the shared map (decision 0015): each box's network and each
+# replica's endpoint, written by the node and, later, by the app reconciler.
+bramble-appnet = { path = "components/bramble-appnet" }
+# The deterministic CBOR of wasmnet:infra's device specs, for the component that programs a
+# box's router (decision 0015). From the same wasmnet revision as the others; no_std, no
+# dependencies of its own.
+wasmnet-det-cbor = { git = "https://github.com/backkem/wasmnet", rev = "29a0b491c2a620ceaf458e36d31d7e1fb6241fd2" }
+# HTTP/1.x request and response heads, for the node's store interface and the client device
+# (decision 0013). The parser wasmnet's HTTP apps use, at the version wasmnet's lockfile has;
+# no_std, no dependencies of its own.
+httparse = { version = "=1.10.1", default-features = false }
+# What a front device (decision 0030) is built with, from the same wasmnet revision as the
+# others: the bindings of wasmnet's app world, and its DNS codec for mDNS.
+wasmnet-app-kit = { git = "https://github.com/backkem/wasmnet", rev = "29a0b491c2a620ceaf458e36d31d7e1fb6241fd2" }
+wasmnet-wire = { git = "https://github.com/backkem/wasmnet", rev = "29a0b491c2a620ceaf458e36d31d7e1fb6241fd2" }

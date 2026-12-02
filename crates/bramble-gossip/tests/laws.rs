@@ -1,0 +1,564 @@
+//! The laws of gossip, as property tests over generated topologies and schedules, on the
+//! in-test network of `common` (no delay on links, any interleaving across them).
+
+mod common;
+
+use std::collections::BTreeSet;
+
+use bramble_gossip::{Event, Health, Input, Node, Output, Time};
+use bramble_membership::{GrantSet, Invite, NodeId};
+use common::*;
+use proptest::prelude::*;
+
+const SIZES: [usize; 4] = [2, 3, 5, 9];
+
+fn size() -> impl Strategy<Value = usize> {
+    (0..SIZES.len()).prop_map(|i| SIZES[i])
+}
+
+/// A size, a connected topology on it, delivery noise and choices.
+type Shape = (usize, Vec<(usize, usize)>, Vec<u32>, Vec<u32>);
+
+/// Generates a [`Shape`].
+fn shape() -> impl Strategy<Value = Shape> {
+    size().prop_flat_map(|n| {
+        (
+            Just(n),
+            proptest::collection::vec(any::<u32>(), n),
+            proptest::collection::vec((any::<u32>(), any::<u32>()), 0..n),
+            proptest::collection::vec(any::<u32>(), 1..64),
+            proptest::collection::vec(any::<u32>(), 16),
+        )
+            .prop_map(|(n, parents, extra, noise, picks)| {
+                (n, topology(n, &parents, &extra), noise, picks)
+            })
+    })
+}
+
+fn all_ids(net: &Net) -> BTreeSet<NodeId> {
+    (0..net.len()).map(|i| net.id(i)).collect()
+}
+
+fn members_of(node: &Node) -> BTreeSet<NodeId> {
+    node.grants().unwrap().resolve().iter().copied().collect()
+}
+
+/// Whether health through `h` hops is sure. A relay passes beats on at its own heartbeat, so
+/// a beat ages by up to a heartbeat interval at each one, and here (links deliver at once) a
+/// live member's latest beat is at most `h + 1` intervals old. Farther than this, a live
+/// member may look `suspect` now and then.
+fn near(h: u64) -> bool {
+    (h + 1) * HB < SUSPECT
+}
+
+proptest! {
+    #![proptest_config(config(24))]
+
+    /// After one claim and the joins, with the network connected and quiet, every node is a
+    /// member with the same digest and the same members. No timer is needed for this: with
+    /// links that deliver at once, joins and sync finish at the instant of the last command.
+    /// A few heartbeats later, every member is `up` on every node near enough ([`near`]), and
+    /// not `down` on any.
+    #[test]
+    fn claims_and_joins_converge((n, edges, noise, picks) in shape()) {
+        let mut net = mesh(n, &edges, &picks, noise);
+        let digest = net.node(0).grants().unwrap().digest();
+        for i in 0..n {
+            prop_assert!(net.is_member(i), "node {i} did not join");
+            prop_assert_eq!(net.node(i).grants().unwrap().digest(), digest);
+            prop_assert_eq!(members_of(net.node(i)), all_ids(&net));
+        }
+        net.advance(u64::try_from(n).unwrap() * HB + HB);
+        for j in 0..n {
+            for (i, h) in hops(n, &edges, j).into_iter().enumerate() {
+                let health = net.node(i).health(&net.id(j));
+                if near(h.unwrap()) {
+                    prop_assert_eq!(health, Some(Health::Up), "{} on {}", j, i);
+                } else {
+                    prop_assert_ne!(health, Some(Health::Down), "{} on {}", j, i);
+                }
+            }
+        }
+    }
+
+    /// Nodes that start from different grant sets of one mesh end with the union, whatever
+    /// the interleaving of deliveries across links: the same digest, members, stored bytes
+    /// and conflicts on every node, for every interleaving.
+    #[test]
+    fn any_interleaving_gives_the_same_state(
+        (n, edges, noise, picks) in shape(),
+        other_noise in proptest::collection::vec(any::<u32>(), 1..64),
+        uses in proptest::collection::vec((any::<u8>(), 0..3u8, any::<u8>()), 0..12),
+    ) {
+        let _ = picks;
+        // A base mesh of all n nodes, then each node admits outsiders on its own copy, with
+        // tokens from a small shared pool: concurrent uses of one token for different nodes.
+        let mut base = GrantSet::claim(&key_of(0), [0x5e; 32]);
+        for i in 1..n {
+            let invite = base.invite(&key_of(0), [u8::try_from(i).unwrap(); 16]).unwrap();
+            base.admit(&key_of(0), &invite, key_of(i).node_id()).unwrap();
+        }
+        let pool: Vec<Invite> =
+            (0..3u8).map(|t| base.invite(&key_of(0), [0xa0 + t; 16]).unwrap()).collect();
+        let mut sets = vec![base.clone(); n];
+        for &(who, token, subject) in &uses {
+            let i = usize::from(who) % n;
+            let _ = sets[i].admit(&key_of(i), &pool[usize::from(token)], outsider(subject % 8).node_id());
+        }
+        let mut union = sets[0].clone();
+        for set in &sets[1..] {
+            union.merge(set).unwrap();
+        }
+        let disks: Vec<Option<Vec<u8>>> = (0..n)
+            .map(|i| Some(stored(entropy(i), 1, Some(&sets[i]), None)))
+            .collect();
+
+        let run = |noise: Vec<u32>| {
+            let mut net = Net::booted(disks.clone()).with_noise(noise);
+            for &(a, b) in &edges {
+                net.connect(a, b);
+            }
+            net.deliver_all();
+            (0..n)
+                .map(|i| {
+                    let node = net.node(i);
+                    let set = node.grants().unwrap();
+                    (set.digest(), set.resolve(), net.slots[i].disk.last().cloned())
+                })
+                .collect::<Vec<_>>()
+        };
+        let first = run(noise);
+        let second = run(other_noise);
+        prop_assert_eq!(&first, &second);
+        for (digest, members, _) in &first {
+            prop_assert_eq!(*digest, union.digest());
+            prop_assert_eq!(members, &union.resolve());
+        }
+    }
+
+    /// A silenced node becomes `suspect`, then `down`, on every other node within the stated
+    /// bounds, including nodes with no link to it (relays pass its beats on with their age, so
+    /// with links that deliver at once, no later than on its neighbours); and `up` again soon
+    /// after it returns. A node too far for health to be sure ([`near`]) may have seen it
+    /// `suspect` now and then already, but is no later.
+    #[test]
+    fn silence_is_suspect_then_down_everywhere((n, edges, noise, picks) in shape()) {
+        let mut net = mesh(n, &edges, &picks, noise);
+        net.advance(u64::try_from(n).unwrap() * HB + HB);
+        let victim = picks[0] as usize % n;
+        let v = net.id(victim);
+        let dist = hops(n, &edges, victim);
+
+        let t = net.now;
+        net.isolate(victim);
+        net.advance(DOWN + u64::try_from(n).unwrap() * HB);
+        for i in (0..n).filter(|&i| i != victim) {
+            let h = dist[i].unwrap();
+            let suspect = net.health_events(i, v, Health::Suspect, t);
+            let down = net.health_events(i, v, Health::Down, t);
+            prop_assert_eq!(down.len(), 1, "node {} down events {:?}", i, down);
+            prop_assert!(suspect.iter().all(|&at| at <= t + SUSPECT),
+                "node {} at {} hops: suspect at {:?} after silence at {}", i, h, suspect, t);
+            // Its last beat rose at most a heartbeat before `t`, and reached this node at most
+            // `h` heartbeats later.
+            let earliest = if near(h) { HB } else { (h + 1) * HB };
+            prop_assert!(down[0] >= t + DOWN - earliest && down[0] <= t + DOWN,
+                "node {} at {} hops: down at {} after silence at {}", i, h, down[0], t);
+            if near(h) {
+                prop_assert_eq!(suspect.len(), 1, "node {} suspect events {:?}", i, suspect);
+                prop_assert!(suspect[0] >= t + SUSPECT - HB,
+                    "node {} at {} hops: suspect at {} after silence at {}", i, h, suspect[0], t);
+            }
+            prop_assert_eq!(net.node(i).health(&v), Some(Health::Down));
+        }
+
+        let r = net.now;
+        for &(a, b) in &edges {
+            if a == victim || b == victim {
+                net.connect(a, b);
+            }
+        }
+        net.deliver_all();
+        net.advance(u64::try_from(n).unwrap() * HB);
+        for i in (0..n).filter(|&i| i != victim && near(dist[i].unwrap())) {
+            let h = dist[i].unwrap();
+            let up = net.health_events(i, v, Health::Up, r);
+            prop_assert!(!up.is_empty() && up[0] <= r + h * HB,
+                "node {} at {} hops: up again at {:?} after return at {}", i, h, up, r);
+        }
+    }
+
+    /// A member silent since `T` is never `up` on any node from `T + suspect` on, and is `down`
+    /// everywhere from `T + down`, however links come and go and whoever restarts meanwhile.
+    /// Every reconnection hands over the member's last beats, but with their age, so none looks
+    /// newer than it is. Links here deliver at once, so the bound allows no delay at all.
+    #[test]
+    fn a_silent_member_is_never_up_after_suspect_whatever_reconnects(
+        (n, edges, noise, picks) in shape(),
+        churn in proptest::collection::vec((0..4u8, any::<u32>(), any::<u32>(), 0..2_500u64), 1..24),
+    ) {
+        let mut net = mesh(n, &edges, &picks, noise);
+        net.advance(u64::try_from(n).unwrap() * HB + HB);
+        let victim = picks[0] as usize % n;
+        let v = net.id(victim);
+        // Out of step with the heartbeats, so that the last beat is not on the second.
+        net.advance(u64::from(picks[1] % 997));
+        let t = net.now;
+        net.crash(victim);
+
+        let check = |net: &Net| -> Result<(), TestCaseError> {
+            for i in (0..n).filter(|&i| i != victim) {
+                let Some(health) = net.slots[i].node.as_ref().and_then(|node| node.health(&v)) else {
+                    continue;
+                };
+                if net.now >= t + SUSPECT {
+                    prop_assert_ne!(health, Health::Up, "node {} at {} ms, silent since {}", i, net.now, t);
+                }
+                if net.now >= t + DOWN {
+                    prop_assert_eq!(health, Health::Down, "node {} at {} ms, silent since {}", i, net.now, t);
+                }
+            }
+            Ok(())
+        };
+        for (what, a, b, wait) in churn {
+            let (a, b) = (a as usize % n, b as usize % n);
+            if a != victim && b != victim {
+                match what {
+                    0 => net.cut(a, b),
+                    1 | 2 => net.connect(a, b),
+                    _ => {
+                        net.crash(a);
+                        net.restart(a, None);
+                        for &(x, y) in &edges {
+                            if (x == a || y == a) && x != victim && y != victim {
+                                net.connect(x, y);
+                            }
+                        }
+                    }
+                }
+                net.deliver_all();
+            }
+            check(&net)?;
+            net.advance(wait);
+            check(&net)?;
+        }
+        net.advance(DOWN);
+        check(&net)?;
+        for i in (0..n).filter(|&i| i != victim) {
+            let late = net.health_events(i, v, Health::Up, t + SUSPECT);
+            prop_assert!(late.is_empty(), "node {} saw the silent node up at {:?}, silent since {}", i, late, t);
+        }
+    }
+
+    /// A node restarted from its stored state is a member again at once, without an invite,
+    /// and is `up` on every node near enough ([`near`]) within the same bound as a fresh beat:
+    /// its old counter, far ahead of its new one, does not hide it. This holds even if the
+    /// stored state is from before its last boot, so that it reuses an incarnation.
+    #[test]
+    fn a_restarted_node_rejoins_and_is_not_its_old_self(
+        (n, edges, noise, picks) in shape(),
+        lost_write in any::<bool>(),
+    ) {
+        let mut net = mesh(n, &edges, &picks, noise);
+        let victim = picks[0] as usize % n;
+        let v = net.id(victim);
+        let dist = hops(n, &edges, victim);
+        let digest = net.node(0).grants().unwrap().digest();
+
+        // One restart first, so that there is an older blob to lose a write to.
+        net.crash(victim);
+        net.restart(victim, None);
+        for &(a, b) in &edges {
+            net.connect(a, b);
+        }
+        net.deliver_all();
+        // Long enough that the counter is far ahead of any new one.
+        net.advance(60 * HB);
+
+        let older = net.slots[victim]
+            .disk
+            .iter()
+            .rev()
+            .nth(1)
+            .cloned()
+            .filter(|_| lost_write);
+        net.crash(victim);
+        net.restart(victim, older);
+        prop_assert_eq!(net.node(victim).grants().unwrap().digest(), digest);
+        let r = net.now;
+        for &(a, b) in &edges {
+            if a == victim || b == victim {
+                net.connect(a, b);
+            }
+        }
+        net.deliver_all();
+        net.advance(u64::try_from(n).unwrap() * HB + HB);
+        for i in (0..n).filter(|&i| i != victim) {
+            let h = dist[i].unwrap();
+            if !near(h) {
+                // Too far for health to be sure, but its new beats arrive: never `down`.
+                prop_assert_ne!(net.node(i).health(&v), Some(Health::Down));
+                continue;
+            }
+            prop_assert_eq!(net.node(i).health(&v), Some(Health::Up));
+            // Up within the bound: either it never stopped being up, or it came back in time.
+            let late = net.health_events(i, v, Health::Suspect, r + h * HB + 1);
+            prop_assert!(late.is_empty(), "node {} suspected the restarted node at {:?}", i, late);
+            if h == 1 {
+                // A neighbour never even suspects it.
+                prop_assert!(net.health_events(i, v, Health::Suspect, r).is_empty());
+            }
+        }
+    }
+
+    /// An unclaimed node sends its invite only to peers that have proven membership of the
+    /// invite's mesh, whatever outside peers tell it: the mesh's own grants replayed by a
+    /// non-member, the grants of another mesh it is a member of, or garbage.
+    #[test]
+    fn an_invite_goes_only_to_proven_members(
+        script in proptest::collection::vec((0..8u8, any::<u8>()), 0..24),
+        link_member_at in proptest::option::of(0..24usize),
+    ) {
+        // Nodes 0 and 1 are members of M; node 2 joins; node 3 founds M2.
+        let mut net = Net::new(4);
+        net.connect(0, 1);
+        net.claim(0);
+        let first = net.invite(0, [0x10; 16]);
+        net.join(1, first);
+        net.deliver_all();
+        net.claim(3);
+        let m_grants = net.node(0).grants().unwrap().clone();
+        let m2_grants = net.node(3).grants().unwrap().clone();
+        let invite = net.invite(1, [0x11; 16]);
+        net.join(2, invite.clone());
+        let truth: BTreeSet<NodeId> = [net.id(0), net.id(1)].into();
+        // Outside peers: one replays M's grants, one is node 3's key acting for M2.
+        let liar = outsider(1).node_id();
+        let stranger = net.id(3);
+        net.attach(2, liar);
+        net.attach(2, stranger);
+
+        let m = *m_grants.mesh().as_bytes();
+        let m2 = *m2_grants.mesh().as_bytes();
+        let all_m = grant_bytes(&m_grants);
+        let all_m2 = grant_bytes(&m2_grants);
+        for (step, &(what, arg)) in script.iter().enumerate() {
+            if link_member_at == Some(step) {
+                net.connect(2, 0);
+                net.deliver_all();
+            }
+            let (peer, bytes) = match what {
+                0 => (liar, hello(Some(m), Some(*m_grants.digest().as_bytes()))),
+                1 => (liar, grants(&all_m.iter().map(Vec::as_slice).collect::<Vec<_>>())),
+                2 => (stranger, hello(Some(m2), Some(*m2_grants.digest().as_bytes()))),
+                3 => (stranger, grants(&all_m2.iter().map(Vec::as_slice).collect::<Vec<_>>())),
+                4 => (stranger, hello(Some(m), Some([arg; 32]))),
+                5 => (liar, digest([arg; 32])),
+                6 => (liar, refused(1 + arg % 5)),
+                _ => (liar, vec![arg; usize::from(arg % 40)]),
+            };
+            net.inject(2, peer, bytes);
+            net.deliver_all();
+        }
+        for (_, peer, bytes) in net.sent(2) {
+            if kind(&bytes) == JOIN {
+                prop_assert!(truth.contains(&peer), "the invite went to {peer}");
+            }
+        }
+        for (_, _, peer, bytes) in &net.outside {
+            prop_assert!(kind(bytes) != JOIN, "the invite went to outside peer {peer}");
+        }
+        if link_member_at.is_some_and(|s| s < script.len()) {
+            prop_assert!(net.is_member(2));
+        }
+    }
+
+    /// A non-member's messages never change a member's grant set, health or stored state,
+    /// except through a valid join, which adds exactly one `Add`: for the link's own node.
+    #[test]
+    fn a_non_member_changes_nothing_but_by_a_valid_join(
+        script in proptest::collection::vec((0..12u8, any::<u8>()), 0..24),
+    ) {
+        let mut net = mesh(2, &[(0, 1)], &[], Vec::new());
+        net.advance(2 * HB);
+        let x = outsider(1);
+        let xid = x.node_id();
+        let before = net.node(0).grants().unwrap().clone();
+        let m = *before.mesh().as_bytes();
+        let fresh = net.invite(0, [0x22; 16]);
+        let used = net.invite(0, [0x23; 16]);
+        // Spend `used` on someone else.
+        net.attach(0, outsider(2).node_id());
+        net.inject(0, outsider(2).node_id(), hello(Some(m), None));
+        net.inject(0, outsider(2).node_id(), join(used.as_bytes()));
+        let before = net.node(0).grants().unwrap().clone();
+        let elsewhere = GrantSet::claim(&x, [1; 32]);
+        let foreign = elsewhere.invite(&x, [3; 16]).unwrap();
+        let disk_before = net.slots[0].disk.len();
+        let health_before = net.node(0).health(&net.id(1));
+        let log_before = net.log.len();
+        let other_member = net.id(1);
+
+        net.attach(0, xid);
+        let mut valid_join = false;
+        let mut said_hello = false;
+        // A member closes the link to a peer that names another mesh; nothing after counts.
+        let mut closed = false;
+        for &(what, arg) in &script {
+            let bytes = match what {
+                0 => { said_hello = true; hello(Some(m), Some([arg; 32])) }
+                1 => { said_hello = false; hello(None, None) }
+                2 => { closed = true; hello(Some(*elsewhere.mesh().as_bytes()), None) }
+                3 => { valid_join |= said_hello && !closed; join(fresh.as_bytes()) }
+                4 => join(used.as_bytes()),
+                5 => join(foreign.as_bytes()),
+                6 => grants(&grant_bytes(&elsewhere).iter().map(Vec::as_slice).collect::<Vec<_>>()),
+                7 => grants(&grant_bytes(&before).iter().map(Vec::as_slice).collect::<Vec<_>>()),
+                // Beats claiming the other member, and this member itself, far ahead.
+                8 => heartbeat([arg; 32], &{
+                    let mut b = vec![
+                        (*net.id(0).as_bytes(), 1_000, 1_000, 0),
+                        (*other_member.as_bytes(), 1_000, 1_000, 0),
+                    ];
+                    b.sort();
+                    b
+                }),
+                9 => ids(&[]),
+                10 => digest([arg; 32]),
+                _ => vec![arg; usize::from(arg % 50)],
+            };
+            net.inject(0, xid, bytes);
+            net.deliver_all();
+        }
+        let after = net.node(0).grants().unwrap();
+        let gained: Vec<_> = after.iter().filter(|g| !before.contains(&g.id())).collect();
+        if valid_join {
+            prop_assert_eq!(gained.len(), 1);
+            let admits_x = matches!(gained[0].kind(),
+                bramble_membership::GrantKind::Add { subject, .. } if *subject == xid);
+            prop_assert!(admits_x, "the new grant does not admit the joining peer");
+        } else {
+            // Still a non-member: nothing it said had any lasting effect.
+            prop_assert!(gained.is_empty());
+            prop_assert_eq!(net.slots[0].disk.len(), disk_before, "stored state changed");
+            prop_assert_eq!(net.node(0).health(&net.id(1)), health_before);
+            for record in &net.log[log_before..] {
+                if record.node == 0 {
+                    let health = matches!(&record.output, Output::Event(Event::Health { .. }));
+                    prop_assert!(!health, "a non-member changed health");
+                }
+            }
+        }
+    }
+
+    /// Arbitrary bytes as a message never panic and never change anything: no output, and
+    /// the node behaves afterwards exactly as one that never saw them. The same for valid
+    /// messages made invalid: truncated, extended, or with a wrong version or kind.
+    #[test]
+    fn bad_bytes_change_nothing(
+        garbage in proptest::collection::vec(any::<u8>(), 0..300),
+        cut in any::<usize>(),
+        extra in any::<u8>(),
+        bad in 8..=255u8,
+        from_member in any::<bool>(),
+    ) {
+        let mut net = mesh(3, &[(0, 1), (1, 2)], &[], Vec::new());
+        net.advance(2 * HB);
+        let peer = if from_member { net.id(0) } else { outsider(3).node_id() };
+        if !from_member {
+            net.attach(1, peer);
+        }
+        // Real messages node 1 received, made invalid.
+        let real: Vec<Vec<u8>> = net.sent(0).into_iter().map(|(_, _, b)| b).collect();
+        let mut bad_inputs = vec![garbage];
+        for bytes in real.iter().take(8) {
+            bad_inputs.push(bytes[..cut % bytes.len()].to_vec());
+            let mut longer = bytes.clone();
+            longer.push(extra);
+            bad_inputs.push(longer);
+            let mut version = bytes.clone();
+            version[0] = version[0].wrapping_add(1 + extra % 255);
+            bad_inputs.push(version);
+            let mut kind = bytes.clone();
+            kind[1] = bad;
+            bad_inputs.push(kind);
+        }
+        for bytes in bad_inputs {
+            let clean = net.node(1).clone();
+            let mut dirty = clean.clone();
+            let now = Time::from_millis(net.now);
+            let outputs = dirty.handle(now, Input::Message { peer, bytes: bytes.clone() });
+            prop_assert!(outputs.is_empty(), "{:?} gave {:?}", bytes, outputs);
+            let mut clean = clean;
+            let later = Time::from_millis(net.now + 3 * HB);
+            prop_assert_eq!(dirty.handle(later, Input::Tick), clean.handle(later, Input::Tick));
+            prop_assert_eq!(dirty.next_deadline(), clean.next_deadline());
+        }
+    }
+
+    /// The same inputs give identical outputs, byte for byte.
+    #[test]
+    fn the_same_inputs_give_the_same_outputs((n, edges, noise, picks) in shape()) {
+        let run = || {
+            let mut net = mesh(n, &edges, &picks, noise.clone());
+            net.advance(3 * HB);
+            net.isolate(0);
+            net.advance(DOWN);
+            net.log
+        };
+        prop_assert_eq!(run(), run());
+    }
+
+    /// Idle traffic is bounded: once a mesh is quiet, a member sends only heartbeats, one per
+    /// member peer per interval, each at most `36 + 52·n` bytes.
+    #[test]
+    fn idle_traffic_is_bounded((n, edges, noise, picks) in shape()) {
+        let mut net = mesh(n, &edges, &picks, noise);
+        net.advance(u64::try_from(n).unwrap() * HB + HB);
+        let start = net.log.len();
+        let window = 10 * HB;
+        net.advance(window);
+        let n64 = u64::try_from(n).unwrap();
+        for i in 0..n {
+            let peers = u64::try_from(net.neighbours(i).len()).unwrap();
+            let sent: Vec<&Vec<u8>> = net.log[start..]
+                .iter()
+                .filter(|r| r.node == i)
+                .filter_map(|r| match &r.output {
+                    Output::Send { bytes, .. } => Some(bytes),
+                    _ => None,
+                })
+                .collect();
+            for bytes in &sent {
+                prop_assert_eq!(kind(bytes), HEARTBEAT);
+                prop_assert!(u64::try_from(bytes.len()).unwrap() <= 36 + 52 * n64);
+            }
+            let count = u64::try_from(sent.len()).unwrap();
+            prop_assert!(count <= peers * (window / HB + 1),
+                "node {} sent {} messages to {} peers in {} ms", i, count, peers, window);
+        }
+    }
+}
+
+/// The generator reaches the cases the laws are about: every size, and topologies in which
+/// some node is three hops or more from node 0 (so health and joins must go through
+/// intermediaries). Proptest draws differently at 32 and 64 bits, so this is checked on
+/// counts that hold for both. The refused-and-retried join has its own example.
+#[test]
+fn generators_reach_the_interesting_cases() {
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::TestRunner;
+
+    let mut runner = TestRunner::deterministic();
+    let mut sizes = BTreeSet::new();
+    let mut deep = 0;
+    for _ in 0..60 {
+        let (n, edges, _, _) = shape().new_tree(&mut runner).unwrap().current();
+        sizes.insert(n);
+        if hops(n, &edges, 0).iter().any(|h| h.unwrap() >= 3) {
+            deep += 1;
+        }
+    }
+    assert_eq!(sizes.len(), SIZES.len());
+    assert!(deep > 5, "only {deep} topologies had a node 3 hops away");
+}

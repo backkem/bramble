@@ -1,0 +1,25 @@
+[package]
+name = "bramble-appnet"
+version = "0.0.0"
+description = "The app network's records in the shared map: each box's app subnet and where packets for it go, each app replica's endpoint, and each site's service address for visitors; their addresses and the one place their bytes are defined."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Sans-IO and `no_std`, like `bramble-facts` beside it: the node publishes its network and reads
+# every box's with it, the scenario harness and the layer 7 router read endpoints with it, and
+# the app reconciler (a protocol crate to come) will publish endpoints through it without
+# knowing anything else about the network.
+
+[dependencies]
+bramble-membership.workspace = true
+# The app subnets are derived from the mesh id and the node id by SHA-256.
+sha2.workspace = true
+
+[dev-dependencies]
+bramble-state.workspace = true
+proptest.workspace = true
+
+[lints]
+workspace = true

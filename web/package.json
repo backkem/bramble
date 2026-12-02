@@ -1,0 +1,21 @@
+{
+  "name": "bramble-web",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "The playground: Bramble's boxes in a browser tab, the node's component bytes on wasmnet's browser simulator (decisions 0024, 0027, 0029 and 0032).",
+  "license": "MIT OR Apache-2.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "serve": "node scripts/serve.mjs dist 8080 /bramble/",
+    "test": "node test/run.mjs"
+  },
+  "devDependencies": {
+    "codelib-web": "file:vendor/codelib-web-0.1.2.tgz",
+    "playwright-core": "1.64.0",
+    "typescript": "7.0.2"
+  }
+}

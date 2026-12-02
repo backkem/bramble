@@ -1,0 +1,902 @@
+//! The layer 7 router (decision 0015): HTTP requests from clients, each sent on to a live replica
+//! of the app its `Host` names, on any box, and the answer relayed back. No I/O: the host hands
+//! this what the glue read, wrote and connected, and carries out the [`Effect`]s it returns.
+//!
+//! # One request
+//!
+//! ```text
+//!  client ──head (and body)──▶ ingress ──pick──▶ connect to the replica ──request──▶
+//!         ◀── answer head, then its bytes as they come, until the replica closes ◀──
+//! ```
+//!
+//! - **The app** is the first label of the `Host` field (`web` for `Host: web.example:80`),
+//!   which must be an app name ([`Name`]). A `Host` of one label and `.local` is a **LAN name**
+//!   (decision 0030): the app whose desired state gives that name, or whose name this box's front
+//!   holds for it on the LAN (`noticeboard-2.local` after a conflict); a LAN name no app has is
+//!   `404`. An app no box publishes is `404`; one with no live replica now is `503`.
+//! - **The replica** is the next in turn of the app's live replicas (`Net::pick`): round
+//!   robin per app on each box, over the replicas in key order, so a run replays and the shares
+//!   are equal within one request; only those at this box's site while any of them is live and
+//!   untried, and those at other sites after (decision 0034).
+//! - **The request** is read whole (head, and a body framed by `Content-Length`) before it is
+//!   sent on, with the hop-by-hop fields dropped and `x-forwarded-for` and `connection: close`
+//!   added. The answer head is read whole, sent back with `x-bramble-replica` and
+//!   `connection: close`, and the rest is relayed as it comes, one read at a time, the next
+//!   asked only once the last is written to the client. One request per client connection.
+//! - **Failures.** A replica that cannot be reached within [`CONNECT_TIME`] is left out for a
+//!   while (`Net::eject`) and the next is tried, up to [`MAX_TRIES`] replicas: nothing was
+//!   sent, so any request may be. A replica that closes before any answer is the same, but only
+//!   an idempotent request (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`) is sent again; others are
+//!   `502`. A replica that answers `503` to such a request (decision 0018: a site whose store
+//!   cannot give the page now) is not left out, but the request goes to the next live replica
+//!   in turn, within the same [`MAX_TRIES`]; the last `503` is relayed as it is, with its
+//!   `Retry-After`. An answer head that does not come within [`ANSWER_TIME`] is `504` (the replica may
+//!   be alive and slow: it is not tried again). A replica that fails after its head was relayed
+//!   cuts the client's connection short: the client sees fewer bytes than the answer said.
+//!
+//! # Bounds
+//!
+//! | what | bound | past it |
+//! |---|---|---|
+//! | client connections at once | [`MAX_CONNECTIONS`] | `503`, closed |
+//! | a request head | [`MAX_HEAD`] bytes, [`http::MAX_HEADERS`] fields | `400`, closed |
+//! | a request body | [`MAX_BODY`] | `413` before it is read |
+//! | `Transfer-Encoding`, `Upgrade`, `CONNECT` | none | `501` |
+//! | a request head, from its first byte | [`HEAD_TIME`] | `408`, closed |
+//! | a body, from the end of its head | [`BODY_TIME`] | `408`, closed |
+//! | connecting to a replica | [`CONNECT_TIME`] | the next replica, or `502` |
+//! | an answer head, from the request's end | [`ANSWER_TIME`] | `504` |
+//! | an answer head | [`MAX_HEAD`] bytes, 32 fields | `502` |
+//! | nothing moving while an answer is relayed | [`RELAY_IDLE`] | both connections dropped |
+//!
+//! So the router holds at most [`MAX_CONNECTIONS`] requests of at most 1 MiB and 8 KiB each, and
+//! one read of [`RELAY_CHUNK`] per answer in flight.
+
+use std::collections::BTreeMap;
+use std::net::SocketAddr;
+
+use bramble_appnet::Name;
+use bramble_gossip::Time;
+use bramble_membership::NodeId;
+
+use crate::clients::ClientId;
+use crate::consumer::Request;
+use crate::host::Effect;
+use crate::http::{self, MAX_HEAD, Parsed, Response};
+use crate::lines::event_line;
+use crate::net::{Net, Pick};
+
+/// The bit that marks the router's connection ids, both its clients' and its replicas', apart
+/// from the store interface's.
+pub const INGRESS_BIT: ClientId = 1 << 62;
+/// The most client connections at once.
+pub const MAX_CONNECTIONS: usize = 64;
+/// The largest request body.
+pub const MAX_BODY: usize = 1 << 20;
+/// How long a request head may take from its first byte, in ms.
+pub const HEAD_TIME: u64 = 10_000;
+/// How long a body may take from the end of its head, in ms.
+pub const BODY_TIME: u64 = 30_000;
+/// How long connecting to a replica may take, in ms.
+pub const CONNECT_TIME: u64 = 300;
+/// How long an answer head may take once the request is sent, in ms.
+pub const ANSWER_TIME: u64 = 10_000;
+/// How long an answer may stand still while it is relayed, in ms.
+pub const RELAY_IDLE: u64 = 30_000;
+/// The most replicas one request is tried on.
+pub const MAX_TRIES: usize = 3;
+/// The most bytes read from a replica at a time while relaying.
+pub const RELAY_CHUNK: u32 = 64 * 1024;
+
+/// Fields that belong to one connection, never sent on.
+const HOP_BY_HOP: [&str; 6] = [
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "te",
+    "trailer",
+    "upgrade",
+];
+
+/// What the router asks of the host in one call: effects for the glue, and requests (lines,
+/// mostly) served as the app network consumer's.
+pub(crate) struct Ctx<'a> {
+    pub(crate) now: Time,
+    pub(crate) net: &'a mut Net,
+    pub(crate) effects: Vec<Effect>,
+    pub(crate) requests: Vec<Request>,
+}
+
+/// A request as read, and what became of it so far.
+struct Asked {
+    method: String,
+    app: Name,
+    /// The request as it goes to a replica: the rewritten head and the body.
+    bytes: Vec<u8>,
+    idempotent: bool,
+    tried: Vec<(NodeId, Name)>,
+    started: u64,
+}
+
+enum DownPhase {
+    Head,
+    /// Reading a body of `length` bytes.
+    Body(Asked, usize),
+    /// With replica connection `up`.
+    Up(Asked, ClientId),
+    /// An answer of the router's own is being written; then the connection closes.
+    Answering,
+}
+
+struct Down {
+    remote: SocketAddr,
+    buf: Vec<u8>,
+    scanned: usize,
+    phase: DownPhase,
+    since: u64,
+    /// Writes handed to the glue and not yet reported.
+    writes: usize,
+}
+
+enum UpPhase {
+    Connecting,
+    /// The request is written (or being written); waiting for the answer head.
+    Waiting,
+    /// The answer head went to the client; its bytes follow.
+    Relaying,
+}
+
+struct Up {
+    down: ClientId,
+    pick: Pick,
+    phase: UpPhase,
+    since: u64,
+    buf: Vec<u8>,
+    /// A read was asked and not yet reported.
+    reading: bool,
+}
+
+/// Every connection of the layer 7 router.
+#[derive(Default)]
+pub(crate) struct Ingress {
+    downs: BTreeMap<ClientId, Down>,
+    ups: BTreeMap<ClientId, Up>,
+    next: u64,
+}
+
+impl Ingress {
+    fn id(&mut self) -> ClientId {
+        self.next += 1;
+        INGRESS_BIT | self.next
+    }
+
+    /// Whether `id` is one of the router's connections.
+    pub(crate) fn owns(id: ClientId) -> bool {
+        id & INGRESS_BIT != 0
+    }
+
+    /// A client connected from `remote`.
+    pub(crate) fn accepted(&mut self, cx: &mut Ctx<'_>, remote: SocketAddr) -> ClientId {
+        let id = self.id();
+        let ms = cx.now.as_millis();
+        self.downs.insert(
+            id,
+            Down {
+                remote,
+                buf: Vec::new(),
+                scanned: 0,
+                phase: DownPhase::Head,
+                since: ms,
+                writes: 0,
+            },
+        );
+        if self.downs.len() > MAX_CONNECTIONS {
+            self.answer(cx, id, 503, "too many connections", None);
+            return id;
+        }
+        cx.effects.push(Effect::ClientRead {
+            client: id,
+            max: MAX_HEAD as u32,
+        });
+        id
+    }
+
+    /// The glue read `bytes` from `id`.
+    pub(crate) fn bytes(&mut self, cx: &mut Ctx<'_>, id: ClientId, bytes: &[u8]) {
+        if let Some(d) = self.downs.get_mut(&id) {
+            d.buf.extend_from_slice(bytes);
+            self.advance(cx, id);
+        } else if let Some(u) = self.ups.get_mut(&id) {
+            u.reading = false;
+            match u.phase {
+                UpPhase::Waiting => {
+                    u.buf.extend_from_slice(bytes);
+                    self.answer_head(cx, id);
+                }
+                UpPhase::Relaying => {
+                    u.since = cx.now.as_millis();
+                    let down = u.down;
+                    if let Some(d) = self.downs.get_mut(&down) {
+                        d.writes += 1;
+                        cx.effects.push(Effect::ClientWrite {
+                            client: down,
+                            bytes: bytes.to_vec(),
+                        });
+                    }
+                }
+                UpPhase::Connecting => {}
+            }
+        }
+    }
+
+    /// `id` ended (its FIN), or reading it failed.
+    pub(crate) fn eof(&mut self, cx: &mut Ctx<'_>, id: ClientId) {
+        if self.downs.contains_key(&id) {
+            // A client that is gone before its answer: drop everything for it.
+            self.drop_down(cx, id);
+            return;
+        }
+        let Some(u) = self.ups.get_mut(&id) else {
+            return;
+        };
+        u.reading = false;
+        match u.phase {
+            UpPhase::Relaying => {
+                // The answer is over: close the client once it is written.
+                let down = u.down;
+                self.ups.remove(&id);
+                cx.effects.push(Effect::ClientDrop { client: id });
+                if let Some(d) = self.downs.get_mut(&down) {
+                    d.phase = DownPhase::Answering;
+                    if d.writes == 0 {
+                        self.downs.remove(&down);
+                        cx.effects.push(Effect::ClientClose { client: down });
+                    }
+                }
+            }
+            UpPhase::Waiting | UpPhase::Connecting => {
+                let empty = u.buf.is_empty();
+                self.up_failed(cx, id, empty, "closed");
+            }
+        }
+    }
+
+    /// One write to `id` is done.
+    pub(crate) fn written(&mut self, cx: &mut Ctx<'_>, id: ClientId) {
+        let Some(d) = self.downs.get_mut(&id) else {
+            return;
+        };
+        d.writes = d.writes.saturating_sub(1);
+        if d.writes > 0 {
+            return;
+        }
+        match &d.phase {
+            DownPhase::Answering => {
+                self.downs.remove(&id);
+                cx.effects.push(Effect::ClientClose { client: id });
+            }
+            DownPhase::Up(_, up) => {
+                // Relaying: the client took the last chunk; read the next.
+                let up = *up;
+                if let Some(u) = self.ups.get_mut(&up)
+                    && matches!(u.phase, UpPhase::Relaying)
+                    && !u.reading
+                {
+                    u.reading = true;
+                    cx.effects.push(Effect::ClientRead {
+                        client: up,
+                        max: RELAY_CHUNK,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Writing to `id` failed: it is gone.
+    pub(crate) fn gone(&mut self, cx: &mut Ctx<'_>, id: ClientId) {
+        if self.downs.contains_key(&id) {
+            self.drop_down(cx, id);
+        } else if self.ups.contains_key(&id) {
+            self.up_failed(cx, id, true, "write failed");
+        }
+    }
+
+    /// The connection to a replica, `id`, is up: the request goes out.
+    pub(crate) fn connected(&mut self, cx: &mut Ctx<'_>, id: ClientId) {
+        let Some(u) = self.ups.get_mut(&id) else {
+            return;
+        };
+        u.phase = UpPhase::Waiting;
+        u.since = cx.now.as_millis();
+        let bytes = match self.downs.get(&u.down).map(|d| &d.phase) {
+            Some(DownPhase::Up(asked, _)) => asked.bytes.clone(),
+            _ => return,
+        };
+        cx.effects.push(Effect::ClientWrite { client: id, bytes });
+        u.reading = true;
+        cx.effects.push(Effect::ClientRead {
+            client: id,
+            max: MAX_HEAD as u32,
+        });
+    }
+
+    /// Connecting to `id` failed.
+    pub(crate) fn connect_failed(&mut self, cx: &mut Ctx<'_>, id: ClientId) {
+        if self.ups.contains_key(&id) {
+            self.up_failed(cx, id, true, "connect failed");
+        }
+    }
+
+    /// Time passed: what waited too long is answered or dropped.
+    pub(crate) fn tick(&mut self, cx: &mut Ctx<'_>) {
+        let ms = cx.now.as_millis();
+        let downs: Vec<(ClientId, u64)> = self
+            .downs
+            .iter()
+            .filter_map(|(id, d)| match d.phase {
+                DownPhase::Head => Some((*id, d.since + HEAD_TIME)),
+                DownPhase::Body(..) => Some((*id, d.since + BODY_TIME)),
+                _ => None,
+            })
+            .collect();
+        for (id, at) in downs {
+            if ms >= at {
+                self.answer(cx, id, 408, "the request took too long", None);
+            }
+        }
+        let ups: Vec<(ClientId, &'static str)> = self
+            .ups
+            .iter()
+            .filter_map(|(id, u)| match u.phase {
+                UpPhase::Connecting if ms >= u.since + CONNECT_TIME => {
+                    Some((*id, "connect timed out"))
+                }
+                UpPhase::Waiting if ms >= u.since + ANSWER_TIME => Some((*id, "no answer")),
+                UpPhase::Relaying if ms >= u.since + RELAY_IDLE => Some((*id, "stalled")),
+                _ => None,
+            })
+            .collect();
+        for (id, why) in ups {
+            match why {
+                "connect timed out" => self.up_failed(cx, id, true, why),
+                "no answer" => {
+                    let Some(u) = self.ups.remove(&id) else {
+                        continue;
+                    };
+                    cx.effects.push(Effect::ClientDrop { client: id });
+                    self.answer(cx, u.down, 504, "the replica did not answer", Some(&u.pick));
+                }
+                _ => {
+                    if let Some(u) = self.ups.remove(&id) {
+                        cx.effects.push(Effect::ClientDrop { client: id });
+                        self.downs.remove(&u.down);
+                        cx.effects.push(Effect::ClientDrop { client: u.down });
+                    }
+                }
+            }
+        }
+    }
+
+    /// When to call [`tick`](Self::tick).
+    pub(crate) fn next_deadline(&self) -> Option<Time> {
+        let downs = self.downs.values().filter_map(|d| match d.phase {
+            DownPhase::Head => Some(d.since + HEAD_TIME),
+            DownPhase::Body(..) => Some(d.since + BODY_TIME),
+            _ => None,
+        });
+        let ups = self.ups.values().map(|u| {
+            u.since
+                + match u.phase {
+                    UpPhase::Connecting => CONNECT_TIME,
+                    UpPhase::Waiting => ANSWER_TIME,
+                    UpPhase::Relaying => RELAY_IDLE,
+                }
+        });
+        downs.chain(ups).min().map(Time::from_millis)
+    }
+
+    /// The node stops: every request is answered `503`, every replica connection dropped.
+    pub(crate) fn stop(&mut self, cx: &mut Ctx<'_>) {
+        for id in std::mem::take(&mut self.ups).into_keys() {
+            cx.effects.push(Effect::ClientDrop { client: id });
+        }
+        let ids: Vec<ClientId> = self.downs.keys().copied().collect();
+        for id in ids {
+            self.answer(cx, id, 503, "the node stopped", None);
+        }
+    }
+
+    // ---- Requests. ----
+
+    /// Reads what `id`'s buffer holds as far as it goes.
+    fn advance(&mut self, cx: &mut Ctx<'_>, id: ClientId) {
+        let Some(d) = self.downs.get_mut(&id) else {
+            return;
+        };
+        match &mut d.phase {
+            DownPhase::Head => {
+                let Some(end) = http::end_of_head(&d.buf, d.scanned) else {
+                    d.scanned = d.buf.len();
+                    if d.buf.len() >= MAX_HEAD {
+                        self.answer(cx, id, 400, "the request head is too large", None);
+                    } else {
+                        let max = (MAX_HEAD - d.buf.len()) as u32;
+                        cx.effects.push(Effect::ClientRead { client: id, max });
+                    }
+                    return;
+                };
+                let head_bytes: Vec<u8> = d.buf.drain(..end).collect();
+                let remote = d.remote;
+                let lan = |label: &str| cx.net.app_of_lan_name(label);
+                let read = read_request(&head_bytes, remote, &lan);
+                match read {
+                    Err((status, why)) => self.answer(cx, id, status, why, None),
+                    Ok((mut asked, length, expect)) => {
+                        asked.started = cx.now.as_millis();
+                        if !cx.net.knows(&asked.app) {
+                            self.answer_for(cx, id, 404, "no such app", &asked, None);
+                            return;
+                        }
+                        let Some(d) = self.downs.get_mut(&id) else {
+                            return;
+                        };
+                        d.since = cx.now.as_millis();
+                        if expect && d.buf.len() < length {
+                            d.writes += 1;
+                            cx.effects.push(Effect::ClientWrite {
+                                client: id,
+                                bytes: http::CONTINUE.to_vec(),
+                            });
+                        }
+                        d.phase = DownPhase::Body(asked, length);
+                        self.advance(cx, id);
+                    }
+                }
+            }
+            DownPhase::Body(_, length) => {
+                let length = *length;
+                if d.buf.len() < length {
+                    let max = (length - d.buf.len()).min(64 * 1024) as u32;
+                    cx.effects.push(Effect::ClientRead { client: id, max });
+                    return;
+                }
+                let body: Vec<u8> = d.buf.drain(..length).collect();
+                let DownPhase::Body(mut asked, _) =
+                    std::mem::replace(&mut d.phase, DownPhase::Answering)
+                else {
+                    return;
+                };
+                asked.bytes.extend_from_slice(&body);
+                self.try_next(cx, id, asked);
+            }
+            _ => {}
+        }
+    }
+
+    /// Sends `asked` to the next replica in turn, or answers that there is none.
+    fn try_next(&mut self, cx: &mut Ctx<'_>, down: ClientId, asked: Asked) {
+        let pick = if asked.tried.len() >= MAX_TRIES {
+            None
+        } else {
+            cx.net.pick(cx.now, &asked.app, &asked.tried)
+        };
+        let Some(pick) = pick else {
+            let (status, why) = if asked.tried.is_empty() {
+                (503, "no live replica")
+            } else {
+                (502, "no replica could be reached")
+            };
+            self.answer_for(cx, down, status, why, &asked, None);
+            return;
+        };
+        self.send(cx, down, asked, pick);
+    }
+
+    /// Connects to the replica `pick` for `asked`, the request of client `down`.
+    fn send(&mut self, cx: &mut Ctx<'_>, down: ClientId, asked: Asked, pick: Pick) {
+        let up = self.id();
+        // From the system address, if the box has one: a replica at another site answers it
+        // over the tunnels, where the box's LAN address would mean a box on that site's LAN.
+        let from = cx
+            .net
+            .system_address()
+            .filter(|_| pick.to.is_ipv6())
+            .map(|a| SocketAddr::new(a.into(), 0));
+        cx.effects.push(Effect::ClientConnect {
+            client: up,
+            to: pick.to,
+            from,
+        });
+        self.ups.insert(
+            up,
+            Up {
+                down,
+                pick,
+                phase: UpPhase::Connecting,
+                since: cx.now.as_millis(),
+                buf: Vec::new(),
+                reading: false,
+            },
+        );
+        if let Some(d) = self.downs.get_mut(&down) {
+            d.phase = DownPhase::Up(asked, up);
+        }
+    }
+
+    /// The replica connection `up` failed before an answer head: `untouched` if it sent
+    /// nothing. The replica is left out for a while, and the request tried again if it may be.
+    fn up_failed(&mut self, cx: &mut Ctx<'_>, up: ClientId, untouched: bool, why: &str) {
+        let Some(u) = self.ups.remove(&up) else {
+            return;
+        };
+        cx.effects.push(Effect::ClientDrop { client: up });
+        let Some(d) = self.downs.get_mut(&u.down) else {
+            return;
+        };
+        let DownPhase::Up(mut asked, _) = std::mem::replace(&mut d.phase, DownPhase::Answering)
+        else {
+            return;
+        };
+        let more = cx
+            .net
+            .eject(cx.now, &asked.app, u.pick.owner, &u.pick.replica);
+        cx.requests.extend(more);
+        cx.requests.push(Request::Print(event_line(
+            "ingress-retry",
+            &[
+                ("app", asked.app.to_string()),
+                ("replica", u.pick.replica.to_string()),
+                ("owner", u.pick.owner.to_string()),
+                ("reason", why.to_owned()),
+            ],
+        )));
+        asked.tried.push((u.pick.owner, u.pick.replica.clone()));
+        let sent = !matches!(u.phase, UpPhase::Connecting);
+        if sent && !(untouched && asked.idempotent) {
+            self.answer_for(cx, u.down, 502, "the replica failed", &asked, Some(&u.pick));
+            return;
+        }
+        self.try_next(cx, u.down, asked);
+    }
+
+    /// Reads the answer head from replica connection `up`, and sends it on once it is whole.
+    fn answer_head(&mut self, cx: &mut Ctx<'_>, up: ClientId) {
+        let Some(u) = self.ups.get_mut(&up) else {
+            return;
+        };
+        let parsed = {
+            let mut fields = [httparse::EMPTY_HEADER; http::MAX_HEADERS];
+            let mut r = httparse::Response::new(&mut fields);
+            match r.parse(&u.buf) {
+                Ok(httparse::Status::Complete(len)) => Some(Ok((
+                    len,
+                    r.code.unwrap_or(0),
+                    r.reason.unwrap_or("").to_owned(),
+                    r.headers
+                        .iter()
+                        .map(|h| (h.name.to_owned(), h.value.to_vec()))
+                        .collect::<Vec<_>>(),
+                ))),
+                Ok(httparse::Status::Partial) if u.buf.len() < MAX_HEAD => None,
+                _ => Some(Err(())),
+            }
+        };
+        let Some(parsed) = parsed else {
+            u.reading = true;
+            cx.effects.push(Effect::ClientRead {
+                client: up,
+                max: (MAX_HEAD - u.buf.len()) as u32,
+            });
+            return;
+        };
+        let Ok((len, code, reason, fields)) = parsed else {
+            let Some(u) = self.ups.remove(&up) else {
+                return;
+            };
+            cx.effects.push(Effect::ClientDrop { client: up });
+            self.answer(
+                cx,
+                u.down,
+                502,
+                "the replica's answer is malformed",
+                Some(&u.pick),
+            );
+            return;
+        };
+        // 1xx answers are not passed on: the router read the whole body already.
+        if (100..200).contains(&code) {
+            u.buf.drain(..len);
+            self.answer_head(cx, up);
+            return;
+        }
+        if code == 503 && self.elsewhere(cx, up) {
+            return;
+        }
+        let Some(u) = self.ups.get_mut(&up) else {
+            return;
+        };
+        let rest: Vec<u8> = u.buf.drain(len..).collect();
+        u.buf.clear();
+        u.phase = UpPhase::Relaying;
+        u.since = cx.now.as_millis();
+        let pick = u.pick.clone();
+        let down = u.down;
+        let mut head = format!("HTTP/1.1 {code} {reason}\r\n").into_bytes();
+        for (name, value) in &fields {
+            if HOP_BY_HOP.iter().any(|h| name.eq_ignore_ascii_case(h)) {
+                continue;
+            }
+            head.extend_from_slice(name.as_bytes());
+            head.extend_from_slice(b": ");
+            head.extend_from_slice(value);
+            head.extend_from_slice(b"\r\n");
+        }
+        head.extend_from_slice(format!("x-bramble-replica: {}\r\n", pick.replica).as_bytes());
+        head.extend_from_slice(b"connection: close\r\n\r\n");
+        head.extend_from_slice(&rest);
+        let Some(d) = self.downs.get_mut(&down) else {
+            self.ups.remove(&up);
+            cx.effects.push(Effect::ClientDrop { client: up });
+            return;
+        };
+        if let DownPhase::Up(asked, _) = &d.phase {
+            cx.requests.push(Request::Print(request_line(
+                d.remote,
+                asked,
+                code,
+                Some(&pick),
+                cx.now.as_millis(),
+                None,
+            )));
+        }
+        d.writes += 1;
+        cx.effects.push(Effect::ClientWrite {
+            client: down,
+            bytes: head,
+        });
+    }
+
+    /// The replica on `up` answered `503`: the request goes to another live replica instead, if
+    /// it may be sent again and one is left within [`MAX_TRIES`]. The replica is not left out:
+    /// a `503` may concern one request (an object its store cannot give now), not the replica.
+    /// False if the `503` is to be relayed.
+    fn elsewhere(&mut self, cx: &mut Ctx<'_>, up: ClientId) -> bool {
+        let Some(u) = self.ups.get(&up) else {
+            return false;
+        };
+        let (down, pick) = (u.down, u.pick.clone());
+        let Some(DownPhase::Up(asked, _)) = self.downs.get(&down).map(|d| &d.phase) else {
+            return false;
+        };
+        if !asked.idempotent || asked.tried.len() + 1 >= MAX_TRIES {
+            return false;
+        }
+        let mut tried = asked.tried.clone();
+        tried.push((pick.owner, pick.replica.clone()));
+        let Some(next) = cx.net.pick(cx.now, &asked.app, &tried) else {
+            return false;
+        };
+        self.ups.remove(&up);
+        cx.effects.push(Effect::ClientDrop { client: up });
+        let Some(d) = self.downs.get_mut(&down) else {
+            return true;
+        };
+        let DownPhase::Up(mut asked, _) = std::mem::replace(&mut d.phase, DownPhase::Answering)
+        else {
+            return true;
+        };
+        cx.requests.push(Request::Print(event_line(
+            "ingress-retry",
+            &[
+                ("app", asked.app.to_string()),
+                ("replica", pick.replica.to_string()),
+                ("owner", pick.owner.to_string()),
+                ("reason", "503".to_owned()),
+            ],
+        )));
+        asked.tried = tried;
+        self.send(cx, down, asked, next);
+        true
+    }
+
+    /// Answers `id` with the router's own `status` and closes it; `pick` names the replica
+    /// involved, if one was.
+    fn answer(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        id: ClientId,
+        status: u16,
+        why: &str,
+        pick: Option<&Pick>,
+    ) {
+        let Some(d) = self.downs.get_mut(&id) else {
+            return;
+        };
+        let line = match &d.phase {
+            DownPhase::Body(asked, _) | DownPhase::Up(asked, _) => {
+                request_line(d.remote, asked, status, pick, cx.now.as_millis(), Some(why))
+            }
+            _ => event_line(
+                "ingress",
+                &[
+                    ("client", d.remote.to_string()),
+                    ("status", status.to_string()),
+                    ("reason", why.to_owned()),
+                ],
+            ),
+        };
+        cx.requests.push(Request::Print(line));
+        self.respond(cx, id, status, why);
+    }
+
+    /// [`answer`](Self::answer) for a request already read.
+    fn answer_for(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        id: ClientId,
+        status: u16,
+        why: &str,
+        asked: &Asked,
+        pick: Option<&Pick>,
+    ) {
+        if let Some(d) = self.downs.get(&id) {
+            let line = request_line(d.remote, asked, status, pick, cx.now.as_millis(), Some(why));
+            cx.requests.push(Request::Print(line));
+        }
+        self.respond(cx, id, status, why);
+    }
+
+    fn respond(&mut self, cx: &mut Ctx<'_>, id: ClientId, status: u16, why: &str) {
+        let Some(d) = self.downs.get_mut(&id) else {
+            return;
+        };
+        if let DownPhase::Up(_, up) = d.phase
+            && self.ups.remove(&up).is_some()
+        {
+            cx.effects.push(Effect::ClientDrop { client: up });
+        }
+        let Some(d) = self.downs.get_mut(&id) else {
+            return;
+        };
+        let mut r = Response::new(
+            status,
+            vec![("Content-Type", "text/plain".to_owned())],
+            format!("{why}\n").into_bytes(),
+        );
+        r.close = true;
+        d.phase = DownPhase::Answering;
+        d.writes += 1;
+        cx.effects.push(Effect::ClientWrite {
+            client: id,
+            bytes: r.encode(),
+        });
+    }
+
+    fn drop_down(&mut self, cx: &mut Ctx<'_>, id: ClientId) {
+        if let Some(d) = self.downs.remove(&id) {
+            if let DownPhase::Up(_, up) = d.phase
+                && self.ups.remove(&up).is_some()
+            {
+                cx.effects.push(Effect::ClientDrop { client: up });
+            }
+            cx.effects.push(Effect::ClientDrop { client: id });
+        }
+    }
+}
+
+/// What a request head asks: the request to send on, its body's length, and whether the client
+/// waits for `100 Continue`; or the status and reason it is refused with.
+fn read_request(
+    head: &[u8],
+    remote: SocketAddr,
+    lan: &dyn Fn(&str) -> Option<Name>,
+) -> Result<(Asked, usize, bool), (u16, &'static str)> {
+    let h = match http::parse(head) {
+        Parsed::Complete(h, _) => h,
+        Parsed::TooManyFields => return Err((400, "too many header fields")),
+        Parsed::Invalid(why) => return Err((400, why)),
+    };
+    if h.method == "CONNECT" || h.one("upgrade").ok().flatten().is_some() {
+        return Err((501, "not a request this router forwards"));
+    }
+    if h.one("transfer-encoding").ok().flatten().is_some() {
+        return Err((
+            501,
+            "Transfer-Encoding is not supported; send Content-Length",
+        ));
+    }
+    let host = match h.one("host") {
+        Ok(Some(host)) => host,
+        _ => return Err((400, "one Host field names the app")),
+    };
+    let host = std::str::from_utf8(host)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let name = host.split(':').next().unwrap_or("");
+    let label = name.split('.').next().unwrap_or("");
+    // A LAN name (`noticeboard.local`, decision 0030) names the app that has it; any other host
+    // names an app by its first label.
+    let app = match name.strip_suffix(".local") {
+        Some(lan_name) if !lan_name.is_empty() && !lan_name.contains('.') => {
+            Some(lan(lan_name).ok_or((404, "no app has this LAN name"))?)
+        }
+        _ => Name::new(label),
+    };
+    let Some(app) = app else {
+        return Err((400, "the Host field names no app"));
+    };
+    let length = match h.one("content-length") {
+        Ok(None) => 0,
+        Ok(Some(v)) => match std::str::from_utf8(v)
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+        {
+            Some(n) => n,
+            None => return Err((400, "a Content-Length that is no number")),
+        },
+        Err(_) => return Err((400, "more than one Content-Length")),
+    };
+    if length > MAX_BODY {
+        return Err((413, "the body is larger than 1 MiB"));
+    }
+    let expect = h.has_token("expect", "100-continue");
+    let mut bytes = format!("{} {} HTTP/1.1\r\n", h.method, h.target).into_bytes();
+    for (name, value) in &h.fields {
+        if HOP_BY_HOP.contains(&name.as_str()) || name == "expect" || name == "x-forwarded-for" {
+            continue;
+        }
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.extend_from_slice(b": ");
+        bytes.extend_from_slice(value);
+        bytes.extend_from_slice(b"\r\n");
+    }
+    bytes.extend_from_slice(format!("x-forwarded-for: {}\r\n", remote.ip()).as_bytes());
+    bytes.extend_from_slice(b"connection: close\r\n\r\n");
+    let idempotent = matches!(
+        h.method.as_str(),
+        "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS"
+    );
+    Ok((
+        Asked {
+            method: h.method,
+            app,
+            bytes,
+            idempotent,
+            tried: Vec::new(),
+            started: 0,
+        },
+        length,
+        expect,
+    ))
+}
+
+/// One line per request answered: `ingress client=… app=… method=… status=… replica=… owner=…
+/// tries=… elapsed-ms=…`.
+fn request_line(
+    remote: SocketAddr,
+    asked: &Asked,
+    status: u16,
+    pick: Option<&Pick>,
+    now: u64,
+    reason: Option<&str>,
+) -> String {
+    let mut fields = vec![
+        ("client", remote.to_string()),
+        ("app", asked.app.to_string()),
+        ("method", asked.method.clone()),
+        ("status", status.to_string()),
+    ];
+    if let Some(p) = pick {
+        fields.push(("replica", p.replica.to_string()));
+        fields.push(("owner", p.owner.to_string()));
+    }
+    let tries = asked.tried.len() + usize::from(pick.is_some() && status < 500);
+    fields.push(("tries", tries.to_string()));
+    fields.push(("elapsed-ms", now.saturating_sub(asked.started).to_string()));
+    if let Some(why) = reason {
+        fields.push(("reason", why.replace(' ', "-")));
+    }
+    event_line("ingress", &fields)
+}

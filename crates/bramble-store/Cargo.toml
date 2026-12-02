@@ -1,0 +1,21 @@
+[package]
+name = "bramble-store"
+version = "0.0.0"
+description = "Whole objects, addressed by content, kept on at least two boxes of a Bramble mesh: one sans-IO state machine per node."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bramble-membership.workspace = true
+# The index lives in the shared map: its write type and its time.
+bramble-state.workspace = true
+# Content addresses and placement scores.
+sha2.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

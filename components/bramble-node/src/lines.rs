@@ -1,0 +1,149 @@
+//! The node's two text channels (`PLAN.md`, D14): commands arrive as lines on stdin, events
+//! leave as lines on stdout. A command line goes to the consumer that answers its first word.
+
+use bramble_membership::Invite;
+
+use crate::invite_text;
+
+/// The longest command line the node reads: room for `app-apply` with a Deployment of the
+/// shared map's 16 KiB, every byte written as `%XX`. A longer line is refused whole.
+pub const MAX_LINE: usize = 64 * 1024;
+
+/// A command from the owner, as typed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Command {
+    /// `claim`: found a new mesh with this node as its first member.
+    Claim,
+    /// `invite`: issue an invite to this node's mesh.
+    Invite,
+    /// `join <invite as text>`: join the invite's mesh.
+    Join(Invite),
+}
+
+impl Command {
+    /// The command's word.
+    pub fn word(&self) -> &'static str {
+        match self {
+            Command::Claim => "claim",
+            Command::Invite => "invite",
+            Command::Join(_) => "join",
+        }
+    }
+
+    /// Reads one line (without its newline). Fails, saying why, for anything but a gossip
+    /// command.
+    pub fn parse(line: &str) -> Result<Command, String> {
+        Command::parse_words(&words(line)?)
+    }
+
+    /// Reads a line already split into words ([`words`]).
+    pub fn parse_words(words: &[&str]) -> Result<Command, String> {
+        match words {
+            ["claim"] => Ok(Command::Claim),
+            ["invite"] => Ok(Command::Invite),
+            ["join", text] => invite_text::decode(text)
+                .map(Command::Join)
+                .map_err(|e| format!("join: the invite {e}")),
+            ["join"] => Err("join: expected `join <invite>`".to_owned()),
+            [] => Err("empty line".to_owned()),
+            _ => Err("expected `claim`, `invite` or `join <invite>`".to_owned()),
+        }
+    }
+}
+
+/// A command line's words: separated by spaces, spaces at either end ignored. Fails for a line
+/// longer than [`MAX_LINE`] bytes, or one with no word.
+pub fn words(line: &str) -> Result<Vec<&str>, String> {
+    if line.len() > MAX_LINE {
+        return Err(format!("longer than {MAX_LINE} bytes"));
+    }
+    let words: Vec<&str> = line.split(' ').filter(|w| !w.is_empty()).collect();
+    if words.is_empty() {
+        return Err("empty line".to_owned());
+    }
+    Ok(words)
+}
+
+/// One event as a line for stdout: `<kind> <key>=<value> ...` and a newline.
+///
+/// Every byte of a value outside printable ASCII, and every backslash, is written as `\xNN`,
+/// so a value never contains a space, a newline or a control character, and the line splits
+/// on spaces. `kind` and the keys are our own words and are written as they are.
+pub fn event_line(kind: &str, fields: &[(&str, String)]) -> String {
+    let mut line = String::from(kind);
+    for (key, value) in fields {
+        line.push(' ');
+        line.push_str(key);
+        line.push('=');
+        for b in value.bytes() {
+            if b.is_ascii_graphic() && b != b'\\' {
+                line.push(char::from(b));
+            } else {
+                line.push_str(&format!("\\x{b:02x}"));
+            }
+        }
+    }
+    line.push('\n');
+    line
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bramble_membership::{GrantSet, SecretKey};
+    use proptest::prelude::*;
+
+    #[test]
+    fn commands() {
+        let key = SecretKey::from_bytes(&[1; 32]);
+        let invite = GrantSet::claim(&key, [7; 32])
+            .invite(&key, [9; 16])
+            .unwrap();
+        let text = invite_text::encode(&invite);
+        assert_eq!(Command::parse("claim"), Ok(Command::Claim));
+        assert_eq!(Command::parse("  invite "), Ok(Command::Invite));
+        assert_eq!(
+            Command::parse(&format!("join {text}")),
+            Ok(Command::Join(invite))
+        );
+        for bad in [
+            "",
+            "Claim",
+            "claim now",
+            "join",
+            "join BRAMBLE-INVITE:AAAA",
+            "remove x",
+            &"x".repeat(MAX_LINE + 1),
+        ] {
+            assert!(Command::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn an_event_line() {
+        let line = event_line(
+            "health",
+            &[("node", "ab".to_owned()), ("text", "a b\\c\n".to_owned())],
+        );
+        assert_eq!(line, "health node=ab text=a\\x20b\\x5cc\\x0a\n");
+    }
+
+    proptest! {
+        #[test]
+        fn every_line_has_one_word_per_field(
+            values in proptest::collection::vec(any::<String>(), 0..4),
+        ) {
+            let fields: Vec<(&str, String)> = values.iter().map(|v| ("k", v.clone())).collect();
+            let line = event_line("kind", &fields);
+            let body = line.strip_suffix('\n').unwrap();
+            prop_assert!(!body.contains('\n'));
+            prop_assert_eq!(body.split(' ').count(), 1 + values.len());
+        }
+
+        #[test]
+        fn parsing_never_panics(line in "\\PC{0,64}") {
+            let _ = Command::parse(&line);
+        }
+    }
+}

@@ -1,0 +1,46 @@
+[package]
+name = "bramble-client"
+version = "0.0.0"
+description = "A client device for a Bramble node's store interface: a WASI 0.3 component that makes the HTTP requests it reads on stdin and reports each answer as an event line."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A WASI 0.3 component in wasmnet's app shape: it exports `wasi:cli/run@0.3.0` and imports only
+# standard WASI 0.3 (`wasi:sockets` TCP, `wasi:clocks`, `wasi:cli` stdin and stdout). It runs as
+# a device of its own on the fabric, beside the nodes, and stands in for an app. `src/lib.rs` is
+# the logic (commands, requests, responses, event lines), tested natively and inside wasmtime;
+# `src/component.rs` is the glue, compiled for wasm only. Built by `cargo run -p xtask -- build`.
+
+[lib]
+# The artifact is `bramble_client.wasm`.
+name = "bramble_client"
+crate-type = ["cdylib"]
+
+# Built as a component by `cargo run -p xtask -- build`; compositions name it `bramble:client`.
+[package.metadata.component]
+package = "bramble:client"
+
+[dependencies]
+# Response heads.
+httparse.workspace = true
+# The SHA-256 of what was sent and received, to compare with the node's ETag.
+sha2.workspace = true
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async"] }
+# The standard WASI 0.3 bindings: sockets, clocks, stdin and stdout, `wasi:cli/run`.
+wasip3 = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+proptest.workspace = true
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
+# wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module
+# (`component.rs`). Our own code stays free of it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

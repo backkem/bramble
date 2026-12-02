@@ -1,21 +1,21 @@
 # Mesh S3
 
-Potential direction. See [README.md](README.md) for framing.
+Potential direction, partly built. See [README.md](README.md) for framing. *Built* marks what exists today (`bramble-store`, and the node's HTTP interface); the rest is intent.
 
 ## Idea
 
-The object store is the centre of the architecture. It holds app data, component binaries and desired state ("these apps are installed, with these settings"). Each node reads desired state and decides locally what to run.
+The object store is the centre of the architecture. It holds app data, component binaries and desired state ("these apps are installed, with these settings"). Each node reads desired state and decides locally what to run. *Built:* the store holds app data. Desired state, and the store's own index, live in a small replicated map beside it, which every node reads to decide what to run; component binaries are not in the store yet.
 
 S3 semantics suit a mesh because they are weak: whole-object writes, last writer wins, no renames, no directory atomicity.
 
 ## Design rules
 
-- **No striping or erasure coding across nodes.** Each node holds whole objects on independent disks and stays readable alone.
-- **Buckets carry a placement rule.** Copy count and location constraints.
-- **Writes land locally first** and replicate in the background.
+- **No striping or erasure coding across nodes.** Each node holds whole objects on independent disks and stays readable alone. *Built.*
+- **Buckets carry a placement rule.** Copy count and location constraints. *Built:* one rule for every object, two copies chosen by rendezvous hashing and spread over the places the boxes state; a rule per bucket is intent.
+- **Writes land locally first** and replicate in the background. *Built:* a write is answered `stored` once it is on the box that took it, and `safe`, when asked for, once two boxes hold it.
 - **Two write tiers:**
-  - Plain writes always succeed locally.
-  - Conditional writes (`If-Match`, `If-None-Match`) need agreement and fail on the minority side of a partition (see [coordination.md](coordination.md)).
+  - Plain writes always succeed locally. *Built.*
+  - Conditional writes (`If-Match`, `If-None-Match`) need agreement and fail on the minority side of a partition (see [coordination.md](coordination.md)). *Intent.*
 
 ## Prior art: Garage
 
@@ -29,14 +29,14 @@ Where it does not fit as-is:
 - Conditional write support is unconfirmed and should be checked.
 - AGPL: fine as a sidecar process, not for linking in.
 
-Possible path: Garage as a sidecar behind Bramble's own store interface, then decide to adopt, fork or build.
+Possible path: Garage as a sidecar behind Bramble's own store interface, then decide to adopt, fork or build. *Chosen instead:* a small store of our own, for these reasons; its first slice is built.
 
 ## User-facing
 
-- **Buckets** are the share equivalent.
-- **Files:** WebDAV and a web file browser over buckets. Desktop file managers mount WebDAV, not S3.
+- **Buckets** are the share equivalent. *Built:* `PUT`, `GET`, `HEAD`, `DELETE` and listing on `/<bucket>/<key>` over HTTP, with content types; no authentication yet.
+- **Files:** WebDAV and a web file browser over buckets. Desktop file managers mount WebDAV, not S3. *Intent.*
 
 ## Open
 
 - Apps that do not fit "stateless component plus synced state", such as SQLite files and large media libraries.
-- Placement when a storage member is rarely online.
+- Placement when a storage member is rarely online. *Partly built:* a box may say it is low power or ephemeral; it then holds copies only when its place has no other box up.

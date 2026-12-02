@@ -1,0 +1,21 @@
+// node-bramble-app-noticeboard = wasmnet's netstack + our bramble-app-noticeboard component: the
+// noticeboard, the second app, a replica that a box's app host starts as a device of its own on
+// the box's app segment (decision 0028).
+//
+// As in bramble-app-pages.wac: the netstack's `wasi:sockets` exports satisfy the app's socket
+// imports; every other import of both (clocks, stdout, `wasi:config`, and the netstack's
+// wasmnet:link wire and log) is forwarded to the host with `...`. The device exports the
+// netstack's device side and the app's `wasi:cli/run`, renamed `app-bramble-app-noticeboard`.
+package bramble:node-bramble-app-noticeboard;
+
+let net = new wasmnet:netstack { ... };
+
+let board = new bramble:app-noticeboard {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    ...
+};
+
+export net["wasmnet:link/device@0.1.0"];
+export net["wasmnet:link/lifecycle@0.1.0"];
+export net["wasmnet:link/counters@0.1.0"];
+export board["wasi:cli/run@0.3.0"] as "app-bramble-app-noticeboard";

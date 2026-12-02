@@ -1,0 +1,23 @@
+// node-bramble-front = wasmnet's netstack + our bramble-front: a site's front (decisions 0023 and
+// 0030), the device a box's fabric creates on its site's LAN while the box holds the front.
+//
+// The netstack is instantiated once and takes the service address and MAC from the device's
+// config (`ipv4`, `mac`). Its `wasi:sockets` exports serve the front's TCP listener, its relays
+// and its mDNS socket; its `wasmnet:sockets-ext/multicast` joins the mDNS group. Every other
+// import (clocks, wasi:config, the netstack's wasmnet:link wire and log, through which the front
+// journals its events) is forwarded to the host with `...`. The device exports the netstack's
+// device side and the front's `wasi:cli/run`, renamed `app-bramble-front`.
+package bramble:node-bramble-front;
+
+let net = new wasmnet:netstack { ... };
+
+let front = new bramble:front {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    "wasmnet:sockets-ext/multicast@0.1.0": net["wasmnet:sockets-ext/multicast@0.1.0"],
+    ...
+};
+
+export net["wasmnet:link/device@0.1.0"];
+export net["wasmnet:link/lifecycle@0.1.0"];
+export net["wasmnet:link/counters@0.1.0"];
+export front["wasi:cli/run@0.3.0"] as "app-bramble-front";

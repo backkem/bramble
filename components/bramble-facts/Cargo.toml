@@ -1,0 +1,21 @@
+[package]
+name = "bramble-facts"
+version = "0.0.0"
+description = "Node facts: what a Bramble box says about itself in the shared map, under its own owned key, and how that record is written as bytes."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Sans-IO and `no_std`, like the protocol crates: the node writes its facts with it, and the
+# store and the reconciler (components to come) read every box's facts with it.
+
+[dependencies]
+bramble-membership.workspace = true
+bramble-state.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,91 @@
+// Assembles the tab in dist/ (`npm run build`), after wasmnet's own page build
+// (`web/scripts/build.mjs` there). `cargo run -p xtask -- web` stages the inputs first:
+//
+//   inputs/simulator.wasm          wasmnet's page simulator with its disks (wasmnet-disk-page)
+//   inputs/components/<key>.wasm   the component bytes the scenarios run, by the page's key
+//   inputs/imports.json            each component's import names
+//   src/network.ts, src/codec.ts   wasmnet's browser binding
+//   vendor/codelib-web-*.tgz       the host kit (its transpiler and browser modules)
+//
+// It writes:
+//
+//   dist/index.html, style.css     the page (page/)
+//   dist/main.js, run.js, ...      the page's modules (src/; run.js is the Worker), the binding
+//   dist/codelib-web/dist/         the kit's browser modules
+//   dist/simulator.wasm
+//   dist/components/<key>/         each component transpiled with the kit
+//   dist/cores/<hash>.wasm         their core modules, once per content
+//   dist/assets.json               what the page downloads, with sizes
+
+import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { cpSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, join, relative, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+import { transpile } from 'codelib-web/transpile';
+
+const web = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const out = join(web, 'dist');
+const inputs = join(web, 'inputs');
+const simulator = join(inputs, 'simulator.wasm');
+const imports = JSON.parse(readFileSync(join(inputs, 'imports.json'), 'utf8'));
+const KEYS = Object.keys(imports);
+
+const missing = [simulator, join(web, 'src', 'network.ts'), ...KEYS.map((k) => join(inputs, 'components', `${k}.wasm`))].filter((p) => !existsSync(p));
+if (missing.length > 0) {
+  console.error(`build: missing ${missing.map((p) => relative(web, p)).join(', ')}: run \`cargo run -p xtask -- web\` first`);
+  process.exit(2);
+}
+
+rmSync(out, { recursive: true, force: true });
+mkdirSync(out, { recursive: true });
+
+const require = createRequire(import.meta.url);
+const tsc = join(dirname(require.resolve('typescript/package.json')), 'bin', 'tsc');
+try {
+  execFileSync(process.execPath, [tsc, '-p', web], { stdio: 'inherit' });
+} catch {
+  console.error('build: tsc failed');
+  process.exit(1);
+}
+cpSync(join(web, 'page'), out, { recursive: true });
+
+const walk = (dir) => readdirSync(dir).flatMap((n) => (statSync(join(dir, n)).isDirectory() ? walk(join(dir, n)) : [join(dir, n)]));
+const kitCli = join(dirname(require.resolve('codelib-web/package.json')), 'dist', 'cli.js');
+execFileSync(process.execPath, [kitCli, 'browser-files', '-o', join(out, 'codelib-web', 'dist')], { encoding: 'utf8' });
+
+cpSync(simulator, join(out, 'simulator.wasm'));
+const assets = { simulator: { file: 'simulator.wasm', bytes: statSync(simulator).size }, components: {} };
+
+for (const key of KEYS) {
+  const wasm = join(inputs, 'components', `${key}.wasm`);
+  const dir = join(out, 'components', key);
+  const t0 = performance.now();
+  // WASI 0.2's blocking functions stay synchronous imports, as wasmnet's page build has them.
+  const manifest = await transpile(wasm, { outDir: dir, name: key, noWasiAsync: true });
+  rmSync(join(dir, 'interfaces'), { recursive: true, force: true });
+  rmSync(join(dir, `${key}.d.ts`), { force: true });
+  const coreModules = manifest.coreModules.map((file) => {
+    const bytes = readFileSync(join(dir, file));
+    const path = `cores/${createHash('sha256').update(bytes).digest('hex').slice(0, 32)}.wasm`;
+    mkdirSync(join(out, 'cores'), { recursive: true });
+    writeFileSync(join(out, path), bytes);
+    rmSync(join(dir, file));
+    return { file, path, bytes: bytes.length };
+  });
+  assets.components[key] = {
+    module: `components/${key}/${manifest.module}`,
+    moduleBytes: statSync(join(dir, manifest.module)).size,
+    componentBytes: statSync(wasm).size,
+    coreModules,
+    imports: imports[key],
+    digest: `sha256:${manifest.component}`,
+  };
+  const patches = manifest.patches.map((p) => `${p.name}x${p.count}`).join(' ');
+  console.log(`  ${key.padEnd(18)} ${manifest.coreModules.length} core modules, ${Math.round(performance.now() - t0)} ms; patches: ${patches || '(none)'}`);
+}
+writeFileSync(join(out, 'assets.json'), `${JSON.stringify(assets, null, 2)}\n`);
+const total = walk(out).reduce((n, f) => n + statSync(f).size, 0);
+console.log(`build: ${KEYS.length} components, ${(total / 1e6).toFixed(1)} MB -> ${relative(web, out)}`);

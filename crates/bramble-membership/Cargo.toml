@@ -1,0 +1,20 @@
+[package]
+name = "bramble-membership"
+version = "0.0.0"
+description = "Who is in a Bramble mesh: node keys, signed grants, and the member set they resolve to."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+ed25519-dalek.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+# `hazmat` lets tests make a second valid signature over the same statement.
+ed25519-dalek = { workspace = true, features = ["hazmat"] }
+proptest.workspace = true
+
+[lints]
+workspace = true
