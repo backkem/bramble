@@ -36,7 +36,9 @@
 // Before the replays, with REST_S set, the page is left alone that many wall seconds at the
 // default pace with the shelf on screen, and its own memory (the main thread's heap after a
 // collection, its DOM nodes, what it keeps of the run) and the simulator's are printed; the
-// page's own must stay flat.
+// page's own must stay flat, and so must the simulator's after its first WARM_MIN minutes (it
+// keeps rings of packets, decision 0037). At the end the tail is brought on screen again: it
+// shows new frames, and a request begun after the rest is followed to its journey.
 //
 //   node test/run.mjs     CHROMIUM=<path>  SPEED (default: the page's, 4)  REST_S (default 0)  SHOT=<png path>
 
@@ -57,6 +59,9 @@ if (!fs.existsSync(path.join(site, 'main.js'))) {
 const SPEED = process.env.SPEED ? Number(process.env.SPEED) : null;
 const PACE = SPEED ?? 4;
 const REST_S = Number(process.env.REST_S ?? 0);
+/** The rest's warm-up, in minutes (the captures' rings fill), and what the simulator may grow by after it, per hour of the boxes' clock (decision 0037). */
+const WARM_MIN = 5;
+const REST_GROWTH_MIB = 64;
 const SHOT = process.env.SHOT;
 const server = await serve(site, { port: 0 });
 const url = `http://127.0.0.1:${server.address().port}/bramble/${SPEED ? `?speed=${SPEED}` : ''}`;
@@ -209,6 +214,21 @@ async function stand(s) {
 await page.goto(url);
 await page.waitForFunction(() => document.body.dataset.state !== 'loading', null, { timeout: 300_000 });
 check((await page.evaluate(() => document.body.dataset.state)) === 'running', 'the page loads and starts a run', `(${wall()} ms)`);
+{
+  // The berries are filled with gradients the page itself must define: without them only the
+  // dark edge shows, and nothing fails.
+  const paint = await page.evaluate(() => {
+    const drupes = [...document.querySelectorAll('.berry .dr')];
+    const ids = [...new Set(drupes.map((d) => (/#([^")]+)/.exec(getComputedStyle(d).fill) || [])[1] ?? ''))];
+    return {
+      drupes: drupes.length,
+      mark: document.querySelectorAll('#mark .dr').length,
+      ids,
+      defined: ids.map((id) => id !== '' && document.getElementById(id) instanceof SVGGradientElement),
+    };
+  });
+  check(paint.mark > 0 && paint.defined.length > 0 && paint.defined.every(Boolean), 'every berry is filled with a gradient the page defines', `(${paint.drupes} drupes, ${paint.mark} in the mark; fills ${paint.ids.join(', ')})`);
+}
 const loadMs = await page.evaluate(() => window.bramble.loadMs);
 console.log(`download and compile: ${loadMs} ms; chromium RSS ${JSON.stringify(chromiumRss())}`);
 const world = await page.evaluate(() => window.bramble.world);
@@ -504,6 +524,8 @@ if (REST_S > 0) {
   console.log(`\nat rest at ${PACE}x for ${REST_S} s: the boxes' clock ${(before.now / 1000).toFixed(0)} s; simulator ${(m0.simulator / 2 ** 20).toFixed(1)} MiB, devices ${(m0.devices / 2 ** 20).toFixed(1)} MiB; the page ${JSON.stringify(p0)}; chromium ${JSON.stringify(chromiumRss())}`);
   const restStart = performance.now();
   const pages = [p0];
+  /** The boxes' clock and the simulator's memory at the start of the rest and each minute after. */
+  const sims = [{ now: before.now, simulator: m0.simulator }];
   let n = 0;
   // When the run reached its last-resort pause (the simulator's memory, decision 0027), if it did: the minute it was first seen.
   let pausedAt = null;
@@ -516,6 +538,7 @@ if (REST_S > 0) {
     const x = await view();
     const p = await pageMemory();
     pages.push(p);
+    sims.push({ now: x.now, simulator: x.memory.simulator });
     const now0 = await polls();
     const busiest = Object.entries(now0).map(([d, k]) => [d, k - (before0[d] ?? 0)]).sort((a, b) => b[1] - a[1]).slice(0, 4);
     before0 = now0;
@@ -536,6 +559,29 @@ if (REST_S > 0) {
   check(maxHeap <= base.heapMb * 1.25 + 8 && end.nodes <= base.nodes + 300 && end.kept.story <= 200 && end.kept.tail <= 60 && end.kept.visits <= 60 && end.kept.lines <= 3000 && end.kept.sent <= 8 && end.kept.apart <= 16, 'the page’s own memory stays flat', `(heap ${pages.map((p) => p.heapMb).join(', ')} MiB; nodes ${base.nodes} → ${end.nodes})`);
   check(await page.evaluate(() => { const t = performance.now(); return new Promise((r) => requestAnimationFrame(() => r(performance.now() - t < 1000))); }), 'the page still draws frames');
   console.log(`after the rest: the simulator ${(after.memory.simulator / 2 ** 20).toFixed(1)} MiB (from ${(m0.simulator / 2 ** 20).toFixed(1)}); the story's last line: ${after.story.at(-1)?.head} ${after.story.at(-1)?.detail}`);
+  // Flat (decision 0037): each capture is a ring of its newest packets and the frame log keeps
+  // nothing, so after the rings fill the simulator grows only by the journal and the boxes'
+  // output, REST_GROWTH_MIB per hour of the boxes' clock at most.
+  const warm = sims[Math.min(WARM_MIN, sims.length - 1)];
+  const hours = (after.now - warm.now) / 3_600_000;
+  const grown = (after.memory.simulator - warm.simulator) / 2 ** 20;
+  check(sims.length > WARM_MIN && grown <= REST_GROWTH_MIB * Math.max(hours, 0.25), 'the simulator’s memory stays flat after warm-up', `(${grown.toFixed(1)} MiB in ${hours.toFixed(2)} h of the boxes’ clock after minute ${WARM_MIN}; ${sims.map((s) => (s.simulator / 2 ** 20).toFixed(0)).join(', ')} MiB)`);
+  // The tail and a followed request still work at the end: the tail on screen again, new frames
+  // in it, and a request begun after the rest followed to its journey.
+  await page.setViewportSize({ width: 1360, height: 3200 });
+  await page.evaluate(() => window.scrollTo(0, 0));
+  const endAt = (await view()).now;
+  const fresh = (t) => (t.frames[0]?.at ?? 0) > endAt && t.status === 200 && t.frames.some((f) => f.from === 'visitor' || f.to === 'visitor');
+  const tv = await until('the tail shows new frames and a request after the rest', (x) => x.tail.some((f) => f.at > endAt) && x.trips.some(fresh), 90_000);
+  const trip = tv?.trips.findLast(fresh);
+  if (trip) {
+    await drawn();
+    await page.locator(`#trips button[data-r="${trip.id}"]`).click();
+    await drawn();
+    const pinned = await view();
+    check(pinned.pinned === trip.id && trip.frames.length >= 4 && (await page.textContent('#pcap')).trim().split('\n').length >= 4, 'after the rest the tail shows new frames, and a request followed shows its journey', `(${trip.id}: ${trip.frames.length} frames over ${trip.cables.join(' ')}; ${await page.textContent('#trip')})`);
+    await page.click('#pinbtn');
+  } else check(false, 'after the rest the tail shows new frames, and a request followed shows its journey', `(${tv ? `${tv.tail.length} frames in the tail, ${tv.trips.length} journeys, none after the rest` : 'no view'})`);
 }
 
 // ---- 9, continued: the replays, last ----
@@ -548,6 +594,13 @@ const re = await Promise.race([
   new Promise((r) => setTimeout(() => r({ error: 'no answer in 300 s' }), 300_000)),
 ]);
 check(re.digest === d.digest && re.entries === d.entries, 'a replay of the seed and the actions gives the same journal', `(${re.entries} entries, ${re.digest?.slice(0, 16)}…, replayed in ${Math.round(performance.now() - r0)} ms${re.error ? `; ${re.error}` : ''})`);
+// Decision 0037: what the simulator keeps of the frames changes nothing the boxes do.
+const r3 = performance.now();
+const whole = await Promise.race([
+  page.evaluate(([s, a, n]) => window.bramble.replay(s, a, n, 600_000, { keep: null, frameLog: null }), ['1', applied, d.step]),
+  new Promise((r) => setTimeout(() => r({ error: 'no answer in 300 s' }), 300_000)),
+]);
+check(whole.digest === d.digest && whole.entries === d.entries, 'a replay that keeps every frame’s record gives the same journal', `(${whole.entries} entries, ${whole.digest?.slice(0, 16)}…, replayed in ${Math.round(performance.now() - r3)} ms${whole.error ? `; ${whole.error}` : ''})`);
 // Decision 0032, finding 8: a box started again 1 ms after a whole even second of the boxes'
 // clock, the instant the owner asks every box for its map, faulted in that instant (`no bucket
 // 0`) on wasmnet's page simulator. One replay starts a box again at every such instant seen: Attic

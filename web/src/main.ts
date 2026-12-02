@@ -29,9 +29,10 @@ const SPEED = Number(params.get('speed') ?? 4) || 4;
 const SEED = params.get('seed') ?? '1';
 /**
  * The simulator's memory at which the page pauses the run and asks to start over (decision
- * 0027): wasmnet keeps every frame's record for the whole run (0024, gap 44), and the
- * simulator's wasm32 memory, which also holds the disks, ends at 4 GiB. The page's own
- * history is pruned (decision 0029); this is the last resort for the simulator's.
+ * 0027). The simulator's frame records are rings now (decision 0037), so an ordinary run stays
+ * far below it; what still grows with the run is the journal and the devices' output (7 to 12 KiB
+ * a second of the boxes' clock), and the wasm32 memory, which also holds the disks, ends at
+ * 4 GiB. The page's own history is pruned (decision 0029); this is the last resort.
  */
 const MEMORY_CAP = 2 * 1024 ** 3;
 /** A step's wall time past which the page takes the simulator to have stopped keeping time. */
@@ -157,7 +158,7 @@ class Live {
       if (this.memoryLog.length > KEEP_MEMORY) this.memoryLog.splice(0, this.memoryLog.length - KEEP_MEMORY);
       if (m.memory.simulator > MEMORY_CAP && !this.paused) {
         this.pause(true);
-        this.reader.view.story.push({ at: v.now, head: 'This run has filled its memory.', detail: 'The network keeps a record of every frame it carried. Start over to begin a fresh run.', cause: 'run memory' });
+        this.reader.view.story.push({ at: v.now, head: 'This run has filled its memory.', detail: 'The network keeps records of the run, and this one has gone on long enough to fill them. Start over to begin a fresh run.', cause: 'run memory' });
       }
       this.dirty = true;
     } else if (m.type === 'digest') {
@@ -537,11 +538,14 @@ async function main(): Promise<void> {
     stop: () => live?.stop(),
     speed: (s: number) => live?.send({ type: 'speed', speed: s }),
     digest: () => live?.digest(),
-    /** Runs `seed` with `script` in a Worker of its own, as fast as it can, to `untilStep`; answers its digest, and when each box said `booted`. */
-    replay: async (seed: string, script: Applied[], untilStep: number, timeoutMs = 600_000) => {
+    /**
+     * Runs `seed` with `script` in a Worker of its own, as fast as it can, to `untilStep`; answers its digest, and when each box said `booted`.
+     * `records`: what the simulator keeps of the frames, if not the page's own (decision 0037).
+     */
+    replay: async (seed: string, script: Applied[], untilStep: number, timeoutMs = 600_000, records?: Init['records']) => {
       const seen: { slow: FromRun[]; step: number; booted: { at: number; device: string }[] } = { slow: [], step: 0, booted: [] };
       const run = runInWorker<Init, Done>(new URL('run.js', import.meta.url), {
-        init: { seed, simulator: loaded.simulator, components: loaded.components, speed: 0, script, untilStep },
+        init: { seed, simulator: loaded.simulator, components: loaded.components, speed: 0, script, untilStep, ...(records ? { records } : {}) },
         timeoutMs,
         onMessage: (p) => {
           const m = p as FromRun;

@@ -160,6 +160,25 @@ const USAGE: &str = "usage: cargo run -p xtask -- build | wit | web
   web        build, then stage the tab's inputs in web/ (the page itself needs Node 24)";
 
 /// What `cargo metadata` says about this workspace and the wasmnet checkout.
+/// Where wasmnet's own crates are built: a directory per wasmnet source. In one shared directory
+/// cargo was seen to take the page simulator built from one source as fresh for another (after a
+/// local override was removed), and the page then ran the wrong simulator without a word.
+fn wasmnet_target(ws: &Workspace) -> PathBuf {
+    let commit: String = match ws.wasmnet_source.rsplit_once('#') {
+        Some((_, commit)) => commit
+            .chars()
+            .filter(char::is_ascii_hexdigit)
+            .take(12)
+            .collect(),
+        None => String::new(),
+    };
+    if commit.is_empty() {
+        ws.target.join("wasmnet-local")
+    } else {
+        ws.target.join(format!("wasmnet-{commit}"))
+    }
+}
+
 struct Workspace {
     root: PathBuf,
     target: PathBuf,
@@ -401,7 +420,7 @@ fn build() -> Result<Workspace> {
         .into_iter()
         .chain(ws.wasmnet_apps.iter().map(|name| Theirs::app(name)))
         .collect();
-    let wasmnet_target = ws.target.join("wasmnet");
+    let wasmnet_target = wasmnet_target(&ws);
     let mut cmd = Command::new(cargo());
     cmd.current_dir(&ws.wasmnet)
         .env_remove("CARGO_TARGET_DIR")
@@ -577,7 +596,7 @@ fn web() -> Result<()> {
     let ws = build()?;
     let web = ws.root.join("web");
     println!("xtask web: wasmnet's page simulator with disks (wasm32-unknown-unknown)");
-    let wasmnet_target = ws.target.join("wasmnet");
+    let wasmnet_target = wasmnet_target(&ws);
     run(
         Command::new(cargo())
             .current_dir(&ws.wasmnet)

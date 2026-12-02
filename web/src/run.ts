@@ -26,7 +26,7 @@
 
 import { serveRun } from './codelib-web/dist/worker/index.js';
 import { Network, type JournalEntry, type Outcome } from './network.js';
-import { FrameReader } from './frames.js';
+import { FrameReader, RECORDS, bound } from './frames.js';
 import { STEP_MS, readLine, type Action, type Applied, type Done, type FromRun, type Init, type Line, type Memory, type ToRun } from './protocol.js';
 import {
   GW_PORT,
@@ -104,10 +104,12 @@ serveRun<Init, Done>(async (init, ctx) => {
   // What the boxes' fabric may create devices from: their routers, the noticeboard's replicas
   // and each place's front.
   net.setCatalog(['router', 'bramble-app-noticeboard', 'bramble-front']);
-  // The cables the page draws record their frames' first bytes, for the tail (frames.ts). The
-  // links the boxes' fabric wires (a router's uplink, a front's cable) keep wasmnet's default
-  // capture either way (0024, gap 44).
-  const frames = new FrameReader(net, world);
+  // What the simulator keeps of the frames, set before any link is made (decision 0037): every
+  // link a ring of its newest packets' first bytes, for the tail (frames.ts), the links the boxes'
+  // fabric wires (a router's uplink, a front's cable) by the network's defaults, and no frame log.
+  const records = init.records ?? RECORDS;
+  const bounded = bound(net, records);
+  const frames = new FrameReader(net, world, bounded ? records.keep : null);
   const drawn = frames.linkOptions;
   const wan = await net.device(WAN, 'switch', { ports: String(Math.max(4, world.sites.length)) });
   const lans: Awaited<ReturnType<Network['device']>>[] = [];
@@ -173,7 +175,7 @@ serveRun<Init, Done>(async (init, ctx) => {
    * A box started again that has not said `booted` since: the lines typed to it meanwhile, typed
    * at the end of the step it says so in.
    *
-   * A workaround for wasmnet's page simulator (pinned `29a0b49`; decision 0032, finding 8, and
+   * A workaround for wasmnet's page simulator (seen at `29a0b49`; decision 0032, finding 8, and
    * `docs/wasmnet-needs.md`): a stopped instance's pending stdin read stays registered under the
    * device's index, so the first line typed to the device before its new instance first reads
    * stdin wakes the stopped instance instead. That instance takes the line, handles it, and

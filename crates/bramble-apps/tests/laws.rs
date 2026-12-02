@@ -164,8 +164,17 @@ proptest! {
             seen.push((r.status("web").map(|s| (s.replicas, s.template)), refused));
         }
         prop_assert_eq!(&seen[0], &seen[1]);
-        if let Ok(d) = once {
-            prop_assert_eq!(seen[0].0, Some((d.replicas(), d.template().id())));
+        match once {
+            Ok(d) if d.name() == "web" => {
+                prop_assert_eq!(seen[0].0, Some((d.replicas(), d.template().id())));
+            }
+            // A manifest that reads well but names another app than its key (a flip in
+            // `metadata.name`) is refused, and the refusal says the name it found.
+            Ok(d) => {
+                prop_assert_eq!(seen[0].0, None);
+                prop_assert_eq!(&seen[0].1, &vec![format!("its metadata.name is {:?}", d.name())]);
+            }
+            Err(_) => prop_assert_eq!(seen[0].0, None),
         }
     }
 

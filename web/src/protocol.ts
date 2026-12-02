@@ -49,6 +49,8 @@ export interface Init {
   script?: Applied[];
   /** End after this step (a replay); none: run until stopped. */
   untilStep?: number;
+  /** What the simulator keeps of the frames (frames.ts, decision 0037); none: the page's own, `RECORDS`. */
+  records?: { keep: number | null; frameLog: number | null };
 }
 
 /** One line of the run: a device's stdout line read as `<kind> <key>=<value> ...`, or a journal event. */

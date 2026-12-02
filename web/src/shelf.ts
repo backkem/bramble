@@ -122,7 +122,9 @@ function berry(parent: Element, scale: number, cls: string): SVGElement {
     for (let j = 0; j < n; j++) pts.push([(j - (n - 1) / 2) * 13.3, 9.5 + r * 11.5]);
   });
   for (const p of pts) el('circle', { class: 'sh', cx: p[0], cy: p[1] + 1.2, r: 8.6 }, inner);
-  for (const p of pts) el('circle', { class: 'dr', cx: p[0], cy: p[1], r: 8.4 }, inner);
+  // The gradient is an attribute, so its `url(#…)` is looked up in the page (see style.css).
+  const fill = `url(#${cls === 'turn' ? 'gTurn' : cls === 'green' ? 'gGreen' : 'gRipe'})`;
+  for (const p of pts) el('circle', { class: 'dr', fill, cx: p[0], cy: p[1], r: 8.4 }, inner);
   for (const p of pts) el('circle', { class: 'hi', cx: p[0] - 2.6, cy: p[1] - 2.9, r: 2.1 }, inner);
   for (const a of [168, 212, 270, 328, 12]) el('path', { class: 'sepal', d: 'M0,0Q5,-3.4 11,0Q5,3.4 0,0Z', transform: `translate(0,3.5) rotate(${a})` }, inner);
   return b;

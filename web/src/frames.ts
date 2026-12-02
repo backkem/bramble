@@ -9,9 +9,11 @@
 // person's screen, at most once per second of virtual time and once per wall second, and once
 // when a visit is followed. Each read walks the blocks it has not walked before and decodes only
 // the packets of the last TAIL_WINDOW_MS and of the visits it still remembers; it keeps the
-// outbound records (each frame once, as its sender sent it). The cables the page wires itself
-// record only the first SNAP_LEN bytes of a frame; a box's router's uplink is wired by the box's
-// fabric and keeps wasmnet's default (whole frames).
+// outbound records (each frame once, as its sender sent it). Every link records only the first
+// SNAP_LEN bytes of a frame, and keeps only its newest CAPTURE_KEEP packets: the cables the page
+// wires itself by their options, and the links the boxes' fabric wires (a router's uplink, a
+// front's cable, a replica's) by the network's defaults, which the run sets before any link is
+// made (decision 0037). The simulator keeps no frame log: the page does not read it.
 //
 // What it decodes: Ethernet; ARP; IPv4 and IPv6 (no extension headers but hop-by-hop); ICMPv6's
 // neighbour discovery and echo; TCP's ports, flags and, when the payload begins with one, an
@@ -41,6 +43,35 @@ import { HTTP_PORT, INGRESS_PORT, LINK_PORT, TUNNEL_PORT, WAN, atSite, front, ho
 
 /** How many bytes of each frame the page's own cables keep: room for Geneve, the inner IPv6 and TCP headers and an HTTP request line. */
 export const SNAP_LEN = 160;
+/**
+ * How many packets each link's capture keeps, the newest (decision 0037). A read walks what came
+ * since the last one, a wall second apart while the tail is on screen (four seconds of the boxes'
+ * clock at the default pace), and a visit is waited for VISIT_MS at most. The drawn cables carry
+ * about 33 packets a second each on average (three boxes at rest), so a ring holds two minutes of
+ * an average cable, and over thirty seconds of one three times as busy.
+ */
+export const CAPTURE_KEEP = 4_096;
+/** What the simulator keeps of the frames it carries (decision 0037): each capture's newest `keep` packets, the frame log's newest `frameLog` records; null keeps every one. */
+export interface Records {
+  keep: number | null;
+  frameLog: number | null;
+}
+/** The page's: rings of CAPTURE_KEEP packets, and no frame log, which the page does not read. */
+export const RECORDS: Records = { keep: CAPTURE_KEEP, frameLog: 0 };
+
+/**
+ * Sets what the simulator keeps, before any link is made: every link takes SNAP_LEN and `keep`
+ * from the network's defaults, those the boxes' fabric wires included. Answers whether it could:
+ * a simulator without these settings (wasmnet before its recording bounds) keeps every frame's
+ * record, and the run goes on without them.
+ */
+export function bound(net: Network, records: Records): boolean {
+  const n = net as unknown as { setCaptureDefaults?: (c: { snapLen: number; keep?: number }) => void; setFrameLogKeep?: (n: number | null) => void };
+  if (typeof n.setCaptureDefaults !== 'function' || typeof n.setFrameLogKeep !== 'function') return false;
+  n.setCaptureDefaults({ snapLen: SNAP_LEN, ...(records.keep === null ? {} : { keep: records.keep }) });
+  n.setFrameLogKeep(records.frameLog);
+  return true;
+}
 /** While the tail is wanted: read every this many steps (a second of virtual time), and no more often than this in wall time. */
 const READ_EVERY = 20;
 const READ_WALL_MS = 1_000;
@@ -55,7 +86,8 @@ const VISIT_MS = 12_000;
 /** The names the reader remembers by address, at most. */
 const NAMES = 512;
 
-type LinkInfo = { index: number; name: string; cable: string | null; site: number; offset: number; ends: [string, string] };
+/** A link the reader knows: `seen` counts the packets of its capture already walked, from its first, those the capture has since dropped included. */
+type LinkInfo = { index: number; name: string; cable: string | null; site: number; seen: number; ends: [string, string] };
 
 const LE = true;
 
@@ -214,8 +246,8 @@ export interface Read {
 }
 
 export class FrameReader {
-  /** What the cables the page wires record: the first SNAP_LEN bytes of every frame. */
-  readonly linkOptions = { capture: { record: true, snapLen: SNAP_LEN } };
+  /** What the cables the page wires record: the first SNAP_LEN bytes of every frame, the newest `keep` packets (every one with null). */
+  readonly linkOptions: { capture: { record: boolean; snapLen: number; keep?: number } };
   /** Capture bytes read so far, and in the last read. */
   bytesRead = { total: 0, last: 0, reads: 0 };
   private links: LinkInfo[] = [];
@@ -231,7 +263,10 @@ export class FrameReader {
   constructor(
     private readonly net: Network,
     private readonly world: World,
-  ) {}
+    keep: number | null,
+  ) {
+    this.linkOptions = { capture: { record: true, snapLen: SNAP_LEN, ...(keep === null ? {} : { keep }) } };
+  }
 
   /** Whether the tail is on the person's screen: the reader reads while it is. */
   want(on: boolean): void {
@@ -301,7 +336,7 @@ export class FrameReader {
     for (let index = this.links.length; index < all.length; index++) {
       const name = all[index]!.name;
       const ends = linkEnds(name);
-      this.links.push({ index, name, ends, offset: 0, ...this.classify(ends) });
+      this.links.push({ index, name, ends, seen: 0, ...this.classify(ends) });
     }
   }
 
@@ -322,24 +357,31 @@ export class FrameReader {
     return { cable: null, site: 0 };
   }
 
-  /** Walks the blocks of `cap` past `l.offset`; decodes the outbound packets sent at or after `fromMs`. */
+  /**
+   * Walks the packets of `cap` it has not walked before; decodes the outbound ones sent at or
+   * after `fromMs`. The capture keeps only its newest packets (decision 0037): an Interface
+   * Statistics Block after the interfaces says how many each interface dropped (`isb_osdrop`),
+   * so the packets kept are numbered from the sum of those, and the ones already seen skipped.
+   */
   private parse(l: LinkInfo, cap: Uint8Array, fromMs: number, out: { frame: Frame; d: Decoded }[]): void {
     const v = new DataView(cap.buffer, cap.byteOffset, cap.byteLength);
     const ifaces: string[] = [];
     const fromNs = BigInt(Math.max(0, Math.floor(fromMs))) * 1_000_000n;
     let at = 0;
-    // The section and interface blocks come first and are read every time: they are small, and
-    // their names say which end recorded each packet.
+    /** The number of the next packet: the packets dropped before the first kept, then each kept. */
+    let n = 0;
+    // The section, interface and statistics blocks come first and are read every time: they are
+    // small, the interfaces' names say which end recorded each packet, and the statistics how many
+    // packets went before the first kept.
     while (at + 12 <= cap.length) {
       const type = v.getUint32(at, LE);
       const len = v.getUint32(at + 4, LE);
       if (len < 12 || len % 4 !== 0 || at + len > cap.length) return;
-      if (type === 6 && at < l.offset) {
-        at = l.offset;
-        continue;
-      }
       if (type === 1) ifaces.push(this.ifName(cap, v, at + 16, at + len - 4));
-      else if (type === 6 && len >= 32) {
+      else if (type === 5) n += this.dropped(v, at + 20, at + len - 4);
+      else if (type === 6 && n++ < l.seen) {
+        // Walked before.
+      } else if (type === 6 && len >= 32) {
         const iface = v.getUint32(at + 8, LE);
         const ts = (BigInt(v.getUint32(at + 12, LE)) << 32n) | BigInt(v.getUint32(at + 16, LE));
         const caplen = v.getUint32(at + 20, LE);
@@ -351,8 +393,21 @@ export class FrameReader {
         }
       }
       at += len;
-      if (type === 6) l.offset = at;
     }
+    l.seen = Math.max(l.seen, n);
+  }
+
+  /** An Interface Statistics Block's `isb_osdrop` (option 7, a u64), from its options between `from` and `to`; 0 without one. */
+  private dropped(v: DataView, from: number, to: number): number {
+    let at = from;
+    while (at + 4 <= to) {
+      const code = v.getUint16(at, LE);
+      const len = v.getUint16(at + 2, LE);
+      if (code === 0) break;
+      if (code === 7 && len === 8 && at + 12 <= to) return Number(v.getBigUint64(at + 4, LE));
+      at += 4 + ((len + 3) & ~3);
+    }
+    return 0;
   }
 
   private ifName(cap: Uint8Array, v: DataView, from: number, to: number): string {

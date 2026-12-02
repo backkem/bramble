@@ -43,6 +43,13 @@ when that box loses power another takes it over about 4 s later, and when the bo
 way in stays where it is ("Barn keeps the way in."). A visitor is answered by a replica at their
 own place while one runs there.
 
+What the simulator keeps of the frames is bounded (decision 0037): before it makes any link the
+run sets wasmnet's capture defaults, so every link (the boxes' fabric's too) keeps the first 160
+bytes of its newest 4,096 packets, and the frame log keeps nothing. The simulator's memory then
+grows only by the journal and the devices' output (7 to 12 KiB per second of the boxes' clock),
+and the page pauses the run at 2 GiB as a last resort. A simulator without the bounds (a wasmnet
+revision before them) is run as before, recording everything.
+
 | Path | What |
 |---|---|
 | `src/world.ts` | the network and the app as data, and every address and config key derived from them |
@@ -70,7 +77,7 @@ cargo run -p xtask -- web      # components, wasmnet's page simulator with disks
 cd web
 npm ci
 npm run build                  # dist/
-npm test                       # CHROMIUM=/path/to/chromium; SPEED (default: the page's, 4); SHOT=<png>; REST_S=600 for the memory at rest
+npm test                       # CHROMIUM=/path/to/chromium; SPEED (default: the page's, 4); SHOT=<png>; REST_S=1800 for the memory at rest (flat after 5 minutes)
 npm run serve                  # http://127.0.0.1:8080/bramble/ (?speed=1, ?seed=3)
 ```
 

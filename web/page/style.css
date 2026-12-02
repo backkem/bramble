@@ -376,11 +376,13 @@ h1{font:500 clamp(1.8rem,1.1rem + 2.1vw,2.7rem)/1.1 var(--serif);letter-spacing:
 .fleaf .a{fill:var(--cane-hi)} .fleaf .b{fill:var(--cane)}
 .fthorn{fill:var(--thorn)}
 .berry .sh{fill:var(--ripe-edge)}
-.berry .dr{fill:url(#gRipe);stroke:var(--ripe-edge);stroke-width:1.1}
+/* The drupes' gradient is the `fill` attribute the script sets: a `url(#…)` in this file would be
+   looked up in this file by some browsers, not in the page. */
+.berry .dr{stroke:var(--ripe-edge);stroke-width:1.1}
 .berry .hi{fill:#fff;opacity:.5}
 .berry .sepal{fill:var(--cane-hi)}
-.berry.turn .sh{fill:var(--turn-edge)} .berry.turn .dr{fill:url(#gTurn);stroke:var(--turn-edge)}
-.berry.green .sh{fill:var(--green-edge)} .berry.green .dr{fill:url(#gGreen);stroke:var(--green-edge)}
+.berry.turn .sh{fill:var(--turn-edge)} .berry.turn .dr{stroke:var(--turn-edge)}
+.berry.green .sh{fill:var(--green-edge)} .berry.green .dr{stroke:var(--green-edge)}
 
 @media (max-width:940px){
   .stage{grid-template-columns:minmax(0,1fr);gap:26px}

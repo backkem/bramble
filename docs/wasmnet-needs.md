@@ -237,7 +237,7 @@ Not needed until the simulation work is done, and listed so it is not forgotten 
 **From decision 0024 (2026-11-30), the node in a tab.** Four gaps, numbered 44 to 47 there:
 the simulator's memory grows by about 0.34 MiB per virtual second in a page, which looks like
 frame and capture records on the links the boxes wire themselves, and a page cannot turn those
-off (44); a page run cannot be paced to the wall clock (45); the transmit hook that cuts by
+off (44; met, decision 0037, below); a page run cannot be paced to the wall clock (45); the transmit hook that cuts by
 MAC pair is a Rust closure, so a page has to cut with link state (46); and the TypeScript
 binding and the host kit are not published as a package an outside page can depend on (47).
 
@@ -250,10 +250,44 @@ link, devices added while the run goes on. Two gaps, numbered 48 and 49 there:
   the link carried so far, every time it looks. The core already keeps the frame log with an
   index (`Network::frames_from`); the binding offers no way to it. A page needs the frames
   since a given index, for chosen links, with each record's link, ends, time, fate and bytes.
-- **49. Capture options for the links a device makes.** A box's fabric wires its router's
+- **49. Capture options for the links a device makes** (met, decision 0037). A box's fabric wires its router's
   uplink and segments through `wasmnet:infra`; those links take the default capture (every
   frame whole) and the embedder cannot change it. The core has `Network::set_capture_defaults`;
   the page cannot reach it. This is the capture half of gap 44, met by exposing the defaults.
+
+**2026-12-02, decision 0037: gaps 44 and 49 met, 48 open.** The simulator's growth in a page
+was the frame log (about four fifths of it: a record per transmission on every Ethernet link,
+whatever the link's capture keeps) and the captures (the rest, but for a hundredth). wasmnet now
+bounds both, opt-in, on both backends: `CaptureOptions::keep` makes a capture a ring of its
+newest packets (still one pcap-ng file; an Interface Statistics Block after the header counts
+each interface's dropped packets), `Network::set_frame_log_keep` keeps the frame log's newest
+records, and the page binding offers `setCaptureDefaults` (which reaches the links a device
+wires through `wasmnet:infra`: gap 49) and `setFrameLogKeep`. The page sets both before it
+makes any link. Gap 48 stays open: the binding still hands out a link's whole capture, now
+bounded by its ring (the page copies a few MiB per read while the tail is on screen). Still
+growing with the run, slowly (7 KiB per second of the boxes' clock with three boxes at rest, 12
+with four and the visitor looking): the journal, which drops new records past `MAX_ENTRIES` (2^20), and each
+device's output, refused past `CAPTURE_LIMIT` (16 MiB a stream), after which the page no
+longer hears that device. Asks, for runs of a day: the same ring for the journal (a record keeps
+its index, as the frame log's does) and for a device's output when its lines are journalled.
+
+**2026-12-02, decision 0039 (the terminal spike, against `1e390cc`).** wasmshim's Linux node,
+composed with the netstack and an image, ran as one more device with no change to wasmnet: its
+`wasi:sockets` are the netstack's, its ping sockets `sockets-ext/icmp`, its shell's input the
+device's `wasi:cli/stdin@0.3` stream, its arguments `DeviceOptions::args`, natively and in the
+page. Two gaps:
+
+- **50. A node's packets to its own addresses.** A connection from an app to its own node's
+  address never connects (`nc 10.0.0.160 9000` with `nc -l -p 9000` running in the same node waits
+  for good), where Linux loops it back. It also rules out a helper app answering the node's other
+  apps at the node's address (a DNS stub for a Linux guest, below). Ask: deliver what a node sends
+  to its own addresses, and to `127.0.0.0/8` and `::1`, to its own sockets.
+- **51. A DNS answer at a stub address** (optional; wasmshim could do it instead, decision 0039).
+  The netstack's resolver already asks `.local` names by one-shot mDNS behind
+  `ip-name-lookup`, but a program that brings its own resolver (musl's, curl's, busybox's
+  `nslookup`) sends DNS to the server in its `/etc/resolv.conf`. Ask: a config key naming a stub
+  address (`systemd-resolved`'s `127.0.0.53`) at which the netstack answers DNS queries from its
+  resolver, hosts table and mDNS included.
 
 ## What worked without change
 

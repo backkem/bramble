@@ -235,6 +235,9 @@ minutes at 1× (an extrapolation).
    frame bytes and how much the frame log's records, which this rung did not separate), gap 44 (a
    bound on the frame log), or, for the owner, a lower default pace until then. At 1× the page
    ran its ten minutes (Measures).
+
+   *Followed up 2026-12-02* (decision 0037): measured, about four fifths was the frame log and a
+   fifth the captures. Both are rings now, and the simulator stays flat at rest.
 7. **Within seconds of a cut, a box can replace its own replica twice, and its site-mate's layer 7
    router answers 502 and 503 meanwhile.** Seen once in the test, then replayed exactly (seed 1;
    publish at step 77, unplug Shed at 123, plug it at 1,080, cut the cabin at 1,759; replay to step

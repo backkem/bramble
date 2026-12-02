@@ -289,6 +289,7 @@ Words for devices that use the mesh's apps without being members (decision 0023)
 | Word | In code | Meaning |
 |---|---|---|
 | **Visitor** | | A device on a site's LAN that is not a member and has nothing of the mesh installed or configured: a laptop or phone with a browser. |
+| **Terminal** | `spikes/terminal`, `t<s>` | A visitor that is a Linux laptop: wasmshim's node running stock programs (a shell, `ping`, `curl`) on the netstack, one more device on a site's LAN (decision 0039, a spike). |
 | **Front** | `bramble-front`; `set-front` | The device on a site's LAN at which visitors reach the mesh's apps: it holds the site's service address, answers the site's LAN names and relays each connection to its own box's layer 7 router. One per site, held by one box at a time: the box with the oldest live front claim among those the deciding box sees `up`, else the first of a ranking (decisions 0030 and 0035: `front_holder`, the facts' front field). |
 | **Service address** | `ServiceAddress`, `front/<site>` | A site's front's IPv4 address on the LAN and its MAC, the same whichever box holds the front, so a visitor's cached name and link-layer entry stay right when it moves. |
 | **LAN name** | `Deployment::lan_name`, `bramble/lan-name` | The name visitors give an app on a site's LAN, `<name>.local`, answered by Multicast DNS with the site's service address. Stated in the app's desired state (the annotation `bramble/lan-name`); an app that states none is known by its own name (decision 0030). On a conflict the front holds `<name>-2.local` and says so. |
