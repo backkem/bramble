@@ -46,14 +46,6 @@ const params = new URLSearchParams(location.search);
 /** The speed a run starts at: virtual seconds per wall second (`?speed=`). Four to one by the owner's decision 8. */
 const SPEED = Number(params.get('speed') ?? 4) || 4;
 const SEED = params.get('seed') ?? '1';
-/**
- * The simulator's memory at which the page pauses the run and asks to start over (decision
- * 0027). The simulator's frame records are rings now (decision 0037), so an ordinary run stays
- * far below it; what still grows with the run is the journal and the devices' output (7 to 12 KiB
- * a second of the boxes' clock), and the wasm32 memory, which also holds the disks, ends at
- * 4 GiB. The page's own history is pruned (decision 0029); this is the last resort.
- */
-const MEMORY_CAP = 2 * 1024 ** 3;
 /** A step's wall time past which the page takes the simulator to have stopped keeping time. */
 const STALL_MS = 6_000;
 /** What the page keeps of the run for tests and the curious: the last lines, the memory reports, the slow steps. */
@@ -276,10 +268,6 @@ class Live implements Source {
       this.memory = m.memory;
       this.memoryLog.push({ step: m.step, wallMs: Math.round(performance.now() - this.t0), memory: m.memory });
       if (this.memoryLog.length > KEEP_MEMORY) this.memoryLog.splice(0, this.memoryLog.length - KEEP_MEMORY);
-      if (m.memory.simulator > MEMORY_CAP && !this.paused) {
-        this.pause(true);
-        this.reader.view.story.push({ at: v.now, head: 'This run has filled its memory.', detail: 'The network keeps records of the run, and this one has gone on long enough to fill them. Start over to begin a fresh run.', cause: 'run memory' });
-      }
       this.dirty = true;
     } else if (m.type === 'links') {
       this.room.links = m.links;
@@ -764,7 +752,7 @@ async function main(): Promise<void> {
     digest: () => live?.digest(),
     /**
      * Runs `seed` with `script` in a Worker of its own, as fast as it can, to `untilStep`; answers its digest, and when each box said `booted`.
-     * `records`: what the simulator keeps of the frames, if not the page's own (decision 0037).
+     * `records`: what the simulator keeps of the run's records, if not the page's own (decisions 0037 and 0041).
      */
     replay: async (seed: string, script: Applied[], untilStep: number, timeoutMs = 600_000, records?: Init['records'], grep?: string) => {
       // `grep`: the boxes' lines (printed or typed) that match it, as the machine room's console has them.

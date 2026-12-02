@@ -43,12 +43,15 @@ when that box loses power another takes it over about 4 s later, and when the bo
 way in stays where it is ("Barn keeps the way in."). A visitor is answered by a replica at their
 own place while one runs there.
 
-What the simulator keeps of the frames is bounded (decision 0037): before it makes any link the
-run sets wasmnet's capture defaults, so every link (the boxes' fabric's too) keeps the first 160
-bytes of its newest 4,096 packets, and the frame log keeps nothing. The simulator's memory then
-grows only by the journal and the devices' output (7 to 12 KiB per second of the boxes' clock),
-and the page pauses the run at 2 GiB as a last resort. A simulator without the bounds (a wasmnet
-revision before them) is run as before, recording everything.
+What the simulator keeps of the run is bounded (decisions 0037 and 0041): before it makes any
+device the run sets all five kinds of record wasmnet keeps. Every link (the boxes' fabric's too)
+keeps the first 160 bytes of its newest 4,096 packets; the frame log keeps nothing; the journal
+its newest 4,096 entries, which the run reads after every step; the operator events the states
+of the newest 64; the boxes, fronts, visitors and routers no output (their lines are in the
+journal); and a laptop its newest 256 KiB. The host kit, `codelib-web` 0.1.3, frees what the
+devices' streams leave in the run's Worker. At rest at four to one with four boxes the simulator,
+the devices, the Worker and the page stay flat after a few minutes (the page test's rest,
+`REST_S`); there is no pause.
 
 The machine room (decision 0038), a drawer opened beside the controls, shows the run's own
 machinery: the wiring with the addresses the run uses and what each box said of its links,
@@ -65,7 +68,8 @@ node. Its component is the one input the page loads only when asked: `xtask web`
 (`assets.json`'s `onDemand`), and the page fetches it the first time the tab is opened, then
 makes a laptop at each place as an action of the run. A visitor who never opens the tab
 fetches none of it. A line typed is an action; the screen is the laptop's console output, read
-by offset while the tab is on screen (and not journalled). Its console runs at 256 KiB a second
+by offset while the tab is on screen (and not journalled; the simulator keeps its newest 256 KiB,
+so a laptop is heard however much it prints). Its console runs at 256 KiB a second
 of the boxes' clock. A program busy 30 s of that clock, or that prints 1 MiB, is interrupted
 (Ctrl-C) by the run, and if that does not end it the laptop is started again; it has 192 MiB,
 past which it crashes alone and is started again. The screen says so above the next prompt.
@@ -101,7 +105,7 @@ cargo run -p xtask -- web      # components, wasmnet's page simulator with disks
 cd web
 npm ci
 npm run build                  # dist/
-npm test                       # both checks; CHROMIUM=/path/to/chromium; SPEED (default: the page's, 4); SHOT=<png>; REST_S=1800 for the memory at rest (flat after 5 minutes; with the machine room open, REST_DRAWER=0 to keep it closed)
+npm test                       # both checks; CHROMIUM=/path/to/chromium; SPEED (default: the page's, 4); SHOT=<png>; REST_S=1800 for the memory at rest (the simulator, the devices and the run's Worker flat after 5 minutes, each within a ceiling; with the machine room open and the Terminal used once, REST_DRAWER=0 to keep it closed)
 node test/terminal.mjs         # the Terminal's alone; REST_S (default 20) for its rest with the terminal open
 npm run serve                  # http://127.0.0.1:8080/bramble/ (?speed=1, ?seed=3)
 ```

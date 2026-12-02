@@ -760,14 +760,41 @@ fn web() -> Result<()> {
             &binding.join(file),
         )?;
     }
+    // The kit wasmnet vendors, and only it: a tarball left from an earlier pin goes, and the one
+    // the page installs (`web/package.json`) must be the one staged.
     let vendor = web.join("vendor");
     fs::create_dir_all(&vendor)?;
+    let mut staged = Vec::new();
     for entry in fs::read_dir(ws.wasmnet.join("web").join("vendor"))? {
         let path = entry?.path();
         if path.extension() == Some(OsStr::new("tgz")) {
-            let name = path.file_name().unwrap_or_default();
-            copy(&path, &vendor.join(name))?;
+            let name = path.file_name().unwrap_or_default().to_owned();
+            copy(&path, &vendor.join(&name))?;
+            staged.push(name);
         }
+    }
+    for entry in fs::read_dir(&vendor)? {
+        let path = entry?.path();
+        let name = path.file_name().unwrap_or_default();
+        if path.extension() == Some(OsStr::new("tgz")) && !staged.iter().any(|s| s == name) {
+            fs::remove_file(&path)?;
+        }
+    }
+    let package = fs::read_to_string(web.join("package.json"))?;
+    let installs = |name: &OsStr| {
+        name.to_str()
+            .is_some_and(|n| package.contains(&format!("\"file:vendor/{n}\"")))
+    };
+    if !staged.iter().any(|n| installs(n)) {
+        return Err(format!(
+            "web/package.json installs no tarball wasmnet vendors (staged: {}): name the one staged, and its integrity in web/package-lock.json",
+            staged
+                .iter()
+                .map(|n| n.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+        .into());
     }
     println!(
         "xtask web: staged in {}\n  next, with Node 24 and a Chromium: cd web && npm ci && npm run build && npm test",

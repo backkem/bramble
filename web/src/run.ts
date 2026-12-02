@@ -25,7 +25,7 @@
 // board holds are the boxes' own.
 
 import { serveRun } from './codelib-web/dist/worker/index.js';
-import { Network, type ComponentSource, type JournalEntry, type Outcome } from './network.js';
+import { Network, type JournalEntry, type Outcome } from './network.js';
 import { FrameReader, RECORDS, bound } from './frames.js';
 import { STEP_MS, readLine, termLine, typable, type Action, type Applied, type Done, type FromRun, type Init, type Line, type Memory, type Said, type ToRun } from './protocol.js';
 import {
@@ -113,12 +113,15 @@ serveRun<Init, Done>(async (init, ctx) => {
   // What the boxes' fabric may create devices from: their routers, the noticeboard's replicas
   // and each place's front.
   net.setCatalog(['router', 'bramble-app-noticeboard', 'bramble-front']);
-  // What the simulator keeps of the frames, set before any link is made (decision 0037): every
-  // link a ring of its newest packets' first bytes, for the tail (frames.ts), the links the boxes'
-  // fabric wires (a router's uplink, a front's cable) by the network's defaults, and no frame log.
+  // What the simulator keeps of the run's records, set before any device or link is made
+  // (decisions 0037 and 0041): every link a ring of its newest packets' first bytes, for the tail
+  // (frames.ts), the links the boxes' fabric wires (a router's uplink, a front's cable) by the
+  // network's defaults; no frame log; the journal's newest entries, read after every step; the
+  // newest op states; no output for the devices whose lines the journal has, and a ring of bytes
+  // for a laptop's console.
   const records = init.records ?? RECORDS;
-  const bounded = bound(net, records);
-  const frames = new FrameReader(net, world, bounded ? records.keep : null);
+  bound(net, records);
+  const frames = new FrameReader(net, world, records.keep);
   const drawn = frames.linkOptions;
   const wan = await net.device(WAN, 'switch', { ports: String(Math.max(4, world.sites.length)) });
   const lans: Awaited<ReturnType<Network['device']>>[] = [];
@@ -196,18 +199,21 @@ serveRun<Init, Done>(async (init, ctx) => {
   const booting: ({ lines: { line: string; by: 'page' | 'you' }[]; booted: boolean } | null)[] = Array(boxes).fill(null);
   // ---- the laptops (decision 0039) ----
   /**
-   * The components the simulator instantiates devices from, by key. The terminal's arrives after
-   * the run began (`component`, when its tab is first opened); the binding takes components only
-   * when the network is made, so it is added to the binding's own table (wasmnet gap 52).
+   * Whether the network has the terminal's component: a live run is given it after it began
+   * (`component`, when its tab is first opened) and adds it then (`addComponent`); a replay may
+   * be given it at the start (`init.components`).
    */
-  const sources = (net as unknown as { sources: Record<string, ComponentSource> }).sources;
+  let terminal = TERMINAL in init.components;
   /**
    * A laptop: its device; whether it crashed (and why); since when its shell is busy with a typed
    * line (ms of the boxes' clock), and when the guard interrupted that (null: not yet); the
-   * output's length when the line was typed or interrupted, and how far the guard has read it.
+   * output's offset when the line was typed or interrupted; how far the run has read the output
+   * (every step, by offset: the simulator keeps only its newest bytes, decision 0041), the end of
+   * what it read since the line (to find the node's hint cut between two reads), and a SHA-256
+   * chained over everything read.
    */
-  type Laptop = { dev: Awaited<ReturnType<Network['device']>> | null; crashed: string | null; busySince: number | null; interrupted: number | null; typedAt: number; scanned: number };
-  const laptops: Laptop[] = world.sites.map(() => ({ dev: null, crashed: null, busySince: null, interrupted: null, typedAt: 0, scanned: 0 }));
+  type Laptop = { dev: Awaited<ReturnType<Network['device']>> | null; crashed: string | null; busySince: number | null; interrupted: number | null; typedAt: bigint; read: bigint; tail: string; digest: string };
+  const laptops: Laptop[] = world.sites.map(() => ({ dev: null, crashed: null, busySince: null, interrupted: null, typedAt: 0n, read: 0n, tail: '', digest: '' }));
   /** Whether the Terminal tab is on screen, whose laptop it shows, and how far the page has read its screen. */
   let screen = { want: false, site: 0, from: 0 };
   /** What the run did about a laptop this step, for the page. */
@@ -222,8 +228,9 @@ serveRun<Init, Done>(async (init, ctx) => {
     if (port === undefined) return;
     // Its output is not journalled line by line: the screen reads it by offset, and a printer's
     // 1 MiB of `y` lines journalled took the simulator from about 20 to 570 MiB (wasmnet gap 53).
-    // A replay compares the laptops' output itself (`Done.laptops`).
-    const dev = await net.device(laptop(s), TERMINAL, laptopConfig(s), { args: LAPTOP_ARGS, memory: LAPTOP_MEMORY, crashAlone: true });
+    // The simulator keeps its newest bytes (`records.laptop`), however long the laptop prints. A
+    // replay compares the laptops' output itself (`Done.laptops`).
+    const dev = await net.device(laptop(s), TERMINAL, laptopConfig(s), { args: LAPTOP_ARGS, memory: LAPTOP_MEMORY, crashAlone: true, output: records.laptop });
     net.link(dev.port(0), lans[s]!.port(port), LATENCY, drawn);
     laptops[s]!.dev = dev;
   };
@@ -236,6 +243,7 @@ serveRun<Init, Done>(async (init, ctx) => {
   const notes: { id: string; text: string; tries: number }[] = [];
   const sending = new Map<string, { id: string; text: string; tries: number }>();
   let entries = 0;
+  let journalLost = 0;
   let digest = '';
   let batchText = '';
   let lines: Line[] = [];
@@ -246,6 +254,13 @@ serveRun<Init, Done>(async (init, ctx) => {
   const boxOf = (device: string) => world.boxes.findIndex((b) => b.device === device);
 
   const read = (fresh: JournalEntry[]) => {
+    // The journal is a ring (decision 0041): entries it dropped before the run read them would
+    // start this batch past the next index; counted, never expected.
+    const first = net.journalFirst();
+    if (first > entries) {
+      journalLost += first - entries;
+      entries = first;
+    }
     entries += fresh.length;
     for (const e of fresh) {
       batchText += `${entryText(e)}\n`;
@@ -331,7 +346,10 @@ serveRun<Init, Done>(async (init, ctx) => {
     else if (m.type === 'frames') frames.demand();
     else if (m.type === 'packets') frames.packets(m.want, m.box);
     else if (m.type === 'frame' || m.type === 'pcap') asks.push(m);
-    else if (m.type === 'component') sources[m.key] = m.source;
+    else if (m.type === 'component' && m.key === TERMINAL && !terminal) {
+      net.addComponent(m.key, m.source);
+      terminal = true;
+    }
     else if (m.type === 'screen') screen = { want: m.want, site: m.site, from: m.from };
   };
   /** What the page asked of the captures, answered between steps: never while the simulator runs. */
@@ -436,7 +454,7 @@ serveRun<Init, Done>(async (init, ctx) => {
       const t = typable(action.line);
       if (!('line' in t)) return;
       stdin(world.boxes[action.box]!.device, t.line, at, 'you');
-    } else if (action.kind === 'terminal' && laptops.every((l) => !l.dev) && sources[TERMINAL]) {
+    } else if (action.kind === 'terminal' && laptops.every((l) => !l.dev) && terminal) {
       for (const s of world.sites.keys()) await makeLaptop(s);
       linksChanged = true;
     } else if ((action.kind === 'term' || action.kind === 'interrupt') && laptops[action.site]?.dev && laptops[action.site]!.crashed === null) {
@@ -448,7 +466,9 @@ serveRun<Init, Done>(async (init, ctx) => {
         // Busy from here until the shell reads its console again (the guard, below); a line typed
         // while it is busy waits in its input, and does not start the guard's count again.
         if (l.busySince === null) {
-          l.typedAt = net.output(l.dev!).length;
+          // The guard counts what it prints from the end of this step's output on.
+          l.tail = '';
+          l.typedAt = l.read;
           l.busySince = Number(at / MS);
           l.interrupted = null;
         }
@@ -614,18 +634,17 @@ serveRun<Init, Done>(async (init, ctx) => {
         continue;
       }
       const shown = screen.want && screen.site === s;
-      if (l.busySince === null && !shown) continue;
-      const out = net.output(l.dev);
-      if (out.length < l.scanned) {
-        // The output began again (a laptop started again whose output the simulator kept apart).
-        l.scanned = 0;
-        l.typedAt = 0;
-        if (screen.site === s) screen.from = 0;
-      }
+      // What it printed this step, by offset (at most about 13 KB at its line speed): a
+      // started-again laptop's output goes on where it was, and the simulator keeps only its
+      // newest bytes, so the run reads every step and chains what it read into the digest.
+      const out = net.outputFrom(l.dev, l.read);
+      l.read = out.from + BigInt(out.bytes.length);
+      if (out.bytes.length > 0) l.digest = hex(await crypto.subtle.digest('SHA-256', new Uint8Array([...new TextEncoder().encode(l.digest), ...out.bytes])));
       if (l.busySince !== null) {
-        const since = Math.max(l.typedAt, l.scanned - READING.length);
-        const printed = out.length - l.typedAt;
-        if (new TextDecoder('latin1').decode(out.subarray(since)).includes(READING)) {
+        const fresh = l.tail + new TextDecoder('latin1').decode(out.bytes);
+        l.tail = fresh.slice(-(READING.length - 1));
+        const printed = Number(l.read - l.typedAt);
+        if (fresh.includes(READING)) {
           l.busySince = null;
           l.interrupted = null;
         } else if (l.interrupted === null && (ms - l.busySince >= GUARD_MS || printed >= GUARD_BYTES)) {
@@ -634,17 +653,22 @@ serveRun<Init, Done>(async (init, ctx) => {
           net.op({ kind: 'stdin', device: laptop(s), bytes: '\x03', at });
           laptopNews.push({ type: 'laptop', site: s, at: ms, what: 'stopped', why });
           l.interrupted = ms;
-          l.typedAt = out.length;
+          l.typedAt = l.read;
         } else if (l.interrupted !== null && (ms - l.interrupted >= GUARD_MS || printed >= GUARD_BYTES)) {
           // Ctrl-C did not end it (toybox's shell does not leave a loop of its own on SIGINT):
           // the laptop is started again.
           restart('restarted', `Ctrl-C did not stop it in ${GUARD_MS / 1000} s`, true);
         }
       }
-      l.scanned = out.length;
-      if (shown && out.length > screen.from) {
-        screens.push({ type: 'screen', site: s, from: screen.from, bytes: out.slice(screen.from), total: out.length });
-        screen.from = out.length;
+      if (shown) {
+        // The screen, from where the page has read it: what is new, or from the oldest byte
+        // kept when the ring dropped some since (the screen says so).
+        const { from, bytes } = net.outputFrom(l.dev, BigInt(screen.from));
+        if (bytes.length > 0) {
+          const end = Number(from) + bytes.length;
+          screens.push({ type: 'screen', site: s, from: Number(from), bytes, total: end });
+          screen.from = end;
+        }
       }
     }
 
@@ -665,8 +689,9 @@ serveRun<Init, Done>(async (init, ctx) => {
     }
   }
   clearInterval(watch);
-  // Each laptop's screen as its console wrote it, its newest 4 MiB, for a replay to compare.
-  const screensAtEnd = laptops.map((l) => (l.dev ? new TextDecoder().decode(net.output(l.dev).slice(-(4 << 20))) : null));
+  // Each laptop's console output, for a replay to compare: the newest bytes the simulator keeps,
+  // how many it wrote, and the digest of all of it.
+  const screensAtEnd = laptops.map((l) => (l.dev ? { kept: new TextDecoder().decode(net.output(l.dev)), total: Number(l.read), digest: l.digest } : null));
   return { step, digest, entries, applied, memory: memory(), laptops: screensAtEnd };
 
   function memory(): Memory {
@@ -674,7 +699,7 @@ serveRun<Init, Done>(async (init, ctx) => {
     const costs = net.costs();
     const devices = costs.reduce((n, c) => n + Number(c.memory), 0);
     const each = costs.map((c) => ({ name: c.name, memory: Number(c.memory), calls: Number(c.calls), polls: Number(c.polls) }));
-    return { simulator, devices, each, entries, frames: frames.bytesRead };
+    return { simulator, devices, each, entries, journalLost, frames: frames.bytesRead };
   }
 });
 

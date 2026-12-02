@@ -100,15 +100,15 @@ bramble-appnet = { path = "components/bramble-appnet" }
 # The deterministic CBOR of wasmnet:infra's device specs, for the component that programs a
 # box's router (decision 0015). From the same wasmnet revision as the others; no_std, no
 # dependencies of its own.
-wasmnet-det-cbor = { git = "https://github.com/backkem/wasmnet", rev = "1e390cc28b70e45ea1070fd96a0f00758b8214f1" }
+wasmnet-det-cbor = { git = "https://github.com/backkem/wasmnet", rev = "5f75b1199b9a2ee37421da2d65b82864df3b168b" }
 # HTTP/1.x request and response heads, for the node's store interface and the client device
 # (decision 0013). The parser wasmnet's HTTP apps use, at the version wasmnet's lockfile has;
 # no_std, no dependencies of its own.
 httparse = { version = "=1.10.1", default-features = false }
 # What a front device (decision 0030) is built with, from the same wasmnet revision as the
 # others: the bindings of wasmnet's app world, and its DNS codec for mDNS.
-wasmnet-app-kit = { git = "https://github.com/backkem/wasmnet", rev = "1e390cc28b70e45ea1070fd96a0f00758b8214f1" }
-wasmnet-wire = { git = "https://github.com/backkem/wasmnet", rev = "1e390cc28b70e45ea1070fd96a0f00758b8214f1" }
+wasmnet-app-kit = { git = "https://github.com/backkem/wasmnet", rev = "5f75b1199b9a2ee37421da2d65b82864df3b168b" }
+wasmnet-wire = { git = "https://github.com/backkem/wasmnet", rev = "5f75b1199b9a2ee37421da2d65b82864df3b168b" }
 #
 # wasmshim, for the playground's terminal (decision 0039): unmodified AArch64 Linux programs in a
 # WASI 0.3 component. Every wasmshim dependency names one revision of the public repository;

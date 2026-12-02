@@ -2,7 +2,9 @@
 
 Status: accepted. Follows 0024 (gap 44), 0027 (the 2 GiB pause), 0029 (finding 6, gaps 48 and 49)
 and the owner's decision 17 (`PLAN.md`). Changes no component's bytes; needs a wasmnet revision
-with bounded records (below, "The pin").
+with bounded records (below, "The pin"). Continued by 0041: the journal, the devices' output and
+the operator events bounded too, the renderer's growth (finding 2) found in the host kit and
+fixed, and the 2 GiB pause removed.
 
 ## Context
 

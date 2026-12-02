@@ -27,17 +27,11 @@ export class Screen {
   private pending = '';
 
   /**
-   * Takes the console's bytes from offset `from`; bytes before `offset` are skipped, a gap starts
-   * the screen afresh, and so does output that begins again at 0.
+   * Takes the console's bytes from offset `from`; bytes before `offset` are skipped, and a gap
+   * (bytes the simulator no longer kept when the page read: it keeps a laptop's newest, decision
+   * 0041) starts the screen afresh. A laptop started again goes on at the offset where it was.
    */
   write(from: number, bytes: Uint8Array): void {
-    if (from === 0 && this.offset > 0) {
-      this.newline();
-      this.lines.push('— the laptop started again —');
-      this.offset = 0;
-      this.pending = '';
-      this.utf8 = new TextDecoder('utf-8');
-    }
     if (from > this.offset) {
       this.reset();
       this.lines.push(`… (${from} bytes before this were not read)`);

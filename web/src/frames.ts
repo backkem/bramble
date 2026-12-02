@@ -37,7 +37,7 @@
 // the box sent to that never sent anything back, and a SYN sent again on the same connection
 // before any answer (the way in while no box held it). Those frames are marked.
 
-import type { Network } from './network.js';
+import type { Keep, Network } from './network.js';
 import type { Frame, FrameBytes, Trip } from './protocol.js';
 import { HTTP_PORT, INGRESS_PORT, LINK_PORT, TUNNEL_PORT, WAN, atSite, front, hostOf, linkEnds, outerIp, router, serviceIp, systemAddress, visitorIp, type World } from './world.js';
 
@@ -51,26 +51,57 @@ export const SNAP_LEN = 160;
  * an average cable, and over thirty seconds of one three times as busy.
  */
 export const CAPTURE_KEEP = 4_096;
-/** What the simulator keeps of the frames it carries (decision 0037): each capture's newest `keep` packets, the frame log's newest `frameLog` records; null keeps every one. */
+/**
+ * The journal's newest entries the simulator keeps (decision 0041). The run takes the journal's
+ * new entries after every step (`onJournal`, 50 ms of the boxes' clock), a few dozen, so a ring
+ * of this many never drops one the run has not read (the run counts any it would have missed:
+ * `Memory.journalLost`).
+ */
+export const JOURNAL_KEEP = 4_096;
+/** The operator events whose states the simulator keeps (decision 0041): the page reads none of them back. */
+export const OP_STATES_KEEP = 64;
+/**
+ * The newest bytes of a laptop's console output the simulator keeps (decision 0041). The screen
+ * reads them by offset while the Terminal tab is on screen, and keeps 1,000 lines of 96 columns
+ * itself; the guard reads them by offset at each step's end while the shell is busy (at most
+ * about 13 KB a step at `CONSOLE_RATE`).
+ */
+export const LAPTOP_OUTPUT = 256 * 1024;
+/**
+ * What the simulator keeps of the run's records (wasmnet's `Keep`: 'all', 'nothing' or the newest
+ * that many; decisions 0037 and 0041): each capture's packets, the frame log's records, the
+ * journal's entries, the operator events' states, and the output bytes of every device but the
+ * laptops (`output`) and of the laptops (`laptop`).
+ */
 export interface Records {
-  keep: number | null;
-  frameLog: number | null;
+  keep: Keep;
+  frameLog: Keep;
+  journal: Keep;
+  opStates: Keep;
+  output: Keep;
+  laptop: Keep;
 }
-/** The page's: rings of CAPTURE_KEEP packets, and no frame log, which the page does not read. */
-export const RECORDS: Records = { keep: CAPTURE_KEEP, frameLog: 0 };
+/**
+ * The page's: rings of CAPTURE_KEEP packets; no frame log, which the page does not read; the
+ * journal's newest JOURNAL_KEEP entries, read as they come; the newest OP_STATES_KEEP op states;
+ * no output for the boxes, the fronts, the visitors and the routers, whose lines the page reads
+ * from the journal; and LAPTOP_OUTPUT bytes of a laptop's console, which its screen reads.
+ */
+export const RECORDS: Records = { keep: CAPTURE_KEEP, frameLog: 'nothing', journal: JOURNAL_KEEP, opStates: OP_STATES_KEEP, output: 'nothing', laptop: LAPTOP_OUTPUT };
+/** Every record kept: what a replay compares the page's run with. */
+export const EVERYTHING: Records = { keep: 'all', frameLog: 'all', journal: 'all', opStates: 'all', output: 'all', laptop: 'all' };
 
 /**
- * Sets what the simulator keeps, before any link is made: every link takes SNAP_LEN and `keep`
- * from the network's defaults, those the boxes' fabric wires included. Answers whether it could:
- * a simulator without these settings (wasmnet before its recording bounds) keeps every frame's
- * record, and the run goes on without them.
+ * Sets what the simulator keeps, before any device or link is made: every link takes SNAP_LEN
+ * and `keep` from the network's defaults, those the boxes' fabric wires included, and every
+ * device its output's (`output`; a laptop's is its own device option, `laptop`).
  */
-export function bound(net: Network, records: Records): boolean {
-  const n = net as unknown as { setCaptureDefaults?: (c: { snapLen: number; keep?: number }) => void; setFrameLogKeep?: (n: number | null) => void };
-  if (typeof n.setCaptureDefaults !== 'function' || typeof n.setFrameLogKeep !== 'function') return false;
-  n.setCaptureDefaults({ snapLen: SNAP_LEN, ...(records.keep === null ? {} : { keep: records.keep }) });
-  n.setFrameLogKeep(records.frameLog);
-  return true;
+export function bound(net: Network, records: Records): void {
+  net.setCaptureDefaults({ snapLen: SNAP_LEN, keep: records.keep });
+  net.setFrameLog(records.frameLog);
+  net.setJournal(records.journal);
+  net.setOpStates(records.opStates);
+  net.setOutputDefaults(records.output);
 }
 /** While the tail is wanted: read every this many steps (a second of virtual time), and no more often than this in wall time. */
 const READ_EVERY = 20;
@@ -361,8 +392,8 @@ export interface Read {
 }
 
 export class FrameReader {
-  /** What the cables the page wires record: the first SNAP_LEN bytes of every frame, the newest `keep` packets (every one with null). */
-  readonly linkOptions: { capture: { record: boolean; snapLen: number; keep?: number } };
+  /** What the cables the page wires record: the first SNAP_LEN bytes of every frame, the newest `keep` packets. */
+  readonly linkOptions: { capture: { record: boolean; snapLen: number; keep: Keep } };
   /** Capture bytes read so far, and in the last read. */
   bytesRead = { total: 0, last: 0, reads: 0 };
   private links: LinkInfo[] = [];
@@ -381,9 +412,9 @@ export class FrameReader {
   constructor(
     private readonly net: Network,
     private readonly world: World,
-    keep: number | null,
+    keep: Keep,
   ) {
-    this.linkOptions = { capture: { record: true, snapLen: SNAP_LEN, ...(keep === null ? {} : { keep }) } };
+    this.linkOptions = { capture: { record: true, snapLen: SNAP_LEN, keep } };
   }
 
   /** Whether the tail is on the person's screen: the reader reads while it is. */
@@ -409,36 +440,46 @@ export class FrameReader {
     if (name === undefined) return null;
     const cap = this.net.pcap(li);
     const v = new DataView(cap.buffer, cap.byteOffset, cap.byteLength);
+    const { ifaces, packets, first } = this.layout(cap, v, false);
+    const at = packets[n - first];
+    if (at === undefined) return null;
+    const len = v.getUint32(at + 4, LE);
+    if (len < 32) return null;
+    const caplen = v.getUint32(at + 20, LE);
+    if (at + 28 + caplen > at + len - 4) return null;
+    const ts = (BigInt(v.getUint32(at + 12, LE)) << 32n) | BigInt(v.getUint32(at + 16, LE));
+    return {
+      link: name,
+      n,
+      at: ts.toString(),
+      iface: ifaces[v.getUint32(at + 8, LE)] ?? '',
+      dir: this.direction(v, at + 28 + ((caplen + 3) & ~3), at + len - 4),
+      orig: v.getUint32(at + 24, LE),
+      bytes: cap.slice(at + 28, at + 28 + caplen),
+    };
+  }
+
+  /**
+   * Where a capture's blocks are: its interfaces' names, the offset of each packet it keeps, and
+   * the number of the first of them. A capture that keeps only its newest packets (decisions
+   * 0037 and 0041) ends with an Interface Statistics Block per interface whose `isb_osdrop` says
+   * how many packets that end dropped from the head: the first kept is numbered by their sum, so
+   * a packet keeps its number while the ring turns. Only the blocks' headers are read.
+   */
+  private layout(cap: Uint8Array, v: DataView, device = true): { ifaces: string[]; packets: number[]; first: number } {
     const ifaces: string[] = [];
-    let at = 0;
-    let k = 0;
-    while (at + 12 <= cap.length) {
+    const packets: number[] = [];
+    let first = 0;
+    for (let at = 0; at + 12 <= cap.length; ) {
       const type = v.getUint32(at, LE);
       const len = v.getUint32(at + 4, LE);
-      if (len < 12 || len % 4 !== 0 || at + len > cap.length) return null;
-      if (type === 1) ifaces.push(this.ifName(cap, v, at + 16, at + len - 4, false));
-      else if (type === 5) k += this.dropped(v, at + 20, at + len - 4);
-      else if (type === 6) {
-        if (k === n && len >= 32) {
-          const caplen = v.getUint32(at + 20, LE);
-          if (at + 28 + caplen > at + len - 4) return null;
-          const ts = (BigInt(v.getUint32(at + 12, LE)) << 32n) | BigInt(v.getUint32(at + 16, LE));
-          return {
-            link: name,
-            n,
-            at: ts.toString(),
-            iface: ifaces[v.getUint32(at + 8, LE)] ?? '',
-            dir: this.direction(v, at + 28 + ((caplen + 3) & ~3), at + len - 4),
-            orig: v.getUint32(at + 24, LE),
-            bytes: cap.slice(at + 28, at + 28 + caplen),
-          };
-        }
-        k += 1;
-        if (k > n) return null;
-      }
+      if (len < 12 || len % 4 !== 0 || at + len > cap.length) break;
+      if (type === 1) ifaces.push(this.ifName(cap, v, at + 16, at + len - 4, device));
+      else if (type === 5) first += this.dropped(v, at + 20, at + len - 4);
+      else if (type === 6) packets.push(at);
       at += len;
     }
-    return null;
+    return { ifaces, packets, first };
   }
 
   /** Link `li`'s whole capture as the simulator keeps it (pcap-ng), and its name. */
@@ -531,43 +572,28 @@ export class FrameReader {
   }
 
   /**
-   * Walks the packets of `cap` it has not walked before; decodes the outbound ones sent at or
-   * after `fromMs`. The capture keeps only its newest packets (decision 0037): an Interface
-   * Statistics Block after the interfaces says how many each interface dropped (`isb_osdrop`),
-   * so the packets kept are numbered from the sum of those, and the ones already seen skipped.
+   * Walks the packets of `cap` it has not walked before (by number: `layout`); decodes the
+   * outbound ones sent at or after `fromMs`.
    */
   private parse(l: LinkInfo, cap: Uint8Array, fromMs: number, out: { frame: Frame; d: Decoded }[]): void {
     const v = new DataView(cap.buffer, cap.byteOffset, cap.byteLength);
-    const ifaces: string[] = [];
     const fromNs = BigInt(Math.max(0, Math.floor(fromMs))) * 1_000_000n;
-    let at = 0;
-    /** The number of the next packet: the packets dropped before the first kept, then each kept. */
-    let n = 0;
-    // The section, interface and statistics blocks come first and are read every time: they are
-    // small, the interfaces' names say which end recorded each packet, and the statistics how many
-    // packets went before the first kept.
-    while (at + 12 <= cap.length) {
-      const type = v.getUint32(at, LE);
+    const { ifaces, packets, first } = this.layout(cap, v);
+    for (let k = Math.max(0, l.seen - first); k < packets.length; k++) {
+      const at = packets[k]!;
       const len = v.getUint32(at + 4, LE);
-      if (len < 12 || len % 4 !== 0 || at + len > cap.length) return;
-      if (type === 1) ifaces.push(this.ifName(cap, v, at + 16, at + len - 4));
-      else if (type === 5) n += this.dropped(v, at + 20, at + len - 4);
-      else if (type === 6 && n++ < l.seen) {
-        // Walked before.
-      } else if (type === 6 && len >= 32) {
-        const iface = v.getUint32(at + 8, LE);
-        const ts = (BigInt(v.getUint32(at + 12, LE)) << 32n) | BigInt(v.getUint32(at + 16, LE));
-        const caplen = v.getUint32(at + 20, LE);
-        const orig = v.getUint32(at + 24, LE);
-        const dataEnd = at + 28 + caplen;
-        if (ts >= fromNs && dataEnd <= at + len - 4 && this.direction(v, at + 28 + ((caplen + 3) & ~3), at + len - 4) !== 'in') {
-          const d = decode(cap.subarray(at + 28, dataEnd), orig);
-          out.push({ frame: this.frame(l, n - 1, Number(ts) / 1e6, ifaces[iface] ?? '', d), d });
-        }
+      if (len < 32) continue;
+      const iface = v.getUint32(at + 8, LE);
+      const ts = (BigInt(v.getUint32(at + 12, LE)) << 32n) | BigInt(v.getUint32(at + 16, LE));
+      const caplen = v.getUint32(at + 20, LE);
+      const orig = v.getUint32(at + 24, LE);
+      const dataEnd = at + 28 + caplen;
+      if (ts >= fromNs && dataEnd <= at + len - 4 && this.direction(v, at + 28 + ((caplen + 3) & ~3), at + len - 4) !== 'in') {
+        const d = decode(cap.subarray(at + 28, dataEnd), orig);
+        out.push({ frame: this.frame(l, first + k, Number(ts) / 1e6, ifaces[iface] ?? '', d), d });
       }
-      at += len;
     }
-    l.seen = Math.max(l.seen, n);
+    l.seen = Math.max(l.seen, first + packets.length);
   }
 
   /** An Interface Statistics Block's `isb_osdrop` (option 7, a u64), from its options between `from` and `to`; 0 without one. */

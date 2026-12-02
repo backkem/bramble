@@ -2087,7 +2087,7 @@ dependencies = [
 [[package]]
 name = "wasmnet-app-kit"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmnet?rev=1e390cc28b70e45ea1070fd96a0f00758b8214f1#1e390cc28b70e45ea1070fd96a0f00758b8214f1"
+source = "git+https://github.com/backkem/wasmnet?rev=5f75b1199b9a2ee37421da2d65b82864df3b168b#5f75b1199b9a2ee37421da2d65b82864df3b168b"
 dependencies = [
  "wasip3",
  "wasmnet-wire",
@@ -2097,12 +2097,12 @@ dependencies = [
 [[package]]
 name = "wasmnet-det-cbor"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmnet?rev=1e390cc28b70e45ea1070fd96a0f00758b8214f1#1e390cc28b70e45ea1070fd96a0f00758b8214f1"
+source = "git+https://github.com/backkem/wasmnet?rev=5f75b1199b9a2ee37421da2d65b82864df3b168b#5f75b1199b9a2ee37421da2d65b82864df3b168b"
 
 [[package]]
 name = "wasmnet-wire"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmnet?rev=1e390cc28b70e45ea1070fd96a0f00758b8214f1#1e390cc28b70e45ea1070fd96a0f00758b8214f1"
+source = "git+https://github.com/backkem/wasmnet?rev=5f75b1199b9a2ee37421da2d65b82864df3b168b#5f75b1199b9a2ee37421da2d65b82864df3b168b"
 dependencies = [
  "thiserror",
 ]

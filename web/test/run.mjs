@@ -46,13 +46,15 @@
 //      each instant one faulted at (decision 0032, finding 8); and replayed on to 305 s the
 //      boxes' clock still moves. The replays run last, after the live run is ended.
 //
-// Before the replays, with REST_S set, the page is left alone that many wall seconds at the
-// default pace with the shelf on screen and the machine room open (on Wiring, then on Packets;
-// REST_DRAWER=0: closed), and its own memory (the main thread's heap after a
-// collection, its DOM nodes, what it keeps of the run) and the simulator's are printed; the
-// page's own must stay flat, and so must the simulator's after its first WARM_MIN minutes (it
-// keeps rings of packets, decision 0037). At the end the tail is brought on screen again: it
-// shows new frames, and a request begun after the rest is followed to its journey.
+// Before the replays, with REST_S set, the Terminal is opened and used once and the page is left
+// alone that many wall seconds at the default pace with the shelf on screen and the machine room
+// open (on Wiring, then on Packets; REST_DRAWER=0: closed, and no Terminal). Each minute it prints
+// the page's own memory (the main thread's heap after a collection, its DOM nodes, what it keeps
+// of the run), the simulator's and the devices' memories, the run Worker's heap after a collection
+// and the renderer's resident memory. The page's own must stay flat, and after the first WARM_MIN
+// minutes so must the simulator, the devices and the Worker, each within its ceiling (decision
+// 0041), and the run must have read every journal entry. At the end the tail is brought on screen
+// again: it shows new frames, and a request begun after the rest is followed to its journey.
 //
 //   node test/run.mjs     CHROMIUM=<path>  SPEED (default: the page's, 4)  REST_S (default 0)  SHOT=<png path>
 
@@ -77,9 +79,20 @@ const PACE = SPEED ?? 4;
 const REST_S = Number(process.env.REST_S ?? 0);
 /** Whether the rest is taken with the machine room open (Wiring, then Packets): REST_DRAWER=0 takes it closed. */
 const REST_DRAWER = process.env.REST_DRAWER !== '0';
-/** The rest's warm-up, in minutes (the captures' rings fill), and what the simulator may grow by after it, per hour of the boxes' clock (decision 0037). */
+/**
+ * The rest's warm-up, in minutes (the captures' rings fill), and what may grow after it (decision
+ * 0041, from its 30-minute rest at four to one, four boxes, the machine room open and the
+ * Terminal used once): the simulator grew 3.1 MiB in one step, when Packets first had the run copy
+ * every cable's ring, and nothing else; the devices 0.2 MiB; the run Worker's heap after a
+ * collection 0.9 MiB, slowly. Each ceiling is about twice the measure or more; the simulator's
+ * and the devices' hold however long the rest, the Worker's is for a rest of about that length.
+ */
 const WARM_MIN = 5;
-const REST_GROWTH_MIB = 64;
+const REST_SIM_MIB = 6;
+const REST_DEVICES_MIB = 4;
+const REST_WORKER_MIB = 8;
+/** Whether the rest opened and used the Terminal (it does with the machine room open). */
+let terminalUsed = false;
 const SHOT = process.env.SHOT;
 const server = await serve(site, { port: 0 });
 const url = `http://127.0.0.1:${server.address().port}/bramble/${SPEED ? `?speed=${SPEED}` : ''}`;
@@ -126,6 +139,42 @@ async function pageMemory() {
   const m = Object.fromEntries(metrics.map((x) => [x.name, x.value]));
   const kept = await page.evaluate(() => window.bramble.kept());
   return { heapMb: +(m.JSHeapUsedSize / 2 ** 20).toFixed(2), nodes: m.Nodes, listeners: m.JSEventListeners, kept };
+}
+// The run's Worker, through the page's session (not flattened): its JavaScript heap, where the
+// host kit runs the devices' runtime (decision 0041: codelib-web 0.1.3 frees what each stream,
+// future and copy left there).
+const workers = [];
+const workerReplies = new Map();
+let workerMsg = 1;
+cdp.on('Target.attachedToTarget', (e) => {
+  if (e.targetInfo.type === 'worker') workers.push(e.sessionId);
+});
+cdp.on('Target.detachedFromTarget', (e) => {
+  const i = workers.indexOf(e.sessionId);
+  if (i >= 0) workers.splice(i, 1);
+});
+cdp.on('Target.receivedMessageFromTarget', (e) => {
+  const m = JSON.parse(e.message);
+  if (m.id !== undefined && workerReplies.has(m.id)) {
+    workerReplies.get(m.id)(m.result ?? null);
+    workerReplies.delete(m.id);
+  }
+});
+await cdp.send('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: false });
+const inWorker = (sessionId, method, params = {}) =>
+  new Promise((resolve) => {
+    const id = workerMsg++;
+    workerReplies.set(id, resolve);
+    cdp.send('Target.sendMessageToTarget', { sessionId, message: JSON.stringify({ id, method, params }) }).catch(() => resolve(null));
+    setTimeout(() => workerReplies.has(id) && (workerReplies.delete(id), resolve(null)), 60_000);
+  });
+/** The run's Worker's JavaScript heap after a collection, MiB (the newest Worker the page started); null if it cannot be read. */
+async function workerHeap() {
+  const w = workers.at(-1);
+  if (!w) return null;
+  await inWorker(w, 'HeapProfiler.collectGarbage');
+  const u = await inWorker(w, 'Runtime.getHeapUsage');
+  return u ? +(u.usedSize / 2 ** 20).toFixed(1) : null;
 }
 
 let failed = 0;
@@ -237,16 +286,19 @@ const escRe = (s) => s.replace(/[.*+?^$()|[\]\\/{}]/g, '\\$&');
 /**
  * Reads a pcap-ng file strictly, as the format says and apart from the page's own reader: a
  * Section Header Block first (little-endian), every block's length a multiple of four and repeated
- * at its end, Interface Description Blocks (Ethernet, a snap length, a name), Interface Statistics
- * Blocks (packets dropped before the first kept, `isb_osdrop`), Enhanced Packet Blocks of known
- * interfaces, each kept no longer than its interface's snap length or its own length. Answers the
- * packets, numbered from the dropped ones, or the first thing wrong.
+ * at its end, Interface Description Blocks (Ethernet, a snap length, a name), Enhanced Packet
+ * Blocks of known interfaces, each kept no longer than its interface's snap length or its own
+ * length, and, for a capture that keeps only its newest packets, an Interface Statistics Block per
+ * interface at the end, after every packet (decision 0041: `isb_osdrop`, the packets that end
+ * dropped from the head). Answers the packets, numbered from the dropped ones, or the first thing
+ * wrong.
  */
 function readPcapng(buf) {
   const v = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   const ifaces = [];
   const packets = [];
   let dropped = 0;
+  let stats = 0;
   let at = 0;
   const opts = (from, to) => {
     const o = new Map();
@@ -272,19 +324,24 @@ function readPcapng(buf) {
       if (v.getUint32(at + 8, true) >= ifaces.length) return { error: `statistics of an unknown interface at ${at}` };
       const d = opts(at + 20, at + len - 4).get(7);
       if (d) dropped += Number(Buffer.from(d).readBigUInt64LE(0));
+      stats += 1;
     } else if (type === 6) {
+      if (stats > 0) return { error: `a packet block after the statistics, at ${at}` };
       const iface = v.getUint32(at + 8, true);
       const caplen = v.getUint32(at + 20, true);
       const orig = v.getUint32(at + 24, true);
       const ifc = ifaces[iface];
       if (!ifc || caplen > orig || (ifc.snaplen && caplen > ifc.snaplen) || at + 28 + caplen > at + len - 4) return { error: `packet block at ${at}: interface ${iface}, ${caplen} of ${orig} bytes` };
       const ts = (BigInt(v.getUint32(at + 12, true)) << 32n) | BigInt(v.getUint32(at + 16, true));
-      packets.push({ n: dropped + packets.length, iface, ts, caplen, orig, data: buf.subarray(at + 28, at + 28 + caplen) });
+      packets.push({ n: packets.length, iface, ts, caplen, orig, data: buf.subarray(at + 28, at + 28 + caplen) });
     } else if (type === 0x0a0d0d0a && at !== 0) return { error: 'a second section' };
     at += len;
   }
   if (ifaces.length === 0 || ifaces.some((i) => i.linktype !== 1)) return { error: 'no Ethernet interface' };
-  return { ifaces, packets, dropped };
+  if (stats > 0 && stats !== ifaces.length) return { error: `${stats} statistics blocks for ${ifaces.length} interfaces` };
+  // The packets are numbered from those dropped before the first kept, which the end says.
+  for (const p of packets) p.n += dropped;
+  return { ifaces, packets, dropped, stats };
 }
 const drawerState = () => page.evaluate(() => window.bramble.drawer());
 /** Opens the drawer (on `tab`, if given): it docks to the bottom of the window. */
@@ -821,18 +878,35 @@ if (REST_S > 0) {
   await page.evaluate(() => window.scrollTo(0, 0));
   // With the machine room open (decision 0038): on Wiring for the first half, on Packets (which
   // has the run read the captures every wall second) for the second.
-  if (REST_DRAWER) await openDrawer('map');
+  if (REST_DRAWER) {
+    // The Terminal opened and used once, as a visitor would before leaving the tab alone: its
+    // laptops run through the rest (decision 0041).
+    await openDrawer('sh');
+    const term = async (pred, ms) => {
+      for (const end = performance.now() + ms; performance.now() < end; await new Promise((r) => setTimeout(r, 200))) {
+        const x = await page.evaluate(() => window.bramble.terminal());
+        if (pred(x)) return x;
+      }
+      return null;
+    };
+    const t = await term((x) => x.made && x.screens[0]?.reading, 180_000);
+    await page.fill('#shIn', 'echo at rest; ping -c 1 10.0.0.1');
+    await page.press('#shIn', 'Enter');
+    const u = t && (await term((x) => x.screens[0].offset > t.screens[0].offset && x.screens[0].reading && /1 received/.test(x.screens[0].text), 60_000));
+    check(!!u, 'the Terminal opened and used once before the rest', `(${u ? u.screens[0].text.trim().split('\n').slice(-3).join(' / ') : t ? 'no answer' : 'the laptops were not made'})`);
+    terminalUsed = true;
+    await openDrawer('map');
+  }
   const before = await view();
   const m0 = before.memory;
   const p0 = await pageMemory();
-  console.log(`\nat rest at ${PACE}x for ${REST_S} s: the boxes' clock ${(before.now / 1000).toFixed(0)} s; simulator ${(m0.simulator / 2 ** 20).toFixed(1)} MiB, devices ${(m0.devices / 2 ** 20).toFixed(1)} MiB; the page ${JSON.stringify(p0)}; chromium ${JSON.stringify(chromiumRss())}`);
+  const w0 = await workerHeap();
+  console.log(`\nat rest at ${PACE}x for ${REST_S} s: the boxes' clock ${(before.now / 1000).toFixed(0)} s; simulator ${(m0.simulator / 2 ** 20).toFixed(1)} MiB, devices ${(m0.devices / 2 ** 20).toFixed(1)} MiB; the run's Worker ${w0} MiB; the page ${JSON.stringify(p0)}; chromium ${JSON.stringify(chromiumRss())}`);
   const restStart = performance.now();
   const pages = [p0];
-  /** The boxes' clock and the simulator's memory at the start of the rest and each minute after. */
-  const sims = [{ now: before.now, simulator: m0.simulator }];
+  /** The boxes' clock, the simulator's and the devices' memories, the run Worker's heap and the renderer at the start of the rest and each minute after. */
+  const sims = [{ now: before.now, simulator: m0.simulator, devices: m0.devices, worker: w0, renderer: chromiumRss()?.rendererMb ?? null, lost: m0.journalLost }];
   let n = 0;
-  // When the run reached its last-resort pause (the simulator's memory, decision 0027), if it did: the minute it was first seen.
-  let pausedAt = null;
   // Which devices the simulator polled most in each minute: where the run's time goes.
   const polls = async () => Object.fromEntries((await page.evaluate(() => window.bramble.memoryLog().at(-1)?.memory.each ?? [])).map((d) => [d.name, d.polls]));
   let before0 = await polls();
@@ -843,18 +917,19 @@ if (REST_S > 0) {
     const x = await view();
     const p = await pageMemory();
     pages.push(p);
-    sims.push({ now: x.now, simulator: x.memory.simulator });
+    const rss = chromiumRss();
+    const w = await workerHeap();
+    sims.push({ now: x.now, simulator: x.memory.simulator, devices: x.memory.devices, worker: w, renderer: rss?.rendererMb ?? null, lost: x.memory.journalLost });
     const now0 = await polls();
     const busiest = Object.entries(now0).map(([d, k]) => [d, k - (before0[d] ?? 0)]).sort((a, b) => b[1] - a[1]).slice(0, 4);
     before0 = now0;
     console.log(`  +${n * 60} s, polls in the minute: ${busiest.map(([d, k]) => `${d} ${k}`).join(', ')}`);
-    if (pausedAt === null && x.story.some((s) => s.cause === 'run memory')) pausedAt = { wallS: n * 60, clockS: Math.round(x.now / 1000), simMiB: Math.round(x.memory.simulator / 2 ** 20) };
-    console.log(`  +${n * 60} s: clock ${(x.now / 1000).toFixed(0)} s, simulator ${(x.memory.simulator / 2 ** 20).toFixed(1)} MiB, devices ${(x.memory.devices / 2 ** 20).toFixed(1)} MiB; the page: heap ${p.heapMb} MiB, ${p.nodes} nodes, kept ${JSON.stringify(p.kept)}; chromium ${JSON.stringify(chromiumRss())}; answered ${x.visits.filter(ok).length} of the last ${x.visits.length}`);
+    console.log(`  +${n * 60} s: clock ${(x.now / 1000).toFixed(0)} s, simulator ${(x.memory.simulator / 2 ** 20).toFixed(1)} MiB, devices ${(x.memory.devices / 2 ** 20).toFixed(1)} MiB, the run's Worker ${w} MiB after a collection; the page: heap ${p.heapMb} MiB, ${p.nodes} nodes, kept ${JSON.stringify(p.kept)}; chromium ${JSON.stringify(rss)}; answered ${x.visits.filter(ok).length} of the last ${x.visits.length}`);
   }
   const after = await view();
   const lastFew = after.visits.slice(-30);
   const moved = (after.now - before.now) / 1000;
-  check(after.errors.length === 0 && !/paused/.test(await page.textContent('#runline')) && moved >= REST_S * PACE * 0.5, 'the boxes’ clock kept moving through the rest', `(${moved.toFixed(0)} s of the boxes’ time in ${REST_S} s; ${after.errors.join('; ') || 'no run errors'}${pausedAt ? `; the simulator reached the 2 GiB pause within ${pausedAt.wallS} s of the rest, the boxes' clock at ${pausedAt.clockS} s` : ''})`);
+  check(after.errors.length === 0 && !/paused/.test(await page.textContent('#runline')) && moved >= REST_S * PACE * 0.5, 'the boxes’ clock kept moving through the rest', `(${moved.toFixed(0)} s of the boxes’ time in ${REST_S} s; ${after.errors.join('; ') || 'no run errors'})`);
   check(lastFew.length > 0 && lastFew.every(ok) && lastFew.at(-1).at > after.now - 5_000, 'still answering at the end of the rest', `(${lastFew.filter(ok).length} of the last ${lastFew.length}, the last at ${(lastFew.at(-1)?.at / 1000).toFixed(0)} s)`);
   // Flat: after the first minute (the page's caches warm), the heap stays within 25% and 8 MiB
   // of where it was, the DOM within 300 nodes, and every kept history at or under its bound.
@@ -864,13 +939,19 @@ if (REST_S > 0) {
   check(maxHeap <= base.heapMb * 1.25 + 8 && end.nodes <= base.nodes + 300 && end.kept.story <= 200 && end.kept.tail <= 60 && end.kept.visits <= 60 && end.kept.lines <= 3000 && end.kept.sent <= 8 && end.kept.apart <= 16 && end.kept.room.said <= 400 * world.boxes.length && end.kept.room.packets <= 200 && end.kept.room.devices <= 64, `the page’s own memory stays flat${REST_DRAWER ? ', with the machine room open on Wiring, then on Packets' : ''}`, `(heap ${pages.map((p) => p.heapMb).join(', ')} MiB; nodes ${base.nodes} → ${end.nodes})`);
   check(await page.evaluate(() => { const t = performance.now(); return new Promise((r) => requestAnimationFrame(() => r(performance.now() - t < 1000))); }), 'the page still draws frames');
   console.log(`after the rest: the simulator ${(after.memory.simulator / 2 ** 20).toFixed(1)} MiB (from ${(m0.simulator / 2 ** 20).toFixed(1)}); the story's last line: ${after.story.at(-1)?.head} ${after.story.at(-1)?.detail}`);
-  // Flat (decision 0037): each capture is a ring of its newest packets and the frame log keeps
-  // nothing, so after the rings fill the simulator grows only by the journal and the boxes'
-  // output, REST_GROWTH_MIB per hour of the boxes' clock at most.
+  // Flat (decision 0041): every record the simulator keeps is bounded (captures and the
+  // journal rings, the op history, a laptop's output; no frame log, no output for the boxes), and
+  // the kit frees what the devices' streams left in the Worker. After the warm-up none of them
+  // grows by more than its ceiling, however long the rest; the renderer's resident memory is
+  // printed beside them.
   const warm = sims[Math.min(WARM_MIN, sims.length - 1)];
-  const hours = (after.now - warm.now) / 3_600_000;
-  const grown = (after.memory.simulator - warm.simulator) / 2 ** 20;
-  check(sims.length > WARM_MIN && grown <= REST_GROWTH_MIB * Math.max(hours, 0.25), 'the simulator’s memory stays flat after warm-up', `(${grown.toFixed(1)} MiB in ${hours.toFixed(2)} h of the boxes’ clock after minute ${WARM_MIN}; ${sims.map((s) => (s.simulator / 2 ** 20).toFixed(0)).join(', ')} MiB)`);
+  const last = sims.at(-1);
+  const hours = (last.now - warm.now) / 3_600_000;
+  const mib = (b) => (b / 2 ** 20).toFixed(1);
+  check(sims.length > WARM_MIN && last.simulator - warm.simulator <= REST_SIM_MIB * 2 ** 20, `the simulator’s memory stays flat after warm-up (within ${REST_SIM_MIB} MiB)`, `(${mib(last.simulator - warm.simulator)} MiB in ${hours.toFixed(2)} h of the boxes’ clock after minute ${WARM_MIN}; ${sims.map((s) => mib(s.simulator)).join(', ')} MiB)`);
+  check(sims.length > WARM_MIN && last.devices - warm.devices <= REST_DEVICES_MIB * 2 ** 20, `the devices’ memories stay flat after warm-up (within ${REST_DEVICES_MIB} MiB)`, `(${sims.map((s) => mib(s.devices)).join(', ')} MiB)`);
+  check(sims.length > WARM_MIN && warm.worker !== null && last.worker !== null && last.worker - warm.worker <= REST_WORKER_MIB, `the run’s Worker’s heap stays flat after warm-up (within ${REST_WORKER_MIB} MiB, after a collection)`, `(${sims.map((s) => s.worker).join(', ')} MiB; the renderer ${sims.map((s) => s.renderer).join(', ')} MB)`);
+  check(sims.every((s) => s.lost === 0), 'the run read every journal entry: the ring dropped none it had not read', `(${sims.map((s) => s.lost).join(', ')})`);
   // The tail and a followed request still work at the end: the tail on screen again, new frames
   // in it, and a request begun after the rest followed to its journey.
   await closeDrawer();
@@ -907,13 +988,13 @@ check(re.digest === d.digest && re.entries === d.entries, 'a replay of the seed 
   const pairs = [typed.members, typed.objects].filter(Boolean);
   check(pairs.length === 2 && pairs.every((p) => same(p.asked) && same(p.answer)), 'the replay types members and objects at the same steps, and the nodes answer the same', `(${pairs.map((p) => `${p.asked.text} at ${Math.round(p.asked.at)} ms: ${p.answer.text.slice(0, 40)}…`).join('; ')}; ${re.said?.length ?? 0} lines matched in the replay)`);
 }
-// Decision 0037: what the simulator keeps of the frames changes nothing the boxes do.
+// Decisions 0037 and 0041: what the simulator keeps of the run's records changes nothing the boxes do, nor the journal as the run reads it.
 const r3 = performance.now();
 const whole = await Promise.race([
-  page.evaluate(([s, a, n]) => window.bramble.replay(s, a, n, 600_000, { keep: null, frameLog: null }), ['1', applied, d.step]),
+  page.evaluate(([s, a, n]) => window.bramble.replay(s, a, n, 600_000, { keep: 'all', frameLog: 'all', journal: 'all', opStates: 'all', output: 'all', laptop: 'all' }), ['1', applied, d.step]),
   new Promise((r) => setTimeout(() => r({ error: 'no answer in 300 s' }), 300_000)),
 ]);
-check(whole.digest === d.digest && whole.entries === d.entries, 'a replay that keeps every frame’s record gives the same journal', `(${whole.entries} entries, ${whole.digest?.slice(0, 16)}…, replayed in ${Math.round(performance.now() - r3)} ms${whole.error ? `; ${whole.error}` : ''})`);
+check(whole.digest === d.digest && whole.entries === d.entries, 'a replay that keeps every record gives the same journal', `(${whole.entries} entries, ${whole.digest?.slice(0, 16)}…, replayed in ${Math.round(performance.now() - r3)} ms${whole.error ? `; ${whole.error}` : ''})`);
 // Decision 0032, finding 8: a box started again 1 ms after a whole even second of the boxes'
 // clock, the instant the owner asks every box for its map, faulted in that instant (`no bucket
 // 0`) on wasmnet's page simulator. One replay starts a box again at every such instant seen: Attic
@@ -968,7 +1049,8 @@ check(errors.length === 0, 'no page errors', errors.slice(0, 5).join(' | '));
   const atStart = new Set(Object.values(assets.components).flatMap((c) => c.coreModules.map((m) => m.path)));
   const demand = Object.values(assets.onDemand ?? {}).flatMap((c) => [c.module, ...c.coreModules.map((m) => m.path).filter((p) => !atStart.has(p))]);
   const got = requested.filter((u) => demand.some((p) => u.endsWith(`/${p}`)));
-  check(demand.length > 0 && got.length === 0 && !(await page.evaluate(() => window.bramble.terminal().made)), 'a run that never opens the Terminal fetches nothing of it', `(${requested.length} requests; ${demand.length} on-demand files${got.length ? `; fetched ${got.join(', ')}` : ''})`);
+  if (terminalUsed) console.log(`the Terminal was opened for the rest: ${got.length} requests for its ${demand.length} on-demand files then`);
+  else check(demand.length > 0 && got.length === 0 && !(await page.evaluate(() => window.bramble.terminal().made)), 'a run that never opens the Terminal fetches nothing of it', `(${requested.length} requests; ${demand.length} on-demand files${got.length ? `; fetched ${got.join(', ')}` : ''})`);
 }
 console.log(`chromium RSS at the end: ${JSON.stringify(chromiumRss())}`);
 await browser.close();

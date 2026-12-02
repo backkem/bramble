@@ -319,6 +319,22 @@ const news = async (s, at) => (await term()).news.filter((n) => n.site === s && 
   const kept = await pageMemory();
   check(kept.kept.screens.every((n) => n <= 1_000), 'the screen keeps at most 1,000 lines', `(${kept.kept.screens.join(', ')})`);
 }
+// Past 16 MiB over its life the laptop is still heard (decision 0041): the simulator keeps its
+// newest bytes and the page reads them by offset, where wasmnet used to refuse a device's writes
+// past 16 MiB a stream. Lines that each print under the guard's 1 MiB, until the screen has read
+// more than 16 MiB, then one more.
+{
+  const LIFE = 16 * 2 ** 20;
+  let rounds = 0;
+  while ((await term()).screens[CABIN].offset <= LIFE + 2 ** 20 && rounds < 40) {
+    // About 659 KB each, in under three seconds of the boxes' clock.
+    await type('seq 1 110000', CABIN, 60_000);
+    rounds += 1;
+  }
+  const read = (await term()).screens[CABIN].offset;
+  const after = await type('echo heard-again', CABIN);
+  check(read > LIFE && after.includes('heard-again'), 'past 16 MiB of output over its life, the laptop is still heard: the next line is read', `(${(read / 2 ** 20).toFixed(1)} MiB read in ${rounds} lines)`);
+}
 
 // ---- 5. memory: at rest, the terminal open and idle; after the guard ----
 {
@@ -359,10 +375,9 @@ check(applied.filter((a) => a.action.kind === 'term').length >= 10, 'every line 
 const r0 = performance.now();
 const re = await Promise.race([page.evaluate(([s, a, n]) => window.bramble.replay(s, a, n, 600_000), [seed, applied, d.step]), sleep(400_000).then(() => ({ error: 'no answer in 400 s' }))]);
 check(re.digest === d.digest && re.entries === d.entries, 'a replay typing the same lines gives the same journal', `(${re.entries} entries, ${re.digest?.slice(0, 16)}…, replayed in ${Math.round(performance.now() - r0)} ms${re.error ? `; ${re.error}` : ''})`);
-const same = re.laptops?.length === 2 && re.laptops.every((o, s) => o === d.laptops[s]);
-const screens = (re.laptops ?? []).join('\n');
-const missing = [...new Set(answers)].filter((a) => !screens.includes(a));
-check(same && missing.length === 0, 'and the same output on the laptops’ consoles, byte for byte, with every answer checked live', `(${d.laptops.map((o) => o?.length ?? 0).join(' and ')} characters; ${answers.length} answers${missing.length ? `; missing: ${missing.join(' | ')}` : ''})`);
+// The laptops' output, all of it (its digest, read step by step) and the newest the simulator kept.
+const same = re.laptops?.length === 2 && re.laptops.every((o, s) => o?.digest === d.laptops[s]?.digest && o?.total === d.laptops[s]?.total && o?.kept === d.laptops[s]?.kept);
+check(same && d.laptops.every((o) => o && o.digest.length === 64), 'and the same output on the laptops’ consoles, byte for byte: everything they printed (its digest) and the newest the simulator kept', `(${d.laptops.map((o) => `${o?.total ?? 0} bytes, ${o?.kept.length ?? 0} kept`).join(' and ')}; ${answers.length} answers checked live)`);
 
 check(errors.length === 0, 'no page errors', errors.slice(0, 5).join(' | '));
 console.log(`chromium RSS at the end: ${chromiumRss()} MB; ${wall()} ms wall`);

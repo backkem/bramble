@@ -2,7 +2,7 @@
 // run is read. The run sends what its devices printed and what the simulator journalled; the
 // page sends what the person did. Neither side decides what a box does.
 
-import type { ComponentSource } from './network.js';
+import type { ComponentSource, Keep } from './network.js';
 
 /** Something the person does, carried out by the run as an operator event or a client's request. */
 export type Action =
@@ -67,8 +67,8 @@ export interface Init {
   script?: Applied[];
   /** End after this step (a replay); none: run until stopped. */
   untilStep?: number;
-  /** What the simulator keeps of the frames (frames.ts, decision 0037); none: the page's own, `RECORDS`. */
-  records?: { keep: number | null; frameLog: number | null };
+  /** What the simulator keeps of the run's records (frames.ts, decisions 0037 and 0041); none: the page's own, `RECORDS`. */
+  records?: { keep: Keep; frameLog: Keep; journal: Keep; opStates: Keep; output: Keep; laptop: Keep };
 }
 
 /** One line of the run: a device's stdout line read as `<kind> <key>=<value> ...`, or a journal event. */
@@ -107,6 +107,8 @@ export interface Memory {
   each: { name: string; memory: number; calls: number; polls: number }[];
   /** Journal entries so far. */
   entries: number;
+  /** Journal entries the simulator's ring dropped before the run read them (0: the run read every one). */
+  journalLost: number;
   /** Capture bytes the run read for the tail so far (frames.ts), and in its last read. */
   frames: { total: number; last: number; reads: number };
 }
@@ -229,8 +231,12 @@ export interface Done {
   entries: number;
   applied: Applied[];
   memory: Memory;
-  /** Each place's laptop's console output, its newest 4 MiB (null: none was made) (decision 0039). */
-  laptops: (string | null)[];
+  /**
+   * Each place's laptop's console output (null: none was made) (decisions 0039 and 0041): the
+   * newest bytes the simulator keeps, as text; how many it wrote in all; and a SHA-256 chained over
+   * all of it, read step by step, so a replay can be compared with everything it printed.
+   */
+  laptops: ({ kept: string; total: number; digest: string } | null)[];
 }
 
 /**

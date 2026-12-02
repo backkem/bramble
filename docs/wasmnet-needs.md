@@ -293,13 +293,13 @@ page. Two gaps:
 its laptops after the run began, from a component the page fetches only then. Two gaps in the
 page binding (`web/src/network.ts`):
 
-- **52. A component added after `Network.create`.** `NetworkOptions.components` is the only way
+- **52. A component added after `Network.create`** (met, decision 0041). `NetworkOptions.components` is the only way
   to name a component an embedder instantiates by key, and `supply` admits only what a
   controller hands the simulator, by digest. The page sets the binding's private `sources[key]`
   (`web/src/run.ts`, the laptops). Ask: an extension point, `addComponent(key, source)`, that a
   `reset` keeps or drops as it does the components of `create` (say which). Who else: any page
   that loads a heavy device only when a visitor asks for it.
-- **53. A device's output by offset, bounded.** `output(device)` answers everything the device
+- **53. A device's output by offset, bounded** (met, decision 0041). `output(device)` answers everything the device
   wrote, copied each call, and the simulator keeps all of it (up to its 16 MiB a stream). The
   page calls it at each step's end while a laptop is busy or its screen is on display, and
   slices from the offset it has. Past 16 MiB a stream the page no longer hears the device: a
@@ -309,6 +309,22 @@ page binding (`web/src/network.ts`):
   journalled. The wasmnet recording work adds `Keep` in bytes per device with a dropped count;
   the page would switch to it: read from an offset, keep the newest few hundred KiB of a
   laptop's output, and say how much was dropped.
+
+**2026-12-02, decision 0041: the pin at `5f75b11`; the journal and output rings, gaps 52 and 53
+met, 48 still open.** wasmnet now keeps five kinds of record under one policy, `Keep` (`All`,
+the newest `n`, or `Nothing`, each in its own unit): a link's capture (packets), the frame log
+(records), the journal (entries), a device's output (bytes) and the history of operator events
+(states). A ring keeps indices, so a reader that takes records as they come (`onJournal`,
+`outputFrom(device, from)`) sees every one whatever is kept; a capture that dropped packets ends
+with an Interface Statistics Block per interface. A device's output that keeps fewer than all
+refuses no write, so the 16 MiB cap that made a device unheard is gone for such a device, and
+the journal's ring never drops new entries. An applied operator event keeps only its state. The
+page sets all five before it makes any device and reads a laptop's console by offset (gap 53),
+and adds the terminal's component with `Network.addComponent(key, source)`, which a `reset` keeps
+(gap 52, added to wasmnet for this). Gap 48 stays open: the binding still hands out a link's
+whole capture, which a ring bounds (the page copies at most a ring per cable per read while the
+tail or the packets are on screen). Not wasmnet's: the host kit, `codelib-web`, freed nothing
+jco's runtime kept for each stream, future and copy (its 0.1.3 does, decision 0041).
 
 ## What worked without change
 

@@ -113,11 +113,11 @@ Said once, here:
 - **Boxes do not find each other on their own.** A new box is told a member's address when it is
   set up; discovery on the LAN (mDNS between nodes) is not built.
 - **A request in flight when a place is cut off is lost**; the visitor's next one is answered.
-- **The tab is for looking, not for keeping.** The simulated network keeps only the newest
-  packets of each cable, so a run can be left for hours, but what the boxes print still adds up:
-  after several hours at the default pace the page stops hearing them, and it pauses the run and
-  offers to start over before the tab runs out of memory. It runs in Chromium-based browsers
-  only.
+- **The tab is for looking, not for keeping.** The simulated network keeps only the newest of
+  what it records (each cable's packets, the boxes' lines, a laptop's screen), and the run starts
+  afresh when the tab is closed. Left alone for half an hour at the default pace with four boxes
+  and the machine room open, it kept answering and its memory stayed flat after the first few
+  minutes; longer than that has not been measured. It runs in Chromium-based browsers only.
 - **The seeded simulator and the scenario tests are not published yet.** They are the strongest
   evidence that the protocols hold, and still changing; the decision records cite what they
   measured.
