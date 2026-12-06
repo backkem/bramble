@@ -732,3 +732,33 @@ could not be used: TypeError. This tab stays as it is."
   tab in with its PRF result an `ArrayBuffer` of a frame's realm (the same mesh mark as the tab
   logged in without the wrapper, and linked with it), and refuses one whose result is a string
   with the words above, the tab unchanged.
+
+### The same passkey, again (2026-12-06, the second fix)
+
+With the first fix published, the owner's password manager's passkey was refused as "a form this
+page cannot read", and the console showed nothing: the refusal was not logged, and the form it
+got was only in the error's message. So the form met on the owner's device was neither a buffer
+nor a view, of any realm; which one is not known from here.
+
+- **Every refusal is written to the console** (`console.warn`) with its reason and what was got,
+  safe to copy: the value's form by `describe` (its tag, its constructor's name, its size: a
+  string's length, an array's length, an object's count of own keys and whether all are array
+  indexes) and the key names of `getClientExtensionResults()`, its `prf` and its `prf.results`.
+  Never a character or a byte of the value. The page's sentence gives the form too: "…in a form
+  this page cannot read (a string of 43 characters)."
+- **Two more forms are read**, the ones WebAuthn's JSON serialisation gives, which a password
+  manager that passes credentials through JSON hands back as they are: a **base64url string**
+  (`PublicKeyCredential.toJSON()` gives `prf.results.first` that way; unpadded, or correctly
+  padded; canonical: the text its bytes encode to, nothing else in it), and a **list of bytes**
+  (an array, or an object with exactly the keys `0..n-1`, as `JSON.stringify` turns a
+  `Uint8Array`; integers 0 to 255). Both for the PRF result, which must be 32 bytes, and for the
+  authenticator data. No hex and no standard base64 with `+` and `/`: WebAuthn uses neither, and
+  each would let some other text pass for bytes. Anything else is still refused.
+- **Checked**: `test/owner.mjs` reads the base64url form with and without padding and both list
+  forms to the same 32 bytes as the buffer, and refuses base64url with a stray bit, standard
+  base64, 31 and 33 bytes, hex, a byte of 256, an object with a gap or an extra key, `null`,
+  `undefined` and a number, each with a description that holds nothing of the value.
+  `test:passkey` logs a tab in whose passkey answers with a base64url string (the same mesh mark
+  as the tab without the wrapper, and linked with it), and refuses one whose answer is a text that
+  is not bytes, with its form in the sentence and a console line that names its form and the
+  extension results' keys and holds nothing of it.

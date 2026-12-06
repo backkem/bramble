@@ -170,23 +170,134 @@ const SALT = utf8('bramble-owner-v1');
  */
 export class UnreadableResult extends Error {
   readonly reason = 'unreadable_result';
-  constructor(what: string, given: unknown) {
-    super(`the passkey's ${what} came as ${given === null ? 'null' : Array.isArray(given) ? 'an array' : typeof given}, not as bytes`);
+  /** What was got, safe to show and to copy: its form and size, never a character or a byte of it. */
+  readonly form: string;
+  /** Names of the keys the credential's extension results held (set by the caller), for the console. */
+  keys: string | null = null;
+  constructor(what: string, given: unknown, why = '') {
+    const form = describe(given) + why;
+    super(`the passkey's ${what} came as ${form}`);
+    this.form = form;
     this.name = 'UnreadableResult';
   }
 }
 
 /**
- * The bytes a credential handed back (a PRF result, authenticator data) as a fresh `Uint8Array`
- * the caller may wipe: an `ArrayBuffer` or any view of one, from this realm or another (an
- * extension's world, a frame), where `instanceof` would fail. Anything else is refused
- * (`UnreadableResult`).
+ * A value described by its form and size only, never its contents: a string by its length, an
+ * array by its length, an object by its tag, its constructor's name and its count of own keys
+ * (and whether they are all array indexes).
  */
-export function resultBytes(x: unknown, what: string): Uint8Array {
-  if (ArrayBuffer.isView(x)) return new Uint8Array(x.buffer, x.byteOffset, x.byteLength).slice();
+export function describe(x: unknown): string {
+  if (x === null) return 'null';
+  if (x === undefined) return 'nothing (undefined)';
+  if (typeof x === 'string') return `a string of ${x.length} characters`;
+  if (typeof x !== 'object' && typeof x !== 'function') return `a ${typeof x}`;
   const tag = Object.prototype.toString.call(x);
-  if (tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]') return new Uint8Array(x as ArrayBuffer).slice();
-  throw new UnreadableResult(what, x);
+  let made = '';
+  try {
+    const c = (x as { constructor?: { name?: unknown } }).constructor;
+    made = typeof c?.name === 'string' && c.name ? ` (${c.name.slice(0, 40)})` : '';
+  } catch {}
+  if (Array.isArray(x)) return `an array of ${x.length} items${made}`;
+  let keys: string[] = [];
+  try {
+    keys = Object.keys(x);
+  } catch {}
+  const indexes = keys.length > 0 && keys.every((k) => /^(0|[1-9]\d*)$/.test(k));
+  return `${tag}${made} with ${keys.length} own ${keys.length === 1 ? 'key' : 'keys'}${keys.length ? (indexes ? ', all array indexes' : ', not all array indexes') : ''}`;
+}
+
+const B64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+/** RFC 4648 base64url, unpadded. */
+function base64url(bytes: Uint8Array): string {
+  let out = '';
+  for (let i = 0; i < bytes.length; i += 3) {
+    const n = ((bytes[i] ?? 0) << 16) | ((bytes[i + 1] ?? 0) << 8) | (bytes[i + 2] ?? 0);
+    const chars = Math.min(4, Math.ceil(((bytes.length - i) * 8) / 6));
+    for (let k = 0; k < chars; k++) out += B64URL[(n >> (18 - 6 * k)) & 63];
+  }
+  return out;
+}
+/** The bytes of a canonical base64url text (unpadded, or padded correctly), or null. */
+function unbase64url(text: string): Uint8Array | null {
+  const m = /^([A-Za-z0-9_-]*)(={0,2})$/.exec(text);
+  if (!m) return null;
+  const body = m[1]!;
+  const pad = m[2]!.length;
+  if (body.length % 4 === 1) return null;
+  if (pad > 0 && (body.length + pad) % 4 !== 0) return null;
+  const out = new Uint8Array(Math.floor((body.length * 6) / 8));
+  let acc = 0;
+  let bits = 0;
+  let at = 0;
+  for (const c of body) {
+    acc = ((acc << 6) | B64URL.indexOf(c)) & 0xffffff;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      out[at++] = (acc >> bits) & 255;
+    }
+  }
+  // Canonical: the spare bits are zero, so the text is the one its bytes encode to.
+  if (base64url(out) !== body) {
+    out.fill(0);
+    return null;
+  }
+  return out;
+}
+
+/** Integers 0 to 255 at the indexes `0..n-1` of an array, or of an object with exactly those keys; or null. */
+function byteList(x: object): Uint8Array | null {
+  let values: unknown[];
+  if (Array.isArray(x)) values = x;
+  else {
+    const keys = Object.keys(x);
+    if (keys.length === 0 || !keys.every((k, i) => k === String(i))) return null;
+    values = keys.map((k) => (x as Record<string, unknown>)[k]);
+  }
+  if (!values.every((v) => Number.isInteger(v) && (v as number) >= 0 && (v as number) <= 255)) return null;
+  return Uint8Array.from(values as number[]);
+}
+
+/**
+ * The bytes a credential handed back (a PRF result, authenticator data) as a fresh `Uint8Array`
+ * the caller may wipe, `length` bytes if given. Read:
+ *
+ * - an `ArrayBuffer` (of any realm: by its tag, where `instanceof` would fail for one made in an
+ *   extension's world or a frame) or any view of one: what a browser's own credential gives;
+ * - a base64url string, unpadded or correctly padded, canonical: the form WebAuthn's JSON
+ *   serialisation gives a binary value (`PublicKeyCredential.toJSON()`, and the PRF extension's
+ *   `results.first` in it), which a password manager that passes credentials through JSON hands
+ *   back as it is;
+ * - an array, or an object with exactly the keys `0..n-1`, of integers 0 to 255: what a
+ *   `Uint8Array` becomes through `JSON.stringify` (an object of index keys) or `Array.from`.
+ *
+ * No other text form (hex, standard base64 with `+` and `/`): none is met in WebAuthn, and each
+ * would let a typo or another field pass for bytes. Anything else is refused (`UnreadableResult`),
+ * with its form and size only.
+ */
+export function resultBytes(x: unknown, what: string, length?: number): Uint8Array {
+  let bytes: Uint8Array | null = null;
+  let form = '';
+  if (ArrayBuffer.isView(x)) bytes = new Uint8Array(x.buffer, x.byteOffset, x.byteLength).slice();
+  else if (typeof x === 'string') {
+    bytes = unbase64url(x);
+    form = ' (not canonical base64url)';
+  } else if (x !== null && typeof x === 'object') {
+    const tag = Object.prototype.toString.call(x);
+    if (tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]') bytes = new Uint8Array(x as ArrayBuffer).slice();
+    else {
+      bytes = byteList(x);
+      form = ' (not a list of bytes)';
+    }
+  }
+  if (bytes === null) throw new UnreadableResult(what, x, form);
+  if (length !== undefined && bytes.length !== length) {
+    const n = bytes.length;
+    bytes.fill(0);
+    throw new UnreadableResult(what, x, ` (${n} bytes, not ${length})`);
+  }
+  return bytes;
 }
 
 export class Owner {

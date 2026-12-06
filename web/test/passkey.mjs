@@ -293,7 +293,8 @@ async function downloadKey(p, f) {
 /**
  * Wraps a tab's `navigator.credentials.get` as a password manager's extension may answer: the
  * credential rebuilt as a plain object, its PRF result an ArrayBuffer made in another realm (a
- * frame's: `foreign`) or a string (`string`). Sets `window.__foreign` once a foreign result went out.
+ * frame's: `foreign`), a base64url string of the same bytes (`base64url`), or a text that is not
+ * bytes at all (`unreadable`). Sets `window.__foreign` or `window.__json` once such a result went out.
  */
 async function wrapResult(f, kind) {
   await f.evaluate((kind) => {
@@ -302,8 +303,12 @@ async function wrapResult(f, kind) {
       const got = await real(options);
       if (!got) return got;
       let first = got.getClientExtensionResults().prf?.results?.first;
-      if (kind === 'string') first = 'AAEC';
-      else if (first !== undefined) {
+      if (kind === 'unreadable') first = 'not.bytes.but.a.made-up.text';
+      else if (kind === 'base64url' && first !== undefined) {
+        const src = ArrayBuffer.isView(first) ? new Uint8Array(first.buffer, first.byteOffset, first.byteLength) : new Uint8Array(first);
+        first = btoa(String.fromCharCode(...src)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+        window.__json = true;
+      } else if (first !== undefined) {
         const src = ArrayBuffer.isView(first) ? new Uint8Array(first.buffer, first.byteOffset, first.byteLength) : new Uint8Array(first);
         const frame = document.createElement('iframe');
         document.body.append(frame);
@@ -667,6 +672,18 @@ const mp = xy ? await oneMesh([x, y], 6, 240_000) : null;
 const pNote = mp ? await addNote(x, 'The gate code is 1234') : null;
 const onY = pNote ? await boardShows(y, pNote, 0, 120_000) : null;
 check(mp !== null && onY !== null, 'their boxes are one mesh, and a note written in one is shown in the other', onY ? `(${onY.detail})` : mp ? await boardWhy(y) : await meshSeen([x, y]));
+// A manager that passes the credential through WebAuthn's JSON form: its PRF result a base64url
+// string (decision 0064, "As built"). The second tab closes, and a third logs in that way.
+await two.close(y);
+const z = await two.tab('z');
+await wrapResult(z, 'base64url');
+await z.click('#expand');
+const xz = await until(async () => {
+  const [dx, dz] = [await door(x), await door(z)];
+  return openLinks(dz).length === 1 && dz.phase === 'in' ? { dx, dz } : null;
+}, 120_000);
+const zJson = await z.evaluate(() => window.__json === true);
+check(zJson && xz !== null && xz.dz.fingerprint === xz.dx.fingerprint && (await markOf(z)) === (await markOf(x)), 'a tab whose passkey answers with its secret as a base64url string, as WebAuthn’s JSON form gives it, logs in to the same mesh mark as the first, and links with it', xz ? `(mesh ${xz.dz.fingerprint})` : JSON.stringify({ z: await loginOf(z), events: (await door(z))?.events?.slice(-6) }));
 await two.ctx.close();
 
 // ======== 3. two tabs of a passkey at the same instant ========
@@ -719,17 +736,26 @@ const fStays = await f.evaluate(() => ({ seed: window.bramble.seed(), init: wind
 check(noPrf !== null && noResult !== null && fStays.seed === fSeed && fStays.init === null && fStays.door === null && fStays.state === 'running' && fStays.source === 'random', 'an authenticator without PRF: making a passkey and logging in each say it gives no key, and the tab stays as it is', `(“${noResult?.refused}”)`);
 // A manager that hands its secret back as text (decision 0064, "As built"): refused in words, the
 // tab unchanged.
-await wrapResult(f, 'string');
+await wrapResult(f, 'unreadable');
+const linesBefore = consoleLines[four.name].length;
 await f.click('#key-passkey');
 const unreadable = await until(async () => {
   const l = await loginOf(f);
   return l?.phase === 'refused' && l.why === 'unreadable' ? l : null;
 }, 60_000);
 const fStill = await f.evaluate(() => ({ seed: window.bramble.seed(), door: window.bramble.door(), source: window.bramble.login()?.source, said: document.getElementById('key-passkey-said')?.textContent ?? '' }));
+const madeUp = 'not.bytes.but.a.made-up.text';
+const pieces = Array.from({ length: madeUp.length - 5 }, (_, i) => madeUp.slice(i, i + 6));
+const warned = consoleLines[four.name].slice(linesBefore).find((l) => l.startsWith('The passkey was refused (unreadable_result)')) ?? null;
 check(
-  unreadable !== null && fStill.seed === fSeed && fStill.door === null && fStill.source === 'random' && /cannot read/.test(fStill.said) && /This tab stays as it is/.test(fStill.said) && !/TypeError|AAEC/.test(fStill.said),
-  'a passkey whose secret comes back as text is refused in words that say so and name no error, and the tab stays as it is',
+  unreadable !== null && fStill.seed === fSeed && fStill.door === null && fStill.source === 'random' && fStill.said.includes(`cannot read (a string of ${madeUp.length} characters (not canonical base64url))`) && /This tab stays as it is/.test(fStill.said) && !pieces.some((p) => fStill.said.includes(p)),
+  'a passkey whose secret comes back as text that is not bytes is refused in words that give its form and size and nothing of it, and the tab stays as it is',
   `(“${fStill.said}”)`,
+);
+check(
+  warned !== null && /prf\.results \{first\}/.test(warned) && !pieces.some((p) => warned.includes(p)),
+  'the refusal is written to the console with its reason, the form got and the extension results’ key names, and nothing of the value',
+  `(“${warned}”)`,
 );
 await four.ctx.close();
 

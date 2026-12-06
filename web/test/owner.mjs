@@ -100,15 +100,53 @@ check(!JSON.stringify(a).includes(aText.slice(30, 40)) && String(a) === `Owner($
     !(foreignBuffer instanceof ArrayBuffer) && read.every((r) => r.length === 32 && hex(r) === hex(want)),
     'a credential’s bytes are read whatever their form: an ArrayBuffer of this realm or another, a Uint8Array of another realm, a DataView over part of a buffer',
   );
-  const refused = [[1, 2, 3], 'AAEC', null, undefined, { 0: 1, length: 1 }].map((x) => {
+  // The two forms WebAuthn's JSON serialisation gives (decision 0064, "As built"): base64url, with
+  // and without padding, and a list of bytes, as an array or as an object of index keys.
+  const b64 = Buffer.from(want).toString('base64url');
+  const padded = Buffer.from(want).toString('base64').replace(/\+/g, '-').replace(/\//g, '_');
+  const jsonForms = [b64, padded, [...want], JSON.parse(JSON.stringify(want))];
+  const readJson = jsonForms.map((x) => resultBytes(x, 'secret', 32));
+  check(
+    b64.length === 43 && padded.endsWith('=') && !Array.isArray(jsonForms[3]) && readJson.every((r) => hex(r) === hex(want)),
+    'the forms of WebAuthn’s JSON serialisation are read to the same 32 bytes: base64url without and with padding, an array of bytes, an object of index keys',
+  );
+  // Refused, each with a description of its form and size that holds nothing of the value.
+  // The last character of 32 bytes in base64url carries two spare bits: flipping its lowest sets one.
+  const URL64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  const strayBit = (s) => s.slice(0, -1) + URL64[URL64.indexOf(s.at(-1)) ^ 1];
+  const cases = [
+    ['base64url with a stray bit', strayBit(b64)],
+    ['standard base64, with + and /', Buffer.from([0xfb, 0xff, ...want.slice(2)]).toString('base64')],
+    ['base64url of 31 bytes', Buffer.from(want.slice(0, 31)).toString('base64url')],
+    ['base64url of 33 bytes', Buffer.from([...want, 1]).toString('base64url')],
+    ['hex', Buffer.from(want).toString('hex')],
+    ['an array with 256 in it', [...want.slice(0, 31), 256]],
+    ['an object with a gap', Object.fromEntries([...want].map((v, i) => [String(i === 5 ? 40 : i), v]))],
+    ['an object with an extra key', { ...JSON.parse(JSON.stringify(want)), length: 32 }],
+    ['null', null],
+    ['undefined', undefined],
+    ['a number', 7],
+  ];
+  const results = cases.map(([name, x]) => {
     try {
-      resultBytes(x, 'secret');
-      return 'read';
+      resultBytes(x, 'secret', 32);
+      return `${name}: read`;
     } catch (e) {
-      return e instanceof UnreadableResult && e.reason === 'unreadable_result' && !/AAEC|1,2,3/.test(e.message) ? 'refused' : String(e);
+      const value = typeof x === 'string' ? x : JSON.stringify(x ?? null);
+      const leaks = typeof x === 'string' ? [...Array(Math.max(0, x.length - 5))].some((_, i) => e.message.includes(x.slice(i, i + 6))) : value.length > 8 && e.message.includes(value.slice(1, 9));
+      return e instanceof UnreadableResult && e.reason === 'unreadable_result' && !leaks ? null : `${name}: ${e.message}`;
     }
   });
-  check(refused.every((r) => r === 'refused'), 'a plain array, a string, null, undefined and an array-like are refused as unreadable, in words that name their type only', JSON.stringify(refused));
+  const forms = cases.map(([, x]) => {
+    try {
+      resultBytes(x, 'secret', 32);
+      return '';
+    } catch (e) {
+      return e.form;
+    }
+  });
+  check(results.every((r) => r === null), 'not canonical base64url, standard base64, 31 or 33 bytes, hex, a byte of 256, an object with a gap or an extra key, null, undefined, a number: each refused, its description naming form and size only', JSON.stringify(results.filter(Boolean)));
+  console.log(`  descriptions: ${forms.join(' | ')}`);
 }
 
 process.exit(failed ? 1 : 0);

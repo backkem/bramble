@@ -39,14 +39,31 @@ export async function passkeyOwner(make: boolean): Promise<Owner> {
   // A credential may come from a password manager's extension, built in another realm and not by
   // the browser: nothing here takes its shape for granted (decision 0064, "As built").
   if (!got || typeof (got as Partial<PublicKeyCredential>).getClientExtensionResults !== 'function') throw new PasskeyError('no_credential', 'the browser returned no passkey');
-  const data = resultBytes((got.response as Partial<AuthenticatorAssertionResponse> | undefined)?.authenticatorData, 'authenticator data');
+  const ext = got.getClientExtensionResults() as { prf?: { results?: { first?: unknown } } } | undefined;
+  // The names of the keys the extension results hold, for the console when something is refused.
+  const names = (o: unknown) => {
+    try {
+      return o && typeof o === 'object' ? `{${Object.keys(o).join(', ')}}` : String(o === undefined ? 'none' : typeof o);
+    } catch {
+      return '?';
+    }
+  };
+  const keys = `extension results ${names(ext)}, prf ${names(ext?.prf)}, prf.results ${names(ext?.prf?.results)}`;
+  const read = (x: unknown, what: string, length?: number) => {
+    try {
+      return resultBytes(x, what, length);
+    } catch (err) {
+      if (err instanceof UnreadableResult) err.keys = keys;
+      throw err;
+    }
+  };
+  const data = read((got.response as Partial<AuthenticatorAssertionResponse> | undefined)?.authenticatorData, 'authenticator data');
   const flags = data.length >= 33 ? data[32]! : 0;
   if ((flags & 0x04) === 0) throw new PasskeyError('user_not_verified', 'the authenticator did not verify the user');
-  const first = (got.getClientExtensionResults() as { prf?: { results?: { first?: unknown } } } | undefined)?.prf?.results?.first;
-  if (first === undefined) throw new PasskeyError('no_result', 'the passkey returned no PRF result');
-  const bytes = resultBytes(first, 'secret');
+  const first = ext?.prf?.results?.first;
+  if (first === undefined) throw new PasskeyError('no_result', `the passkey returned no PRF result (${keys})`);
+  const bytes = read(first, 'secret', 32);
   try {
-    if (bytes.length !== 32) throw new PasskeyError('no_result', 'the PRF result is not 32 bytes');
     return await Owner.fromPasskey(bytes);
   } finally {
     bytes.fill(0);
@@ -57,6 +74,11 @@ export async function passkeyOwner(make: boolean): Promise<Owner> {
 export function refusal(err: unknown, made: boolean): { text: string; why: 'prf' | 'uv' | 'none' | 'unreadable' | 'other'; offerMake: boolean } {
   const host = location.hostname;
   const stays = ' This tab stays as it is.';
+  // Every refusal goes to the console, with its reason and what was got (forms, sizes and key
+  // names only: never a character or a byte of a result), so that a person can copy it.
+  if (err instanceof UnreadableResult) console.warn(`The passkey was refused (${err.reason}): its ${err.message.replace(/^the passkey's /, '')}; ${err.keys ?? 'no extension results read'}.`);
+  else if (err instanceof PasskeyError) console.warn(`The passkey was refused (${err.reason}): ${err.message}.`);
+  else console.warn('The passkey could not be used:', err);
   if (err instanceof PasskeyError && (err.reason === 'prf_unsupported' || err.reason === 'no_result'))
     return { text: `This passkey gives no secret to make a key from: its authenticator does not offer WebAuthn’s PRF extension.${made ? ' It was made all the same; your passkey manager can remove it.' : ''}${stays}`, why: 'prf', offerMake: false };
   if (err instanceof PasskeyError && err.reason === 'user_not_verified')
@@ -65,10 +87,9 @@ export function refusal(err: unknown, made: boolean): { text: string; why: 'prf'
   if (err instanceof DOMException && err.name === 'NotAllowedError')
     return { text: `${made ? 'No passkey was made: the prompt was closed, or the browser refused.' : `No passkey was given: none has been made for ${host} yet, or the prompt was closed. Make one, or log in again.`}${stays}`, why: 'none', offerMake: true };
   if (err instanceof UnreadableResult)
-    return { text: `The passkey’s manager returned its secret in a form this page cannot read. Chrome’s own passkeys, or a security key, work here.${stays}`, why: 'unreadable', offerMake: false };
+    return { text: `The passkey’s manager returned its ${err.message.includes('authenticator data') ? 'answer' : 'secret'} in a form this page cannot read (${err.form}). Chrome’s own passkeys, or a security key, work here.${stays}`, why: 'unreadable', offerMake: false };
   // Anything else: its own message, cut to a line (a message never holds a result's bytes: every
-  // result is read by `resultBytes`, which names types only), and the whole error in the console.
-  console.warn('The passkey could not be used:', err);
+  // result is read by `resultBytes`, which names forms only); the whole error is in the console.
   const message = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
   return { text: `The passkey could not be used: ${message.replace(/\s+/g, ' ').slice(0, 160)}.${stays}`, why: 'other', offerMake: true };
 }
