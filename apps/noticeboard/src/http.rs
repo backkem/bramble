@@ -235,17 +235,28 @@ pub fn reason(status: u16) -> &'static str {
 }
 
 /// A request to the store interface: its whole bytes. One request per connection; `fields` go
-/// after `Host`, and a body is framed by `Content-Length`.
+/// after `Host`, and a body is framed by `Content-Length`. With `key`, the replica's key and the
+/// wall clock in ms, the request is signed with it (decision 0052).
 pub fn store_request(
     method: &str,
     path: &str,
     store: SocketAddr,
     fields: &[(&str, String)],
     body: &[u8],
+    key: Option<(&crate::Key, u64)>,
 ) -> Vec<u8> {
-    let mut out = format!("{method} {path} HTTP/1.1\r\nHost: {store}\r\nConnection: close\r\n");
+    let host = store.to_string();
+    let mut out = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
     for (name, value) in fields {
         out.push_str(&format!("{name}: {value}\r\n"));
+    }
+    if let Some((key, now)) = key
+        && let Ok(s) =
+            bramble_access::sign_with_key(&key.id, &key.secret, method, path, &host, body, now)
+    {
+        for (name, value) in s.fields() {
+            out.push_str(&format!("{name}: {value}\r\n"));
+        }
     }
     if method == "PUT" {
         out.push_str(&format!("Content-Length: {}\r\n", body.len()));
@@ -472,11 +483,49 @@ mod tests {
             "[fd00:1a::1]:8080".parse().unwrap(),
             &[("x-bramble-wait", "safe".to_owned())],
             b"xy",
+            None,
         );
         assert_eq!(
             r,
             b"PUT /board/notes/abcdefgh HTTP/1.1\r\nHost: [fd00:1a::1]:8080\r\n\
               Connection: close\r\nx-bramble-wait: safe\r\nContent-Length: 2\r\n\r\nxy"
+        );
+        // Signed with the replica's key: a box that issued it takes it.
+        let key = crate::Key {
+            id: "board-1-0".to_owned(),
+            secret: "ab".repeat(32),
+        };
+        let now = 1_767_225_600_000;
+        let r = store_request(
+            "PUT",
+            "/board/notes/abcdefgh",
+            "[fd00:1a::1]:8080".parse().unwrap(),
+            &[],
+            b"xy",
+            Some((&key, now)),
+        );
+        let text = String::from_utf8(r).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        assert_eq!(body, "xy");
+        let fields: Vec<(String, String)> = head
+            .split("\r\n")
+            .skip(1)
+            .map(|l| l.split_once(": ").unwrap())
+            .map(|(n, v)| (n.to_ascii_lowercase(), v.to_owned()))
+            .collect();
+        let fields: Vec<(&str, &[u8])> = fields
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_bytes()))
+            .collect();
+        let request = bramble_access::Request {
+            method: "PUT",
+            target: "/board/notes/abcdefgh",
+            fields: &fields,
+        };
+        assert_eq!(
+            bramble_access::signer(&request, now, None, |id| (id == key.id)
+                .then_some(key.secret.as_str())),
+            Ok(Some(bramble_access::Signer::Key("board-1-0".to_owned())))
         );
     }
 

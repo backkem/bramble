@@ -7,6 +7,7 @@
 //!          [--peer <ip:port>]... [--dial <10.0.0.M:7000>]... [--hello <port>|off] [--lan <ip>]
 //!          [--discovery mdns|off] [--image <image>=<value>]... [--ctl <ip:port>] [--daemon]
 //! brambled ctl <box dir>
+//! brambled ctl <box dir> enter <key file>
 //! ```
 //!
 //! The box is what `bramble-box` says a box is (decision 0057): its node at `10.0.0.<N>/24`
@@ -22,13 +23,30 @@
 //! and `host quit` speak to the host. The end of stdin stops the host, unless it runs with
 //! `--daemon`, which reads no stdin. The host prints `host ready ...` once the box is built.
 //!
+//! A stop is orderly (decision 0063): `host quit`, the end of stdin, and the signals the host can
+//! catch (Ctrl-C and Ctrl-Break on Windows; SIGINT, SIGTERM and SIGHUP on Unix) each tell the node
+//! `leave`, so that the other boxes see it `down` at once and take its copies, and the host prints
+//! `host leaving`, goes on until 500 ms after the node's `reply command=leave` (2 s at most), and
+//! exits; a second stop meanwhile exits at once. A console closed on Windows, a kill that cannot
+//! be caught, or a pulled plug end the box at once: to the others it vanished, and they take its
+//! copies once they see it `down`, 15 s after its last beat. `leave` typed on the console (or
+//! through `ctl`) is the node's own line: the box says it is leaving and goes quiet, but keeps
+//! running, and is `up` again after the quiet time; `host quit` through `ctl` is the orderly
+//! stop.
+//!
 //! What the host provides, item by item, is decision 0053's table.
+//!
+//! `brambled ctl <box dir> enter <key file>` is the owner's tool, not the host: it reads an owner
+//! secret text from the file, asks the box its node id, makes the box's admission off the box
+//! and types `enter` with it (decision 0064). The secret never reaches the box's process; the tool
+//! reads it on the box's machine.
 
 mod ctl;
 mod edge;
 mod fabric;
 mod files;
 mod pace;
+mod signals;
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher as _;
@@ -43,9 +61,15 @@ use crate::pace::Input;
 fn main() {
     let mut argv = std::env::args().skip(1);
     let result = match argv.next().as_deref() {
-        Some("ctl") => match (argv.next(), argv.next()) {
-            (Some(dir), None) => ctl::client(&PathBuf::from(dir)),
-            _ => Err("usage: brambled ctl <box dir>".to_owned()),
+        Some("ctl") => match (argv.next(), argv.next(), argv.next(), argv.next()) {
+            (Some(dir), None, None, None) => ctl::client(&PathBuf::from(dir)),
+            (Some(dir), Some(enter), Some(file), None) if enter == "enter" => {
+                ctl::enter(&PathBuf::from(dir), &PathBuf::from(file))
+            }
+            _ => Err(
+                "usage: brambled ctl <box dir>, or brambled ctl <box dir> enter <key file>"
+                    .to_owned(),
+            ),
         },
         _ => run(),
     };
@@ -158,6 +182,12 @@ fn run() -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("making {}: {e}", dir.display()))?;
     let started = Instant::now();
     let (inputs, receiver) = mpsc::channel();
+    // A signal to stop is an orderly stop, as `host quit` is: the node says `leave` first
+    // (decision 0063). Ctrl-C and Ctrl-Break on Windows; SIGINT, SIGTERM and SIGHUP on Unix,
+    // caught before the host starts any thread (`signals`), and before the loop runs a stop ends
+    // the process at once. A console closed on Windows is not held, and a kill that cannot be
+    // caught is a box that vanished.
+    signals::watch(inputs.clone())?;
 
     let hello = args.hello.map(|port| edge::Hello {
         port,
@@ -196,6 +226,8 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("stdin thread: {e}"))?;
     }
     let ctl = ctl::Ctl::open(args.ctl, &dir, inputs.clone())?;
+    // From here a stop waits for the loop, which takes it first; before, it ended the process.
+    signals::running();
 
     println!(
         "host ready box={} listen={} peers={} hello={} ctl={} load-ms={} components={}",

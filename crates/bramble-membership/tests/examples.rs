@@ -37,7 +37,7 @@ fn an_invite_admits_one_node_through_any_member() {
     // Node 2 is now a member, and can admit someone with an invite node 1 issued.
     let second = set.invite(&key(1), [2; 16]).unwrap();
     let add = set.admit(&key(2), &second, node(3)).unwrap();
-    assert_eq!(add.issuer(), node(2));
+    assert_eq!(add.issuer().node(), Some(node(2)));
     assert_eq!(set.resolve().len(), 3);
 
     // The used token cannot admit another node.
@@ -175,4 +175,61 @@ fn a_secret_key_round_trips_and_does_not_print() {
     let shown = format!("{k:?}");
     assert!(!shown.contains("0101010101"), "{shown}");
     assert!(shown.contains(&k.node_id().to_string()));
+}
+
+/// A mesh rooted at an owner key (decision 0059): the owner's device makes the rooted seed and
+/// an owner add for a box, which is then a member with no member asked; the box invites as any
+/// member does; and the owner key is in the seed, so every member holds it (decision 0052).
+#[test]
+fn an_owner_roots_a_mesh_and_admits_a_box() {
+    use bramble_membership::{Issuer, NodeId, OwnerSecret};
+    let owner = OwnerSecret::from_bytes(&[0x0e; 32]);
+    // The rooted seed alone: the owner's, and nobody is a member, the owner least of all.
+    let root = GrantSet::root(&owner, NONCE);
+    assert_eq!(root.owner(), Some(owner.owner_key()));
+    assert!(root.resolve().is_empty());
+    assert_eq!(GrantSet::claim(&key(1), NONCE).owner(), None);
+    // Same key and nonce, the same mesh, wherever it is made; another nonce, another mesh.
+    assert_eq!(GrantSet::root(&owner, NONCE).mesh(), root.mesh());
+    assert_ne!(GrantSet::root(&owner, [1; 32]).mesh(), root.mesh());
+
+    // The admission the owner hands box 2: the seed and one owner add.
+    let admission = GrantSet::admission(&owner, NONCE, node(2)).unwrap();
+    assert_eq!(admission.mesh(), root.mesh());
+    let add = admission.iter().nth(1).unwrap();
+    assert_eq!(add.issuer(), Issuer::Owner(owner.owner_key()));
+    assert!(matches!(add.kind(), GrantKind::OwnerAdd { subject, .. } if *subject == node(2)));
+    assert_eq!(add.parents(), [root.iter().next().unwrap().id()]);
+
+    // Box 2 holds it as bytes, is a member, and invites box 3 as any member would.
+    let mut box2 = GrantSet::decode(&admission.to_bytes()).unwrap();
+    assert!(box2.resolve().contains(&node(2)));
+    let invite = box2.invite(&key(2), [1; 16]).unwrap();
+    box2.admit(&key(2), &invite, node(3)).unwrap();
+    assert_eq!(box2.resolve().len(), 2);
+    assert_eq!(box2.owner(), Some(owner.owner_key()));
+
+    // Elsewhere, the owner admits box 4 from the seed alone; the two sets are one mesh.
+    let box4 = GrantSet::admission(&owner, NONCE, node(4)).unwrap();
+    box2.merge(&box4).unwrap();
+    assert_eq!(box2.resolve().len(), 3);
+
+    // No other key admits as the owner, and no mesh admits the owner key as a node.
+    let other = OwnerSecret::from_bytes(&[0x0f; 32]);
+    assert_eq!(box2.admit_as_owner(&other, node(5)), Err(Error::NotOwner));
+    let as_node = NodeId::from_bytes(*owner.owner_key().as_bytes()).unwrap();
+    assert_eq!(
+        box2.admit_as_owner(&owner, as_node),
+        Err(Error::OwnerAsNode)
+    );
+    let invite = box2.invite(&key(2), [2; 16]).unwrap();
+    assert_eq!(
+        box2.admit(&key(2), &invite, as_node),
+        Err(Error::OwnerAsNode)
+    );
+    // A claimed mesh takes no owner add.
+    assert_eq!(
+        GrantSet::claim(&key(1), NONCE).admit_as_owner(&owner, node(2)),
+        Err(Error::NotOwner)
+    );
 }

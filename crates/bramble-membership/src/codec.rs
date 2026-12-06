@@ -21,6 +21,9 @@ pub(crate) const GRANT_ID: &[u8] = b"bramble-membership grant id\0";
 pub(crate) const INVITE_SIGNATURE: &[u8] = b"bramble-membership invite signature\0";
 pub(crate) const SET_DIGEST: &[u8] = b"bramble-membership grant set digest\0";
 pub(crate) const LINK_PROOF: &[u8] = b"bramble-membership link proof\0";
+pub(crate) const OWNER_REQUEST: &[u8] = b"bramble-membership owner request\0";
+pub(crate) const LEAVING: &[u8] = b"bramble-membership leaving\0";
+pub(crate) const INCARNATION: &[u8] = b"bramble-membership incarnation\0";
 
 /// Reads a byte slice front to back. Every read is bounds-checked and returns
 /// [`Error::Truncated`] instead of panicking.

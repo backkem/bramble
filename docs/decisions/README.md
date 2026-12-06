@@ -1,9 +1,11 @@
 # Decisions
 
 Short records of decisions a reader would otherwise have to rediscover: the context, the
-decision, and what was not chosen. They are numbered in the order they were taken and are not
-rewritten afterwards; a later record that changes an earlier one says so. Many also record
-measures and findings, with the machine they were taken on.
+decision, and what was not chosen. They are numbered in the order they were taken, and a later
+record that changes an earlier one says so. A record is corrected in place only where a later
+rung made a line of it wrong, and says so there, naming the later decision or the date (0052, 0058,
+0059 and 0061 among them). Many also record measures and findings, with the machine they were taken
+on.
 
 The records were written in the development tree, which holds more than the public tree does
 (decision 0036). Where a record names one of these, it is there and not published yet:
@@ -25,22 +27,27 @@ The records were written in the development tree, which holds more than the publ
   to a page and between two boxes, carrying the fabric's frames;
 - the page's mock-up, `docs/target/`, which the page in `web/` has replaced (decision 0022);
 - the working plan, `PLAN.md`, with its ladders and their rungs (O1, O2, ...: opening up; S1 to
-  S13: the mesh building its own apps; R1 to R11: real boxes; T1 to T6: tabs as one mesh),
+  S13: the mesh building its own apps; R1 to R11: real boxes; T1 to T6, with T4b, T4c and T5p:
+  tabs as one mesh; B1 to B5: the data ladder, data that outlives its apps; H1 to H6 and P1, ...:
+  two further ladders, households and devices),
   milestones (M0 to M6), design defaults (D1 to D14), its parking lot and the questions it keeps
   for the owner. In the public tree, `docs/roadmap.md` says where things stand in plain words;
 - the development tree's own tasks and rules (`xtask/src/bin/dev.rs`, the export and its list of
   what stays; its `AGENTS.md`, of which the public one is the part that applies here);
-- commits cited by hash from 0053 on, which are the development tree's.
+- commits cited by hash from 0053 on, and branch names (`r6-on-main`, `t5p-expand-mesh` and the
+  like), which are the development tree's.
 
 Some numbers are missing. 0040, 0049 and 0050 were never taken. These records are written and
 not published yet: 0045 and 0048 (Claude Code on the laptop, and from a prompt to a running app),
-which their author reads once more first; 0055 (living on it), a plan of which nothing is built;
-and 0059 (a mesh rooted in an owner key), a draft, with 0052 (who may write), which is built on a
-branch and not merged. Records and glossary rows that cite them say what is proposed or kept
-there, not what this tree does.
+which their author reads once more first; and 0055 (living on it), a plan of which nothing is
+built. Records and glossary rows that cite them say what is proposed or kept there, not what this
+tree does. 0059 (a mesh rooted in an owner key) is accepted and built: the bytes it defines with
+0052 (who may write), its simulator half after it, and the page's half in 0064.
 
 Who speaks in the records: "the owner" is the project's author. The work is done by pairs of
 agents, a builder that designs and writes and a tester that runs builds and checks, and an
 orchestrator that verifies what a pair hands back and merges it; "the brief" is what a pair was
 asked, "the checkpoint" where it stopped for the owner's answers, and "the owner's questions" at
-a record's end are those answers, or say that they are still open.
+a record's end are those answers, or say that they are still open. "The guest" is a Linux
+sandbox, a virtual machine on the development machine, where the page's checks run in headless
+Chromium; "the hand-back" is the last run of a pair's checks before it reports.

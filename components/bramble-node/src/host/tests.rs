@@ -112,6 +112,9 @@ struct Net {
     /// The fake fabric: each box's replicas, by name, with their address and image. A replica
     /// answers at its address like a fake replica placed by hand, its name as its instance.
     fabric: Vec<BTreeMap<String, (SocketAddr, String)>>,
+    /// The key each box issued each replica it started (decision 0052): by box and key id, the
+    /// secret and the app.
+    keys: BTreeMap<(usize, String), (String, String)>,
 }
 
 /// How long a dial of an address that answers nothing takes to fail, in ms: karyon's handshake
@@ -167,6 +170,7 @@ impl Net {
             upstreams: BTreeMap::new(),
             routers: vec![None; n],
             fabric: vec![BTreeMap::new(); n],
+            keys: BTreeMap::new(),
         };
         for i in 0..n {
             net.start(i);
@@ -452,6 +456,12 @@ impl Net {
                         fact("app.bramble.site"),
                         self.sites[i].as_ref().map(ToString::to_string)
                     );
+                    // Its key: named as the replica, a secret of 64 hex digits (decision 0052).
+                    assert_eq!(fact("app.bramble.access-key-id"), Some(spec.name.clone()));
+                    let secret = fact("app.bramble.secret-access-key").unwrap();
+                    assert!(secret.len() == 64 && secret.bytes().all(|b| b.is_ascii_hexdigit()));
+                    let app = fact("app.bramble.app").unwrap();
+                    self.keys.insert((i, spec.name.clone()), (secret, app));
                     let result = if spec.image == "broken" {
                         Err(format!("no image {}", spec.image))
                     } else {
@@ -816,7 +826,15 @@ fn unescape(value: &str) -> String {
 
 fn form_on(mut net: Net, n: usize) -> Net {
     net.run_until(500);
-    net.command(0, "claim");
+    let enter = enter_owned(&net.id(0));
+    net.command(0, &enter);
+    let replies = net.all(0, "reply");
+    assert!(
+        replies
+            .iter()
+            .any(|r| r["command"] == "enter" && r.contains_key("mesh")),
+        "{replies:?}"
+    );
     for i in 1..n {
         let invite = net.invite(0);
         net.command(i, &format!("join {invite}"));
@@ -1412,17 +1430,164 @@ impl Got {
 /// A `PUT` of `body` on `path`, with `extra` header lines (each ending in CRLF).
 fn put_request(path: &str, body: &[u8], extra: &str) -> Vec<u8> {
     let mut out = format!(
-        "PUT {path} HTTP/1.1\r\nHost: n0\r\nContent-Length: {}\r\n{extra}\r\n",
-        body.len()
+        "PUT {path} HTTP/1.1\r\nHost: n0\r\nContent-Length: {}\r\n{extra}{}\r\n",
+        body.len(),
+        auth("PUT", path, body),
     )
     .into_bytes();
     out.extend_from_slice(body);
     out
 }
 
-/// A request without a body.
+/// A request without a body, signed by the owner if it writes.
 fn bare(method: &str, path: &str) -> Vec<u8> {
-    format!("{method} {path} HTTP/1.1\r\nHost: n0\r\n\r\n").into_bytes()
+    let auth = if method == "DELETE" {
+        auth(method, path, b"")
+    } else {
+        String::new()
+    };
+    format!("{method} {path} HTTP/1.1\r\nHost: n0\r\n{auth}\r\n").into_bytes()
+}
+
+/// The owner key of these tests' meshes.
+const OWNER: [u8; 32] = [0x0e; 32];
+
+/// `enter` with an admission [`OWNER`]'s key signed for the box `node` (hex): the box is the
+/// first member of a mesh rooted at that key (decision 0059).
+fn enter_owned(node: &str) -> String {
+    let owner = bramble_membership::OwnerSecret::from_bytes(&OWNER);
+    let bytes: Vec<u8> = (0..32)
+        .map(|k| u8::from_str_radix(&node[2 * k..2 * k + 2], 16).unwrap())
+        .collect();
+    let node = bramble_membership::NodeId::from_bytes(bytes.try_into().unwrap()).unwrap();
+    let grants = bramble_membership::GrantSet::admission(&owner, [0x6e; 32], node).unwrap();
+    format!("enter {}", crate::admission_text::encode(&grants))
+}
+
+/// The owner's signature of a request to `n0`, as header lines, each ending in CRLF; signed
+/// within the window of the tests' wall clock, which stays at 0 ms.
+fn auth(method: &str, path: &str, body: &[u8]) -> String {
+    let owner = bramble_membership::OwnerSecret::from_bytes(&OWNER);
+    // A second of its own for every signature, so that two equal requests are two signatures
+    // (a box takes each once); all within the window of the box's clock at 0.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let at = 1_000 * (1 + n % 800);
+    let s = bramble_access::sign_as_owner(&owner, method, path, "n0", body, at).unwrap();
+    s.fields()
+        .iter()
+        .map(|(n, v)| format!("{n}: {v}\r\n"))
+        .collect()
+}
+
+/// Who may write from the LAN (decision 0052): the owner, by the owner key the seed names; not
+/// a device without a signature, nor one signed with another key, nor one signed too long ago.
+/// Anyone may read.
+#[test]
+fn only_the_owner_writes_from_the_lan() {
+    let mut net = form(2);
+    net.run_until(8_000);
+    let bytes = made(b"board/n1", 1, 100);
+    let (_, reply) = net.request(0, &put_request("/board/n1", &bytes, ""), 1_000);
+    assert_eq!(reply.status, 200, "{reply:?}");
+
+    // Unsigned: a put and a delete are refused, a get is served.
+    let unsigned_put = [
+        b"PUT /board/n2 HTTP/1.1\r\nHost: n0\r\nContent-Length: 3\r\n\r\n".to_vec(),
+        b"abc".to_vec(),
+    ]
+    .concat();
+    let (client, reply) = net.request(1, &unsigned_put, 100);
+    assert_eq!((reply.status, reply.code()), (403, "AccessDenied".into()));
+    assert_eq!(net.clients[&(1, client)].closed, Some("close"));
+    let delete = b"DELETE /board/n1 HTTP/1.1\r\nHost: n0\r\n\r\n";
+    let (_, reply) = net.request(1, delete, 100);
+    assert_eq!((reply.status, reply.code()), (403, "AccessDenied".into()));
+    let (_, reply) = net.request(1, &bare("GET", "/board/n1"), 100);
+    assert_eq!((reply.status, reply.body.len()), (200, 100));
+
+    // Signed with a key the seed does not name.
+    let stranger = bramble_membership::OwnerSecret::from_bytes(&[0x0f; 32]);
+    let s =
+        bramble_access::sign_as_owner(&stranger, "DELETE", "/board/n1", "n0", b"", 1_000).unwrap();
+    let fields: String = s
+        .fields()
+        .iter()
+        .map(|(n, v)| format!("{n}: {v}\r\n"))
+        .collect();
+    let request = format!("DELETE /board/n1 HTTP/1.1\r\nHost: n0\r\n{fields}\r\n");
+    let (_, reply) = net.request(1, request.as_bytes(), 100);
+    assert_eq!(
+        (reply.status, reply.code()),
+        (403, "InvalidAccessKeyId".into())
+    );
+
+    // The owner's, but sixteen minutes from the box's clock.
+    let owner = bramble_membership::OwnerSecret::from_bytes(&OWNER);
+    let late = 16 * 60 * 1_000;
+    let s = bramble_access::sign_as_owner(&owner, "DELETE", "/board/n1", "n0", b"", late).unwrap();
+    let fields: String = s
+        .fields()
+        .iter()
+        .map(|(n, v)| format!("{n}: {v}\r\n"))
+        .collect();
+    let request = format!("DELETE /board/n1 HTTP/1.1\r\nHost: n0\r\n{fields}\r\n");
+    let (_, reply) = net.request(1, request.as_bytes(), 100);
+    assert_eq!(
+        (reply.status, reply.code()),
+        (403, "RequestTimeTooSkewed".into())
+    );
+
+    // Signed for another box's address.
+    let s = bramble_access::sign_as_owner(&owner, "DELETE", "/board/n1", "n9", b"", 1_000).unwrap();
+    let fields: String = s
+        .fields()
+        .iter()
+        .map(|(n, v)| format!("{n}: {v}\r\n"))
+        .collect();
+    let request = format!("DELETE /board/n1 HTTP/1.1\r\nHost: n0\r\n{fields}\r\n");
+    let (_, reply) = net.request(1, request.as_bytes(), 100);
+    assert_eq!(
+        (reply.status, reply.code()),
+        (403, "SignatureDoesNotMatch".into())
+    );
+
+    // Signed for an address, and sent with it, to a box that does not have it: a request signed
+    // for one box is not taken by another.
+    let s =
+        bramble_access::sign_as_owner(&owner, "DELETE", "/board/n1", "10.9.9.9:8080", b"", 2_000)
+            .unwrap();
+    let fields: String = s
+        .fields()
+        .iter()
+        .map(|(n, v)| format!("{n}: {v}\r\n"))
+        .collect();
+    let request = format!("DELETE /board/n1 HTTP/1.1\r\nHost: 10.9.9.9:8080\r\n{fields}\r\n");
+    let (_, reply) = net.request(1, request.as_bytes(), 100);
+    assert_eq!((reply.status, reply.code()), (403, "AccessDenied".into()));
+
+    // The owner's delete, through the other box.
+    let (_, reply) = net.request(1, &bare("DELETE", "/board/n1"), 100);
+    assert_eq!(reply.status, 204);
+    assert_eq!(reply.field("x-bramble-existed"), Some("yes"));
+    net.run_until(net.now + 1_000);
+    let (_, reply) = net.request(0, &bare("GET", "/board/n1"), 100);
+    assert_eq!(reply.status, 404);
+}
+
+/// A mesh claimed without an owner key takes no owner's signature: nothing writes through its
+/// interfaces from the LAN.
+#[test]
+fn a_mesh_without_an_owner_takes_no_writes_from_the_lan() {
+    let mut net = Net::new(1);
+    net.run_until(500);
+    net.command(0, "claim");
+    net.run_until(5_000);
+    let (_, reply) = net.request(0, &put_request("/board/n1", b"abc", ""), 100);
+    assert_eq!(
+        (reply.status, reply.code()),
+        (403, "InvalidAccessKeyId".into())
+    );
 }
 
 /// A client puts through one box and reads through every box; HEAD, DELETE and the owner's
@@ -1601,7 +1766,10 @@ fn requests_that_hold_bytes_are_bounded_and_slow_clients_let_go() {
     net.run_until(8_000);
     let healths: Vec<usize> = (0..3).map(|i| net.all(i, "health").len()).collect();
     let head = |k: usize| {
-        format!("PUT /slow/{k} HTTP/1.1\r\nHost: n0\r\nContent-Length: 1000\r\n\r\n").into_bytes()
+        let body = [b'x'; 1000];
+        let auth = auth("PUT", &format!("/slow/{k}"), &body);
+        format!("PUT /slow/{k} HTTP/1.1\r\nHost: n0\r\nContent-Length: 1000\r\n{auth}\r\n")
+            .into_bytes()
     };
     let slow: Vec<ClientId> = (0..5)
         .map(|k| {
@@ -1660,7 +1828,12 @@ fn one_connection_carries_many_requests() {
     net.send(
         0,
         client,
-        b"PUT /keep/b HTTP/1.1\r\nHost: n0\r\nContent-Length: 6\r\nExpect: 100-continue\r\n\r\n",
+        format!(
+            "PUT /keep/b HTTP/1.1\r\nHost: n0\r\nContent-Length: 6\r\nExpect: 100-continue\r\n\
+             {}\r\n",
+            auth("PUT", "/keep/b", b"second")
+        )
+        .as_bytes(),
     );
     assert_eq!(net.responses(0, client, &[]).last().unwrap().status, 100);
     net.send(0, client, b"second");
@@ -1858,6 +2031,92 @@ fn deployment(name: &str, replicas: u16, image: &str) -> String {
     crate::text::value_text(json.as_bytes())
 }
 
+/// Desired state over HTTP (decision 0052): the owner applies, asks the status and deletes an app
+/// through a box's store interface; unsigned, or replayed, it is refused, and so is a Deployment
+/// whose name is not the path's.
+#[test]
+fn the_owner_applies_over_http() {
+    let mut net = form_on(Net::build(3, None, vec![false; 3], true), 3);
+    net.run_until(8_000);
+    let json = crate::text::parse_value(&deployment("web", 2, "pages:1")).unwrap();
+    let put = |path: &str| {
+        [
+            format!(
+                "PUT {path} HTTP/1.1\r\nHost: n0\r\nContent-Length: {}\r\n{}\r\n",
+                json.len(),
+                auth("PUT", path, &json)
+            )
+            .into_bytes(),
+            json.clone(),
+        ]
+        .concat()
+    };
+    let signed = |method: &str, path: &str| {
+        format!(
+            "{method} {path} HTTP/1.1\r\nHost: n0\r\n{}\r\n",
+            auth(method, path, b"")
+        )
+        .into_bytes()
+    };
+    // Unsigned: refused, and nothing is applied.
+    let unsigned = [
+        format!(
+            "PUT /_apps/web HTTP/1.1\r\nHost: n0\r\nContent-Length: {}\r\n\r\n",
+            json.len()
+        )
+        .into_bytes(),
+        json.clone(),
+    ]
+    .concat();
+    let (_, reply) = net.request(0, &unsigned, 100);
+    assert_eq!((reply.status, reply.code()), (403, "AccessDenied".into()));
+    let (_, reply) = net.request(0, &bare("GET", "/_apps/web"), 100);
+    assert_eq!((reply.status, reply.code()), (403, "AccessDenied".into()));
+    // The owner's: applied, as `app-apply` would have; the same request again is refused.
+    let request = put("/_apps/web");
+    let (_, reply) = net.request(0, &request, 1_000);
+    let body = String::from_utf8_lossy(&reply.body).into_owned();
+    assert_eq!(reply.status, 200, "{body}");
+    assert!(
+        body.starts_with("reply command=app-apply app=web applied=yes"),
+        "{body}"
+    );
+    let (_, reply) = net.request(0, &request, 100);
+    assert_eq!((reply.status, reply.code()), (403, "AccessDenied".into()));
+    // The name of the path is the Deployment's.
+    let (_, reply) = net.request(0, &put("/_apps/other"), 100);
+    assert_eq!(
+        reply.status,
+        400,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    net.run_until(10_000);
+    assert_eq!(running(&net, "web").len(), 2);
+    // Its status, through another box (the tests' requests all name `Host: n0`).
+    let (_, reply) = net.request(1, &signed("GET", "/_apps/web"), 100);
+    let body = String::from_utf8_lossy(&reply.body).into_owned();
+    assert_eq!(reply.status, 200, "{body}");
+    assert!(body.contains(" replicas=2 "), "{body}");
+    // Deleted by the owner; then nothing runs, and a status says it is not found.
+    let (_, reply) = net.request(2, &signed("DELETE", "/_apps/web"), 1_000);
+    assert_eq!(
+        reply.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    net.run_until(net.now + 3_000);
+    assert!(running(&net, "web").is_empty());
+    let (_, reply) = net.request(0, &signed("GET", "/_apps/web"), 100);
+    assert_eq!(
+        reply.status,
+        404,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+}
+
 /// The boxes that run a replica of `app` in the fake fabric.
 fn running(net: &Net, app: &str) -> BTreeSet<usize> {
     (0..net.fabric.len())
@@ -1917,24 +2176,98 @@ fn an_applied_app_runs_on_its_boxes_is_routed_to_and_heals() {
     net.run_until(net.now + 3_000);
     assert_eq!(running(&net, "web"), on, "started again on the same box");
     assert!(net.all(victim, "app-failed").len() == 1);
-    // A store client on another box's segment is refused; one on this box's is served.
-    let other = host_in(&mut net, 1, 0x1_0005);
-    let own = host_in(&mut net, 0, 0x1_0005);
-    let now = net.now();
-    let (refused, fx) = net
-        .host(0)
-        .client_accepted(now, SocketAddr::new(other.into(), 40_000));
-    net.clients.entry((0, refused)).or_default();
-    net.apply(0, fx);
-    assert_eq!(net.answer(0, refused).status, 403);
-    let (served, fx) = net
-        .host(0)
-        .client_accepted(now, SocketAddr::new(own.into(), 40_001));
-    net.clients.entry((0, served)).or_default();
-    net.apply(0, fx);
-    net.send(0, served, &bare("GET", "/bucket/nothing"));
-    net.run_until(net.now + 100);
-    assert_eq!(net.answer(0, served).status, 404);
+    // A store client on another box's segment is refused; one on this box's is served what its
+    // replica's key allows (decision 0052): the app's own bucket, to read and write; nothing
+    // unsigned, no other bucket, no desired state, no key of another box's replica.
+    let (b, b2) = {
+        let mut it = on.iter().copied();
+        (it.next().unwrap(), it.next().unwrap())
+    };
+    let other = host_in(&mut net, (b + 1) % 3, 0x1_0005);
+    let own = host_in(&mut net, b, 0x1_0005);
+    let (refused, fx) = {
+        let now = net.now();
+        net.host(b)
+            .client_accepted(now, SocketAddr::new(other.into(), 40_000))
+    };
+    net.clients.entry((b, refused)).or_default();
+    net.apply(b, fx);
+    assert_eq!(net.answer(b, refused).status, 403);
+    // The key of the replica of `web` that box `i` runs now.
+    let key = |net: &Net, i: usize| {
+        let name = net.fabric[i]
+            .keys()
+            .find(|n| n.starts_with("web-"))
+            .unwrap()
+            .clone();
+        let (secret, _) = net.keys[&(i, name.clone())].clone();
+        (name, secret)
+    };
+    let (id, secret) = key(&net, b);
+    let signed = |method: &str, path: &str, body: &[u8], (id, secret): &(String, String)| {
+        let host = format!("{}:8080", addr(b).ip());
+        let s =
+            bramble_access::sign_with_key(id, secret, method, path, &host, body, 1_000).unwrap();
+        let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n");
+        if method == "PUT" {
+            head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        for (n, v) in s.fields() {
+            head.push_str(&format!("{n}: {v}\r\n"));
+        }
+        [head.into_bytes(), b"\r\n".to_vec(), body.to_vec()].concat()
+    };
+    let ask = |net: &mut Net, request: &[u8], port: u16| {
+        let now = net.now();
+        let (c, fx) = net
+            .host(b)
+            .client_accepted(now, SocketAddr::new(own.into(), port));
+        net.clients.entry((b, c)).or_default();
+        net.apply(b, fx);
+        net.send(b, c, request);
+        net.run_until(net.now + 100);
+        let reply = net.answer(b, c);
+        (reply.status, reply.code())
+    };
+    let mine = (id.clone(), secret.clone());
+    let deployment = r#"{"apiVersion":"apps/v1","kind":"Deployment","metadata":{"name":"web"}}"#;
+    for (request, port, expected) in [
+        (bare("GET", "/web/nothing"), 40_001, (403, "AccessDenied")),
+        (
+            signed("GET", "/web/nothing", b"", &mine),
+            40_002,
+            (404, "NoSuchKey"),
+        ),
+        (signed("PUT", "/web/a", b"abc", &mine), 40_003, (200, "")),
+        (
+            signed("GET", "/other/a", b"", &mine),
+            40_004,
+            (403, "AccessDenied"),
+        ),
+        (
+            signed("PUT", "/other/a", b"abc", &mine),
+            40_005,
+            (403, "AccessDenied"),
+        ),
+        (
+            signed("PUT", "/_apps/web", deployment.as_bytes(), &mine),
+            40_006,
+            (403, "AccessDenied"),
+        ),
+        (
+            signed("GET", "/web/nothing", b"", &key(&net, b2)),
+            40_007,
+            (403, "InvalidAccessKeyId"),
+        ),
+    ] {
+        let got = ask(&mut net, &request, port);
+        assert_eq!(
+            (got.0, got.1.as_str()),
+            expected,
+            "{}",
+            String::from_utf8_lossy(&request[..40])
+        );
+    }
     // Deleted from the box that runs none: nothing runs, nothing is routed, the client is told.
     let reply = net.ask(spare, "app-delete web");
     assert_eq!(
@@ -2011,4 +2344,62 @@ fn replicas_are_told_their_boxs_site() {
     assert_eq!(reply.get("applied").map(String::as_str), Some("yes"));
     net.run_until(10_000);
     assert_eq!(running(&net, "web").len(), 3, "every box runs one");
+}
+
+/// Two boxes, each given its admission by the owner's tool from one owner secret (decision
+/// 0064): the tool asks each box its id (`id`), makes the admission off the box, and types it.
+/// Both are of the secret's mesh, and are one mesh. A box typed the secret itself refuses it,
+/// however it is typed, and no line any box printed holds any eight characters of it.
+#[test]
+fn boxes_admitted_from_one_owner_secret_are_one_mesh_and_never_see_it() {
+    let mut net = Net::new(2);
+    net.run_until(500);
+    let secret = bramble_membership::OwnerSecret::from_bytes(&[0x42; 32]);
+    let text = bramble_owner::encode(&secret);
+    let mesh = bramble_owner::mesh(&secret).to_string();
+    for i in 0..2 {
+        let id = net.ask(i, "id");
+        assert_eq!(id["node"], net.id(i), "{id:?}");
+        assert_eq!(id["mesh"], "none", "{id:?}");
+        let bytes: Vec<u8> = (0..32)
+            .map(|k| u8::from_str_radix(&id["node"][2 * k..2 * k + 2], 16).unwrap())
+            .collect();
+        let node = bramble_membership::NodeId::from_bytes(bytes.try_into().unwrap()).unwrap();
+        let admission = bramble_owner::admission_text(&secret, node).unwrap();
+        net.command(i, &format!("enter {admission}"));
+        let replies = net.all(i, "reply");
+        let entered = replies.iter().find(|r| r["command"] == "enter");
+        assert_eq!(
+            entered.and_then(|r| r.get("mesh")),
+            Some(&mesh),
+            "{replies:?}"
+        );
+        assert_eq!(net.ask(i, "id")["mesh"], mesh);
+    }
+    net.run_until(5_000);
+    assert_one_mesh(&net, &[0, 1]);
+
+    for line in [
+        format!("enter {text}"),
+        text.clone(),
+        format!("put note {text}"),
+        format!("  {text}  "),
+        format!("enter BRAMBLE-OWNER-SECRET-LOCKED:{}", &text[21..]),
+    ] {
+        net.command(0, &line);
+        let error = net.last(0, "command-error").unwrap();
+        assert!(
+            error["reason"].contains("never typed to a box"),
+            "{error:?}"
+        );
+    }
+    let body = &text[bramble_owner::PREFIX.len()..];
+    for i in 0..2 {
+        for (_, line) in &net.lines[i] {
+            for run in body.as_bytes().windows(8) {
+                let run = std::str::from_utf8(run).unwrap();
+                assert!(!line.contains(run), "box {i} printed the secret: {line}");
+            }
+        }
+    }
 }

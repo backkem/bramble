@@ -43,6 +43,12 @@ export interface BoxView {
   standIn: boolean;
   /** The notes' object hashes it holds: `stored`, `replicated`, less `dropped`. */
   holds: Set<string>;
+  /**
+   * Every object's hash it holds, a note or not, whichever box wrote it: `stored`, `replicated`,
+   * less `dropped`. What a linked tab tells the others it holds (decision 0062: whether it may close);
+   * `holds` knows only the notes this tab saw stored.
+   */
+  objects: Set<string>;
   /** Its view of each other member's health, by node id: its last `health` line. */
   health: Map<string, string>;
   /** Its path to each member at another place, by node id: its last `path` line's `via`. */
@@ -197,6 +203,7 @@ export function emptyView(world: World): View {
       replica: 'none',
       standIn: false,
       holds: new Set(),
+      objects: new Set(),
       health: new Map(),
       paths: new Map(),
       gossipDigest: null,
@@ -235,7 +242,7 @@ const count = (n: number) => NUMBERS[n] ?? String(n);
 const secs = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
 const short = (t: string) => (t.length > 40 ? `${t.slice(0, 39)}…` : t);
 /** The bounds of what the reader keeps (decisions 0029 and 0032). */
-export const KEEP = { visits: 60, story: 200, tail: 60, trips: 20, notable: 6, sent: 8, apart: 16, notes: 400 } as const;
+export const KEEP = { visits: 60, story: 200, tail: 60, trips: 20, notable: 6, sent: 8, apart: 16, notes: 400, objects: 1_000 } as const;
 
 /** The board's JSON as the noticeboard serves it (decision 0028), or null if it is not that. */
 function readBoard(body: string, at: number, begun: number, by: number | null): Board | null {
@@ -270,6 +277,8 @@ export class Reader {
   private firstServed = false;
   private originalReplicas: number[] = [];
   private claimer = -1;
+  /** Whether the first box was entered by the owner key (decision 0064) rather than claimed. */
+  private entered = false;
   /** The boxes the person asked an invite for, in order, until each joins. */
   private inviting: number[] = [];
   /** Note ids by the hash of their bytes, from the boxes' `stored` lines; bounded. */
@@ -550,6 +559,11 @@ export class Reader {
       case 'reply':
         if (f.command === 'map') b.mapDigest = f.digest ?? null;
         if (f.command === 'claim' && !f.refused) this.claimer = b.index;
+        // Entered by the tab's owner key (decision 0064): the box the others are invited by.
+        if (f.command === 'enter' && f.mesh && this.claimer < 0) {
+          this.claimer = b.index;
+          this.entered = true;
+        }
         break;
       case 'path': {
         const who = this.byNode(f.peer);
@@ -668,6 +682,7 @@ export class Reader {
         break;
       case 'stored': {
         const id = this.noteKey(f.key);
+        if (f.hash && b.objects.size < KEEP.objects) b.objects.add(f.hash);
         if (!f.hash || id === null) break;
         b.holds.add(f.hash);
         if (!this.noteOf.has(f.hash)) {
@@ -682,6 +697,7 @@ export class Reader {
         break;
       }
       case 'replicated': {
+        if (f.hash && b.objects.size < KEEP.objects) b.objects.add(f.hash);
         if (!f.hash || !this.noteOf.has(f.hash)) break;
         b.holds.add(f.hash);
         const away = gone.find((g) => v.boxes[g]!.holds.has(f.hash!));
@@ -692,6 +708,7 @@ export class Reader {
         break;
       }
       case 'dropped':
+        if (f.hash) b.objects.delete(f.hash);
         if (f.hash && this.noteOf.has(f.hash)) {
           b.holds.delete(f.hash);
           this.once(`dropped:${b.index}:${Math.floor(l.at / 1000)}`, l.at, `${this.name(b.index)} let go of its copies of some notes.`, 'They had more copies than the mesh keeps, on other boxes.', cause);
@@ -894,7 +911,7 @@ export class Reader {
       this.formed = true;
       const joined = list(here.filter((b) => b.index !== this.claimer).map((b) => this.name(b.index)));
       const places = new Set(here.map((b) => b.site)).size;
-      this.say(l.at, `${T(count(n))} boxes ${places > 1 ? `at ${count(places)} places ` : ''}formed one mesh.`, `${this.name(this.claimer)} claimed it and invited ${joined}. No box is in charge.`, cause);
+      this.say(l.at, `${T(count(n))} boxes ${places > 1 ? `at ${count(places)} places ` : ''}formed one mesh.`, this.entered ? `The page entered ${this.name(this.claimer)} with this tab’s owner key, which no box holds, and ${this.name(this.claimer)} invited ${joined}. No box is in charge.` : `${this.name(this.claimer)} claimed it and invited ${joined}. No box is in charge.`, cause);
     }
     // A box the person added is listed by every box there is.
     for (const b of v.boxes) {

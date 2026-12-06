@@ -15,11 +15,13 @@ import { Screen } from './term.js';
 import { STEP_MS, type Action, type Applied, type Done, type Frame, type FrameBytes, type FromRun, type Init, type Line, type Memory, type Said, type ToRun, type Trip } from './protocol.js';
 import { Reader, T, type View, type Visit } from './reader.js';
 import { Room } from './room.js';
-import { Shelf, drawBranding } from './shelf.js';
-import { NOTE_MAX, TERMINAL, WORLD, lanName, laptop, setGround } from './world.js';
+import { Shelf, clearShelf, drawBranding } from './shelf.js';
+import { NOTE_MAX, TERMINAL, WORLD, lanName, laptop, linked, setGround } from './world.js';
 import type { Injected } from './edge.js';
 import type { TabsInit, TabsLink } from './tabs.js';
 import type { Login } from './passkey.js';
+import { Owner } from './owner.js';
+import { Expand } from './expand.js';
 
 type AssetComponent = { module: string; moduleBytes: number; componentBytes: number; coreModules: { file: string; path: string; bytes: number }[]; imports: string[]; digest: string };
 interface Assets {
@@ -57,11 +59,18 @@ const TABS = params.get('tabs') === 'host' || params.get('tabs') === 'join';
 let tabsInit: TabsInit | null = null;
 let tabsLink: TabsLink | null = null;
 /**
- * The login (decision 0061): offered only on a page built with a relay and without `?tabs=`; its
- * code is fetched when the person asks to log in, and a page not logged in is the page as before.
+ * "Expand mesh" (decision 0064): offered only on a page built with a relay and without `?tabs=`;
+ * the door's code (the signaller's with it) is fetched when the tab expands, and a page that never
+ * does is the page as before. `login` is the door the tab's key opened.
  */
 const RELAY = document.querySelector<HTMLMetaElement>('meta[name="bramble-relay"]')?.content.trim() || null;
 let login: Login | null = null;
+let expand: Expand | null = null;
+/**
+ * The tab's owner key (decision 0064), from the moment it loads: random by default, then
+ * imported or a passkey's. Its secret is never in `window.bramble`, the run, the DOM or storage.
+ */
+let owner: Owner | null = null;
 /** A step's wall time past which the page takes the simulator to have stopped keeping time. */
 const STALL_MS = 6_000;
 /** What the page keeps of the run for tests and the curious: the last lines, the memory reports, the slow steps. */
@@ -213,6 +222,14 @@ class Live implements Source {
     private readonly loaded: Loaded,
     readonly seed: string,
     private readonly onChange: (live: Live) => void,
+    /** The tab's owner key when this run began: its box 0 is entered by it (decision 0064). */
+    readonly owner: Owner,
+    /**
+     * Notes carried from the run this one replaces, in the same mesh (decision 0064: a tab that
+     * shares its key starts again as its mesh's first place, and keeps its notes): put again
+     * through the visitor once this run's board is up, as typed notes are, a few at a time.
+     */
+    private readonly carried: { id: string; text: string }[] = [],
   ) {
     this.run = runInWorker<Init, Done>(new URL('run.js', import.meta.url), {
       init: { seed, simulator: loaded.simulator, components: loaded.components, speed: SPEED, ...(tabsInit ? { tabs: tabsInit } : {}) },
@@ -254,6 +271,7 @@ class Live implements Source {
       v.now = m.ms;
       if (WORLD.boxes.every((b, i) => b.added || v.boxes[i]!.member)) this.mark('three-members', m.ms);
       if (v.boards.some((b) => b !== null)) this.mark('first-board', v.lastVisit?.at ?? m.ms);
+      this.release();
       if (v.lastVisit && v.lastVisit !== this.seenVisit) {
         this.seenVisit = v.lastVisit;
         shelf?.request(v.lastVisit);
@@ -312,10 +330,48 @@ class Live implements Source {
     } else if (m.type === 'started') {
       this.mark('devices', 0);
     } else if (m.type === 'edge' || m.type === 'mesh') (tabsLink ?? login?.door)?.fromRun(m);
+    else if (m.type === 'node') {
+      // A box to enter (decision 0064): the page makes its admission with the owner key and the
+      // run types `enter` with it. The owner secret itself never goes to the run.
+      void this.owner.admission(m.node).then(
+        (text) => !this.stopped && this.act({ kind: 'enter', box: m.box, text }),
+        (err: unknown) => this.errors.push(`the box’s admission: ${err instanceof Error ? err.message : String(err)}`),
+      );
+    }
   }
 
   send(m: ToRun): void {
     this.run.post(m);
+  }
+
+  /** Notes carried and not yet put again, and those put and not yet in the view's `sent`. */
+  private released = new Set<string>();
+  /** Puts carried notes again once the board is up: at most four on their way at once (the run queues eight). */
+  private release(): void {
+    if (this.carried.length === 0 || this.stopped) return;
+    const v = this.reader.view;
+    if (!v.boards.some((b) => b !== null)) return;
+    for (const s of v.sent) this.released.delete(s.id);
+    const going = v.sent.filter((s) => s.state === 'sending').length + this.released.size;
+    for (let k = going; k < 4 && this.carried.length > 0; k++) {
+      const n = this.carried.shift()!;
+      this.released.add(n.id);
+      this.act({ kind: 'note', id: n.id, text: n.text });
+    }
+  }
+
+  /**
+   * Every note this run knows: the board's, as each place last showed it (oldest first), then
+   * those the person added that no board showed yet (one still being sent among them). Once each,
+   * by its id; the notes still to put again from the run before it, too.
+   */
+  notes(): { id: string; text: string }[] {
+    const v = this.reader.view;
+    const out = new Map<string, string>();
+    const shown = v.boards.flatMap((b) => b?.notes ?? []).sort((a, b) => a.at - b.at);
+    const asked = [...this.askedNotes].map(([id, text]) => ({ id, text }));
+    for (const n of [...shown, ...v.sent, ...asked, ...this.carried]) if (!out.has(n.id)) out.set(n.id, n.text);
+    return [...out].map(([id, text]) => ({ id, text }));
   }
 
   /** The terminal as the drawer reads and drives it. */
@@ -350,8 +406,15 @@ class Live implements Source {
     });
   }
   act(a: Action): void {
+    // A note asked for is known before the run has carried it out (a share in the same instant keeps it).
+    if (a.kind === 'note') {
+      this.askedNotes.set(a.id, a.text);
+      if (this.askedNotes.size > 64) this.askedNotes.delete(this.askedNotes.keys().next().value!);
+    }
     this.send({ type: 'act', action: a });
   }
+  /** The notes asked of this run, newest last, bounded. */
+  private readonly askedNotes = new Map<string, string>();
   /** Asks the run, which answers between steps; null if it does not within 30 s (it has stopped). */
   private ask(m: { type: 'frame'; li: number; n: number } | { type: 'pcap'; li: number }): Promise<FromRun | null> {
     const id = this.nextAsk++;
@@ -618,7 +681,8 @@ function draw(l: Live): void {
   const tape = (n: number) => v.visits.slice(-n).map((q) => `<span class="tick${ok(q) ? (q.retried.length ? ' retried' : '') : ' fail'}"></span>`).join('');
   $('tape').innerHTML = tape(44);
   $('tape2').innerHTML = tape(26);
-  $('barstat').textContent = lv && ok(lv) ? `Online at ${place} · ${name(lv.by)}` : lv ? `Offline at ${place}` : '';
+  const atPlace = `${linked() ? 'in' : 'at'} ${place}`;
+  $('barstat').textContent = lv && ok(lv) ? `Online ${atPlace} · ${name(lv.by)}` : lv ? `Offline ${atPlace}` : '';
   drawTail(l);
   // The machine room, when it is open.
   drawer?.draw();
@@ -630,28 +694,41 @@ function draw(l: Live): void {
 }
 
 /**
- * The login, offered (decision 0061): what it does, whose name the passkey belongs to, and that it
- * is not to be lost, said where it is offered; nothing of it is fetched until it is asked for.
+ * A linked tab is one place (decision 0062): the visitor's choice of place and anything that
+ * names home against the cabin has nothing to act on, and the page says why in one line.
  */
-function offerLogin(): HTMLElement {
-  const host = location.hostname;
-  const el = document.createElement('section');
-  el.id = 'passkey';
-  el.setAttribute('aria-label', 'Log in with a passkey');
-  el.style.cssText = 'font: 13px/1.4 system-ui, sans-serif; padding: 6px 16px;';
-  const p = document.createElement('p');
-  p.id = 'passkey-offer';
-  p.style.margin = '0';
-  // A GitHub Pages site is served under its account's name, which all its project pages share.
-  const shared = host.endsWith('.github.io') ? ' Every project page of that GitHub account is served under the same name, and any of them can ask this passkey for the same secret.' : '';
-  p.textContent = `Optional: log in with a passkey, and every tab you log in with it, in this browser or on another device, finds the others and joins one mesh with them. A tab not logged in stays on its own, as now. The passkey belongs to ${host}, the name this page is served under.${shared} Nothing of it is kept here: a reload logs the tab out. One should not lose the passkey: the tabs find each other only through it.`;
-  const b = document.createElement('button');
-  b.type = 'button';
-  b.id = 'passkey-login';
-  b.textContent = 'Log in with a passkey';
-  el.append(p, b);
-  document.body.prepend(el);
-  return el;
+function onePlace(): void {
+  for (const b of Array.from($('where').querySelectorAll('button')) as HTMLButtonElement[]) b.hidden = Number(b.dataset.s) >= WORLD.sites.length;
+  const head = document.querySelector('.nbhead p');
+  if (head) head.textContent = 'Notes kept in every tab of this mesh. In a linked mesh the places are the tabs: this tab is one place, and each other tab is another.';
+  // The header's words, for a tab that is one place (decision 0064): no cabin, nothing to cut apart.
+  const sub = document.querySelector('header.top .sub');
+  if (sub) sub.textContent = 'A personal compute mesh with no master. Below, one noticeboard lives on three boxes in this tab, one place of the mesh; each other tab or box with its key is another. Each box runs Bramble’s own components. Pull a plug, or close a tab, and it keeps working.';
+  const more = document.getElementById('more');
+  if (more) more.textContent = 'Keep going: pull a network cable, or add a box and invite it. Open the key in another tab, then close this one once its mark says replicated.';
+  const at = document.querySelector('#where span');
+  if (at) at.textContent = 'You are in';
+  const here = document.querySelector('#where button[data-s="0"]');
+  if (here) here.textContent = WORLD.sites[0]!.place;
+}
+
+/**
+ * The tab is going (decision 0063, "The page's seam"): a tab that expanded has every box of its
+ * run say `leave`, each for itself, so that the other places cover for them at once rather than
+ * 15 s later. On `pagehide` the run may never take another step (the page is frozen or gone): a
+ * tab that does not get its word out is a place that vanished, which the mesh covers 15 s later.
+ * Back from the browser's cache (`pageshow` with `persisted`) nothing is typed: the boxes are quiet
+ * for 15 s of their clock and then beat again; the replication mark says what the others see.
+ */
+function leaving(): void {
+  if (login && live && !live.stopped) live.act({ kind: 'leave' });
+}
+
+/** Where the page itself ends a linked run: the word of leaving first, and a short wait for it to go out. */
+async function leaveThen(then: () => void): Promise<void> {
+  leaving();
+  if (login) await new Promise((r) => setTimeout(r, 600));
+  then();
 }
 
 async function main(): Promise<void> {
@@ -684,13 +761,15 @@ async function main(): Promise<void> {
   }
   const loadMs = Math.round(performance.now() - t0);
   const box = (i: number) => live?.reader.view.boxes[i];
-  shelf = new Shelf(WORLD, {
+  const shelfActions: ConstructorParameters<typeof Shelf>[1] = {
     plug: (i) => live && box(i)?.power !== 'absent' && live.act(box(i)!.power === 'off' ? { kind: 'plug', box: i } : { kind: 'unplug', box: i }),
     cable: (i) => live && box(i) && live.act({ kind: 'cable', box: i, up: !box(i)!.cable }),
     uplink: (s) => live && live.act({ kind: 'uplink', site: s, up: !live.reader.view.uplinks[s] }),
     add: (i) => live?.act({ kind: 'add', box: i }),
     invite: (i) => live?.act({ kind: 'invite', box: i }),
-  });
+  };
+  shelf = new Shelf(WORLD, shelfActions);
+  if (linked()) onePlace();
   drawer = new Drawer(
     WORLD,
     loaded.machine,
@@ -699,9 +778,18 @@ async function main(): Promise<void> {
   );
   // The run reads the cables' captures only while the tail is on screen (frames.ts says why).
   let tailSeen = false;
-  const start = () => {
+  try {
+    owner = await Owner.random();
+  } catch (err) {
+    setState('error');
+    $('nowh').textContent = 'This browser cannot sign as the mesh’s owner.';
+    $('nowd').textContent = `Its WebCrypto offers no Ed25519 (${err instanceof Error ? err.message : String(err)}), which the page needs to bring its boxes in.`;
+    return;
+  }
+  /** A new run, by the tab's key now; `carry`: the notes it puts again (a tab that shared its key, decision 0064). */
+  const start = (carry: { id: string; text: string }[] = []) => {
     live?.stop();
-    live = new Live(loaded, SEED, draw);
+    live = new Live(loaded, SEED, draw, owner!, carry);
     live.send({ type: 'tail', want: tailSeen });
     drawer?.attach(live);
     setState('running');
@@ -732,36 +820,60 @@ async function main(): Promise<void> {
       () => othersSeen('the other tab’s'),
     );
   }
-  // The login (decision 0061): on a page built with a relay, not linked by the switch.
+  // "Expand mesh" (decision 0064): on a page built with a relay, not linked by the switch.
   if (!asked && RELAY) {
-    const el = offerLogin();
-    let loading = false;
-    el.querySelector('#passkey-login')!.addEventListener('click', async () => {
-      if (login) return void login.begin();
-      if (loading) return;
-      loading = true;
-      const [mod, { drawGround, drawSeed }] = await Promise.all([import('./passkey.js'), import('./ground.js')]);
-      // The tab's ground is drawn once, at its first linked run; a demotion keeps it (door.ts).
-      let ground: TabsInit['ground'] | null = null;
-      login = new mod.Login(el, {
-        boxes: boxesAtStart,
+    // The tab's ground is drawn once, at its first linked run; a demotion keeps it (door.ts).
+    let ground: TabsInit['ground'] | null = null;
+    expand = new Expand({
+      owner: () => owner!,
+      linked: () => {
+        if (!login) return null;
+        // The run is in when every box of its start is a member (a run starting again is not).
+        const v = live?.reader.view;
+        const ready = !!v && tabsInit !== null && WORLD.boxes.every((b, i) => b.added || v.boxes[i]!.member);
+        return { ...login.linked(), ready };
+      },
+      confirmEnd: (what) => login?.confirmEnd(what) ?? true,
+      // The tab expands with a key (its own, imported, or a passkey's): to that key's door, whose
+      // first decision starts the run again as a linked tab's, entered by that key.
+      expand: async (o) => {
+        const [mod, { drawGround, drawSeed }] = await Promise.all([import('./passkey.js'), import('./ground.js')]);
+        owner = o;
+        // Another key: this tab's boxes say they leave first (decision 0063), then its door closes.
+        if (login) await leaveThen(() => login?.close());
+        login = await mod.Login.open(o, { line: expand!.line, note: expand!.note, mark: expand!.mark }, {
+        // A rooted mesh: a tab's boxes are entered by its key, and ask another tab for its contact only.
+        boxes: 0,
         run: (role) => {
           if (!ground) {
             SEED = drawSeed();
             ground = drawGround(SEED, WORLD.sites.length, WORLD.boxes.length, WORLD.sites.map((s) => s.label));
             setGround(ground);
+            // The tab is one place now (decision 0062): its shelf is drawn again for it.
+            clearShelf();
+            shelf = new Shelf(WORLD, shelfActions);
+            onePlace();
           }
-          tabsInit = { role, ground, keep: false };
-          start();
+          tabsInit = { role, ground, keep: false, alone: true };
+          // The same key as the run it replaces (the tab shared its key, or the door moved it):
+          // the same mesh, so its notes come along. Another key is another mesh: nothing does.
+          start(live && live.owner === owner ? live.notes() : []);
         },
         toRun: (m) => live?.send(m),
         act: (a) => live?.act(a),
+        // The objects this tab's boxes that are on and members hold (decision 0062: whether it may close).
+        held: () => {
+          const v = live?.reader.view;
+          return v ? [...new Set(v.boxes.filter((b) => b.power === 'on' && b.member).flatMap((b) => [...b.objects]))].sort() : [];
+        },
         changed: () => {},
         others: () => othersSeen('the other tabs’'),
-      });
-      void login.begin();
+      }, expand!.state.started);
+      },
     });
   }
+  // A tab that closes says so first (decision 0063's `leave`, from another rung): the place for it.
+  addEventListener('pagehide', () => leaving());
   new IntersectionObserver((seen) => {
     tailSeen = seen.some((e) => e.isIntersecting);
     live?.send({ type: 'tail', want: tailSeen });
@@ -805,7 +917,11 @@ async function main(): Promise<void> {
   $('speed').addEventListener('change', (e) => live?.send({ type: 'speed', speed: Number((e.target as HTMLSelectElement).value) }));
   // A linked tab starts over by loading again: a new run would be a new mesh, or new boxes, under a link made for the old (decision 0058).
   // A logged-in tab starts over by loading again, which logs it out (decision 0061).
-  $('reset').addEventListener('click', () => (asked ? (tabsLink ? tabsLink.again() : location.reload()) : login?.door ? location.reload() : start()));
+  $('reset').addEventListener('click', () => {
+    // A tab that expanded starts over by loading again; while objects are only here, it asks first (decision 0064).
+    if (login && !login.confirmEnd('Starting over')) return;
+    void leaveThen(() => (asked ? (tabsLink ? tabsLink.again() : location.reload()) : login ? location.reload() : start()));
+  });
 
   (window as unknown as { bramble: unknown }).bramble = {
     loadMs,
@@ -852,9 +968,11 @@ async function main(): Promise<void> {
     tabsInit: () => tabsInit,
     /** A linked tab's link as the browser counted it: the `frames` channel's messages, the chosen pair's datagrams. */
     tabsStats: () => tabsLink?.stats() ?? null,
-    /** The login and the door (decision 0061): null on a page where no login was asked for. */
-    login: () => (login ? plain(login.state) : null),
-    door: () => (login?.door ? plain(login.door.state) : null),
+    /** "Expand mesh" and the door (decisions 0061 and 0064): null on a page that offers neither. Holds no secret. */
+    login: () => (expand ? plain({ ...expand.state, door: login ? login.state : null }) : null),
+    /** The tab's mesh mark (decision 0064): the same in every tab of its key. Never the key. */
+    mark: () => owner?.mark ?? null,
+    door: () => (login?.door ? (login.door.weighReplication(), plain(login.door.state)) : null),
     memoryLog: () => live?.memoryLog ?? [],
     lines: () => live?.lines ?? [],
     slow: () => ({ lag: live?.lag, slow: live?.slow ?? [] }),

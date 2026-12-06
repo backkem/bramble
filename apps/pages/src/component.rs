@@ -16,7 +16,7 @@ use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::Poll;
 
-use wasip3::clocks::monotonic_clock;
+use wasip3::clocks::{monotonic_clock, system_clock};
 use wasip3::sockets::types::{
     IpAddressFamily, IpSocketAddress, Ipv4SocketAddress, Ipv6SocketAddress, TcpSocket,
 };
@@ -69,6 +69,8 @@ struct Shared {
     /// Store `GET`s under way.
     asking: Cell<usize>,
     store: SocketAddr,
+    /// The key its box issued it, if any.
+    key: Option<crate::Key>,
 }
 
 impl Shared {
@@ -107,6 +109,7 @@ async fn serve(mut out: StreamWriter<u8>) -> Result<(), ()> {
     };
     let shared = Rc::new(Shared {
         store: settings.store,
+        key: settings.key.clone(),
         lines: RefCell::new(vec![event_line(
             "pages-listening",
             &[
@@ -338,7 +341,7 @@ async fn answer(
         }
         let result = {
             let _asking = holds_bytes.then(|| Asking::new(shared));
-            ask_store(shared.store, &ask).await
+            ask_store(shared.store, shared.key.as_ref(), &ask).await
         };
         let mut pages = shared.pages.borrow_mut();
         match result {
@@ -373,7 +376,11 @@ impl Drop for Asking<'_> {
 /// One exchange with the store interface, on a connection of its own, within [`STORE_TIME`].
 /// `Err(true)` if it could not be reached (no connection within [`STORE_CONNECT`]),
 /// `Err(false)` if it did not answer whole in time.
-async fn ask_store(store: SocketAddr, ask: &StoreAsk) -> Result<StoreAnswer, bool> {
+async fn ask_store(
+    store: SocketAddr,
+    key: Option<&crate::Key>,
+    ask: &StoreAsk,
+) -> Result<StoreAnswer, bool> {
     let started = now_ms();
     let socket = TcpSocket::create(family(store)).map_err(|_| true)?;
     match within(STORE_CONNECT, socket.connect(to_wit(store))).await {
@@ -383,7 +390,7 @@ async fn ask_store(store: SocketAddr, ask: &StoreAsk) -> Result<StoreAnswer, boo
     let (mut rx, _rx_done) = socket.receive();
     let (mut tx, tx_reader) = wasip3::wit_stream::new::<u8>();
     let _sending = socket.send(tx_reader);
-    let request = store_request(ask.method, &ask.path, store);
+    let request = store_request(ask.method, &ask.path, store, key.map(|k| (k, wall_ms())));
     let head_only = ask.head_only();
     let exchange = async {
         if !tx.write_all(request).await.is_empty() {
@@ -420,6 +427,15 @@ async fn write(tx: &mut StreamWriter<u8>, answer: &Answer) -> bool {
         }
     }
     true
+}
+
+/// The wall clock in ms since the Unix epoch (0 before it): a signature's date.
+fn wall_ms() -> u64 {
+    let now = system_clock::now();
+    u64::try_from(now.seconds)
+        .unwrap_or(0)
+        .saturating_mul(1_000)
+        .saturating_add(u64::from(now.nanoseconds / 1_000_000))
 }
 
 fn now_ms() -> u64 {

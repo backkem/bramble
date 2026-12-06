@@ -18,7 +18,7 @@ use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::Poll;
 
-use wasip3::clocks::monotonic_clock;
+use wasip3::clocks::{monotonic_clock, system_clock};
 use wasip3::sockets::ip_name_lookup;
 use wasip3::sockets::types::{
     IpAddress, IpAddressFamily, IpSocketAddress, Ipv4SocketAddress, Ipv6SocketAddress, TcpSocket,
@@ -26,8 +26,8 @@ use wasip3::sockets::types::{
 use wit_bindgen::{StreamReader, StreamResult, StreamWriter};
 
 use crate::{
-    Command, MAX_LINE, MAX_RESPONSE, Read, Response, Verb, Via, answer_line, event_line, read_page,
-    read_response,
+    Command, MAX_LINE, MAX_RESPONSE, Read, Response, Signing, Verb, Via, answer_line, event_line,
+    read_page, read_response, signing_line,
 };
 
 struct Client;
@@ -65,6 +65,7 @@ async fn serve(out: &mut StreamWriter<u8>) {
     let mut requests: Vec<Request> = Vec::new();
     let cache: Cache = Rc::new(RefCell::new(BTreeMap::new()));
     let mut line: Vec<u8> = Vec::new();
+    let mut signing: Option<Signing> = None;
     while stdin.is_some() || !requests.is_empty() {
         let next = poll_fn(|cx| {
             if let Some(read) = stdin.as_mut()
@@ -100,8 +101,21 @@ async fn serve(out: &mut StreamWriter<u8>) {
                     }
                     let text = String::from_utf8_lossy(&line).into_owned();
                     line.clear();
+                    if let Some(set) = signing_line(&text) {
+                        match set {
+                            Ok(key) => signing = key,
+                            Err(reason) => {
+                                let text = event_line("command-error", &[("reason", reason)]);
+                                drop(out.write_all(text.into_bytes()).await);
+                            }
+                        }
+                        continue;
+                    }
                     match Command::parse(&text) {
-                        Ok(Some(command)) => requests.push(Box::pin(run(command, cache.clone()))),
+                        Ok(Some(mut command)) => {
+                            command.signing = signing.clone();
+                            requests.push(Box::pin(run(command, cache.clone())));
+                        }
                         Ok(None) => {}
                         Err(reason) => {
                             let text = event_line("command-error", &[("reason", reason)]);
@@ -217,6 +231,7 @@ async fn once(command: &Command, cache: &Cache) -> (String, Option<String>) {
         if command.name.is_some() || command.again > 0 {
             command.via = Some(via);
         }
+        command.now = wall_ms();
         let (request, sent) = command.request();
         let mut received = 0;
         let left = deadline.saturating_sub(monotonic_clock::now());
@@ -373,4 +388,13 @@ fn to_wit(a: SocketAddr) -> IpSocketAddress {
             })
         }
     }
+}
+
+/// The device's wall clock in ms since the Unix epoch: a signature's date (0 before the epoch).
+fn wall_ms() -> u64 {
+    let now = system_clock::now();
+    u64::try_from(now.seconds)
+        .unwrap_or(0)
+        .saturating_mul(1_000)
+        .saturating_add(u64::from(now.nanoseconds / 1_000_000))
 }

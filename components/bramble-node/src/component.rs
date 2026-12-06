@@ -426,7 +426,16 @@ async fn serve(executor: Executor, lines: Lines) -> Result<(), String> {
                     ),
                 ],
             ))],
-            Some(Io::Line(line)) => host.line(now, &line),
+            Some(Io::Line(line)) => {
+                let effects = host.line(now, &line);
+                // A line that held an owner secret was refused; overwritten, best effort.
+                if line.contains("BRAMBLE-OWNER-SECRET") {
+                    let mut bytes = line.into_bytes();
+                    bytes.fill(0);
+                    std::hint::black_box(&bytes);
+                }
+                effects
+            }
             Some(Io::Failed(reason)) => return Err(reason),
             Some(Io::ClientAccepted(socket, remote)) => {
                 let (client, effects) = host.client_accepted(now, remote);
@@ -1225,18 +1234,22 @@ fn to_std(a: IpSocketAddress) -> SocketAddr {
 }
 
 /// Reads stdin as lines. A line longer than [`MAX_LINE`] is cut there, so that the host refuses
-/// it whole; a carriage return before the newline is dropped.
+/// it whole; a carriage return before the newline is dropped. What it read is overwritten once
+/// it is handed on, so that an owner secret typed by mistake (decision 0064) does not linger in
+/// these buffers: best effort, since the line itself is handed on and the allocator may have
+/// copied it.
 async fn stdin(io: mpsc::UnboundedSender<Io>) {
     let (mut rx, _done) = wasip3::cli::stdin::read_via_stream();
     let mut line = Vec::new();
     loop {
-        let (status, chunk) = rx.read(Vec::with_capacity(1024)).await;
-        for b in chunk {
+        let (status, mut chunk) = rx.read(Vec::with_capacity(1024)).await;
+        for &b in &chunk {
             if b == b'\n' {
                 if line.last() == Some(&b'\r') {
                     line.pop();
                 }
                 let text = String::from_utf8_lossy(&line).into_owned();
+                line.fill(0);
                 line.clear();
                 if io.send(Io::Line(text)).is_err() {
                     return;
@@ -1245,6 +1258,8 @@ async fn stdin(io: mpsc::UnboundedSender<Io>) {
                 line.push(b);
             }
         }
+        chunk.fill(0);
+        std::hint::black_box(&chunk);
         if matches!(status, StreamResult::Dropped) {
             return;
         }

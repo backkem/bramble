@@ -379,9 +379,13 @@ fn a_store_that_never_heard_of_anything_sends_nothing() {
     assert!(out.is_empty());
     let out = store.handle(Time::from_millis(5), Input::PeerUp(id_of(1)));
     assert!(out.is_empty(), "{out:?}");
-    assert_eq!(store.next_deadline(), Some(Time::from_millis(30_000)));
-    let out: Vec<Output> = store.handle(Time::from_millis(30_000), Input::Tick);
-    assert!(out.is_empty());
+    // Unheard of for 15 s, the peer is passed over; down for 30 s, it is stood in for; each
+    // taken in the instant after (decision 0063). There is nothing to hold.
+    for at in [15_000, 15_001, 30_000, 30_001] {
+        assert_eq!(store.next_deadline(), Some(Time::from_millis(at)));
+        let out: Vec<Output> = store.handle(Time::from_millis(at), Input::Tick);
+        assert!(out.is_empty());
+    }
     assert_eq!(store.next_deadline(), None);
 }
 

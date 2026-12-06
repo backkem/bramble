@@ -161,3 +161,76 @@ Seeds 1 and 2. "Before" is the same suites on this tree before this decision (ta
    the front only while its router has a live replica of an app the front names. Parked.
 2. **The first front of a site comes 2 s later** after all its boxes start together: the claim
    wait. Not measured separately; every scenario's visitors start after it.
+
+## Addendum (2026-12-06): a look in flight when a cable is pulled
+
+**What the check claimed.** The page's test (`web/test/run.mjs`, section 6) pulls the cable of a
+home box that does not hold the way in, and asserted: from the pull on, every request at home is
+answered, but for a `503` within a second of the cable's return (finding 1). It failed about one
+run in ten (twice in some twenty runs on 2026-12-06):
+`b00076 sent 150851 ms, answered 160851 ms: timeout`, with Barn's cable pulled.
+
+**What was true.** Two things, measured on wasmnet (`front.rs`: the ignored exploration
+`explore_cable_from_a_replicas_box`, 404 runs; then the check `a_cable_pulled_while_a_look_is_answered`)
+and in the page (the check's new lines):
+
+- **The check counted from the click, and the run pulls later.** The page's clock at the click
+  lags the run: the pull is carried out at the end of a later step (550 ms later in the first
+  run of the loop below). A look sent between the two was counted as sent "from the pull on"
+  though it was sent before the pull. Section 5 already counted from the step its cut was carried
+  out at (`cutDone`); section 6 did not.
+- **A look in flight to a replica on the pulled box is lost.** The front's router sends the look
+  to home's replica; if that replica is on the box whose cable is then pulled, its answer is
+  behind the cable. The router waits 10 s for an answer head and answers `504` (decision 0015),
+  and the visitor's patience is also 10 s from its send, so the visitor times out first. On
+  wasmnet, with home's replica on the pulled box (seed 2, the page's case): a look sent at
+  20,000 ms was lost with the pull at 20,020 ms and answered with the pull at 20,040 ms (it took
+  42 ms); the router's `504`, naming the pulled box, came at 30,012 ms. In all 404 runs (pulls
+  every 20 ms from 19,900 to 21,900 ms on each home box, seeds 1 and 2), **every look sent after
+  the pull was answered**: 809 per sweep. With the replica on the pulled box the slowest took
+  424 ms (a connect that timed out at 300 ms, then the cabin's replica). With no replica there
+  the slowest took 5,024 ms: the replica's store waited its patience (about 5 s) for a copy held
+  on the pulled box before another source (0063, finding 4); slow, not lost. Pulling the holder's
+  own cable (the case this record leaves open) lost the look in flight the same way, through the
+  front behind the cable, and the slowest after the pull took 7,120 ms (the front taken over
+  after about 4.1 s).
+
+So the README's limit ("a request in flight when a place is cut off is lost") holds for a box's
+cable and power as well, and it now says so: "A request in flight when a place is cut off, or when
+the box answering it loses its cable or power, is lost; the visitor's next one is answered."
+
+**The law now checked.** In the page (section 6) and on wasmnet (`front-cable-replica`, seeds 1
+and 2, twice each, identical): counted from the step the pull was carried out at, every request at
+home sent after the pull is answered, but for a `503` within a second of the cable's return; a
+request already sent and being answered by a replica on the pulled box may be lost, and is
+counted, not failed. The page checks that each such loss has the router's `504` naming the pulled
+box; wasmnet checks the same, and that the look in flight is lost exactly at the seed where the
+pulled box runs home's replica.
+
+**Bounds for a request sent after a pull**, measured on wasmnet (the 404 runs, seeds 1 and 2):
+0.42 s when the pulled box ran home's replica (a connect that times out at 300 ms, then the
+cabin's replica); about 5 s (5.02 s) when it only held a copy a look needed (the store's
+patience); about 7.1 s (7.08 and 7.12 s) when it held the way in (the front taken over after
+about 4.1 s). All inside the page's 10 s.
+
+**In the page, and why one run in ten.** The new check ran in the guest in thirteen whole runs
+in a row (and a fourteenth to its section 6 before the loop was stopped), all passing. In two of
+the thirteen (and in the fourteenth) a look was in flight at the pull and lost, each with the
+router's `504` naming Barn 10 s on: the very event that failed the old check. The losses are not
+spread at random. Home's replica ran on Barn in every run; Barn's cable was the one pulled in 8
+of the 14 (when Shed held the way in). The click follows the test's reading of a look's answer
+(section 5 ends on home's board), and the run carries it out some 350 to 600 ms later, so the
+pull fell 49 ms after a look was sent in six of those eight runs (1,999 ms after, just before
+the next look, in the other two). Whether that look was still open depends on how long looks
+took in that run: 38 to 50 ms in some runs, 80 to 90 ms in others (on wasmnet, 38 to 42 ms). Each
+run that combined Barn's cable, 84 to 90 ms looks and a pull 49 ms after a send lost its look; no
+other did. So the window the page meets is a look's whole duration, phase-locked to the pull, not
+a 40 ms slice of a 2 s cadence. What made the slower looks (or the phase) more common in the last
+days was not established; no change to the router or the front came with them (`ingress.rs` and
+`net.rs` are unchanged since decision 0059's `contact`).
+
+**Not chosen here.** Making the router try another replica when the replica's box stops being
+`up` while a request waits (a loss bounded to about 5 s inside the visitor's 10 s): proposed in
+decision 0015's addendum of the same date, a rung of its own after the next publication (the
+owner's orchestrator). Loosening the check without saying what holds: not done; the check names
+the one request it lets go, and why.

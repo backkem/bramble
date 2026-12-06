@@ -275,6 +275,14 @@ const cordPath = (s: Slot, inn: boolean) => {
 };
 const SW = 210;
 
+/**
+ * Takes away everything a `Shelf` drew, so that another can be drawn for a world that changed:
+ * a tab that logs in becomes one place (decision 0062) after its shelf was drawn for two.
+ */
+export function clearShelf(): void {
+  for (const id of ['shelves', 'switches', 'wans', 'ports', 'nets', 'cords', 'devs', 'cards', 'sockets', 'plugs']) $(id).replaceChildren();
+}
+
 export class Shelf {
   private slots: Slot[] = [];
   private ui: Ui[] = [];

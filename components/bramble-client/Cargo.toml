@@ -25,6 +25,9 @@ package = "bramble:client"
 [dependencies]
 # Response heads.
 httparse.workspace = true
+# Requests signed as the owner or with an app's key (decision 0052).
+bramble-access.workspace = true
+bramble-membership.workspace = true
 # The SHA-256 of what was sent and received, to compare with the node's ETag.
 sha2.workspace = true
 wit-bindgen = { workspace = true, features = ["macros", "realloc", "async"] }

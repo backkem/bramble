@@ -75,9 +75,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 
+use bramble_access::Reach;
 use bramble_facts::Facts;
 use bramble_gossip::Time;
-use bramble_membership::NodeId;
+use bramble_membership::{GrantSet, NodeId};
 
 use crate::apphost::{self, AppHost, ReplicaSpec};
 use crate::apps::Apps;
@@ -427,7 +428,7 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         })?;
         let clients = config
             .http
-            .map(|_| Clients::new(bramble_store::Config::default().max_object));
+            .map(|_| Clients::new(bramble_store::Config::default().max_object, wall));
         let ingress = config.ingress.map(|_| Ingress::default());
         let apphost = AppHost::new(config.net_transit.is_some(), config.apps_store, id, now)
             .with_site(config.site.as_ref().map(ToString::to_string));
@@ -436,6 +437,17 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         if !config.listen.ip().is_unspecified() {
             own.insert(config.listen.ip());
         }
+        // A signed request names the address it was signed for: one of these, or the one the
+        // box's replicas reach its store at (decision 0052).
+        let mut addressed = own.clone();
+        addressed.extend(config.apps_store.map(|s| s.ip()));
+        addressed.extend(
+            config
+                .http
+                .map(|s| s.ip())
+                .filter(|ip| !ip.is_unspecified()),
+        );
+        let clients = clients.map(|c| c.addressed(addressed));
         let listen_port = config.listen.port();
         let net = Net::new(id, config.net_transit)
             .between_sites(config.system, config.outer, config.contact)
@@ -717,6 +729,11 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
                 return out;
             }
         };
+        // An owner secret is never taken from a console, and never repeated (decision 0064).
+        if words.iter().any(|w| crate::lines::is_owner_secret(w)) {
+            out.push(command_error(crate::lines::NEVER_TYPED.to_owned()));
+            return out;
+        }
         let first = words.first().copied().unwrap_or_default();
         if words == ["stats"] {
             self.stats(&mut out);
@@ -768,9 +785,9 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
             out.push(Effect::ClientDrop { client: 0 });
             return (0, out);
         };
-        let refused = refuse_reach(&self.net, remote);
+        let reach = (reach(&self.net, remote), refuse_reach(&self.net, remote));
         let mut o = clients::Out::default();
-        let id = clients.accepted(self.now, remote, refused, &mut o);
+        let id = clients.accepted(self.now, remote, reach, &mut o);
         self.carry_out(o, &mut out);
         (id, out)
     }
@@ -834,9 +851,13 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
     fn lan_dial(&mut self) {
         let node = self.gossip.node();
         let mesh = node.grants().map(|g| g.mesh());
-        let to_dial = self.lan.to_dial(mesh, node.joining(), &self.members, |n| {
-            self.links.contains_key(n)
-        });
+        let rooted = node.grants().is_some_and(|g| g.owner().is_some());
+        let links = &self.links;
+        let to_dial = self
+            .lan
+            .to_dial(mesh, rooted, node.joining(), &self.members, |n| {
+                links.contains_key(n)
+            });
         for addr in to_dial {
             self.add_target(addr);
         }
@@ -998,9 +1019,12 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
             return out;
         }
         let now = self.now;
+        let owner = self.gossip.node().grants().and_then(GrantSet::owner);
+        let keys = self.apphost.keys();
         let Some(clients) = self.clients.as_mut() else {
             return out;
         };
+        clients.set_keys(owner, keys);
         let mut o = clients::Out::default();
         f(clients, now, &mut o);
         self.carry_out(o, &mut out);
@@ -1015,6 +1039,9 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         let mut requests = Vec::new();
         for (token, op) in o.asks {
             requests.extend(tag(Channel::STORE, self.objects.client(now, token, op)));
+        }
+        for (token, desire) in o.desires {
+            requests.extend(tag(Channel::APPS, self.apps.desire(now, token, desire)));
         }
         self.serve(requests, out);
     }
@@ -1397,9 +1424,13 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
                     template,
                     incarnation,
                 } => {
+                    // The secret of the key the replica is issued for its app's bucket
+                    // (decision 0052), from the box's random source.
+                    let mut secret = [0u8; 32];
+                    self.entropy.fill(&mut secret);
                     let mut cx = apphost::Ctx::new(self.now, self.net.subnet());
                     self.apphost
-                        .start(&mut cx, replica, &app, *template, incarnation);
+                        .start(&mut cx, replica, &app, *template, (incarnation, secret));
                     out.append(&mut cx.effects);
                     queue.extend(replica_notes(cx.reports));
                 }
@@ -1555,6 +1586,15 @@ fn replica_notes(reports: Vec<(u64, bramble_apps::ReplicaEvent)>) -> Vec<(Channe
 /// Why the store interface refuses a client at `remote`, if it does: one on the app network
 /// (an address in the mesh's prefix) outside this box's own subnet. Clients on the LAN, and
 /// this box's own replicas, are let in (decision 0017, "Who may reach the store").
+/// Where a client of the store interface came from: the app network (the mesh's prefix), or the
+/// LAN (anything else, IPv4 included).
+fn reach(net: &Net, remote: SocketAddr) -> Reach {
+    match (remote.ip(), net.mesh_prefix()) {
+        (std::net::IpAddr::V6(address), Some(mesh)) if mesh.contains(address) => Reach::Apps,
+        _ => Reach::Lan,
+    }
+}
+
 fn refuse_reach(net: &Net, remote: SocketAddr) -> Option<String> {
     let std::net::IpAddr::V6(address) = remote.ip() else {
         return None;

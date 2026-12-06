@@ -458,7 +458,7 @@ export class Drawer {
     setHTML(
       $('shState'),
       state ||
-        `<span>This run is yours, in this tab: whatever a laptop on the LAN may do, this one may<span class="why"> (the stores have no passwords yet)</span>.</span><span class="sp"></span><span class="why">${esc(GUARD_TEXT)}${did}</span>`,
+        `<span>This run is yours, in this tab: whatever a laptop on the LAN may do, this one may<span class="why"> (read the boxes’ stores, but not write to them or change what runs: the playground’s mesh has no owner key, so nothing on the LAN may)</span>.</span><span class="sp"></span><span class="why">${esc(GUARD_TEXT)}${did}</span>`,
     );
     const log = $('shLog');
     const atEnd = log.scrollTop + log.clientHeight >= log.scrollHeight - 24;

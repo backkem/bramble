@@ -5,7 +5,7 @@ mod common;
 
 use std::collections::BTreeSet;
 
-use bramble_gossip::{Event, Health, Input, Node, Output, Time};
+use bramble_gossip::{Command, Event, Health, Input, Node, Output, Reply, Time};
 use bramble_membership::{GrantSet, Invite, NodeId};
 use common::*;
 use proptest::prelude::*;
@@ -138,7 +138,8 @@ proptest! {
 
     /// A silenced node becomes `suspect`, then `down`, on every other node within the stated
     /// bounds, including nodes with no link to it (relays pass its beats on with their age, so
-    /// with links that deliver at once, no later than on its neighbours); and `up` again soon
+    /// with links that deliver at once it is `suspect` no later than on its neighbours, and
+    /// `down` the `down` interval after its last beat reached the node); and `up` again soon
     /// after it returns. A node too far for health to be sure ([`near`]) may have seen it
     /// `suspect` now and then already, but is no later.
     #[test]
@@ -159,10 +160,10 @@ proptest! {
             prop_assert_eq!(down.len(), 1, "node {} down events {:?}", i, down);
             prop_assert!(suspect.iter().all(|&at| at <= t + SUSPECT),
                 "node {} at {} hops: suspect at {:?} after silence at {}", i, h, suspect, t);
-            // Its last beat rose at most a heartbeat before `t`, and reached this node at most
-            // `h` heartbeats later.
-            let earliest = if near(h) { HB } else { (h + 1) * HB };
-            prop_assert!(down[0] >= t + DOWN - earliest && down[0] <= t + DOWN,
+            // `down` is this node's own observation (decision 0065): `down` after its last beat
+            // rose here. That beat rose at most a heartbeat before `t`, and reached this node at
+            // most `h` heartbeats later.
+            prop_assert!(down[0] >= t + DOWN - HB && down[0] <= t + DOWN + h * HB,
                 "node {} at {} hops: down at {} after silence at {}", i, h, down[0], t);
             if near(h) {
                 prop_assert_eq!(suspect.len(), 1, "node {} suspect events {:?}", i, suspect);
@@ -188,10 +189,12 @@ proptest! {
         }
     }
 
-    /// A member silent since `T` is never `up` on any node from `T + suspect` on, and is `down`
-    /// everywhere from `T + down`, however links come and go and whoever restarts meanwhile.
-    /// Every reconnection hands over the member's last beats, but with their age, so none looks
-    /// newer than it is. Links here deliver at once, so the bound allows no delay at all.
+    /// A member silent since `T` is never `up` on any node from `T + suspect` on, however links
+    /// come and go and whoever restarts meanwhile: every reconnection hands over the member's
+    /// last beats, but with their age, so none looks newer than it is (links here deliver at once,
+    /// so the bound allows no delay at all). It is `down` on every node once that node has had
+    /// the `down` interval of its own since its last beat reached it (decision 0065): a node that
+    /// restarted, or heard the last beat late, says `suspect` until then.
     #[test]
     fn a_silent_member_is_never_up_after_suspect_whatever_reconnects(
         (n, edges, noise, picks) in shape(),
@@ -214,9 +217,7 @@ proptest! {
                 if net.now >= t + SUSPECT {
                     prop_assert_ne!(health, Health::Up, "node {} at {} ms, silent since {}", i, net.now, t);
                 }
-                if net.now >= t + DOWN {
-                    prop_assert_eq!(health, Health::Down, "node {} at {} ms, silent since {}", i, net.now, t);
-                }
+
             }
             Ok(())
         };
@@ -242,9 +243,14 @@ proptest! {
             net.advance(wait);
             check(&net)?;
         }
-        net.advance(DOWN);
+        // `down` everywhere once every node has had the `down` interval of its own since the
+        // last beat of it that could still reach it (decision 0065).
+        net.advance(DOWN + u64::try_from(n).unwrap() * HB);
         check(&net)?;
         for i in (0..n).filter(|&i| i != victim) {
+            if let Some(health) = net.slots[i].node.as_ref().and_then(|node| node.health(&v)) {
+                prop_assert_eq!(health, Health::Down, "node {} at the end", i);
+            }
             let late = net.health_events(i, v, Health::Up, t + SUSPECT);
             prop_assert!(late.is_empty(), "node {} saw the silent node up at {:?}, silent since {}", i, late, t);
         }
@@ -459,7 +465,7 @@ proptest! {
         garbage in proptest::collection::vec(any::<u8>(), 0..300),
         cut in any::<usize>(),
         extra in any::<u8>(),
-        bad in 8..=255u8,
+        bad in 10..=255u8,
         from_member in any::<bool>(),
     ) {
         let mut net = mesh(3, &[(0, 1), (1, 2)], &[], Vec::new());
@@ -561,4 +567,232 @@ fn generators_reach_the_interesting_cases() {
     }
     assert_eq!(sizes.len(), SIZES.len());
     assert!(deep > 5, "only {deep} topologies had a node 3 hops away");
+}
+
+/// The times at which node `i` reported `node` with `health`, in the log from `mark` on.
+fn health_after(net: &Net, mark: usize, i: usize, node: NodeId, health: Health) -> Vec<u64> {
+    net.log[mark..]
+        .iter()
+        .filter(|r| r.node == i)
+        .filter_map(|r| match &r.output {
+            Output::Event(Event::Health { node: n, health: h }) if *n == node && *h == health => {
+                Some(r.at)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The words of leaving node `i` sent.
+fn leavings(net: &Net, i: usize) -> Vec<(u64, NodeId, Vec<u8>)> {
+    net.sent(i)
+        .into_iter()
+        .filter(|(_, _, b)| kind(b) == LEAVING)
+        .collect()
+}
+
+proptest! {
+    #![proptest_config(config(24))]
+
+    /// A member that says it is leaving is `down` on every other member at once, however far,
+    /// with one `down` event each: every member passes the word on to its other member peers,
+    /// once, so it crosses each link at most once each way. It stays `down` while it is silent.
+    #[test]
+    fn a_word_of_leaving_reaches_every_member_at_once((n, edges, noise, picks) in shape()) {
+        let mut net = mesh(n, &edges, &picks, noise);
+        net.advance(u64::try_from(n).unwrap() * HB + HB);
+        let leaver = picks[0] as usize % n;
+        let v = net.id(leaver);
+        let t = net.now;
+        let mark = net.log.len();
+        let reply = net.command(leaver, Command::Leave);
+        prop_assert_eq!(reply, Reply::Leaving);
+        net.deliver_all();
+        net.isolate(leaver);
+        for i in (0..n).filter(|&i| i != leaver) {
+            prop_assert_eq!(net.node(i).health(&v), Some(Health::Down), "node {}", i);
+            prop_assert_eq!(health_after(&net, mark, i, v, Health::Down), vec![t], "node {}", i);
+            let relayed = leavings(&net, i);
+            prop_assert!(relayed.len() <= net.neighbours(i).len(),
+                "node {} sent the word {} times to {} neighbours", i, relayed.len(),
+                net.neighbours(i).len());
+            let to: BTreeSet<NodeId> = relayed.iter().map(|(_, p, _)| *p).collect();
+            prop_assert_eq!(to.len(), relayed.len(), "node {} sent it twice on a link", i);
+        }
+        let total: usize = (0..n).map(|i| leavings(&net, i).len()).sum();
+        prop_assert!(total <= 2 * edges.len(), "{} words on {} links", total, edges.len());
+        net.advance(DOWN + u64::try_from(n).unwrap() * HB);
+        for i in (0..n).filter(|&i| i != leaver) {
+            prop_assert_eq!(net.node(i).health(&v), Some(Health::Down));
+            prop_assert_eq!(health_after(&net, mark, i, v, Health::Down), vec![t], "node {}", i);
+            prop_assert!(health_after(&net, mark, i, v, Health::Up).is_empty());
+            prop_assert!(health_after(&net, mark, i, v, Health::Suspect).is_empty());
+        }
+    }
+
+    /// A group that leaves together (a place whose boxes all go) is `down` at once on every
+    /// member that stays, even one whose only path to some of them runs through others that
+    /// leave: a node that is leaving passes the words of others on. It reports none of them
+    /// itself while it is leaving, so its store takes no copy for them.
+    #[test]
+    fn a_group_that_leaves_together_is_down_everywhere_at_once(
+        (n, edges, noise, picks) in shape(),
+        group in proptest::collection::vec(any::<bool>(), 9),
+    ) {
+        let mut net = mesh(n, &edges, &picks, noise);
+        net.advance(u64::try_from(n).unwrap() * HB + HB);
+        let mut leavers: Vec<usize> = (0..n).filter(|&i| group[i]).collect();
+        if leavers.len() == n {
+            leavers.pop();
+        }
+        let t = net.now;
+        let mark = net.log.len();
+        for &l in &leavers {
+            prop_assert_eq!(net.command(l, Command::Leave), Reply::Leaving);
+        }
+        net.deliver_all();
+        for &l in &leavers {
+            net.isolate(l);
+        }
+        for i in 0..n {
+            for &l in &leavers {
+                if i == l {
+                    continue;
+                }
+                let v = net.id(l);
+                let down = health_after(&net, mark, i, v, Health::Down);
+                if leavers.contains(&i) {
+                    prop_assert!(down.is_empty(), "leaving node {} reported {} down", i, l);
+                } else {
+                    prop_assert_eq!(net.node(i).health(&v), Some(Health::Down), "node {} of {}", i, l);
+                    prop_assert_eq!(down, vec![t], "node {} of {}", i, l);
+                }
+            }
+        }
+    }
+
+    /// A member that was cut off when another left sees it `down` as soon as it links again to
+    /// one that heard the word: every new link to a member hears the words of the members that
+    /// left and are `down` since, so a place that comes after another left does not wait for
+    /// their beats to age.
+    #[test]
+    fn a_member_away_when_another_left_hears_it_on_its_first_link(
+        (n, edges, noise, picks) in shape(),
+    ) {
+        prop_assume!(n >= 3);
+        let mut net = mesh(n, &edges, &picks, noise);
+        net.advance(u64::try_from(n).unwrap() * HB + HB);
+        let leaver = picks[0] as usize % n;
+        let away = (leaver + 1 + picks[1] as usize % (n - 1)) % n;
+        let v = net.id(leaver);
+        net.isolate(away);
+        net.command(leaver, Command::Leave);
+        net.deliver_all();
+        net.isolate(leaver);
+        // Back within the suspect interval: its beats alone would not make it `down` yet.
+        net.advance(SUSPECT - HB);
+        let back = net.now;
+        let mark = net.log.len();
+        // Those that heard the word (the leaver may have had no link but to `away`).
+        let knew: Vec<usize> = (0..n)
+            .filter(|&j| j != away && j != leaver)
+            .filter(|&j| net.node(j).health(&v) == Some(Health::Down))
+            .collect();
+        for &(a, b) in &edges {
+            if (a == away || b == away) && a != leaver && b != leaver {
+                net.connect(a, b);
+            }
+        }
+        net.deliver_all();
+        if net.neighbours(away).iter().any(|j| knew.contains(j)) {
+            prop_assert_eq!(net.node(away).health(&v), Some(Health::Down));
+            prop_assert_eq!(health_after(&net, mark, away, v, Health::Down), vec![back]);
+        }
+    }
+
+    /// A member that said it was leaving and goes on running (a page restored from the
+    /// browser's cache) is silent for the `down` interval, as if it had vanished, and `down`
+    /// everywhere meanwhile; then it beats with its next incarnation and is `up` again on every
+    /// member near enough ([`near`]) as soon as a fresh beat would make it so. The old word,
+    /// replayed by anyone, then changes nothing.
+    #[test]
+    fn a_member_that_said_it_leaves_and_goes_on_is_up_again((n, edges, noise, picks) in shape()) {
+        let mut net = mesh(n, &edges, &picks, noise);
+        net.advance(u64::try_from(n).unwrap() * HB + HB);
+        let leaver = picks[0] as usize % n;
+        let v = net.id(leaver);
+        let dist = hops(n, &edges, leaver);
+        let t = net.now;
+        let mark = net.log.len();
+        net.command(leaver, Command::Leave);
+        net.deliver_all();
+        let word = leavings(&net, leaver)[0].2.clone();
+        net.advance(DOWN + u64::try_from(n).unwrap() * HB + HB);
+        for i in (0..n).filter(|&i| i != leaver) {
+            let h = dist[i].unwrap();
+            let up = health_after(&net, mark, i, v, Health::Up);
+            prop_assert!(up.iter().all(|&at| at >= t + DOWN),
+                "node {} saw the leaver up at {:?}, before {}", i, up, t + DOWN);
+            if near(h) {
+                prop_assert!(!up.is_empty() && up[0] <= t + DOWN + h * HB,
+                    "node {} at {} hops: up again at {:?} after a word at {}", i, h, up, t);
+            }
+        }
+        for i in (0..n).filter(|&i| i != leaver) {
+            for peer in net.neighbours(i) {
+                let from = net.id(peer);
+                let outputs = net.inject(i, from, word.clone());
+                prop_assert!(outputs.is_empty(), "node {} took the old word again: {:?}", i, outputs);
+            }
+        }
+    }
+
+    /// A word of leaving that its member did not sign for this mesh and this incarnation
+    /// changes nothing and goes nowhere: signed by another key, damaged, for another mesh, for
+    /// an incarnation older than the beat held, about a node that is not a member, or from a
+    /// peer that is not one.
+    #[test]
+    fn a_word_of_leaving_it_did_not_sign_changes_nothing(
+        flip in 0..64usize,
+        bit in 0..8u8,
+        from_member in any::<bool>(),
+    ) {
+        let mut net = mesh(3, &[(0, 1), (1, 2)], &[], Vec::new());
+        net.advance(2 * HB);
+        let mesh_id = *net.node(0).grants().unwrap().mesh().as_bytes();
+        let v = key_of(2);
+        let mut words = Vec::new();
+        // Another key's signature over what node 2 would sign.
+        let mut other = leaving(&v, mesh_id, 1);
+        other[42..].copy_from_slice(&leaving(&outsider(3), mesh_id, 1)[42..]);
+        words.push(other);
+        // Node 2's own word, damaged.
+        let mut damaged = leaving(&v, mesh_id, 1);
+        damaged[42 + flip] ^= 1 << bit;
+        words.push(damaged);
+        // Node 2's word for another mesh.
+        words.push(leaving(&v, [0x77; 32], 1));
+        // Node 2's word for an incarnation before the one it beats with.
+        words.push(leaving(&v, mesh_id, 0));
+        // An outsider's own word.
+        words.push(leaving(&outsider(3), mesh_id, 1));
+        let peer = if from_member { net.id(0) } else { outsider(4).node_id() };
+        if !from_member {
+            net.attach(1, peer);
+            net.deliver_all();
+            // From a peer that is not a member, even node 2's true word changes nothing.
+            words.push(leaving(&v, mesh_id, 1));
+        }
+        for bytes in words {
+            let clean = net.node(1).clone();
+            let mut dirty = clean.clone();
+            let now = Time::from_millis(net.now);
+            let outputs = dirty.handle(now, Input::Message { peer, bytes: bytes.clone() });
+            prop_assert!(outputs.is_empty(), "{:?} gave {:?}", bytes, outputs);
+            prop_assert_eq!(dirty.health(&v.node_id()), Some(Health::Up));
+            let mut clean = clean;
+            let later = Time::from_millis(net.now + 3 * HB);
+            prop_assert_eq!(dirty.handle(later, Input::Tick), clean.handle(later, Input::Tick));
+        }
+    }
 }

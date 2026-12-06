@@ -77,10 +77,19 @@
 //! With no member in reserve, placement is as above. A copy on a member in reserve counts toward
 //! [`Event::Safe`] like any other.
 //!
-//! Health decides one thing: when to **stand in**. A chosen box that this node has seen `down`
-//! for [`Config::stand_in`] is skipped when counting the first `copies` boxes that are not, the
-//! **active** boxes. The holders of an object are its chosen and its active boxes; a stand-in
-//! holds a copy until the box it stands in for confirms its own again.
+//! Health decides two things. A chosen box that this node has seen `down` for
+//! [`Config::stand_in`] is skipped when counting the first `copies` boxes that are not, the
+//! **active** boxes: the box is **stood in** for. And a box reported `down` at all, or one this
+//! node has not heard of for [`Config::unheard`] since it learned of it, is **missing**: the
+//! first `copies` boxes that are not missing are the **covering** boxes (decision 0063), so that
+//! a chosen box gone has its copy taken by the next box at once, as a **surplus copy**, without
+//! waiting for the stand-in. A box covers only while it is in touch, with some other member not
+//! `down` in its view: one that sees every other member `down` (it slept, it is cut off alone,
+//! it has just booted) takes nothing until it hears from one. The holders of an object are its
+//! chosen, active and covering boxes; a stand-in or a covering box holds a copy until the box it
+//! stands in for confirms its own again. A box only `suspect` moves nothing, so an outage
+//! shorter than gossip's `down` interval copies no bytes, and a longer one copies each object
+//! the box was chosen for once.
 //!
 //! # Replication is pulled
 //!
@@ -99,7 +108,8 @@
 //! other (decision 0031, finding 1): an offer confirms nothing (the offering box will let its
 //! copy go); a box answers "held" only for a copy it is a holder of in its own view, and says so
 //! later if it becomes one; and a box forgets every confirmation when its view of placement
-//! changes (members, reserve, sites, a member `down` long enough to stand in for), and asks again.
+//! changes (members, reserve, sites, a member missing or back, a member `down` long enough to
+//! stand in for), and asks again.
 //!
 //! # Reads from anywhere
 //!

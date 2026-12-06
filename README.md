@@ -18,8 +18,9 @@ keeps working, then catches up when it is back.
 > **Bramble runs in a browser tab, and there is nothing to install yet.** The node is built and
 > tested on a simulated network. A first host program, `brambled`, runs the same node as a native
 > process, and its checks run several boxes on one machine; for now it talks over the loopback
-> address only, its links are not encrypted and its store takes writes from anyone who can reach
-> it. What it does not do yet is listed [below](#what-is-not-there-yet), once.
+> address only, its links are not encrypted, and its store takes writes through its HTTP
+> interface from the owner's key alone but reads from anyone who can reach it. What it does not do
+> yet is listed [below](#what-is-not-there-yet), once.
 
 ## Try it
 
@@ -27,10 +28,20 @@ keeps working, then catches up when it is back.
 (Chrome, Edge, Brave and the like: the page needs WebAssembly's JSPI, which other browsers do
 not have yet).
 
-Two tabs can be one mesh: open
-[the playground as a host](https://backkem.github.io/bramble/?tabs=host&meet=signaller) and then
-the invitation it shows, in another tab or on another device. The tabs meet through a relay and
-then talk to each other directly; the page says what the relay's operator learns.
+Every tab's mesh belongs to a key, made when the tab opens. To make two tabs one mesh, give the
+second the first one's key: **Expand mesh** (top right) in the first, **Copy key** or **Download
+key**; then Expand mesh in another tab or on another device, and paste it, or open the file,
+under **Bring in a key**. Or log in with the same passkey in both; the passkey belongs to the
+name the page is served under, `backkem.github.io`, which every project page of that account
+shares: any of them can ask the passkey for the same secret, or open this page in a frame and act
+in it as the page itself, the key it holds included. Tabs that hold one key find
+each other through a relay and then talk directly; the mesh lives on when the tab that started it
+closes. The tab that shares its key starts its boxes again as the mesh's first place and keeps
+its notes; a tab that takes another key starts again in that mesh, and what it held stays
+behind. The key is never shown on the page, and the page stores no secret: the key is in the
+tab's memory while the tab is open, and a reload makes a new key (a new mesh), forgets an
+imported one (import it again), or asks the passkey again (one tap). Whoever holds the key owns the mesh: keep it as you would a password. A `brambled` box
+takes the same key file (`brambled ctl <dir> enter <file>`, `crates/brambled`).
 
 ## The ethos
 
@@ -60,8 +71,9 @@ All of it is WebAssembly components on WASI 0.3 and Rust crates beneath them, bu
 on [wasmnet](https://github.com/backkem/wasmnet)'s simulated network; the playground runs the
 same components in a tab and shows most of it:
 
-- **Membership.** Each node has its own key. The first box is claimed and founds the mesh; others
-  join with an invite from any member. Who is in is a set of signed grants that every member
+- **Membership.** Each node has its own key. A mesh is rooted in an owner key, which admits boxes
+  by signed admissions, or founded by a first box that is claimed; any member can also invite
+  another box in. Who is in is a set of signed grants that every member
   resolves the same way. No node is in charge.
 - **Gossip.** Grants spread, and every member knows who is up, suspect or down, also through
   others.
@@ -87,13 +99,16 @@ same components in a tab and shows most of it:
   box nobody has claimed, by Multicast DNS, with no address typed in (on the simulated network,
   and between processes on one machine). Each box carries its app space, so the first app runs
   across three processes and moves when one is killed.
-- **Two tabs, one mesh.** A tab shows an invitation; a tab that opens it joins the first tab's
-  mesh over a WebRTC data channel that carries the same frames. They meet through a relay of
-  [siggy](https://github.com/backkem/siggy), which sees their meeting sealed end to end.
+- **Tabs of one key, one mesh.** A mesh is rooted in an owner key, not in a box: every tab and
+  box given the key is in it by construction. Tabs that hold one key (copied, imported, or from
+  one passkey) meet through a relay of [siggy](https://github.com/backkem/siggy), which sees their
+  meeting sealed end to end, and carry the same frames over a WebRTC data channel.
 
 | Crate | What it is |
 |---|---|
 | [`bramble-membership`](crates/bramble-membership) | Who is in: node keys, signed grants, and the member set they resolve to. |
+| [`bramble-owner`](crates/bramble-owner) | The owner's secret as a person carries it: its one-line text, and the mesh, admissions and signaller rooms a place derives from it. |
+| [`bramble-access`](crates/bramble-access) | Who may do what through a box's store interface: requests signed in the shape of S3's Signature Version 4, by the owner key or an app's key, and the rule. |
 | [`bramble-gossip`](crates/bramble-gossip) | How grants spread and who is alive: one sans-IO state machine per node. |
 | [`bramble-state`](crates/bramble-state) | The replicated map the members share: last writer wins, owned keys, repair by digest tree. |
 | [`bramble-store`](crates/bramble-store) | Whole objects by content on at least two boxes: placement by rendezvous hashing, copies pulled, the index in the map. |
@@ -128,9 +143,28 @@ Said once, here:
   ahead.
 - **Links are not encrypted.** Each end proves its node id when a link opens; after that the
   traffic has no encryption and no integrity.
-- **The store's HTTP interface has no authentication.** Anything that can reach it can read and
-  write. The noticeboard has none either.
+- **The owner's key guards the store's HTTP interface, and nothing else.** A write through a
+  box's HTTP interface, or a change to what runs sent there, must be signed with the owner's key,
+  whose public half is in the mesh's seed; an app writes with a key its box gives it, to its own
+  bucket and, in the bucket `apps`, to the keys that start with its name and `.` or `-` (so the
+  key of an app `a` also reaches those of an app named `a-b`). Reads need no key: anything that
+  can reach the interface can read every bucket, and nothing is encrypted on the way. A mesh made
+  with `claim` has no owner key, so nothing writes to it from the LAN. Without the key, these can
+  still write: any member box (it writes the shared map and the store directly, so a stolen box
+  can too); anyone at a box's console or holding its `ctl` token (the page acts as the owner by
+  typing on its boxes' consoles); and anyone on the path of a link between boxes, since links
+  have no integrity yet. Keys
+  are handled by hand: the owner keeps the key (a line of text, or a file the page downloads) and
+  copies it to a tool or box that needs it, and there are no narrower keys for devices and no way
+  to take one back but starting a new mesh. A lost key, or a lost passkey, means a new mesh. The
+  noticeboard's visitors need no key: the board is open to anyone who can reach it.
 - **A member cannot be removed.** Membership only grows for now.
+- **Health can still be bent, not broken.** Heartbeats are not signed, but a box's incarnations
+  are, and a box is `down` only by each member's own observation (or its own word that it
+  leaves). So any member, or anyone on a link's path (until links have integrity), can make a box
+  look `suspect` (no copy moves), make it move to its next incarnation, and keep a box that has
+  stopped looking alive, so that no one covers for its copies. No forged beat makes a box that
+  beats, and is heard, look `down`.
 - **A box's key lies in its files in the clear**, and moves with a copy of them. On the LAN a
   box says its node id and its mesh's id to anyone listening, before anyone has a key.
 - **Boxes find each other on one LAN only.** A box at another place is still told an address.
@@ -138,7 +172,18 @@ Said once, here:
   than half a minute slow or ten seconds fast is refused by it and says so. Through that relay,
   tabs have been linked by headless pages on one machine only; two people on two networks have
   not tried it yet.
-- **A request in flight when a place is cut off is lost**; the visitor's next one is answered.
+- **A tab that closes with data no other tab has loses it.** An object is kept in two tabs; the
+  mark beside Expand mesh says "replicated" when closing the tab loses nothing, and "starved"
+  when some objects are only in it. While it is starved the browser asks before the tab closes
+  (in its own words, and not on most phones). A tab that closes tells the others its boxes are
+  going, so they take over its copies at once, but only if the browser lets the page send that in
+  time; otherwise they notice some 15 seconds later. A closed tab's boxes stay members, marked
+  down: a member cannot be removed yet.
+- **A tab that shares its key or takes another starts its boxes again.** The tab that shares its
+  key keeps its notes, put again (with the time they were put again); a tab that takes another
+  key leaves what it held behind.
+- **A request in flight when a place is cut off, or when the box answering it loses its cable or
+  power, is lost**; the visitor's next one is answered.
 - **The tab is for looking, not for keeping.** The simulated network keeps only the newest of
   what it records (each cable's packets, the boxes' lines, a laptop's screen), and the run starts
   afresh when the tab is closed. Left alone for half an hour at the default pace with four boxes

@@ -30,6 +30,9 @@ license = "MIT OR Apache-2.0"
 publish = false
 
 [workspace.lints.rust]
+# `forbid` everywhere but where a crate writes its lints out: the components (for their generated
+# bindings' glue) and `brambled` (`crates/brambled/Cargo.toml`, for `src/signals.rs`; decision
+# 0063) deny it, and allow it in that one module.
 unsafe_code = "forbid"
 missing_docs = "warn"
 unreachable_pub = "warn"
@@ -54,7 +57,9 @@ bramble-gossip = { path = "crates/bramble-gossip" }
 bramble-state = { path = "crates/bramble-state" }
 bramble-store = { path = "crates/bramble-store" }
 bramble-apps = { path = "crates/bramble-apps" }
+bramble-access = { path = "crates/bramble-access" }
 bramble-box = { path = "crates/bramble-box" }
+bramble-owner = { path = "crates/bramble-owner" }
 # Ed25519 for node keys and grant signatures. `zeroize` wipes secret keys on drop. No
 # randomness features: keys are made from bytes the caller supplies.
 ed25519-dalek = { version = "3.0", default-features = false, features = ["zeroize"] }

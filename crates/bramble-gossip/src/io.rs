@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use bramble_membership::{Conflict, Digest, Invite, MeshId, NodeId};
+use bramble_membership::{Conflict, Digest, GrantSet, Invite, MeshId, NodeId};
 
 use crate::Error;
 
@@ -52,6 +52,21 @@ pub enum Command {
         /// The invite, as received out of band.
         invite: Invite,
     },
+    /// Become a member holding `grants`, in which this node already is one: an **admission**
+    /// (decision 0059), a rooted seed and an owner add naming this node, made by the owner's
+    /// device with no member asked. On a member of the same mesh the grants are merged.
+    Enter {
+        /// The grants, as received out of band.
+        grants: GrantSet,
+    },
+    /// Tell every linked member that this node is leaving (decision 0063): a word signed by its
+    /// key, which each member that hears it passes on once, so that the members pass this node
+    /// over at once instead of after the `down` interval. Sent when the node is about to stop:
+    /// on shutdown, or when a page is hidden. It changes no membership. The node is then silent
+    /// for the `down` interval (no heartbeat; words of others passed on, not reported), and
+    /// beats after that with its next incarnation: a node that keeps running is `up` again then,
+    /// and one that boots again at once.
+    Leave,
 }
 
 /// The answer to a [`Command`].
@@ -64,6 +79,10 @@ pub enum Reply {
     Invite(Invite),
     /// The invite is stored; the node will present it when it reaches a member of this mesh.
     Joining(MeshId),
+    /// The node is a member of this mesh, holding the grants it was given.
+    Entered(MeshId),
+    /// The word that the node is leaving went to every linked member.
+    Leaving,
     /// The command was refused, and nothing changed.
     Refused(Error),
 }
@@ -103,7 +122,8 @@ pub enum Refusal {
 pub enum Event {
     /// This node's view gained a member (itself included, when it claims, joins or boots).
     MemberAdded(NodeId),
-    /// A member's health changed. Every member starts `down` until it is heard from.
+    /// A member's health changed, or it was heard of for the first time (and may be `down`
+    /// still). Every member starts `down` until it is heard from.
     Health {
         /// The member.
         node: NodeId,
@@ -112,6 +132,10 @@ pub enum Event {
     },
     /// This node's grant set has a new digest.
     DigestChanged(Digest),
+    /// This node's incarnation is at the maximum and it was to move past it (decision 0065): it
+    /// stays where it is. Only a node booted over and over from older copies of its state can
+    /// come here; a node whose stored incarnation is the maximum refuses to boot.
+    IncarnationSpent,
     /// A token was found used for more than one node, or for more nodes than before.
     TokenConflict(Conflict),
     /// This node became a member of the mesh through a join.

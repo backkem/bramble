@@ -83,6 +83,21 @@ impl Gossip {
                 },
                 Output::Send { peer, bytes } => Request::Send { peer, bytes },
                 Output::Close(peer) => Request::Close(peer),
+                // The incarnation a `leave` left: the node goes on with the next one.
+                Output::Reply(Reply::Leaving) => Request::Print(event_line(
+                    "reply",
+                    &[
+                        ("command", "leave".to_owned()),
+                        (
+                            "incarnation",
+                            self.node
+                                .incarnation(&self.node.node_id())
+                                .map_or(0, |i| i.saturating_sub(1))
+                                .to_string(),
+                        ),
+                        ("quiet-ms", Config::default().down.to_string()),
+                    ],
+                )),
                 Output::Reply(reply) => Request::Print(reply_line(command.unwrap_or("?"), reply)),
                 Output::Event(event) => {
                     if let Event::Health { node, health } = &event {
@@ -183,7 +198,7 @@ impl Consumer for Gossip {
     }
 
     fn words(&self) -> &'static [&'static str] {
-        &["claim", "invite", "join"]
+        &["claim", "invite", "join", "enter", "id", "leave"]
     }
 
     fn command(
@@ -214,6 +229,19 @@ impl Consumer for Gossip {
                 GossipCommand::Invite { token }
             }
             Command::Join(invite) => GossipCommand::Join { invite },
+            Command::Enter(grants) => GossipCommand::Enter { grants },
+            Command::Leave => GossipCommand::Leave,
+            Command::Id => {
+                let mesh = self.node.grants().map(|g| g.mesh().to_string());
+                return vec![Request::Print(event_line(
+                    "reply",
+                    &[
+                        ("command", word.to_owned()),
+                        ("node", self.node.node_id().to_string()),
+                        ("mesh", mesh.unwrap_or_else(|| "none".to_owned())),
+                    ],
+                ))];
+            }
         };
         let outputs = self.node.handle(now, Input::Command(input));
         self.carry(outputs, Some(word))
@@ -268,6 +296,7 @@ fn reply_line(command: &str, reply: Reply) -> String {
         Reply::Claimed(mesh) => event_line("reply", &[command, ("mesh", mesh.to_string())]),
         Reply::Invite(invite) => event_line("reply", &[command, ("invite", invite_text(&invite))]),
         Reply::Joining(mesh) => event_line("reply", &[command, ("mesh", mesh.to_string())]),
+        Reply::Entered(mesh) => event_line("reply", &[command, ("mesh", mesh.to_string())]),
         Reply::Refused(e) => event_line("reply", &[command, ("refused", e.to_string())]),
         other => event_line("reply", &[command, ("text", format!("{other:?}"))]),
     }

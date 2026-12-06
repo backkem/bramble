@@ -14,7 +14,7 @@
 
 use std::io::Write as _;
 use std::sync::PoisonError;
-use std::sync::mpsc::{Receiver, Sender};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use wasmnet_host::sim::{Op, Placement};
@@ -32,6 +32,9 @@ pub(crate) enum Input {
     Line(String),
     /// The owner's input ended: stop.
     Closed,
+    /// A signal to stop (`signals`: Ctrl-C, Ctrl-Break; SIGINT, SIGTERM, SIGHUP): stop, as
+    /// `host quit` does.
+    Stop,
     /// A datagram from an address that is no peer, or a failed receive.
     Stray,
     /// The timer for the event at `.0` (virtual ns) ran out.
@@ -69,6 +72,56 @@ impl Stats {
     }
 }
 
+/// After the node answers `leave`, how long the host goes on before it exits: the word is in the
+/// outbox at the step of the reply and leaves at once; the rest is room for the links' own
+/// acknowledgements, and for a frame lost on the way to be sent again, while a stop stays prompt.
+const LEAVE_GRACE: Duration = Duration::from_millis(500);
+/// How long a stop waits for the node's answer to `leave` at most.
+const LEAVE_MOST: Duration = Duration::from_secs(2);
+
+/// An orderly stop under way (decision 0063): since when, and when the node answered `leave`.
+struct Stopping {
+    since: Instant,
+    replied: Option<Instant>,
+}
+
+impl Stopping {
+    fn done(&self) -> bool {
+        self.replied.is_some_and(|r| r.elapsed() >= LEAVE_GRACE)
+            || self.since.elapsed() >= LEAVE_MOST
+    }
+
+    /// How long the loop may wait for an input before it looks again.
+    fn wait(&self) -> Duration {
+        let left = match self.replied {
+            Some(r) => LEAVE_GRACE.saturating_sub(r.elapsed()),
+            None => LEAVE_MOST.saturating_sub(self.since.elapsed()),
+        };
+        left.min(Duration::from_millis(20))
+    }
+}
+
+/// What waiting for the next input gave.
+enum Received {
+    Input(Input),
+    /// Nothing, in the time a stop under way waits at most.
+    Quiet,
+    /// Every sender is gone.
+    Closed,
+}
+
+/// The next input; while a stop is under way, waiting no longer than it allows.
+fn receive(inputs: &Receiver<Input>, stopping: Option<&Stopping>) -> Received {
+    match stopping {
+        None => inputs.recv().map_or(Received::Closed, Received::Input),
+        Some(s) => match inputs.recv_timeout(s.wait()) {
+            Ok(input) => Received::Input(input),
+            Err(RecvTimeoutError::Timeout) => Received::Quiet,
+            Err(RecvTimeoutError::Disconnected) => Received::Closed,
+        },
+    }
+}
+
 /// One line of the console: on stdout, and to every `ctl` client.
 fn say(ctl: &Ctl, line: &str) {
     let mut out = std::io::stdout().lock();
@@ -77,8 +130,11 @@ fn say(ctl: &Ctl, line: &str) {
     ctl.say(line);
 }
 
-/// Runs the box until the owner's input ends or says `host quit`. `ticks` is a sender into
-/// `inputs`, for the timers.
+/// Runs the box until the owner's input ends, says `host quit`, or a signal says stop. A stop is
+/// orderly (decision 0063): the node is told `leave`, so that the other boxes see it `down` at
+/// once and cover for its copies, and the host goes on until [`LEAVE_GRACE`] after its answer
+/// ([`LEAVE_MOST`] at most) before it exits; a second stop meanwhile exits at once. `ticks` is a
+/// sender into `inputs`, for the timers.
 pub(crate) fn run(
     fabric: &mut Fabric<'_>,
     edge: &Edge,
@@ -92,11 +148,13 @@ pub(crate) fn run(
     let mut stats = Stats::default();
     let mut journal = 0usize;
     let mut pending: Vec<Input> = Vec::new();
+    let mut stopping: Option<Stopping> = None;
 
     loop {
         let net = &mut fabric.network;
         let t = clock().max(net.now() + 1);
         let mut quit = false;
+        let mut now_stop = false;
         for input in pending.drain(..) {
             match input {
                 Input::Frame(k, bytes) => {
@@ -119,7 +177,7 @@ pub(crate) fn run(
                         .map_err(|e| format!("a line for the node: {e}"))?;
                     }
                 },
-                Input::Closed => quit = true,
+                Input::Closed | Input::Stop => quit = true,
                 Input::Stray => stats.stray += 1,
                 Input::Say(line) => say(ctl, &line),
                 Input::Tick(due) => {
@@ -127,6 +185,23 @@ pub(crate) fn run(
                         armed = None;
                     }
                 }
+            }
+        }
+
+        if quit {
+            if stopping.is_some() {
+                now_stop = true;
+            } else {
+                net.add_op(
+                    Op::stdin_named(fabric.node.clone(), b"leave\n".to_vec()),
+                    Placement::StartOf(t),
+                )
+                .map_err(|e| format!("a line for the node: {e}"))?;
+                say(ctl, "host leaving");
+                stopping = Some(Stopping {
+                    since: Instant::now(),
+                    replied: None,
+                });
             }
         }
 
@@ -152,7 +227,14 @@ pub(crate) fn run(
                 Record::Output {
                     stream: Stream::Stdout,
                     line,
-                } if e.device == fabric.node => say(ctl, line),
+                } if e.device == fabric.node => {
+                    if line.starts_with("reply command=leave ")
+                        && let Some(s) = &mut stopping
+                    {
+                        s.replied.get_or_insert_with(Instant::now);
+                    }
+                    say(ctl, line);
+                }
                 Record::Event { kind, fields } => {
                     let fields: Vec<String> =
                         fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -169,7 +251,7 @@ pub(crate) fn run(
             say(ctl, &note);
         }
 
-        if quit {
+        if now_stop || stopping.as_ref().is_some_and(Stopping::done) {
             say(ctl, &stats.line(start.elapsed()));
             return Ok(());
         }
@@ -186,8 +268,8 @@ pub(crate) fn run(
                         let _ = ticks.send(Input::Tick(at));
                     });
                 }
-                match inputs.recv() {
-                    Ok(Input::Tick(due)) => {
+                match receive(inputs, stopping.as_ref()) {
+                    Received::Input(Input::Tick(due)) => {
                         if armed == Some(due) {
                             armed = None;
                         }
@@ -196,11 +278,16 @@ pub(crate) fn run(
                         }
                         None
                     }
-                    Ok(input) => Some(input),
-                    Err(_) => Some(Input::Closed),
+                    Received::Input(input) => Some(input),
+                    Received::Quiet => None,
+                    Received::Closed => Some(Input::Closed),
                 }
             }
-            None => Some(inputs.recv().unwrap_or(Input::Closed)),
+            None => match receive(inputs, stopping.as_ref()) {
+                Received::Input(input) => Some(input),
+                Received::Quiet => None,
+                Received::Closed => Some(Input::Closed),
+            },
         };
         if let Some(input) = got {
             stats.input_wakes += 1;

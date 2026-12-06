@@ -41,9 +41,11 @@ use bramble_membership::NodeId;
 use bramble_state::{Change, Entry};
 
 use crate::apphost;
+use crate::clients::Desire;
 use crate::consumer::{Consumer, Note, Request};
 use crate::lines::event_line;
 use crate::link::Channel;
+use crate::s3::Answer;
 use crate::text::parse_value;
 
 /// The apps' prefix in the state store (they keep nothing there).
@@ -61,6 +63,8 @@ enum Asked {
 struct Command {
     word: &'static str,
     app: String,
+    /// The store interface's token, for a request that came over HTTP (decision 0052).
+    token: Option<u64>,
 }
 
 /// The apps as a consumer.
@@ -326,7 +330,24 @@ impl Apps {
                 Output::Reply { request, reply } => {
                     let command = self.commands.remove(&request);
                     let lan = command.as_ref().and_then(|c| self.lan_name(&c.app));
-                    out.push(reply_line(command, reply, lan));
+                    let token = command.as_ref().and_then(|c| c.token);
+                    let status = match &reply {
+                        Reply::NotFound => 404,
+                        Reply::Refused(Error::Invalid(_) | Error::Name) => 400,
+                        Reply::Refused(_) => 503,
+                        _ => 200,
+                    };
+                    let line = reply_line(command, reply, lan);
+                    if let (Some(token), Request::Print(text)) = (token, &line) {
+                        out.push(Request::Answer {
+                            token,
+                            answer: Answer::Desired {
+                                status,
+                                line: text.clone(),
+                            },
+                        });
+                    }
+                    out.push(line);
                 }
                 Output::Event(event) => out.push(event_of(event)),
                 _ => {}
@@ -372,6 +393,66 @@ impl Apps {
         }
     }
 
+    /// A request for desired state from the store interface (decision 0052), already found to
+    /// be the owner's: handled as the console's `app-apply`, `app-delete` or `app-status`, and
+    /// answered to `token` as well as printed.
+    pub(crate) fn desire(&mut self, now: Time, token: u64, desire: Desire) -> Vec<Request> {
+        let request = self.id();
+        let answer = |status: u16, word: &str, why: String| {
+            let line = event_line("reply", &[("command", word.to_owned()), ("refused", why)]);
+            vec![
+                Request::Answer {
+                    token,
+                    answer: Answer::Desired {
+                        status,
+                        line: line.clone(),
+                    },
+                },
+                Request::Print(line),
+            ]
+        };
+        let (input, word, app) = match desire {
+            Desire::Apply { name, text } => {
+                let named = Deployment::parse(&text).map(|d| d.name().to_owned());
+                if let Ok(named) = &named
+                    && *named != name
+                {
+                    let why = format!("the path names {name}, the Deployment {named}");
+                    return answer(400, "app-apply", why);
+                }
+                (Input::Apply { request, text }, "app-apply", name)
+            }
+            Desire::Delete(name) => (
+                Input::Delete {
+                    request,
+                    name: name.clone(),
+                },
+                "app-delete",
+                name,
+            ),
+            Desire::Status(name) => (
+                Input::Status {
+                    request,
+                    name: name.clone(),
+                },
+                "app-status",
+                name,
+            ),
+        };
+        if self.machine.is_none() {
+            return answer(503, word, "not a member".to_owned());
+        }
+        self.commands.insert(
+            request,
+            Command {
+                word,
+                app,
+                token: Some(token),
+            },
+        );
+        self.feed(now, vec![input])
+    }
+
     fn command_input(&mut self, words: &[&str]) -> Result<(Input, Command), String> {
         let args = words.get(1..).unwrap_or_default();
         let request = self.id();
@@ -391,6 +472,7 @@ impl Apps {
                     Input::Apply { request, text },
                     Command {
                         word: "app-apply",
+                        token: None,
                         app,
                     },
                 ))
@@ -402,6 +484,7 @@ impl Apps {
                 },
                 Command {
                     word: "app-delete",
+                    token: None,
                     app: (*name).to_owned(),
                 },
             )),
@@ -412,6 +495,7 @@ impl Apps {
                 },
                 Command {
                     word: "app-status",
+                    token: None,
                     app: (*name).to_owned(),
                 },
             )),

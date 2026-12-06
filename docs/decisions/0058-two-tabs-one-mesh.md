@@ -62,7 +62,7 @@ What the page's world is made of, and what a second tab joined to it may not sha
 | Each home router's MAC | `02:00:00:04:<s+1>:00` | **drawn** | the same segment: a switch learns MACs |
 | Each box's system address | `fd62:7261:6d00::<i+1>` | **drawn**: 48 bits in the system /48, then `1:<i+1>`, no group 0 | node links go there (0019); a mesh's boxes must not share one; the glossary says a real host's is drawn at install |
 | Each place's site label | `home`, `cabin` | **suffixed**: `home-<4 hex>` | replicas, copies and fronts are spread and held per label (0026, 0030): two tabs' homes must not be one site |
-| The places, boxes, visitors, app | two places, 3 + 1 boxes | stay | the world's shape; another place is a change to `world.ts`, not to the link |
+| The places, boxes, visitors, app | two places, 3 + 1 boxes | stay (since decision 0062: one place, its three boxes and the one it may add behind one home router) | the world's shape; another place is a change to `world.ts`, not to the link. Decision 0062 made a linked tab one place, so that the store's two copies are in two tabs |
 | Each LAN's addresses (`10.0.0.0/24`, `fd00:1a::/64`), the boxes' and visitors' MACs, ports, devices' names | | stay | each LAN is behind its own home router, as the two places of one tab already are, which share these ranges (0019 chose that on purpose); names are per simulator |
 | The Internet's latency | 10 ms a cable | stays | the far side's cable is one more of them |
 

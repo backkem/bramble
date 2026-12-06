@@ -25,11 +25,16 @@ the golden vectors in `crates/bramble-membership/tests/vectors/` are the check.
   | Grant id | `bramble-membership grant id` `00` |
   | Invite signature | `bramble-membership invite signature` `00` |
   | Grant set digest | `bramble-membership grant set digest` `00` |
+  | Owner's request (the store interface, below) | `bramble-membership owner request` `00` |
+  | A node's word that it is leaving (gossip, below) | `bramble-membership leaving` `00` |
+  | A node's signed incarnation (gossip, below) | `bramble-membership incarnation` `00` |
 
 ### Keys
 
 A secret key is 32 bytes, the RFC 8032 private key, supplied by the caller. A node id is the
-32-byte Ed25519 public key.
+32-byte Ed25519 public key. An **owner key** (decisions 0052 and 0059) is an Ed25519 public key
+too, held to the same rules as a node id; its secret half is held by the owner's devices and
+tools and never given to a box (no box's process or files hold it), and it is never a node.
 
 A node id is valid only if all of these hold:
 
@@ -68,9 +73,9 @@ Body:
 | Field | Bytes | Notes |
 |---|---|---|
 | version | `u8` | `1` |
-| kind | `u8` | `1` seed, `2` add, `3` remove; `0` and `4..=255` are rejected |
-| mesh | `[32]` | the mesh id. **Absent in a seed.** |
-| issuer | `[32]` | a valid node id |
+| kind | `u8` | `1` seed, `2` add, `3` remove, `4` rooted seed, `5` owner add; `0` and `6..=255` are rejected |
+| mesh | `[32]` | the mesh id. **Absent in a seed** (kinds `1` and `4`). |
+| issuer | `[32]` | a valid node id; for kinds `4` and `5`, the owner key (valid as a node id is) |
 | parent count | `u16` | `0` for a seed; at least `1` for every other kind |
 | parents | `[32]` × count | grant ids, strictly ascending (so no duplicates) |
 | payload | | by kind, below |
@@ -82,9 +87,50 @@ Payload:
 | seed | nonce `[32]`, chosen by the caller, normally random |
 | add | subject `[32]` (a valid node id), invite length `u16`, invite (an encoded invite, exactly that many bytes, which must itself decode and verify) |
 | remove | subject `[32]` (a valid node id) |
+| rooted seed | nonce `[32]`: the same wherever the owner key roots the same mesh |
+| owner add | subject `[32]` (a valid node id) |
 
 The **grant id** is `SHA-256(grant-id prefix ‖ body)`. It does not cover the signature. The
 **mesh id** is the id of the mesh's seed.
+
+Kinds `1` and `4` are both **seeds**: everything said of a seed holds for either (no parents, no
+mesh field, its id the mesh id). A seed of kind `1` founds a **claimed mesh**: its issuer is a
+node, the first member. A **rooted seed** (kind `4`, decision 0059) founds a **rooted mesh**: its
+issuer is the mesh's **owner key**, and it admits nobody. Its body holds the owner key and the
+nonce and nothing else, so the mesh id is a function of the two: whoever holds both makes the same
+seed id, with no exchange. A rooted seed is 132 bytes, an owner add with one parent 196.
+
+An **admission** is a grant set encoding (below) holding a rooted seed and one owner add whose
+parent is the seed: 341 bytes. As text, for a console's `enter`: `BRAMBLE-ADMISSION:` and the
+bytes in RFC 4648 base32, upper case, without padding, canonical as an invite's text is; at most
+4,096 characters. It names its node, so it is not a secret.
+
+### Owner secret text
+
+The owner secret as a person carries it (decision 0064, `bramble-owner`): whoever holds it owns
+the mesh. It is never typed to a box: the owner's tool (the page, `brambled ctl <dir> enter
+<file>`) makes each box's admission from it and types that.
+
+```text
+BRAMBLE-OWNER-SECRET:<base32 of body>                     81 characters, one line
+body  = 01 ‖ S (32 bytes) ‖ check (4 bytes)                37 bytes
+check = SHA-256("bramble-owner secret text" ‖ 00 ‖ 01 ‖ S)[0..4]
+```
+
+Base32 as an admission's text. Canonical: any other string is refused (too long, locked, not the
+prefix, characters or spare bits, version, length, check, in that order). From `S`, with HKDF as
+RFC 5869 with SHA-256 and the salt `bramble-owner-v1`:
+
+| What | Bytes |
+|---|---|
+| owner key `O` | the RFC 8032 public key of `S` |
+| mesh nonce | `SHA-256("bramble-owner mesh nonce" ‖ 00 ‖ O)` |
+| the mesh | the rooted seed of `O` and that nonce; its admissions have the seed alone as parent |
+| signaller root | `HKDF(IKM = S, info = "signaller root")`, 32 bytes: the root of the signaller's rooms |
+| from a passkey | `S = HKDF(IKM = P, info = "owner secret")`, `P` the PRF output of the input `bramble/v1/owner` |
+
+A text locked by a passphrase begins `BRAMBLE-OWNER-SECRET-LOCKED:`; its form is in decision 0064
+and not built. Vectors: `crates/bramble-owner/tests/vectors/`.
 
 A grant is stored and forwarded as the bytes it arrived as; it is never re-encoded.
 
@@ -124,12 +170,16 @@ Every other grant `g` is admissible in the set of mesh `M` if:
 2. `g.mesh = M`. (A second seed is another mesh.)
 3. All of `g`'s parents are in the set. A node that lacks some answers with their ids.
 4. No parent of `g` is an ancestor of another parent of `g`.
-5. `g`'s issuer is a member of `resolve(past(g))`, where `past(g)` is the set of all ancestors
-   of `g`, which is itself a valid grant set.
+5. `g`'s issuer had authority in `past(g)`, the set of all ancestors of `g` (itself a valid grant
+   set): a node issuer is a member of `resolve(past(g))`; an owner key issuer (an owner add) is
+   the owner key the set's rooted seed names. In a claimed mesh every owner add is refused.
 6. By kind:
    - **add:** the invite's mesh is `M`; the invite's issuer is a member of `resolve(past(g))`;
      and in `resolve(past(g))` the invite's token has admitted no node other than `g`'s
      subject (see "Tokens" below).
+   - **owner add:** nothing more: no invite, no member asked.
+   - **add** and **owner add**, in a rooted mesh: the subject is not the owner key. The owner is
+     never a node.
    - **remove:** not accepted yet. Its rule comes with the removal rung.
 
 If a node already holds a grant with `g`'s id but other signature bytes, it keeps whichever of
@@ -152,14 +202,17 @@ each other can both use one token.
 **Causal pass.** Visit `S` in canonical order. For each grant `g`, let `before(g)` be the
 nodes admitted by effective grants among `g`'s ancestors. Then:
 
-- a seed is effective and admits its issuer;
+- a seed of a claimed mesh is effective and admits its issuer; a rooted seed is effective and
+  admits nobody;
+- an owner add is effective and admits its subject;
 - an add is effective if its issuer is in `before(g)` and its invite's issuer is in
   `before(g)`; it admits its subject;
 - a remove is not effective (none are accepted yet).
 
-The **members** are the nodes admitted by effective grants: the seed's issuer and the subjects
-of effective adds. Admitting an existing member again changes nothing. Until removal exists,
-every admissible grant is effective, so a set's members only grow as the set grows.
+The **members** are the nodes admitted by effective grants: a claimed mesh's first node and the
+subjects of effective adds and owner adds. A rooted seed alone has no members. Admitting an
+existing member again changes nothing. Until removal exists, every admissible grant is effective,
+so a set's members only grow as the set grows.
 
 Effectiveness depends on the whole set and can change as the set grows (once removal exists);
 admissibility does not. A grant that is admissible but not effective stays in the set: it is
@@ -279,7 +332,7 @@ no more after that, which keeps every message it sends below the limit.
 ### Messages
 
 Every message starts with version `2` and a kind byte. Other versions, and kinds `0` and
-`8..=255`, are rejected. (Version `1` was the same but for heartbeats, whose beats carried no
+`10..=255`, are rejected. (Version `1` was the same but for heartbeats, whose beats carried no
 age.)
 
 | Kind | Name | Fields after version and kind |
@@ -291,6 +344,8 @@ age.)
 | `5` | heartbeat | digest `[32]`, count `u16`, then count × (node id `[32]`, incarnation `u64`, counter `u64`, age `u32`), strictly ascending by node id; every node id must be valid |
 | `6` | join | `u16` length, then an invite, which must decode and verify |
 | `7` | refused | reason `u8`: `1` token used, `2` inviter unknown, `3` wrong mesh, `4` not a member, `5` other; other values are rejected |
+| `8` | leaving | node id `[32]`, incarnation `u64`, signature `[64]` (106 bytes in all); see "Leaving" |
+| `9` | incarnation | node id `[32]`, incarnation `u64`, signature `[64]` (106 bytes in all); see "Signed incarnations" |
 
 A message that does not decode is dropped, with no effect at all.
 
@@ -300,7 +355,7 @@ Each side's first message on a link is a hello. Its mesh is the mesh the sender 
 of, or the mesh of the invite it holds, or absent. Its digest is the grant set digest of the
 grants the sender holds for that mesh (its grant set, or what it has gathered while joining),
 or absent if it holds none. A node says hello on every link again when its mesh changes: after
-a claim, or after a join command for a different mesh.
+a claim, an `enter` (decision 0059), or a join command for a different mesh.
 
 A peer is **of this mesh** if its last hello named this node's mesh. Anything but a hello that
 arrives before the peer's first hello is dropped. On a hello:
@@ -308,7 +363,10 @@ arrives before the peer's first hello is dropped. On a hello:
 - If it names another mesh, a member closes the link. If it names another mesh or none,
   nothing else happens.
 - If it names this node's mesh and is not the peer's first hello, the node sends a digest
-  message, since the peer has not had it.
+  message, since the peer has not had it. It does the same on a first hello when its own digest
+  is not the one it last gave that peer (in its hello or a digest message) and the peer's hello
+  does not carry it: the node's grants changed while the hellos crossed, as when a node that was
+  joining became a member through another link, and a peer that holds no grants would never ask.
 - If both are members, as this node sees it, the node sends the peer a heartbeat at once.
 - Then the sync and join rules below apply.
 
@@ -354,12 +412,17 @@ A member takes a heartbeat's vector only from a peer that is a member in its vie
 in it counts from any peer of the mesh). For each entry:
 
 - an entry for a node that is not a member, in the receiver's view, is ignored;
-- an entry for the receiver itself that is later than its own current beat means it booted
-  from state older than its last boot: it sets its incarnation to that entry's incarnation
-  plus one and its counter to 0, and persists (whatever the entry's age);
-- an entry whose age is `2^32 − 1` is ignored;
+- an entry for the receiver itself of its current incarnation and a later counter (one said for
+  it, or from its own earlier life when it booted from older state) moves it to its next
+  incarnation, counter 0, persisted, whatever the entry's age; an entry of a later incarnation
+  of its own is ignored (a later incarnation of its own comes only as its own signed
+  incarnation, below);
+- an entry whose age is `2^32 − 1` is ignored, and so is an entry of an incarnation later than
+  the signed incarnation the receiver holds of that member, or of a member whose signed
+  incarnation it holds none of (decision 0065);
 - otherwise the entry's beat rose `age` ms before now. If its beat is later than the one held
-  for that node (or none is held), the node holds the beat and that moment. If it is the same
+  for that node (or none is held), the node holds the beat and that moment, and notes now, on its
+  own clock, as the member's **rise**. If it is the same
   beat and that moment is earlier than the one held, the node keeps the earlier moment. A
   lower beat, or the same beat with a later moment, changes nothing.
 
@@ -373,25 +436,30 @@ handed back to it by a peer, a little younger for the trip, changes nothing.
 The health of each other member, with intervals `heartbeat`, `suspect` and `down` (defaults
 1,000, 5,000 and 15,000 ms; they must satisfy `0 < heartbeat < suspect < down`):
 
-| Since the beat last rose | Health |
+| The member's beat | Health |
 |---|---|
-| less than `suspect` | `up` |
-| at least `suspect`, less than `down` | `suspect` |
-| at least `down`, or it has not risen since this node booted or learned of the member | `down` |
+| rose less than `suspect` ago | `up` |
+| rose at least `suspect` ago, and its last rise here less than `down` ago | `suspect` |
+| its last rise here at least `down` ago, or no beat since this node booted or learned of the member, or it said it left (below) | `down` |
+
+`down` is a node's own observation (decision 0065): what others say of a beat's age can make a
+member `suspect`, never `down`. One member, or anyone who can put bytes on a link (a link has no
+integrity after its exchange), can say what it likes about another's beats; it can make it
+`suspect`, which moves no copy, never `down`, which does (decision 0063).
 
 A node's own health is always `up`. Health is derived: it is never persisted, and it never
 changes membership.
 
-A beat that arrives already older than `suspect` or `down` makes its member `suspect` or
-`down`, not `up`.
+A beat that arrives already older than `suspect` makes its member `suspect`, not `up`.
 
 Bounds. A heartbeat's **delay** on one hop is the time from the moment its sender made it to
 the moment its receiver took it in (both on the hosts' clocks), and a beat's delay to a node is
 the sum along the chain of heartbeats that brought it. If member `x` falls silent at `T` (sends
-nothing after `T`), then no node sees `x` `up` from `T + suspect + D` on, and every node sees
-it `down` from `T + down + D` on, where `D` is the greatest delay of any beat of `x` the node
-was handed. This holds whatever links come and go and whoever restarts meanwhile: a
-reconnection hands over old beats, but at their age. With hops of at most `L` ms and a chain of
+nothing after `T`), then no node sees `x` `up` from `T + suspect + D` on, where `D` is the greatest
+delay of any beat of `x` the node was handed, and a node sees it `down` from `A + down` on,
+where `A` is when it took the last beat of `x` (`A ≤ T + D` where beats reach it as they rise;
+later for a node that learned of `x`, or restarted, since). This holds whatever links come and
+go and whoever restarts meanwhile: a reconnection hands over old beats, but at their age. With hops of at most `L` ms and a chain of
 at most `h` hops, `D ≤ h·L`.
 
 Reach. A relay passes beats on at its own heartbeat, so a beat ages by up to a heartbeat
@@ -404,10 +472,77 @@ it `up` by `R + h·(heartbeat + L)`. Farther away, a live member may look `suspe
 then, because its beats are that old when they arrive; it is not `down` while
 `(h + 1)·heartbeat + h·L < down`.
 
+The first time a node hears of a member (a beat, or a word that it is leaving), it reports the
+member's health even when it is unchanged, so that its caller can tell a member heard of from
+one never heard of (decision 0063).
+
+### Signed incarnations
+
+A member signs (decision 0065), with its node key under the incarnation domain, the mesh id
+`[32]`, its node id `[32]` and its incarnation `u64` (72 bytes), and sends this **signed
+incarnation** (kind 9) on each link to a member before its first heartbeat of that incarnation
+on it. A node takes one from a peer whose `hello` named this mesh, about a member other than
+itself, if it is later than the one it holds of that member and verifies; it holds the latest,
+and sends the same bytes on to every other link to a member but the member's own, once. One
+about a node that is not a member in its view yet is kept, verified, until it is one (at most
+as many as the grant set's bound). A node sends every signed incarnation it holds, and the
+words of leaving it holds, to a peer when that peer's `hello` names this mesh, and again when
+that peer's digest changes (it may count members now that it did not before).
+
+About itself, a signed incarnation later than its own means the node booted from state older
+than its last boot: it moves past it, to the next incarnation, counter 0, persisted. An
+incarnation at the maximum is never moved past: the node reports it (`IncarnationSpent`), and a
+stored incarnation at the maximum refuses to boot.
+
+Others can relay a member's incarnation, never mint one, so no entry can raise a member's
+incarnation beyond what it signed, nor leave it unable to move past one.
+
+### Leaving
+
+A member about to stop (a box shutting down, a page being hidden) may say so (decision 0063).
+Its word is a leaving message: its node id, its current incarnation, and its signature, by its
+node key under the leaving domain, over the mesh id `[32]`, the node id `[32]` and the
+incarnation `u64` (72 bytes). It sends the word on every link to a member, raises its
+incarnation by one and persists, and is then **quiet** for the `down` interval: it sends no
+heartbeat, and reports no member `down` by a word of leaving (it still passes such words on,
+below). After that it beats with its new incarnation.
+A node does it on its console line `leave`, and answers `reply command=leave incarnation=<n>
+quiet-ms=<down>`, `n` the incarnation it left; `brambled` does it on every orderly stop.
+
+A member takes a leaving message only from a peer that is a member in its view, about a member
+other than itself, with an incarnation later than any word it holds of that member and not
+earlier than the incarnation of the beat it holds, and only if the signature verifies. Anything
+else is dropped, with no effect. Taking it, the node holds the word and sees the member `down`
+while its beat is of that incarnation or earlier (a later beat, from the member's next boot or
+the end of its quiet, makes it `up` again by the rules above), and sends the same bytes on to
+every other link to a member but the member's own: once per node, so a word crosses each link
+at most once each way. On a new link to a member (its `hello` naming this mesh, from a
+member), a node sends the words it holds of members whose beat is still of that incarnation
+or earlier.
+
+Only the member itself can make its word, so no member can make a word of another's leaving; a
+word replayed after the member's next beat is dropped. Health is protected since decision 0065
+("Health" and "Signed incarnations", above): a heartbeat entry is still not signed and is taken
+from any member peer, but no entry raises a member's incarnation beyond what it signed, and no
+entry makes a member `down`. What a member, or anyone on the path of a link, can still do with
+entries is make another member `suspect` (which moves no copy), make it move to its next
+incarnation (once per forged later counter), and keep a member that has stopped looking alive
+(by forging later beats of it), so that no box covers for its copies; the last is open to path
+attackers until links have integrity (R5), and to members that lie until a member can be
+removed (R7). Links carry no integrity after their exchange
+(the links are not encrypted, decision 0021), but the signature does: a word altered or made up
+on the path does not verify. Leaving changes no membership: the member is `down`, as if it had
+vanished, only sooner.
+
 ### Joining
 
-- **Claim** (unclaimed node): founds a mesh with a seed grant from a caller-supplied nonce,
-  drops any pending invite, persists, says hello again.
+- **Claim** (unclaimed node): founds a mesh with a seed grant from a caller-supplied nonce, drops
+  any pending invite, persists, says hello again.
+- **Enter** (decision 0059): given a grant set, typically an admission. On a node in no mesh, if
+  the set counts it a member, it becomes a member holding the set (a pending invite is dropped),
+  raises its members and `joined`, persists and says hello again; otherwise it is refused and
+  nothing changes. On a member of the same mesh the grants are inserted, parents first, within
+  the bound on grants; on a member of another mesh it is refused.
 - **Invite** (member): signs an invite with a caller-supplied token id and returns it.
 - **Join** (unclaimed node): stores the invite as pending, replacing any other, persists, and
   says hello again if the mesh changed. Every link's join state is reset.
@@ -461,6 +596,12 @@ it.
 
 An idle member with `p` member peers in a mesh of `n` members sends `p` heartbeats per
 interval, each at most `36 + 52·n` bytes, and nothing else.
+A member sends its signed incarnation (106 bytes) once per link and incarnation, and each other
+member passes a new one on at most once per link; a new link, or a peer whose digest changed,
+is sent one per member held (decision 0065).
+A member that leaves sends one leaving message (106 bytes) per link to a member, and each
+other member passes it on at most once per link; a new link to a member carries one per member
+that left and is `down` since.
 
 ## State
 
@@ -747,14 +888,20 @@ object's **chosen** boxes. Placement depends on the members, the reserve set and
 only, never on health.
 
 A node that has seen a chosen box `down` for `stand_in` (30 s by default) counts the first
-`copies` eligible boxes that it has not seen down that long: the **active** boxes. An object's
-**holders**, as a node sees them, are its chosen and its active boxes. A box that is a holder in
-its own view should keep a copy.
+`copies` eligible boxes that it has not seen down that long: the **active** boxes. A member is
+**missing** to a node once gossip has reported it `down` (a word of leaving included), or once
+the node has not heard of it for `unheard` (15 s by default) since it learned of it; reports of
+one instant are taken together, once it has passed. While some other member is not `down` in its
+view, a node counts the first `copies` eligible boxes that are not missing (or long down): the
+**covering** boxes (decision 0063). A covering box that is neither chosen nor active takes a
+**surplus copy** at once, and lets it go by the rule below when the chosen box confirms its own
+again. An object's **holders**, as a node sees them, are its chosen, active and covering boxes. A
+box that is a holder in its own view should keep a copy.
 
 **Sites** (decision 0026). Members may state a site label in their node facts. The ranking is
 then split into one queue per label, each in ranking order, the queues ordered by their best
-box; members that state none share the queue of no label. Chosen and active boxes are taken from
-the queues in rounds, the next box of each queue in turn, a skipped box giving its place to the
+box; members that state none share the queue of no label. Chosen, active and covering boxes are
+taken from the queues in rounds, the next box of each queue in turn, a skipped box giving its place to the
 next of its own queue in the same round. Where no member states a site there is one queue, and
 placement is the ranking. `safe` counts confirmed copies wherever they are, on a box in reserve
 too. So no box in reserve is chosen or active while a box of its site that is not, and not
@@ -861,11 +1008,80 @@ address. It is not a protocol among nodes: a request is handed to the node's own
 as an owner's command is. The decisions are in `docs/decisions/0013-store-over-http.md`, and for
 `Content-Type` and listing in `docs/decisions/0014-content-types-and-listing.md`.
 
-**There is no authentication.** Any device that can reach the address reads, overwrites and
-deletes every object reachable over HTTP. `Authorization` is ignored. One rule of reach holds
+**Who may ask** is in "Who may ask", below (decision 0052): the owner anything, an app's
+replica its own bucket, anyone else a read from the LAN. One rule of reach holds before it
 (decision 0017): a client whose address lies in the mesh's app prefix ("App network") is served
 only if it lies in this box's own subnet (its own replicas); any other is answered
-`403 AccessDenied` and closed. Clients on the LAN are served as before.
+`403 AccessDenied` and closed.
+
+### Who may ask
+
+Implemented by `crates/bramble-access` (signing, checking, the rule, the replay memory) and
+`clients.rs`. Decision 0052.
+
+**A signed request** carries three fields, in the shape of S3's Signature Version 4:
+
+| Field | Value |
+|---|---|
+| `x-amz-date` | the signer's clock, `YYYYMMDDTHHMMSSZ` (UTC, 1970 to 9999, exactly that form) |
+| `x-amz-content-sha256` | the body's SHA-256 in lower-case hex, or `UNSIGNED-PAYLOAD` (not on a `PUT`) |
+| `Authorization` | `<algorithm> Credential=<id>/<day>/<region>/s3/aws4_request, SignedHeaders=<names>, Signature=<hex>` |
+
+The **canonical request** and the **string to sign** are Signature Version 4's: the method;
+the path percent-decoded and encoded again (every byte but `A-Z a-z 0-9 - _ . ~ /` as `%XX`,
+upper-case); the query's parameters decoded, encoded again the same way (`/` too), sorted by
+name and then value, each `name=value`, joined by `&`; each signed field as `name:value` (the
+values of fields of one name joined by `,`, each trimmed and its runs of spaces made one); the
+signed names joined by `;`; the `x-amz-content-sha256` value. The string to sign is the
+algorithm, the `x-amz-date`, the scope (`<day>/<region>/s3/aws4_request`) and the lower-case
+hex SHA-256 of the canonical request, joined by line feeds. `SignedHeaders` must hold `host`,
+`x-amz-content-sha256` and `x-amz-date`, in lower case, ascending, each once; `<day>` must be
+`x-amz-date`'s first eight digits; any region is taken. A signed request whose `Host` is an
+address (with or without a port) must name one of the box's own addresses: its interfaces',
+its system address, the one its replicas reach its store at; a name is taken as it is.
+
+| Algorithm | Who | Signature |
+|---|---|---|
+| `BRAMBLE1-ED25519` | the owner; `<id>` is the owner key the rooted seed names, in hex | 128 hex digits: Ed25519 over the owner-request prefix (`bramble-membership owner request` `00`) and the string to sign |
+| `AWS4-HMAC-SHA256` | an app's replica; `<id>` is its key's id | 64 hex digits: Signature Version 4's HMAC-SHA256 chain (`AWS4` and the secret, the day, the region, `s3`, `aws4_request`) over the string to sign |
+
+A box takes a signature whose `x-amz-date` is within **15 minutes** of its own wall clock. A
+`PUT` or `DELETE` signature, and one for desired state, is taken **once**: the box remembers
+each (its `Authorization` value's SHA-256) until it is 15 minutes old, at most 4,096 at once,
+and refuses one dated at or before the second the box started. A presigned URL (`X-Amz-Algorithm`
+or `X-Amz-Signature` in the query) is `501 NotImplemented`.
+
+**App keys.** The app host gives each replica it starts a key, in its configuration:
+`app.bramble.access-key-id` (the replica's name) and `app.bramble.secret-access-key` (32 bytes of
+the box's random source, 64 lower-case hex digits). The box holds it while the replica runs and
+no other box ever does. It is for the **bucket named as the app**, and, in the bucket `apps` (app
+places, decisions 0046 and 0047), for the keys that start with `<app>.` or `<app>-`: its places,
+pointer and records (decision 0052, its addendum).
+
+**The rule** (`bramble_access::allows`):
+
+| Who | Reads (`GET`, `HEAD`, listing) | Writes (`PUT`, `DELETE`) | Desired state (`/_apps/…`) |
+|---|---|---|---|
+| the owner | every bucket | every bucket | yes |
+| an app's key | its bucket; its keys in `apps` | its bucket; its keys in `apps` | no |
+| unsigned, from the LAN | every bucket | no | no |
+| unsigned, from the app network | no | no | no |
+
+Refusals: `400 AuthorizationHeaderMalformed` (the `Authorization` field or what it covers cannot
+be read); `403 AccessDenied` (no `x-amz-date`, a `PUT` without its body's hash, not allowed by the
+rule, a signature taken before or dated before the box started); `403 InvalidAccessKeyId` (not
+the rooted seed's owner key, nor a key this box issued); `403 SignatureDoesNotMatch`; `403
+RequestTimeTooSkewed`; `503 SlowDown` (the box remembers as many signatures as it may).
+
+### Desired state
+
+`PUT /_apps/<name>` with the Deployment's JSON as its body (at most 16 KiB; its
+`metadata.name` must be `<name>`), `DELETE /_apps/<name>` and `GET /_apps/<name>` are the
+console's `app-apply`, `app-delete` and `app-status`, taken only with the owner's signature.
+`_apps` is a first segment no bucket can have. The answer's body is the `reply` line the console
+would print (`text/plain`): `200` (`applied=yes`, `deleted=yes`, or the status), `404` (the map
+holds no such app), `400` (the Deployment refused, by path, or a name that is not the path's),
+`503` (the box cannot write desired state).
 
 ### Requests
 
@@ -1108,7 +1324,8 @@ writes, stops, starts, replies, events. A host:
   box's node id, 64 hex digits) and, when the node's config sets `apps-store`,
   `app.bramble.store` (the socket address at which the replica reaches its own box's store
   interface, `[fd00:1a::1]:8080`), and when the box states a site label, `app.bramble.site`
-  (the label, `cabin`; decision 0028). A template whose `env` sets any key under `app.bramble.`
+  (the label, `cabin`; decision 0028), and its app key, `app.bramble.access-key-id` and
+  `app.bramble.secret-access-key` ("Who may ask", decision 0052). A template whose `env` sets any key under `app.bramble.`
   fails to start. A replica ignores facts it does not know, so more may be added.
 - **Ready**: a TCP connection to the template's first port is accepted (probed every 200 ms,
   300 ms each); not ready within 30 s is failed. A first port over UDP is ready once the device
@@ -1262,6 +1479,11 @@ inside it.
   contact's outer address as its one candidate, a route to the contact's system address
   (`<address>/128 tunnel contact`); and dials the contact's system address. If the tunnel fails
   (no answer for the router's 20 rounds of 100 ms), it is removed and added again 5 s later.
+  A contact may also be given at run time, with the line `contact <the same text>` (decision
+  0059): kept from then on as a configured one, the tunnel added at once if the router is
+  programmed, then the dial. Answered `reply command=contact contact=<node id>`, or `refused=`
+  for a text that is not canonical, a box with no system address, or another contact still
+  being tried.
 - Transit addresses of tunnel ends: `fd`, the first 14 bytes of the box's node id, and 1
   (`entry`) or 2 (`contact`), a /128. They name the tunnel's end only.
 - A box with a contact has a router before it is a member: without port 1's address and without
@@ -1302,9 +1524,14 @@ inside it.
   contact through its own home router) removes its contact tunnel, for good, once it is a member
   (decision 0026).
 - **Paths.** Each member with a pair tunnel is routed (its system address as a /128) over that
-  tunnel while it is up (`direct`), else over the pair tunnel to the **relay**: the member of
-  lowest node id that has a `given` endpoint and whose pair tunnel is up (`relay`), else not at
-  all (`none`). These routes go with the router (`tunnel-routes` of `bramble:node/fabric`'s
+  tunnel while it is up (`direct`), else, by a box with no outer address, over the pair tunnel
+  to the **relay**: the member of lowest node id that has a `given` endpoint and whose pair
+  tunnel is up (`relay`), else not at all (`none`). A box with an outer address never relays
+  (decision 0062): its path is `direct` or `none`, and with `none` the entry tunnel's route for
+  the system prefix carries the member's packets (to the newcomer that came in by it). So a
+  packet's path ends within two hops and never returns to a box it left. A box may have both an
+  outer address and a contact: it joins through the contact and keeps its own entry tunnel once a
+  member. These routes go with the router (`tunnel-routes` of `bramble:node/fabric`'s
   `router`, after the tunnels' own in the same `routes-replace`), programmed at once when a path
   changes, without the 500 ms gap. Each change: `path peer=<node id> via=direct tunnel=<name>`,
   `via=relay relay=<node id> tunnel=<name>` or `via=none`. A member whose path opened is dialed

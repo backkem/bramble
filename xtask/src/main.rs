@@ -767,6 +767,22 @@ fn web() -> Result<()> {
             copy(&path, &vectors.join(path.file_name().unwrap_or_default()))?;
         }
     }
+    // `bramble-owner`'s, which the page's owner key is checked against (`web/test/owner.mjs`,
+    // decision 0064): the page makes its texts, meshes and admissions itself, with WebCrypto.
+    let owner = vectors.join("owner");
+    fs::create_dir_all(&owner)?;
+    let from = ws
+        .root
+        .join("crates")
+        .join("bramble-owner")
+        .join("tests")
+        .join("vectors");
+    for entry in fs::read_dir(&from)? {
+        let path = entry?.path();
+        if path.extension() == Some(OsStr::new("txt")) {
+            copy(&path, &owner.join(path.file_name().unwrap_or_default()))?;
+        }
+    }
 
     // wasmnet's browser binding, compiled with the page's own sources (beside them: it imports
     // the kit by a path relative to itself), and its host kit.

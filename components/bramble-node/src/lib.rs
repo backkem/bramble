@@ -85,10 +85,14 @@
 //! With `http` set in its config, the node also serves its store to clients over HTTP/1.1 in
 //! the shape of S3: `PUT`, `GET`, `HEAD` and `DELETE` on `/<bucket>/<key>`, a `PUT` answered at
 //! `stored` or, with `x-bramble-wait: safe`, at `safe`. It is a way in to the store consumer
-//! beside the commands on stdin, not a protocol among nodes. **It has no authentication**: any
-//! device that reaches the address can read, overwrite and delete every object. [`http`] reads
-//! request heads; the mapping to the store is `s3.rs`; [`clients`] keeps the connections and
-//! states their bounds. The repository's `docs/protocol.md` ("Store interface") has the
+//! beside the commands on stdin, not a protocol among nodes. **Who may ask** is
+//! `bramble_access`'s rule (decision 0052): a write, a delete or a change to desired state must
+//! be signed by the owner key the rooted seed names, or by an app's key for its own bucket; a
+//! request without a signature may read from the LAN, every bucket, and do nothing else; a mesh
+//! with no owner key (a claimed one) takes no write from the LAN at all. The signature guards this
+//! interface only: the console on stdin, and the members through the shared map, are not asked
+//! for it. [`http`] reads request heads; the mapping to the store is `s3.rs`; [`clients`] keeps
+//! the connections, checks who asks and states their bounds. The repository's `docs/protocol.md` ("Store interface") has the
 //! requests and answers.
 //!
 //! # The app network
@@ -130,7 +134,8 @@
 //!
 //! | command | answered by | does |
 //! |---|---|---|
-//! | `claim`, `invite`, `join <invite>` | gossip | found a mesh, issue an invite ([`invite_text`]), join |
+//! | `claim`, `invite`, `join <invite>`, `enter <admission>`, `id` | gossip | found a mesh, issue an invite ([`invite_text`]), join, enter with an admission ([`admission_text`], decision 0059); this node's id and mesh, for the owner's tool that makes its admission off the box (decision 0064). A line holding an owner secret is refused whole, and not repeated |
+//! | `leave` | gossip | say to every linked member, in a word signed by this node's key that each passes on once, that this node is about to stop: they see it `down` at once and cover for its copies (decision 0063). Answered `reply command=leave incarnation=<the one it left> quiet-ms=15000`; the node is then quiet for that long (no heartbeat), and takes every later line as usual. A host that stops sends it first; one that does not stop is `up` again after the quiet time |
 //! | `put <key> <value>`, `delete <key>` | state | write the shared map (members only) |
 //! | `fill <prefix> <from> <count> <value>` | state | put `count` keys, `prefix` and six-digit numbers from `from`, in one write |
 //! | `get <key>` | state | read one key |
@@ -144,6 +149,7 @@
 //! | `endpoint-delete <app> <replica>` | net | withdraw one |
 //! | `appnet` | net | this box's subnet and transit address, its routes, the endpoints it knows and how many are live |
 //! | `front-set <site> <a.b.c.d/len>`, `front-delete <site>` | net | set or remove a site's service address in the shared map (`-` for the boxes that state no site; decision 0030) |
+//! | `contact <node id>@[<system address>]:<port> via <outer address>` | net | a box at another place, given at run time and kept as config `contact` keeps one from the boot: its contact tunnel, and a dial of its system address (decision 0059) |
 //! | `front` | net | this box's site, its service address, who holds its front in this box's view, whether this box does, and the names its front holds |
 //! | `app-apply <document>` | apps | apply a Deployment: its JSON in the text form of [`text`], one word, every byte kept (a document of many lines has `%0A` for its line ends) |
 //! | `app-delete <name>`, `app-status <name>` | apps | delete an app; how it stands, as this box sees it |
@@ -157,7 +163,7 @@
 //! | `listening` | `address`, and `for=http` for the store interface's |
 //! | `http` | `client`, `remote`, `method`, `target`, `status`, `ack` (a put's), `close=yes`: one line per answer of the store interface |
 //! | `booted` | `node`, `stored` (`yes`, or `no` for a new key), `entries` (records of the shared map), `objects` (on the object disk) |
-//! | `reply` | `command`, then what it gave: `mesh`, `invite`, `version` and `writer`, `keys` `first` `last`, `value`, `digest` `count` `member`; for objects `key` and `hash` `size` (found), `absent=yes`, `unavailable=<hash>`, `deleted=yes`, or `held` `bytes`; or `refused` |
+//! | `reply` | `command`, then what it gave: `mesh`, `invite`, `incarnation` and `quiet-ms` (`leave`), `version` and `writer`, `keys` `first` `last`, `value`, `digest` `count` `member`; for objects `key` and `hash` `size` (found), `absent=yes`, `unavailable=<hash>`, `deleted=yes`, or `held` `bytes`; or `refused` |
 //! | `stored` | `key`, `hash`, `size`: a put's first acknowledgement (durable here, and in the index) |
 //! | `safe` | `key`, `hash`: a put's second acknowledgement (two boxes, this one counted, hold it) |
 //! | `replicated`, `dropped`, `unavailable` | `hash`: this box took a copy; let one go; should hold one that no linked box has |
@@ -210,6 +216,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod admission_text;
 pub mod apphost;
 mod apps;
 pub mod clients;

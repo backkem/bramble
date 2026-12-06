@@ -147,6 +147,15 @@ pub enum Reach {
     /// Through a reachable box of the mesh, its contact (config `contact`'s text): a newcomer at
     /// another site.
     Contact(String),
+    /// Both: reachable at its outer address, as [`Reach::Outer`], and joining through a contact,
+    /// as [`Reach::Contact`]: the reachable box of a place that joins a mesh founded elsewhere (decision
+    /// 0062).
+    Both {
+        /// Its outer address.
+        outer: String,
+        /// Its contact's text.
+        contact: String,
+    },
 }
 
 /// A cable a host makes: `(device, port)` to `(device, port)`.
@@ -293,6 +302,10 @@ pub fn wiring(place: &Place, parts: &Parts) -> Result<Wiring, Refused> {
         Reach::Lan => {}
         Reach::Outer(outer) => set(node_key("outer"), outer.clone()),
         Reach::Contact(contact) => set(node_key("contact"), contact.clone()),
+        Reach::Both { outer, contact } => {
+            set(node_key("outer"), outer.clone());
+            set(node_key("contact"), contact.clone());
+        }
     }
 
     // Its fabric: the router the node makes, its segments, and its replicas' images.

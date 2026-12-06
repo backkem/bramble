@@ -46,6 +46,11 @@ Every crate is written to be read by a stranger.
   encoding per value, and decoding rejects the rest. Golden vectors are checked in.
 - **Untrusted input never panics.** Decoders and message handlers return errors. No `unwrap`,
   `expect`, indexing or arithmetic that can overflow on bytes from outside.
+- **No unsafe code**, but for what a system makes unavoidable: the components' generated
+  bindings, and the host, where a system's own calls live (`brambled`'s `signals` module, the
+  one module of hand-written unsafe code: two system calls declared by hand, each with its
+  safety comment; its Unix half is checked by sending signals to a box, its Windows half by no
+  test; decision 0063). Everything else stays `forbid`.
 - **Tests state laws**, not examples only: property tests for algebraic laws and round trips,
   plus a few readable examples that double as documentation.
 - **Dependencies:** a high-quality dependency is welcome where it carries real weight
@@ -57,7 +62,8 @@ Every crate is written to be read by a stranger.
 
 ## Checks
 
-A change is done when these pass. The `ci` workflow runs them on every push and pull request.
+A change is done when these pass. The `ci` workflow runs them on every push to `main` and on
+pull requests (the page's checks it does not run are named below).
 
 The component build needs `wac` and `wasm-tools` on `PATH`, and `wasmtime` for the tests run as
 wasm, at the versions the wasmnet revision uses:
@@ -79,8 +85,11 @@ done
 cargo run -p xtask -- build
 # Includes `brambled`'s checks (`crates/brambled`, decision 0053), which start native processes
 # on the loopback address with the composed node from target/components/: boxes that claim and
-# join, one refused, one killed and seen `down`, one back from its files, one moved by a copy of
-# its directory, files damaged on purpose, `ctl`, and three boxes given no address that find each
+# join, one refused, one killed and seen `down`, one stopped with `host quit` and seen `down` at
+# once with its copy taken (decision 0063), one back from its files, one moved by a copy of
+# its directory, files damaged on purpose, `ctl` (a box entering a mesh rooted at an owner key
+# through it, decision 0059; two boxes entering one mesh from one key file by `ctl enter`, the
+# key in nothing they wrote, decision 0064), and three boxes given no address that find each
 # other by a hello on loopback multicast and by mDNS (decision 0054), and three boxes each with
 # its app space (decision 0057): Pages applied through one box's console runs on two, one is
 # killed and the third stands in (about 2.5 min); `bramble-box`'s laws and vectors; and
@@ -88,7 +97,7 @@ cargo run -p xtask -- build
 cargo test --workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 # The protocol crates and the components also run their tests as wasm, inside wasmtime:
-for p in bramble-membership bramble-gossip bramble-state bramble-store bramble-apps \
+for p in bramble-membership bramble-owner bramble-access bramble-gossip bramble-state bramble-store bramble-apps \
          bramble-facts bramble-appnet bramble-fabric bramble-front bramble-mdns bramble-disk \
          bramble-node bramble-client bramble-app-pages bramble-app-noticeboard \
          bramble-terminal karyon-wasi; do
@@ -113,13 +122,17 @@ pnpm run test:tabs
 # relay, which the check starts there. Nothing beyond loopback. Build again without BRAMBLE_RELAY
 # afterwards.
 node scripts/signaller.mjs --relay && BRAMBLE_RELAY=http://127.0.0.1:47843 pnpm run build && pnpm run test:signaller
-# A passkey finds the tabs (decision 0061), its own command, on the same build: Chrome's virtual
-# authenticator stands for the passkeys. Nothing beyond loopback.
+# "Expand mesh" (decision 0064), its own command, on the same build: a key copied, imported and
+# downloaded, and from a passkey (Chrome's virtual authenticator); one mesh per key, the note
+# kept as tabs close (decision 0062); the key never shown on the page; the confirmation while a
+# tab holds objects nowhere else. Nothing beyond loopback. Screenshots at a phone's width in shots/.
 pnpm run test:passkey
 ```
 
-The `ci` workflow runs all of these but `test:tabs` and `test:signaller`, which are run by hand
-when the page's link changes.
+The `ci` workflow runs all of these but `test:tabs`, `test:signaller` and `test:passkey`, which
+are run by hand when the page's link or its key change; `test:passkey` holds the check that the
+key is never shown on the page. The `pages` workflow, which publishes the page, runs `pnpm test`
+only before it does.
 
 The seeded simulator, the scenario tests on wasmnet and the measures that the decision records
 cite are kept in the development tree and are not part of these checks yet

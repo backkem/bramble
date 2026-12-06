@@ -5,3 +5,4 @@ inputs/
 vendor/
 src/network.ts
 src/codec.ts
+shots/

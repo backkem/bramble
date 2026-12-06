@@ -47,6 +47,12 @@ export interface TabsInit {
   role: Role;
   ground: Ground;
   keep: boolean;
+  /**
+   * A founding tab that applies its app as soon as its own boxes are members (decision 0064), as
+   * the page alone does, rather than once a joining tab's boxes are in (0058's `?tabs=host`, which
+   * waits so that the app's first placement spreads over both tabs).
+   */
+  alone?: boolean;
 }
 
 /** The switch, from the page's query; null for every page without `tabs=`. */

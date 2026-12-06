@@ -81,11 +81,13 @@ impl Shared {
 /// The rules' [`Env`]: the store interface over `wasi:sockets`, and the clocks.
 struct Glue {
     store: SocketAddr,
+    /// The key its box issued it, if any.
+    key: Option<crate::Key>,
 }
 
 impl Env for Glue {
     async fn ask(&self, ask: StoreAsk) -> Result<StoreAnswer, Failed> {
-        ask_store(self.store, &ask).await
+        ask_store(self.store, self.key.as_ref(), &ask).await
     }
 
     async fn sleep(&self, ms: u64) {
@@ -93,12 +95,17 @@ impl Env for Glue {
     }
 
     fn wall_ms(&self) -> u64 {
-        let now = system_clock::now();
-        u64::try_from(now.seconds)
-            .unwrap_or(0)
-            .saturating_mul(1_000)
-            .saturating_add(u64::from(now.nanoseconds / 1_000_000))
+        wall_ms()
     }
+}
+
+/// The wall clock in ms since the Unix epoch (0 before it).
+fn wall_ms() -> u64 {
+    let now = system_clock::now();
+    u64::try_from(now.seconds)
+        .unwrap_or(0)
+        .saturating_mul(1_000)
+        .saturating_add(u64::from(now.nanoseconds / 1_000_000))
 }
 
 type Task = Pin<Box<dyn Future<Output = ()>>>;
@@ -129,6 +136,7 @@ async fn serve(mut out: StreamWriter<u8>) -> Result<(), ()> {
     let shared = Rc::new(Shared {
         glue: Glue {
             store: settings.store,
+            key: settings.key.clone(),
         },
         lines: RefCell::new(vec![event_line(
             "noticeboard-listening",
@@ -382,7 +390,11 @@ async fn next_request(rx: &mut StreamReader<u8>, buf: &mut Vec<u8>) -> Got {
 }
 
 /// One exchange with the store interface, on a connection of its own, within the ask's time.
-async fn ask_store(store: SocketAddr, ask: &StoreAsk) -> Result<StoreAnswer, Failed> {
+async fn ask_store(
+    store: SocketAddr,
+    key: Option<&crate::Key>,
+    ask: &StoreAsk,
+) -> Result<StoreAnswer, Failed> {
     let started = now_ms();
     let socket = TcpSocket::create(family(store)).map_err(|_| Failed::Unreached)?;
     match within(STORE_CONNECT, socket.connect(to_wit(store))).await {
@@ -392,7 +404,8 @@ async fn ask_store(store: SocketAddr, ask: &StoreAsk) -> Result<StoreAnswer, Fai
     let (mut rx, _rx_done) = socket.receive();
     let (mut tx, tx_reader) = wasip3::wit_stream::new::<u8>();
     let _sending = socket.send(tx_reader);
-    let request = store_request(ask.method, &ask.path, store, &ask.fields, &ask.body);
+    let key = key.map(|k| (k, wall_ms()));
+    let request = store_request(ask.method, &ask.path, store, &ask.fields, &ask.body, key);
     let head_only = ask.method == "HEAD";
     let exchange = async {
         if !tx.write_all(request).await.is_empty() {

@@ -5,8 +5,13 @@ mod common;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use bramble_membership::{Error, Grant, GrantId, GrantKind, GrantSet, Invite, MeshId, NodeId};
-use common::{OUTSIDER, Op, config, forge_add, forge_invite, forge_remove, history, node, run};
+use bramble_membership::{
+    Error, Grant, GrantId, GrantKind, GrantSet, Invite, Issuer, MeshId, NodeId,
+};
+use common::{
+    KEYS, OUTSIDER, OWNER, config, forge_add, forge_invite, forge_owner_add, forge_remove, history,
+    node, run,
+};
 use proptest::prelude::*;
 use proptest::strategy::ValueTree;
 use proptest::test_runner::TestRunner;
@@ -95,7 +100,6 @@ proptest! {
         let set = &r.union;
         let mesh = set.mesh();
         let parents = heads(set);
-        let fresh_invite = forge_invite(1, mesh, [0xaa; 16]);
         let refuse = |bytes: Vec<u8>, expected: Error| -> Result<(), TestCaseError> {
             let mut copy = set.clone();
             let grant = Grant::decode(&bytes).unwrap();
@@ -103,30 +107,50 @@ proptest! {
             prop_assert_eq!(&copy, set);
             Ok(())
         };
+        let elsewhere = MeshId::from_bytes([0x33; 32]);
+
+        // The owner's grants: only the seed's owner key signs an owner add, never in a claimed
+        // mesh, and never for the owner key itself (decision 0059).
+        let no_owner = if set.owner().is_some() { Error::OwnerAsNode } else { Error::NotOwner };
+        refuse(forge_owner_add(OUTSIDER, mesh, &parents, node(OUTSIDER)), Error::NotOwner)?;
+        refuse(forge_owner_add(OWNER, mesh, &parents, node(OWNER)), no_owner)?;
+        refuse(forge_owner_add(OWNER, elsewhere, &parents, node(OUTSIDER)), Error::WrongMesh)?;
+        refuse(forge_add(OUTSIDER, mesh, &parents, node(OUTSIDER), &forge_invite(OUTSIDER, mesh, [0xaa; 16])), Error::IssuerNotMember)?;
+
+        // A member signs what follows: the first key of the history that is one. A rooted mesh
+        // the owner never admitted anyone to has none.
+        let members = set.resolve();
+        let Some(m) = (1..=KEYS).find(|&i| members.contains(&node(i))) else {
+            prop_assert!(set.owner().is_some() && members.is_empty());
+            return Ok(());
+        };
+        let fresh_invite = forge_invite(m, mesh, [0xaa; 16]);
 
         // The control: the hand encoder makes grants the set accepts.
         let mut copy = set.clone();
-        let good = Grant::decode(&forge_add(1, mesh, &parents, node(OUTSIDER), &fresh_invite)).unwrap();
+        let good = Grant::decode(&forge_add(m, mesh, &parents, node(OUTSIDER), &fresh_invite)).unwrap();
         prop_assert_eq!(copy.insert(good), Ok(true));
 
         refuse(forge_add(OUTSIDER, mesh, &parents, node(OUTSIDER), &fresh_invite), Error::IssuerNotMember)?;
         refuse(
-            forge_add(1, mesh, &parents, node(OUTSIDER), &forge_invite(OUTSIDER, mesh, [0xab; 16])),
+            forge_add(m, mesh, &parents, node(OUTSIDER), &forge_invite(OUTSIDER, mesh, [0xab; 16])),
             Error::InviterNotMember,
         )?;
-        let elsewhere = MeshId::from_bytes([0x33; 32]);
         refuse(
-            forge_add(1, mesh, &parents, node(OUTSIDER), &forge_invite(1, elsewhere, [0xac; 16])),
+            forge_add(m, mesh, &parents, node(OUTSIDER), &forge_invite(m, elsewhere, [0xac; 16])),
             Error::WrongMesh,
         )?;
-        refuse(forge_add(1, elsewhere, &parents, node(OUTSIDER), &fresh_invite), Error::WrongMesh)?;
-        refuse(forge_remove(1, mesh, &parents, node(2)), Error::RemoveNotSupported)?;
+        refuse(forge_add(m, elsewhere, &parents, node(OUTSIDER), &fresh_invite), Error::WrongMesh)?;
+        refuse(forge_remove(m, mesh, &parents, node(2)), Error::RemoveNotSupported)?;
+        if set.owner().is_some() {
+            refuse(forge_add(m, mesh, &parents, node(OWNER), &fresh_invite), Error::OwnerAsNode)?;
+        }
 
         // Naming an ancestor of a head alongside the head.
         if !parents.contains(&mesh_seed(set)) {
             let mut redundant = parents.clone();
             redundant.push(mesh_seed(set));
-            refuse(forge_add(1, mesh, &redundant, node(OUTSIDER), &fresh_invite), Error::RedundantParent)?;
+            refuse(forge_add(m, mesh, &redundant, node(OUTSIDER), &fresh_invite), Error::RedundantParent)?;
         }
 
         // Reusing the token of an effective `Add` for another node, having seen it.
@@ -136,7 +160,7 @@ proptest! {
                 && members.is_effective(&grant.id())
             {
                 refuse(
-                    forge_add(1, mesh, &parents, node(OUTSIDER), invite.as_bytes()),
+                    forge_add(m, mesh, &parents, node(OUTSIDER), invite.as_bytes()),
                     Error::TokenUsed,
                 )?;
             }
@@ -212,8 +236,9 @@ proptest! {
     }
 
     /// Every member has a chain of effective grants back to the seed: each member other than
-    /// the seed's issuer is admitted by an effective `Add`, and each effective `Add`'s issuer
-    /// and inviter were admitted by effective grants among its ancestors.
+    /// a claimed mesh's first node is admitted by an effective `Add` or owner add, and each
+    /// effective `Add`'s issuer and inviter were admitted by effective grants among its
+    /// ancestors. An owner add's issuer is the owner key the seed names, never a member.
     #[test]
     fn every_member_has_a_chain(ops in history()) {
         let r = run(&ops);
@@ -222,10 +247,11 @@ proptest! {
         let seed = set.iter().next().unwrap();
         prop_assert!(members.is_effective(&seed.id()));
         let admitted_by = |node: &NodeId, scope: &BTreeSet<GrantId>| {
-            node == &seed.issuer()
+            seed.issuer().node().as_ref() == Some(node)
                 || scope.iter().any(|id| {
                     members.is_effective(id)
-                        && matches!(set.get(id).unwrap().kind(), GrantKind::Add { subject, .. } if subject == node)
+                        && matches!(set.get(id).unwrap().kind(),
+                            GrantKind::Add { subject, .. } | GrantKind::OwnerAdd { subject, .. } if subject == node)
                 })
         };
         let all: BTreeSet<GrantId> = set.iter().map(Grant::id).collect();
@@ -233,11 +259,14 @@ proptest! {
             prop_assert!(admitted_by(member, &all), "{member} has no effective grant");
         }
         for grant in set.iter() {
+            if let GrantKind::OwnerAdd { .. } = grant.kind() {
+                prop_assert_eq!(grant.issuer(), Issuer::Owner(set.owner().unwrap()));
+            }
             if let GrantKind::Add { invite, .. } = grant.kind()
                 && members.is_effective(&grant.id())
             {
                 let past = ancestors(set, grant.id());
-                prop_assert!(admitted_by(&grant.issuer(), &past));
+                prop_assert!(admitted_by(&grant.issuer().node().unwrap(), &past));
                 prop_assert!(admitted_by(&invite.issuer(), &past));
             }
         }
@@ -322,7 +351,7 @@ fn histories_reach_conflicts() {
     let mut runner = TestRunner::deterministic();
     let (mut branches, mut conflicts, mut built_on) = (0, 0, 0);
     for _ in 0..300 {
-        let ops: Vec<Op> = history().new_tree(&mut runner).unwrap().current();
+        let ops = history().new_tree(&mut runner).unwrap().current();
         let r = run(&ops);
         let members = r.union.resolve();
         if r.union.heads().count() > 1 {
@@ -336,7 +365,10 @@ fn histories_reach_conflicts() {
             .iter()
             .flat_map(|c| c.nodes().iter().copied())
             .collect();
-        if r.union.iter().any(|g| disputed.contains(&g.issuer())) {
+        if r.union
+            .iter()
+            .any(|g| g.issuer().node().is_some_and(|n| disputed.contains(&n)))
+        {
             built_on += 1;
         }
     }

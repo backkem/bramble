@@ -50,6 +50,14 @@ pub struct Store {
     down: BTreeMap<NodeId, u64>,
     /// Members `down` for at least the stand-in interval.
     long_down: BTreeSet<NodeId>,
+    /// Members passed over now (decision 0063): reported `down`, or not heard of for
+    /// [`Config::unheard`] since this node learned of them.
+    missing: BTreeSet<NodeId>,
+    /// The members the **covering** boxes skip: the missing ones that are not long down, as of
+    /// the last instant that has passed, and none while this box is out of touch.
+    covered: BTreeSet<NodeId>,
+    /// The instant of a change to health not yet taken into `covered`.
+    health_at: Option<u64>,
     /// The index: object key to the current object, its size and its content type.
     index: BTreeMap<Vec<u8>, Named>,
     /// Every object the index refers to or this box holds.
@@ -221,6 +229,9 @@ impl Store {
             sites: BTreeMap::new(),
             down: BTreeMap::new(),
             long_down: BTreeSet::new(),
+            missing: BTreeSet::new(),
+            covered: BTreeSet::new(),
+            health_at: None,
             index: BTreeMap::new(),
             objects,
             garbage: BTreeSet::new(),
@@ -243,6 +254,7 @@ impl Store {
     pub fn handle(&mut self, now: Time, input: Input) -> Vec<Output> {
         self.now = self.now.max(now.as_millis());
         let mut out = Out::default();
+        self.take_health();
         self.run_timers();
         match input {
             Input::Tick => {}
@@ -278,8 +290,9 @@ impl Store {
     }
 
     /// When to call [`handle`](Self::handle) with [`Input::Tick`] if nothing else happens
-    /// first: the end of a grace period, a holder `down` long enough to stand in for, or a
-    /// fetch unanswered for the patience.
+    /// first: the end of a grace period, a holder `down` long enough to stand in for, a member
+    /// not heard of for long enough to pass over, the instant after a change to health (to take
+    /// it in), or a fetch unanswered for the patience.
     pub fn next_deadline(&self) -> Option<Time> {
         let grace = self.garbage.first().map(|(t, _)| *t);
         let stand_in = self
@@ -288,13 +301,21 @@ impl Store {
             .filter(|(m, _)| !self.long_down.contains(*m))
             .map(|(_, since)| since.saturating_add(self.config.stand_in))
             .min();
+        let unheard = self
+            .down
+            .iter()
+            .filter(|(m, _)| !self.missing.contains(*m))
+            .map(|(_, since)| since.saturating_add(self.config.unheard))
+            .min();
         let patience = self
             .links
             .values()
             .flat_map(|l| l.fetches.front().into_iter().chain(l.asked.values()))
             .map(|t| t.saturating_add(self.config.patience))
             .min();
-        [grace, stand_in, patience]
+        // The instant after a change to health, to take it in.
+        let health = self.health_at.map(|t| t.saturating_add(1));
+        [grace, stand_in, unheard, health, patience]
             .into_iter()
             .flatten()
             .min()
@@ -329,23 +350,69 @@ impl Store {
 
     // ---- Placement. ----
 
-    /// The boxes that hold `hash`: the first `copies` members in placement order, those in
-    /// reserve after the others, spread over sites (chosen), and the first `copies` of them that
-    /// have not been `down` for the stand-in interval, spread the same way (active).
-    fn holders(&self, hash: &ObjectHash) -> (Vec<NodeId>, Vec<NodeId>) {
+    /// The boxes that hold `hash`, each once, in this order: the first `copies` members in
+    /// placement order, those in reserve after the others, spread over sites (chosen); the first
+    /// `copies` of them that have not been `down` for the stand-in interval, spread the same way
+    /// (active); and the first `copies` that are not missing now (covering, decision 0063).
+    fn holders(&self, hash: &ObjectHash) -> Vec<NodeId> {
         let copies = usize::from(self.config.copies);
         let ranked = reserve_last(rank(hash, &self.members), &self.reserve);
-        let chosen = walk(by_site(&ranked, &self.sites), copies, |_| true);
-        let active = walk(by_site(&ranked, &self.sites), copies, |m| {
-            !self.long_down.contains(m)
-        });
-        (chosen, active)
+        let mut holders = walk(by_site(&ranked, &self.sites), copies, |_| true);
+        let mut add = |boxes: Vec<NodeId>| {
+            for b in boxes {
+                if !holders.contains(&b) {
+                    holders.push(b);
+                }
+            }
+        };
+        if !self.long_down.is_empty() {
+            add(walk(by_site(&ranked, &self.sites), copies, |m| {
+                !self.long_down.contains(m)
+            }));
+        }
+        if !self.covered.is_empty() {
+            add(walk(by_site(&ranked, &self.sites), copies, |m| {
+                !self.covered.contains(m) && !self.long_down.contains(m)
+            }));
+        }
+        holders
+    }
+
+    /// Takes the changes to health of an instant that has passed into `covered`: the missing
+    /// members that are not long down, if this box is in touch, with some other member not
+    /// `down` in its view. A box that sees every other member `down` (it slept, it is cut off
+    /// alone, it has just booted) covers for nobody: its view is what is stale, and it could
+    /// fetch nothing anyway; the first heartbeat it hears names every member it can reach.
+    /// Reports of one instant are taken together, as gossip makes them (a box that wakes hears
+    /// every member `down`, then every one `up`, each in one call), so a view that is half
+    /// updated never moves a copy.
+    fn take_health(&mut self) {
+        if self.health_at.is_none_or(|t| t >= self.now) {
+            return;
+        }
+        self.health_at = None;
+        let in_touch = self
+            .members
+            .iter()
+            .any(|m| *m != self.id && !self.down.contains_key(m));
+        let covered: BTreeSet<NodeId> = if in_touch {
+            self.missing
+                .iter()
+                .filter(|m| !self.long_down.contains(*m))
+                .copied()
+                .collect()
+        } else {
+            BTreeSet::new()
+        };
+        if covered != self.covered {
+            self.covered = covered;
+            self.changed_view();
+        }
     }
 
     /// Whether this box is a holder of `hash` in its own view.
     fn is_holder(&self, hash: &ObjectHash) -> bool {
-        let (chosen, active) = self.holders(hash);
-        chosen.contains(&self.id) || active.contains(&self.id)
+        self.holders(hash).contains(&self.id)
     }
 
     fn is_member(&self, peer: &NodeId) -> bool {
@@ -387,6 +454,8 @@ impl Store {
         }
         self.down.retain(|m, _| set.contains(m));
         self.long_down.retain(|m| set.contains(m));
+        self.missing.retain(|m| set.contains(m));
+        self.health_at = Some(now);
         for (peer, link) in &mut self.links {
             if !set.contains(peer) {
                 *link = Link::default();
@@ -416,13 +485,18 @@ impl Store {
         if node == self.id || !self.members.contains(&node) {
             return;
         }
+        self.health_at = Some(self.now);
         match health {
             Health::Down => {
                 let now = self.now;
                 self.down.entry(node).or_insert(now);
+                // Heard of, and `down`: passed over once this instant has passed (decision
+                // 0063).
+                self.missing.insert(node);
             }
             Health::Up | Health::Suspect => {
                 self.down.remove(&node);
+                self.missing.remove(&node);
                 if self.long_down.remove(&node) {
                     self.changed_view();
                 }
@@ -471,8 +545,20 @@ impl Store {
             })
             .map(|(m, _)| *m)
             .collect();
+        let unheard = self.config.unheard;
+        let passed: Vec<NodeId> = self
+            .down
+            .iter()
+            .filter(|(m, since)| !self.missing.contains(*m) && now >= since.saturating_add(unheard))
+            .map(|(m, _)| *m)
+            .collect();
+        if !passed.is_empty() {
+            self.missing.extend(passed);
+            self.health_at = Some(now);
+        }
         if !newly.is_empty() {
             self.long_down.extend(newly);
+            self.health_at = Some(now);
             self.changed_view();
         }
         while let Some(&(at, hash)) = self.garbage.first() {
@@ -743,8 +829,7 @@ impl Store {
     }
 
     fn is_mine(&self, hash: &ObjectHash) -> bool {
-        let (chosen, active) = self.holders(hash);
-        chosen.contains(&self.id) || active.contains(&self.id)
+        self.is_holder(hash)
     }
 
     fn on_loaded(&mut self, read: u64, bytes: Option<Vec<u8>>, out: &mut Out) {
@@ -1085,9 +1170,7 @@ impl Store {
         let mut order: Vec<NodeId> = Vec::new();
         if let Some(obj) = self.objects.get(&hash) {
             order.extend(obj.hints.iter().copied());
-            let (chosen, active) = self.holders(&hash);
-            order.extend(chosen);
-            order.extend(active);
+            order.extend(self.holders(&hash));
             order.extend(obj.origin);
         }
         order.extend(self.links.keys().copied());
@@ -1300,8 +1383,8 @@ impl Store {
             }
             return;
         }
-        let (chosen, active) = self.holders(&hash);
-        let mine = chosen.contains(&self.id) || active.contains(&self.id);
+        let mut holders = self.holders(&hash);
+        let mine = holders.contains(&self.id);
         if !held {
             if mine {
                 if !self.transfers.get(&hash).is_some_and(|t| t.keep)
@@ -1329,12 +1412,6 @@ impl Store {
                 if link.denied.remove(&hash) {
                     out.notes.entry(*peer).or_default().insert(hash);
                 }
-            }
-        }
-        let mut holders: Vec<NodeId> = chosen;
-        for a in active {
-            if !holders.contains(&a) {
-                holders.push(a);
             }
         }
         holders.retain(|h| *h != self.id);

@@ -50,12 +50,17 @@ async-trait.workspace = true
 tokio.workspace = true
 # Request heads of the store interface (`src/http.rs`).
 httparse.workspace = true
+# Who signed a request to the store interface, and what they may do (decision 0052).
+bramble-access.workspace = true
 wit-bindgen = { workspace = true, features = ["macros", "realloc", "async"] }
 # The standard WASI 0.3 bindings: sockets, clocks, random, stdin and stdout, `wasi:cli/run`.
 wasip3 = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 proptest.workspace = true
+# The owner secret's text and the admissions the owner's tool makes (decision 0064): what the
+# node refuses to be typed, and what it takes.
+bramble-owner.workspace = true
 
 # The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
 # wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module

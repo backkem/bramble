@@ -12,19 +12,24 @@
 //! ```
 //!
 //! Inputs: secret keys of 32 bytes `0x01` (the founder) and `0x02`, seed nonce of 32 bytes
-//! `0x5e`, invite token of 16 bytes `0x70`.
+//! `0x5e`, invite token of 16 bytes `0x70`; for the rooted mesh (decision 0059: `root.hex`,
+//! `owner-add.hex`, `admission.hex`), the owner key's secret of 32 bytes `0x0e`, the same nonce,
+//! and the subject `0x02`'s node id; the admission is the rooted seed and that owner add.
 
 mod common;
 
-use bramble_membership::{Grant, GrantKind, GrantSet, Invite};
+use bramble_membership::{Grant, GrantKind, GrantSet, Invite, Issuer, OwnerSecret};
 use common::{NONCE, forge_remove, key, node};
 
-const FILES: [(&str, &str); 6] = [
+const FILES: [(&str, &str); 9] = [
     ("seed.hex", include_str!("vectors/seed.hex")),
     ("invite.hex", include_str!("vectors/invite.hex")),
     ("add.hex", include_str!("vectors/add.hex")),
     ("remove.hex", include_str!("vectors/remove.hex")),
     ("grant-set.hex", include_str!("vectors/grant-set.hex")),
+    ("root.hex", include_str!("vectors/root.hex")),
+    ("owner-add.hex", include_str!("vectors/owner-add.hex")),
+    ("admission.hex", include_str!("vectors/admission.hex")),
     ("ids.txt", include_str!("vectors/ids.txt")),
 ];
 
@@ -47,19 +52,27 @@ fn from_hex(text: &str) -> Vec<u8> {
 }
 
 /// Builds every vector from its fixed inputs, in the order of `FILES`.
-fn build() -> [String; 6] {
+fn build() -> [String; 9] {
     let mut set = GrantSet::claim(&key(1), NONCE);
     let invite = set.invite(&key(1), [0x70; 16]).unwrap();
     let add = set.admit(&key(1), &invite, node(2)).unwrap();
     let seed = set.iter().next().unwrap().clone();
     let remove = Grant::decode(&forge_remove(1, set.mesh(), &[add.id()], node(2))).unwrap();
+    let admission =
+        GrantSet::admission(&OwnerSecret::from_bytes(&[0x0e; 32]), NONCE, node(2)).unwrap();
+    let root = admission.iter().next().unwrap().clone();
+    let owner_add = admission.iter().nth(1).unwrap().clone();
     let ids = format!(
-        "seed {}\nadd {}\nremove {}\nmesh {}\ngrant-set-digest {}\n",
+        "seed {}\nadd {}\nremove {}\nmesh {}\ngrant-set-digest {}\nroot {}\nowner-add {}\nrooted-mesh {}\nadmission-digest {}\n",
         seed.id(),
         add.id(),
         remove.id(),
         set.mesh(),
         set.digest(),
+        root.id(),
+        owner_add.id(),
+        admission.mesh(),
+        admission.digest(),
     );
     [
         to_hex(seed.as_bytes()),
@@ -67,6 +80,9 @@ fn build() -> [String; 6] {
         to_hex(add.as_bytes()),
         to_hex(remove.as_bytes()),
         to_hex(&set.to_bytes()),
+        to_hex(root.as_bytes()),
+        to_hex(owner_add.as_bytes()),
+        to_hex(&admission.to_bytes()),
         ids,
     ]
 }
@@ -98,7 +114,17 @@ fn golden_vectors_decode() {
         // The files were read at compile time, before this run rewrote them.
         return;
     }
-    let [seed, invite, add, remove, set, ids] = FILES.map(|(_, text)| text);
+    let [
+        seed,
+        invite,
+        add,
+        remove,
+        set,
+        root,
+        owner_add,
+        admission,
+        ids,
+    ] = FILES.map(|(_, text)| text);
     let id = |name: &str| {
         ids.lines()
             .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
@@ -124,4 +150,22 @@ fn golden_vectors_decode() {
     );
     assert!(matches!(remove.kind(), GrantKind::Remove { subject, .. } if *subject == node(2)));
     assert_eq!(set.iter().cloned().collect::<Vec<_>>(), [seed, add]);
+
+    let owner = OwnerSecret::from_bytes(&[0x0e; 32]).owner_key();
+    let root = Grant::decode(&from_hex(root)).unwrap();
+    let owner_add = Grant::decode(&from_hex(owner_add)).unwrap();
+    let admission = GrantSet::decode(&from_hex(admission)).unwrap();
+    assert_eq!(root.id().to_string(), id("root"));
+    assert_eq!(owner_add.id().to_string(), id("owner-add"));
+    assert_eq!(admission.mesh().to_string(), id("rooted-mesh"));
+    assert_eq!(admission.digest().to_string(), id("admission-digest"));
+    assert!(matches!(root.kind(), GrantKind::Root { nonce, .. } if *nonce == NONCE));
+    assert_eq!(root.issuer(), Issuer::Owner(owner));
+    assert!(matches!(owner_add.kind(), GrantKind::OwnerAdd { subject, .. } if *subject == node(2)));
+    assert_eq!(admission.owner(), Some(owner));
+    assert_eq!(
+        admission.iter().cloned().collect::<Vec<_>>(),
+        [root, owner_add]
+    );
+    assert_eq!(from_hex(FILES[7].1).len(), 341);
 }

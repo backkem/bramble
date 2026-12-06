@@ -1,132 +1,205 @@
-// The login (decision 0061): optional, by a passkey only. Fetched when the person asks to log in,
-// on a page built with a relay; a page not logged in is the page as it was.
+// The passkey as one source of the tab's key, and the door a key opens (decisions 0061 and 0064).
+// Fetched when the tab expands: it shares its key, imports one, or logs in with a passkey
+// (expand.ts); a page that never does fetches none of this, nor the signaller.
 //
-// - **The ceremony is the signaller's** (siggy's `registerPasskey` and `passkeyRoot`,
-//   specs/passkey-keys.md §1): a discoverable passkey with the PRF extension and user
-//   verification, for the page's own host name as its relying party; evaluated with the PRF input
-//   `siggy/v1/root`, which gives the root. Nothing is stored: no credential id (the passkey is
-//   discoverable, so the browser offers it), no root, no derived key. The root lives in this page's
-//   memory while the tab is open; a reload logs the tab out.
-// - **Refused, the tab stays as it is**: a passkey without PRF, an authenticator that did not
-//   verify the person, a prompt closed. Each says so on the line, and the run goes on untouched.
-// - **Logged in**, the tab goes to the door (`door.ts`), and its run starts again as a linked tab
-//   once the door decides whether it runs the mesh or joins another tab's.
+// - **The ceremony is the page's own** (decision 0064, section 1): registration is the signaller's
+//   `registerPasskey` (discoverable, user verification required, PRF enabled checked); the
+//   assertion evaluates Bramble's own PRF input, `bramble/v1/owner`, with the signaller's three
+//   refusals (no UV flag, no result, not 32 bytes), and its output becomes the owner secret
+//   through `Owner.fromPasskey` (HKDF). The signaller's own input, `siggy/v1/root`, is never
+//   evaluated: its code never sees the passkey's output.
+// - **The door's rooms come from the key, whatever its source**: the signaller root
+//   (`Owner.signallerRoot`) handed to the signaller's `PasskeyRoot.fromBytes`, from which its
+//   convention derives the door and the pair rooms as before (door.ts).
+// - **What the tab shows** of the door is one line in the dialog, the relay's note under the (i),
+//   and the replication mark beside the header's control (decision 0062).
 
-import { PasskeyError, passkeyRoot, registerPasskey, type PasskeyRoot } from '@siggy/client';
+import { PasskeyError, PasskeyRoot, registerPasskey } from '@siggy/client';
 
-import { APP, Door, type DoorHooks, type DoorState } from './door.js';
+import { Door, type DoorHooks, type DoorState } from './door.js';
+import { Owner, PRF_INPUT } from './owner.js';
 import { signallerSettings } from './signaller.js';
 
-/** The login as the page and the checks read it. */
+/** The owner secret of a passkey: made first if `make`, then evaluated under Bramble's own PRF input. */
+export async function passkeyOwner(make: boolean): Promise<Owner> {
+  const host = location.hostname;
+  const credentials = (globalThis.navigator as Navigator | undefined)?.credentials;
+  if (!credentials) throw new PasskeyError('unavailable', 'WebAuthn is not available here');
+  if (make) await registerPasskey({ rpId: host, rpName: 'Bramble', userName: 'Bramble tabs', timeout: 120_000 });
+  const got = (await credentials.get({
+    publicKey: {
+      challenge: crypto.getRandomValues(new Uint8Array(32)),
+      allowCredentials: [],
+      userVerification: 'required',
+      rpId: host,
+      timeout: 120_000,
+      extensions: { prf: { eval: { first: new TextEncoder().encode(PRF_INPUT) } } },
+    } as PublicKeyCredentialRequestOptions,
+  })) as PublicKeyCredential | null;
+  if (!got) throw new PasskeyError('no_credential', 'the browser returned no passkey');
+  const ad = (got.response as AuthenticatorAssertionResponse).authenticatorData;
+  const flags = ad && ad.byteLength >= 33 ? new Uint8Array(ad)[32]! : 0;
+  if ((flags & 0x04) === 0) throw new PasskeyError('user_not_verified', 'the authenticator did not verify the user');
+  const first = (got.getClientExtensionResults() as { prf?: { results?: { first?: ArrayBuffer | ArrayBufferView } } }).prf?.results?.first;
+  if (first === undefined) throw new PasskeyError('no_result', 'the passkey returned no PRF result');
+  const bytes = first instanceof ArrayBuffer ? new Uint8Array(first.slice(0)) : new Uint8Array(first.buffer.slice(first.byteOffset, first.byteOffset + first.byteLength));
+  try {
+    if (bytes.length !== 32) throw new PasskeyError('no_result', 'the PRF result is not 32 bytes');
+    return await Owner.fromPasskey(bytes);
+  } finally {
+    bytes.fill(0);
+  }
+}
+
+/** Why a passkey gave no key, in words; whether to offer to make one. Each says the tab stays as it is. */
+export function refusal(err: unknown, made: boolean): { text: string; why: 'prf' | 'uv' | 'none' | 'other'; offerMake: boolean } {
+  const host = location.hostname;
+  const stays = ' This tab stays as it is.';
+  if (err instanceof PasskeyError && (err.reason === 'prf_unsupported' || err.reason === 'no_result'))
+    return { text: `This passkey gives no secret to make a key from: its authenticator does not offer WebAuthn’s PRF extension.${made ? ' It was made all the same; your passkey manager can remove it.' : ''}${stays}`, why: 'prf', offerMake: false };
+  if (err instanceof PasskeyError && err.reason === 'user_not_verified')
+    return { text: `The authenticator did not verify you (a PIN, a fingerprint or a face), and without that the passkey’s secret would be another key.${stays}`, why: 'uv', offerMake: false };
+  if (err instanceof PasskeyError && err.reason === 'unavailable') return { text: `This browser offers no passkeys here.${stays}`, why: 'other', offerMake: false };
+  if (err instanceof DOMException && err.name === 'NotAllowedError')
+    return { text: `${made ? 'No passkey was made: the prompt was closed, or the browser refused.' : `No passkey was given: none has been made for ${host} yet, or the prompt was closed. Make one, or log in again.`}${stays}`, why: 'none', offerMake: true };
+  return { text: `The passkey could not be used: ${err instanceof Error ? err.name : 'an error'}.${stays}`, why: 'other', offerMake: true };
+}
+
+/** The door of a tab that expanded, as the page and the checks read it. */
 export interface LoginState {
-  phase: 'asking' | 'making' | 'refused' | 'in';
-  /** Why the login did not happen, in words; null otherwise. */
-  refused: string | null;
-  /** The reason in short, for the checks: `prf`, `uv`, `none` (no passkey given), `other`. */
-  why: 'prf' | 'uv' | 'none' | 'other' | null;
-  fingerprint: string | null;
-  /** Wall ms of this page: the login asked for. */
+  /** The mesh mark (what T4 called the fingerprint): the same in every tab of the key. */
+  fingerprint: string;
+  source: Owner['source'];
+  /** Wall ms of this page: the tab expanded. */
   started: number;
 }
 
+/** A tab's door, opened by its key (decision 0064). Draws the dialog's line and the replication mark. */
 export class Login {
   readonly state: LoginState;
-  door: Door | null = null;
-  private readonly line: HTMLParagraphElement;
-  private readonly note: HTMLParagraphElement;
-  private readonly make: HTMLButtonElement;
-  private readonly ask: HTMLButtonElement;
+  readonly door: Door;
+  private timer: ReturnType<typeof setInterval> | null = null;
 
-  constructor(
-    el: HTMLElement,
+  private constructor(
+    owner: Owner,
+    root: PasskeyRoot,
+    private readonly view: { line: HTMLElement; note: HTMLElement; mark: HTMLElement },
     private readonly hooks: DoorHooks & { others(): string },
+    started: number,
   ) {
-    this.state = { phase: 'asking', refused: null, why: null, fingerprint: null, started: Math.round(performance.now()) };
-    this.ask = el.querySelector<HTMLButtonElement>('#passkey-login')!;
-    this.line = document.createElement('p');
-    this.line.id = 'passkey-line';
-    this.line.style.margin = '4px 0 0';
-    this.make = document.createElement('button');
-    this.make.type = 'button';
-    this.make.id = 'passkey-make';
-    this.make.textContent = 'Make a passkey';
-    this.make.hidden = true;
-    this.make.addEventListener('click', () => void this.begin(true));
-    this.note = document.createElement('p');
-    this.note.id = 'passkey-relay';
-    this.note.style.cssText = 'margin: 4px 0 0; font-size: 12px; opacity: .8;';
-    el.append(this.make, this.line, this.note);
-    setInterval(() => this.draw(), 1_000);
+    this.state = { fingerprint: owner.mark, source: owner.source, started };
+    this.door = new Door(root, owner.mark, signallerSettings(), { ...hooks, changed: () => this.draw() }, started);
   }
 
-  /** The ceremony: a passkey made first if asked (`make`), then evaluated for the root. */
-  async begin(make = false): Promise<void> {
-    if (this.door) return;
-    const host = location.hostname;
-    Object.assign(this.state, { phase: make ? 'making' : 'asking', refused: null, why: null });
-    this.ask.disabled = true;
-    this.make.disabled = true;
-    this.draw();
-    let root: PasskeyRoot;
-    try {
-      if (make) await registerPasskey({ rpId: host, rpName: 'Bramble', userName: 'Bramble tabs', timeout: 120_000 });
-      root = await passkeyRoot({ rpId: host, timeout: 120_000 });
-    } catch (err) {
-      this.refuse(err, make);
-      return;
-    }
-    const settings = signallerSettings();
-    const fingerprint = root.fingerprint(APP).text;
-    Object.assign(this.state, { phase: 'in', fingerprint });
-    this.ask.hidden = true;
-    this.make.hidden = true;
-    this.door = new Door(root, fingerprint, settings, { ...this.hooks, changed: () => this.draw() }, this.state.started);
-    this.door.start();
-    this.draw();
+  /** Opens the door of `owner`'s rooms and goes to it. */
+  static async open(owner: Owner, view: { line: HTMLElement; note: HTMLElement; mark: HTMLElement }, hooks: DoorHooks & { others(): string }, started: number): Promise<Login> {
+    const bytes = await owner.signallerRoot();
+    const root = PasskeyRoot.fromBytes(bytes);
+    bytes.fill(0);
+    const login = new Login(owner, root, view, hooks, started);
+    login.door.start();
+    login.timer = setInterval(() => login.draw(), 1_000);
+    login.draw();
+    return login;
   }
 
-  private refuse(err: unknown, made: boolean): void {
-    const host = location.hostname;
-    const stays = ' This tab stays as it is.';
-    let why: LoginState['why'] = 'other';
-    let text: string;
-    if (err instanceof PasskeyError && (err.reason === 'prf_unsupported' || err.reason === 'no_result')) {
-      why = 'prf';
-      text = `This passkey gives no secret to derive rooms from: its authenticator does not offer WebAuthn’s PRF extension, so it cannot find your other tabs.${made ? ' It was made all the same; your passkey manager can remove it.' : ''}`;
-    } else if (err instanceof PasskeyError && err.reason === 'user_not_verified') {
-      why = 'uv';
-      text = 'The authenticator did not verify you (a PIN, a fingerprint or a face), and without that the passkey’s secret would name other rooms.';
-    } else if (err instanceof PasskeyError && err.reason === 'unavailable') {
-      text = 'This browser offers no passkeys here.';
-    } else if (err instanceof DOMException && err.name === 'NotAllowedError') {
-      why = 'none';
-      text = made ? 'No passkey was made: the prompt was closed, or the browser refused.' : `No passkey was given: none has been made for ${host} yet, or the prompt was closed. Make one, or log in again.`;
-      this.make.hidden = false;
-    } else {
-      text = `The passkey could not be used: ${err instanceof Error ? err.message : String(err)}.`;
-      this.make.hidden = false;
-    }
-    Object.assign(this.state, { phase: 'refused', refused: text + stays, why });
-    this.ask.disabled = false;
-    this.make.disabled = false;
-    this.ask.textContent = 'Log in with a passkey again';
-    this.draw();
+  /** Leaves the door and its links (another key is taken). */
+  close(): void {
+    if (this.timer) clearInterval(this.timer);
+    this.setGuard(false);
+    this.door.close();
+    this.view.mark.style.display = 'none';
+  }
+
+  /** Linked tabs open, and whether the door has a problem; for the header's control. */
+  linked(): { open: number; problem: boolean; kept: boolean } {
+    const d = this.door.state;
+    return { open: d.links.filter((l) => l.state === 'open').length, problem: !!d.door?.problem, kept: d.phase === 'keeping' || d.phase === 'checking' };
+  }
+
+  /**
+   * Whether the tab holds objects that are nowhere else open (decision 0062's `starved`); while
+   * it does, closing the tab asks the browser to confirm (`beforeunload`, decision 0064). The
+   * browser shows its own words, only after the person has used the page, and on most phones not
+   * at all: the mark stays the signal, its title says what would be lost.
+   */
+  private starved(): number {
+    const r = this.door.state.replication;
+    return r?.state === 'starved' ? r.only : 0;
+  }
+  private readonly guard = (e: BeforeUnloadEvent): void => {
+    e.preventDefault();
+    e.returnValue = '';
+  };
+  private guarded = false;
+  private setGuard(on: boolean): void {
+    if (on === this.guarded) return;
+    if (on) addEventListener('beforeunload', this.guard);
+    else removeEventListener('beforeunload', this.guard);
+    this.guarded = on;
+  }
+
+  /**
+   * Where the page itself ends the tab's run (starting over, another key): its own confirmation,
+   * in its own words, while objects are only here; true to go on. Going on, the browser's is not
+   * asked again.
+   */
+  confirmEnd(what: string): boolean {
+    this.door.weighReplication();
+    const only = this.starved();
+    if (only === 0) return true;
+    const ok = confirm(`${starvedWords(only)}. ${what} ends this tab’s boxes as closing it would. Go on?`);
+    if (ok) this.setGuard(false);
+    return ok;
   }
 
   private draw(): void {
-    const s = this.state;
-    if (s.phase !== 'in' || !this.door) {
-      this.line.textContent = s.phase === 'asking' ? 'Asking the browser for the passkey…' : s.phase === 'making' ? 'Making a passkey, then asking for it…' : (s.refused ?? '');
-      return;
-    }
+    this.door.weighReplication();
     const d = this.door.state;
+    this.setGuard(this.starved() > 0);
+    const w = replicationWords(d);
+    const mark = this.view.mark;
+    mark.style.display = w === null ? 'none' : 'inline-block';
+    if (w) {
+      mark.textContent = w.mark;
+      mark.title = w.detail;
+      mark.dataset.state = d.replication!.state;
+      // A phone shows the short form (style.css); the words in full are the title's.
+      mark.dataset.short = d.replication!.state === 'replicated' ? 'replicated' : `starved: ${d.replication!.only}`;
+    }
     const open = d.links.filter((l) => l.state === 'open');
     const sent = open.reduce((n, l) => n + l.sent, 0);
     const received = open.reduce((n, l) => n + l.received, 0);
     const others = this.hooks.others();
-    this.line.textContent = `Logged in with a passkey: fingerprint ${s.fingerprint} (the same in every tab of this passkey); this tab is ${d.tab} and ${doing(d)}; ${open.length} other ${open.length === 1 ? 'tab' : 'tabs'} linked${d.pairs.length ? `, meeting ${d.pairs.length} more` : ''}${d.mesh ? `; its boxes ${d.mesh === 'founder' ? 'run the mesh' : 'joined the mesh'}${d.demoted ? ' (another tab was found keeping the door: this one joined it)' : ''}` : ''}; frames out ${sent}, in ${received}${others ? `; ${others}` : ''}.${d.entry === 'none' ? ' This tab’s boxes cannot join: the tab that ran the mesh has closed, and its first box was the one box another place could reach, so no box of the mesh can take a newcomer now.' : ''}${d.door?.problem ? ` ${d.door.problem}` : ''} Start over logs this tab out.`;
-    this.note.textContent = `The tabs meet through the relay at ${this.door.relay}, sealed end to end, and leave it once linked. Its operator sees the same door each time a tab of this passkey logs in, from whichever address and on whichever day, so it can tell that those tabs belong together, and when and from where they log in; each pair of tabs meets in a room new at each login. It never learns the passkey, its secret or anything the tabs say.`;
+    this.view.line.textContent = `This tab is ${d.tab} and ${doing(d)}; ${open.length} other ${open.length === 1 ? 'tab' : 'tabs'} linked${d.pairs.length ? `, meeting ${d.pairs.length} more` : ''}${d.mesh ? `; its boxes ${d.mesh === 'founder' ? 'were the first here' : 'joined the tabs here'}${d.demoted ? ' (another tab was found keeping the door: this one joined it)' : ''}` : ''}; frames out ${sent}, in ${received}${others ? `; ${others}` : ''}.${closing(d)}${d.door?.problem ? ` ${d.door.problem}` : ''}`;
+    this.view.note.textContent = `The tabs meet through the relay at ${this.door.relay}, sealed end to end, and leave it once linked. Its operator sees the same door each time a tab of this key expands, from whichever address and on whichever day, so it can tell that those tabs belong together; each pair of tabs meets in a room new each time. It never learns the key or anything the tabs say.`;
   }
+}
+
+/** The replication indicator's words (decision 0062): its mark, and what it means in full. */
+export function replicationWords(d: DoorState): { mark: string; detail: string } | null {
+  const r = d.replication;
+  if (!r) return null;
+  const objects = (n: number) => `${n} ${n === 1 ? 'object' : 'objects'}`;
+  if (r.state === 'replicated') return { mark: 'replicated', detail: `Every object this tab holds (${objects(r.mine)}) has a copy in another open tab: closing it takes nothing with it.` };
+  const why =
+    r.why === 'alone'
+      ? 'no other tab of this key is open; once one is, copies usually follow within seconds of its link'
+      : r.why === 'closed'
+        ? 'a tab that held copies closed; its share moves to another tab within seconds if it said it was leaving, or about 15 s after it went silent'
+        : 'the copies are on their way, usually within seconds';
+  return { mark: `replication starved: ${objects(r.only)} only in this tab`, detail: `${starvedWords(r.only)} (${r.mine} held in all): ${why}.` };
+}
+
+/** What closing a starved tab loses, in the page's words (decision 0064). */
+export function starvedWords(only: number): string {
+  return `${only} ${only === 1 ? 'object is' : 'objects are'} only in this tab; closing now loses ${only === 1 ? 'it' : 'them'}`;
+}
+
+/** The indicator's detail, as a sentence of the line. */
+function closing(d: DoorState): string {
+  const w = replicationWords(d);
+  return w ? ` ${w.detail}` : '';
 }
 
 function doing(d: DoorState): string {

@@ -1,0 +1,20 @@
+[package]
+name = "bramble-owner"
+version = "0.0.0"
+description = "The owner's secret as a person carries it: its text, and what a place derives from it (the mesh it roots, its own admission, the signaller's rooms, a passkey's key)."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The owner secret and key, the rooted seed and admissions (decision 0059).
+bramble-membership.workspace = true
+# SHA-256 for the text's check, the mesh nonce, and HMAC under HKDF.
+sha2.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

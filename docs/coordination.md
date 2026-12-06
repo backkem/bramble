@@ -8,7 +8,7 @@ Shrink the part that needs consensus instead of picking a different consensus pr
 
 | Tier | State | Mechanism |
 |---|---|---|
-| 1 | Membership, health, desired state, most data | Gossip plus CRDTs. No consensus. *Built:* membership as a set of signed grants, health by heartbeats, desired state and the store's index in a replicated map (last writer wins by a logical clock), objects copied by the store |
+| 1 | Membership, health, desired state, most data | Gossip plus CRDTs. No consensus. *Built:* membership as a set of signed grants, health by heartbeats (incarnations signed, and `down` by each node's own observation: decision 0065), desired state and the store's index in a replicated map (last writer wins by a logical clock), objects copied by the store |
 | 2 | Conditional writes, at-most-one leases | Single-key consensus over that key's replica set (CASPaxos-style). No leader, no log. Maps onto `If-Match`. *Intent:* nothing of tier 2 is built |
 
 One interface for tier 2: `cas(key, expected, new)`.
@@ -35,6 +35,7 @@ Two-node meshes: a phone or browser tab as a vote-only witness.
 - Signed add and remove grants in a CRDT. *Built:* a set of signed grants, each naming the grants its issuer had seen, which every member resolves to the same member set; a grant counts only if its issuer was a member in its own past. Adding is built; removing is not, so a member cannot be removed yet.
 - Open: what a partitioned node accepts after a revocation it has not seen. The intended rule: a removal beats everything the removed node issued that the removal had not seen, and is permanent for a key.
 - Settled: pairing with one node vouches for the whole mesh. An invite from any member admits a node to the mesh, and the inviter need not be online when it is used; a member that has seen a token used refuses it for another node.
+- Settled: a mesh can be rooted in the owner's key instead of in a first box. Its seed is signed by the owner key and admits nobody; the owner admits each box with a signed admission, with no member online, and two groups of boxes admitted by one key are one mesh when they meet. *Built:* the playground's tabs (the key from a passkey, an imported key or a random one) and `brambled` boxes enter meshes this way.
 - Changing a key's replica set is still a reconfiguration, only smaller and lazier.
 
 ## Workload guarantees

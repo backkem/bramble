@@ -75,15 +75,44 @@ pub struct Host {
 impl Host {
     /// Starts `brambled` with `args`.
     pub fn spawn(name: &str, args: &[OsString]) -> Host {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_brambled"))
+        Host::spawn_through(None, name, args)
+    }
+
+    /// Starts `brambled` with `args`, through `wrapper` if given: a program that runs the rest
+    /// of its command line in its own place, as `nohup` does, so that the process id is still
+    /// `brambled`'s.
+    pub fn spawn_through(wrapper: Option<&str>, name: &str, args: &[OsString]) -> Host {
+        let program = env!("CARGO_BIN_EXE_brambled");
+        let mut command = match wrapper {
+            Some(wrapper) => {
+                let mut c = Command::new(wrapper);
+                c.arg(program);
+                c
+            }
+            None => Command::new(program),
+        };
+        let mut child = command
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
+            .stderr(Stdio::piped())
             .spawn()
             .expect("starting brambled");
         let stdout = child.stdout.take().expect("its stdout");
+        let stderr = child.stderr.take().expect("its stderr");
         let (send, lines) = channel();
+        // Its stderr is shown as it comes, and kept among its lines as `stderr <line>`, so that a
+        // check can read everything the process wrote.
+        let errors = send.clone();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines() {
+                let Ok(line) = line else { break };
+                eprintln!("{line}");
+                if errors.send(format!("stderr {line}")).is_err() {
+                    break;
+                }
+            }
+        });
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines() {
                 let Ok(line) = line else { break };
@@ -104,6 +133,18 @@ impl Host {
     /// Starts box `n` with its files in `dir`, listening on `listen` (0: any port), with peer
     /// hosts at `peers`, and `extra` arguments. The hello is off unless `extra` turns it on.
     pub fn start(n: u8, dir: &Path, listen: u16, peers: &[u16], extra: &[&str]) -> Host {
+        Host::start_through(None, n, dir, listen, peers, extra)
+    }
+
+    /// [`Host::start`], through `wrapper` if given ([`Host::spawn_through`]).
+    pub fn start_through(
+        wrapper: Option<&str>,
+        n: u8,
+        dir: &Path,
+        listen: u16,
+        peers: &[u16],
+        extra: &[&str],
+    ) -> Host {
         let mut args: Vec<OsString> = vec![
             "--components".into(),
             components().into(),
@@ -123,7 +164,7 @@ impl Host {
             args.push(format!("127.0.0.1:{p}").into());
         }
         args.extend(extra.iter().map(OsString::from));
-        Host::spawn(&format!("box {n} ({})", dir.display()), &args)
+        Host::spawn_through(wrapper, &format!("box {n} ({})", dir.display()), &args)
     }
 
     /// The process id.

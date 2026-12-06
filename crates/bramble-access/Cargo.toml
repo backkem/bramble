@@ -1,0 +1,23 @@
+[package]
+name = "bramble-access"
+version = "0.0.0"
+description = "Who may do what through a Bramble box's store interface: requests signed in S3's Signature Version 4 shape, by the mesh's owner key or by an app's key, and the rule that decides."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Sans-IO and `no_std`, like the protocol crates: the node checks requests with it, and the
+# client device and the apps sign theirs. The caller supplies the time and the keys.
+
+[dependencies]
+# The owner key, as the mesh's seed names it, and its signatures.
+bramble-membership.workspace = true
+# SHA-256, under HMAC-SHA256 (written here) and the canonical request's hash.
+sha2.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

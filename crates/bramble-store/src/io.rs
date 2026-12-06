@@ -46,14 +46,15 @@ impl fmt::Debug for ObjectHash {
 }
 
 /// What the node believes about a member's reachability, as gossip reports it. Health decides
-/// only where to fetch from first and when to stand in for a holder; it never moves placement.
+/// only when to cover for a holder and when to stand in for it; it never moves the chosen boxes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Health {
     /// Heard from recently.
     Up,
     /// Not heard from for a while.
     Suspect,
-    /// Not heard from for long, or never since this node learned of it.
+    /// Not heard from for long, by gossip's own observation (decision 0065), or never since this
+    /// node learned of it, or it said it is leaving (decision 0063): the member is missing at once.
     Down,
 }
 
@@ -419,19 +420,24 @@ pub struct Config {
     /// How long a holder must have been `down` before the next box in placement order stands
     /// in for it.
     pub stand_in: u64,
+    /// How long a member this node has learned of, or has known since it booted, may go unheard
+    /// of before it is passed over as if reported `down` (decision 0063): gossip's `down`
+    /// interval, so that a member heard of as soon as links come up is never passed over.
+    pub unheard: u64,
     /// How long a fetch may go unanswered before its source is given up.
     pub patience: u64,
 }
 
 impl Default for Config {
-    /// Two copies, objects up to 1 MiB, a grace period of 30 s, stand-ins after 30 s down,
-    /// a patience of 5 s.
+    /// Two copies, objects up to 1 MiB, a grace period of 30 s, stand-ins after 30 s down, a
+    /// member unheard of passed over after 15 s, a patience of 5 s.
     fn default() -> Self {
         Self {
             copies: 2,
             max_object: 1 << 20,
             grace: 30_000,
             stand_in: 30_000,
+            unheard: 15_000,
             patience: 5_000,
         }
     }
@@ -443,6 +449,7 @@ impl Config {
             && (1..=MAX_OBJECT).contains(&self.max_object)
             && self.grace > 0
             && self.stand_in > 0
+            && self.unheard > 0
             && self.patience > 0;
         if ok { Ok(()) } else { Err(Error::Config) }
     }

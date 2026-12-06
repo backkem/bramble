@@ -4,10 +4,10 @@
 //! The scenario: node 0 (secret key 32 bytes `0x01`) claims with nonce 32 bytes `0x5e` and
 //! invites with token 16 bytes `0x70`; node 1 (key `0x02`) joins with that invite over a link
 //! to node 0, at time 0; one second passes. Then node 2 (key `0x03`) presents the same invite
-//! to node 0 and is refused. Each file in `tests/vectors/` holds the first message of its kind
-//! that was sent, as hex (64 digits per line); `stored.hex` is node 0's stored state at the
-//! end. `run.txt` pins a longer run by one hash (see [`long_run`]). Any drift in an encoding
-//! or in the machine's behaviour fails these tests.
+//! to node 0 and is refused; then node 1 leaves. Each file in `tests/vectors/` holds the first
+//! message of its kind that was sent, as hex (64 digits per line); `stored.hex` is node 0's
+//! stored state at the end. `run.txt` pins a longer run by one hash (see [`long_run`]). Any
+//! drift in an encoding or in the machine's behaviour fails these tests.
 //!
 //! To change the vectors on purpose (a new format version, say), regenerate them and review
 //! the diff:
@@ -20,7 +20,7 @@ mod common;
 
 use common::*;
 
-const FILES: [(&str, &str); 8] = [
+const FILES: [(&str, &str); 10] = [
     ("hello.hex", include_str!("vectors/hello.hex")),
     ("digest.hex", include_str!("vectors/digest.hex")),
     ("ids.hex", include_str!("vectors/ids.hex")),
@@ -28,6 +28,8 @@ const FILES: [(&str, &str); 8] = [
     ("heartbeat.hex", include_str!("vectors/heartbeat.hex")),
     ("join.hex", include_str!("vectors/join.hex")),
     ("refused.hex", include_str!("vectors/refused.hex")),
+    ("leaving.hex", include_str!("vectors/leaving.hex")),
+    ("incarnation.hex", include_str!("vectors/incarnation.hex")),
     ("stored.hex", include_str!("vectors/stored.hex")),
 ];
 
@@ -53,6 +55,9 @@ fn build() -> (Net, Vec<Vec<u8>>) {
     net.join(2, invite);
     net.connect(0, 2);
     net.deliver_all();
+    // Node 1 leaves: its word goes to node 0.
+    net.command(1, bramble_gossip::Command::Leave);
+    net.deliver_all();
 
     let mut all: Vec<Vec<u8>> = Vec::new();
     for i in 0..3 {
@@ -67,6 +72,8 @@ fn build() -> (Net, Vec<Vec<u8>>) {
         first(HEARTBEAT),
         first(JOIN),
         first(REFUSED),
+        first(LEAVING),
+        first(INCARNATION),
         net.slots[0].disk.last().cloned().unwrap(),
     ];
     (net, vectors)
@@ -113,7 +120,10 @@ fn the_spec_gives_the_same_bytes() {
     assert_eq!(built[0], hello(Some(mesh), Some(*seed_only.as_bytes())));
     assert_eq!(built[5], join(invite.as_bytes()));
     assert_eq!(built[6], refused(1));
-    assert_eq!(built[7], stored(entropy(0), 1, Some(set), None));
+    assert_eq!(built[7], leaving(&key_of(1), mesh, 1));
+    // The first signed incarnation sent is node 0's own, its first.
+    assert_eq!(built[8], incarnation(&key_of(0), mesh, 1));
+    assert_eq!(built[9], stored(entropy(0), 1, Some(set), None));
     // The first digest is node 0's, sent to node 1 once it had admitted it.
     assert_eq!(built[1], digest(*set.digest().as_bytes()));
 }

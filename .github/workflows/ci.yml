@@ -57,7 +57,7 @@ jobs:
         env:
           CARGO_TARGET_WASM32_WASIP2_RUNNER: wasmtime
         run: |
-          for p in bramble-membership bramble-gossip bramble-state bramble-store bramble-apps \
+          for p in bramble-membership bramble-owner bramble-access bramble-gossip bramble-state bramble-store bramble-apps \
                    bramble-facts bramble-appnet bramble-fabric bramble-front bramble-mdns bramble-disk bramble-node \
                    bramble-client bramble-app-pages bramble-app-noticeboard bramble-terminal karyon-wasi; do
             cargo test --target wasm32-wasip2 -p "$p"

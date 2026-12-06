@@ -179,6 +179,17 @@ driver; events of a driver it stopped are dropped. 20 s is well past an answer o
 a proof of work at the most the SDK solves. The missing timeout is filed with the signaller; when
 its SDK has one, the guard can go.
 
+**Corrected on 2026-12-06, before publishing: an answer outranks "cannot be reached".** One
+attempt against a relay that refuses fails twice, its refused request (`503`, `unavailable`) and
+the WebSocket that then does not open, and the page put on the line whichever it handled last.
+When the transport failure came last, the line said "cannot be reached" for a relay that was
+answering, and `test:signaller`'s row for `unavailable` failed in two of about a dozen runs. Now what
+the relay answered (a refusal, `unavailable`, the clock, proof of work) stands against a failure to
+reach it for 10 s, longer than one attempt's two failures lie apart, and "cannot be reached" (and
+the guard's "does not answer") is said only when the relay has not answered within that. The check
+now also watches the line for 20 s of attempts after it says `unavailable`, and fails if it ever
+says "cannot be reached".
+
 ## 7. What the next rungs change, and what R11 needs
 
 - **T4, a passkey finds the tabs.** The room comes from the passkey (the SDK's `passkeyRoot`, a

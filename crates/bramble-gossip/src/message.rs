@@ -24,6 +24,8 @@ const GRANTS: u8 = 4;
 const HEARTBEAT: u8 = 5;
 const JOIN: u8 = 6;
 const REFUSED: u8 = 7;
+const LEAVING: u8 = 8;
+const INCARNATION: u8 = 9;
 
 /// The fixed part of a `Grants` message: version, kind and count.
 pub(crate) const GRANTS_HEADER: usize = 4;
@@ -38,6 +40,32 @@ pub(crate) struct Beat {
     pub(crate) incarnation: u64,
     pub(crate) counter: u64,
     pub(crate) age: u32,
+}
+
+/// A member's signed statement about its own incarnation: that it runs in it (a signed
+/// incarnation, decision 0065), or that it leaves it (a word of leaving, decision 0063). Its id,
+/// the incarnation, and its signature over the mesh, the id and the incarnation
+/// ([`Statement::signed`]), each kind under its own domain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Statement {
+    /// The bytes of the node's id, as sent. Decoding does not check them: a node does,
+    /// against the members it knows, before it checks the signature.
+    pub(crate) node: [u8; 32],
+    pub(crate) incarnation: u64,
+    pub(crate) signature: [u8; 64],
+}
+
+impl Statement {
+    /// What the signature covers: the mesh id, the node id and the incarnation, 72 bytes.
+    pub(crate) fn signed(mesh: &MeshId, node: &[u8; 32], incarnation: u64) -> [u8; 72] {
+        let mut out = [0u8; 72];
+        let (m, rest) = out.split_at_mut(32);
+        let (n, i) = rest.split_at_mut(32);
+        m.copy_from_slice(mesh.as_bytes());
+        n.copy_from_slice(node);
+        i.copy_from_slice(&incarnation.to_be_bytes());
+        out
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -61,6 +89,12 @@ pub(crate) enum Message {
     Join(Invite),
     /// The answer to a `Join` that did not lead to an `Add`.
     Refused(Refusal),
+    /// A member's word that it is leaving (decision 0063), signed by it and relayed by every
+    /// member once.
+    Leaving(Statement),
+    /// A member's signed incarnation (decision 0065): relayed by every member once, held, and
+    /// handed to new links; no beat of a later incarnation of it is taken.
+    Incarnation(Statement),
 }
 
 impl Message {
@@ -115,6 +149,16 @@ impl Message {
             Self::Refused(reason) => {
                 out.push(REFUSED);
                 out.push(refusal_code(*reason));
+            }
+            Self::Leaving(s) | Self::Incarnation(s) => {
+                out.push(if matches!(self, Self::Leaving(_)) {
+                    LEAVING
+                } else {
+                    INCARNATION
+                });
+                out.extend_from_slice(&s.node);
+                out.extend_from_slice(&s.incarnation.to_be_bytes());
+                out.extend_from_slice(&s.signature);
             }
         }
         out
@@ -178,11 +222,21 @@ impl Message {
             }
             JOIN => Self::Join(Invite::decode(r.bytes_u16()?)?),
             REFUSED => Self::Refused(refusal(r.u8()?)?),
+            LEAVING => Self::Leaving(statement(&mut r)?),
+            INCARNATION => Self::Incarnation(statement(&mut r)?),
             _ => return Err(Malformed),
         };
         r.finish()?;
         Ok(message)
     }
+}
+
+fn statement(r: &mut Reader<'_>) -> Result<Statement, Malformed> {
+    Ok(Statement {
+        node: r.array()?,
+        incarnation: r.u64()?,
+        signature: r.array()?,
+    })
 }
 
 fn put_option(out: &mut Vec<u8>, value: Option<&[u8; 32]>) {

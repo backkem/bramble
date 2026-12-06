@@ -9,7 +9,7 @@ use bramble_membership::{
     SecretKey,
 };
 
-use crate::message::{Beat, GRANTS_HEADER, MAX_MESSAGE, Message};
+use crate::message::{Beat, GRANTS_HEADER, MAX_MESSAGE, Message, Statement};
 use crate::stored::Stored;
 use crate::time::{Moment, TOO_OLD};
 use crate::{Command, Config, Error, Event, Health, Input, Output, Refusal, Reply, Time};
@@ -37,6 +37,9 @@ pub struct Node {
     now: Time,
     /// When the next heartbeat is due. `None` while not a member.
     next_beat: Option<Time>,
+    /// Until when this node is leaving (decision 0063): after `leave`, it sends no heartbeat
+    /// and takes no word of leaving for the `down` interval.
+    quiet_until: Option<Time>,
     mesh: Option<Mesh>,
     joining: Option<Joining>,
     links: BTreeMap<NodeId, Link>,
@@ -54,6 +57,9 @@ struct Mesh {
     digest: Option<Digest>,
     /// Every member but this node, by the bytes of its id (as heartbeats name it).
     health: BTreeMap<[u8; 32], Seen>,
+    /// Signed incarnations, verified, of nodes this node does not count members yet: taken up
+    /// when they become members (a joiner's, heard before its grant). At most [`MAX_GRANTS`].
+    pending: BTreeMap<[u8; 32], (u64, [u8; 64])>,
 }
 
 /// An unclaimed node's pending join.
@@ -89,6 +95,11 @@ struct Link {
     /// While an `Ids` is unanswered: the peer's digest when it was sent.
     asked: Option<Option<Digest>>,
     join: Attempt,
+    /// The digest this node last gave the peer, in a `Hello` or a `Digest`.
+    told: Option<Digest>,
+    /// The incarnation of this node whose signed incarnation the peer was sent (decision 0065):
+    /// sent again before the first heartbeat of a later one.
+    told_own: Option<u64>,
 }
 
 /// Whether the pending invite was presented on a link.
@@ -109,6 +120,16 @@ struct Seen {
     /// The highest beat (incarnation, counter) handed to this node, and the earliest moment
     /// it rose that any heartbeat claimed. `None` until one arrives.
     beat: Option<((u64, u64), Moment)>,
+    /// The highest incarnation the member said it left, and its signature on that word
+    /// (decision 0063): `down` while its beat is of that incarnation or older.
+    left: Option<(u64, [u8; 64])>,
+    /// The highest incarnation the member signed, and its signature (decision 0065): no beat
+    /// of a later one is taken.
+    signed: Option<(u64, [u8; 64])>,
+    /// When, on this node's own clock, its beat last rose here: a later beat taken. `down`
+    /// is judged from it alone (decision 0065): what others say of a beat's age can make the
+    /// member `suspect`, never `down`.
+    rise: Option<Moment>,
     health: Health,
 }
 
@@ -117,41 +138,72 @@ impl Seen {
         Self {
             node,
             beat: None,
+            left: None,
+            signed: None,
+            rise: None,
             health: Health::Down,
         }
+    }
+
+    /// Whether a beat of `incarnation` may be taken: the member signed it, or a later one.
+    fn signed_for(&self, incarnation: u64) -> bool {
+        self.signed.is_some_and(|(s, _)| incarnation <= s)
+    }
+
+    /// Whether anything was heard of the member: a beat, or its word that it left.
+    fn heard(&self) -> bool {
+        self.beat.is_some() || self.left.is_some()
+    }
+
+    /// Whether a word that the member leaves `incarnation` is news: later than any it said
+    /// before, and not older than the beat held (a member that booted again since).
+    fn leaves(&self, incarnation: u64) -> bool {
+        self.left.is_none_or(|(l, _)| incarnation > l)
+            && self.beat.is_none_or(|((held, _), _)| incarnation >= held)
     }
 
     fn rose(&self) -> Option<Moment> {
         self.beat.map(|(_, rose)| rose)
     }
 
-    /// Takes in `beat`, which rose at `rose`: the greater beat wins, and for the same beat the
-    /// earlier moment. A maximum under one order, so the outcome does not depend on the order
-    /// heartbeats arrive in. Returns whether anything changed.
-    fn take(&mut self, beat: (u64, u64), rose: Moment) -> bool {
-        let newer = match self.beat {
-            None => true,
-            Some((held, at)) => beat > held || (beat == held && rose < at),
+    /// Takes in `beat`, which rose at `rose`, at `now`: the greater beat wins, and for the same
+    /// beat the earlier moment. A maximum under one order, so the outcome does not depend on the
+    /// order heartbeats arrive in. A greater beat is a **rise**, kept at `now` on this node's own
+    /// clock. Returns whether anything changed.
+    fn take(&mut self, beat: (u64, u64), rose: Moment, now: Time) -> bool {
+        let (newer, risen) = match self.beat {
+            None => (true, true),
+            Some((held, at)) => (beat > held || (beat == held && rose < at), beat > held),
         };
         if newer {
             self.beat = Some((beat, rose));
+        }
+        if risen {
+            self.rise = Some(Moment::before(now, 0));
         }
         newer
     }
 
     fn judge(&self, now: Time, config: &Config) -> Health {
-        match self.rose() {
-            None => Health::Down,
-            Some(rose) => {
-                let silent = rose.elapsed(now);
-                if silent < config.suspect {
+        if let Some((left, _)) = self.left
+            && self
+                .beat
+                .is_none_or(|((incarnation, _), _)| incarnation <= left)
+        {
+            return Health::Down;
+        }
+        match (self.rose(), self.rise) {
+            (Some(rose), Some(rise)) => {
+                if rose.elapsed(now) < config.suspect {
                     Health::Up
-                } else if silent < config.down {
+                } else if rise.elapsed(now) < config.down {
+                    // Old by what others say, but not by this node's own observation.
                     Health::Suspect
                 } else {
                     Health::Down
                 }
             }
+            _ => Health::Down,
         }
     }
 }
@@ -207,6 +259,7 @@ impl Node {
             counter: 0,
             now,
             next_beat: None,
+            quiet_until: None,
             mesh: None,
             joining: invite.map(Joining::new),
             links: BTreeMap::new(),
@@ -249,13 +302,13 @@ impl Node {
         let mut next = self.next_beat;
         if let Some(mesh) = &self.mesh {
             for seen in mesh.health.values() {
-                let after = match seen.health {
-                    Health::Up => self.config.suspect,
-                    Health::Suspect => self.config.down,
-                    Health::Down => continue,
+                // `suspect` by the beat's age; `down` by this node's own observation of its rise.
+                let at = match seen.health {
+                    Health::Up => seen.rose().map(|r| r.plus(self.config.suspect)),
+                    Health::Suspect => seen.rise.map(|r| r.plus(self.config.down)),
+                    Health::Down => None,
                 };
-                if let Some(rose) = seen.rose() {
-                    let at = rose.plus(after);
+                if let Some(at) = at {
                     next = Some(next.map_or(at, |n| n.min(at)));
                 }
             }
@@ -312,6 +365,20 @@ impl Node {
             .map(|((incarnation, _), _)| incarnation)
     }
 
+    /// The latest incarnation of `node` that `node` signed, as this node holds it (decision
+    /// 0065): no beat of a later one is taken. `None` unless both this node and `node` are
+    /// members and one is held; for this node itself, its current incarnation.
+    pub fn signed_incarnation(&self, node: &NodeId) -> Option<u64> {
+        let mesh = self.mesh.as_ref()?;
+        if *node == self.id {
+            return Some(self.incarnation);
+        }
+        mesh.health
+            .get(node.as_bytes())
+            .and_then(|s| s.signed)
+            .map(|(incarnation, _)| incarnation)
+    }
+
     // ---- Derived views. ----
 
     /// The mesh this node is in, or is joining.
@@ -347,6 +414,11 @@ impl Node {
     }
 
     /// Whether this node and `peer` are both members, as this node sees it.
+    /// Whether this node said it is leaving less than the `down` interval ago.
+    fn quiet(&self) -> bool {
+        self.quiet_until.is_some_and(|t| self.now < t)
+    }
+
     fn member_peer(&self, peer: &NodeId) -> bool {
         self.mesh.as_ref().is_some_and(|m| m.members.contains(peer)) && self.same_mesh(peer)
     }
@@ -389,8 +461,13 @@ impl Node {
     fn run_timers(&mut self, out: &mut Out) {
         let now = self.now;
         let config = self.config;
+        let quiet = self.quiet();
         if let Some(mesh) = &mut self.mesh {
             for seen in mesh.health.values_mut() {
+                if quiet && seen.left.is_some() {
+                    // Reported once this node has done leaving itself.
+                    continue;
+                }
                 let health = seen.judge(now, &config);
                 if health != seen.health {
                     seen.health = health;
@@ -413,9 +490,16 @@ impl Node {
             });
             if let Some(message) = self.heartbeat() {
                 let bytes = message.encode();
-                for peer in self.links.keys().filter(|p| self.member_peer(p)) {
+                let peers: Vec<NodeId> = self
+                    .links
+                    .keys()
+                    .copied()
+                    .filter(|p| self.member_peer(p))
+                    .collect();
+                for peer in peers {
+                    self.tell_own(peer, out);
                     out.sends.push(Output::Send {
-                        peer: *peer,
+                        peer,
                         bytes: bytes.clone(),
                     });
                 }
@@ -455,7 +539,13 @@ impl Node {
         if peer == self.id {
             return;
         }
-        self.links.insert(peer, Link::default());
+        self.links.insert(
+            peer,
+            Link {
+                told: self.held_digest(),
+                ..Link::default()
+            },
+        );
         if let Some(joining) = &mut self.joining
             && joining.target == Some(peer)
         {
@@ -478,11 +568,13 @@ impl Node {
 
     /// Sends `Hello` on every link, after this node's mesh changed. A member closes links to
     /// peers that named another mesh.
-    fn say_hello(&self, out: &mut Out) {
+    fn say_hello(&mut self, out: &mut Out) {
         let hello = self.hello();
         let ours = self.mesh_id();
-        for (peer, link) in &self.links {
+        let held = self.held_digest();
+        for (peer, link) in &mut self.links {
             out.send(*peer, &hello);
+            link.told = held;
             if self.mesh.is_some()
                 && let Some(Some(theirs)) = link.hello
                 && Some(theirs) != ours
@@ -533,6 +625,8 @@ impl Node {
             }
             Message::Join(invite) => self.on_join(peer, &invite, out),
             Message::Refused(reason) => self.on_refused(peer, reason, out),
+            Message::Leaving(leaving) => self.on_leaving(peer, &leaving, bytes, out),
+            Message::Incarnation(statement) => self.on_incarnation(peer, &statement, bytes, out),
             Message::Hello { .. } => {}
         }
     }
@@ -563,6 +657,8 @@ impl Node {
             return;
         };
         let again = link.hello.is_some();
+        let told = link.told;
+        let digest_of_peer = digest;
         if link.hello != Some(mesh) {
             link.join = Attempt::Untried;
         }
@@ -576,11 +672,22 @@ impl Node {
             }
             return;
         }
-        if again && let Some(digest) = self.held_digest() {
-            // The peer's mesh changed to ours: it has not had our digest yet.
+        // The peer's mesh changed to ours, or ours changed since our `Hello` left (a joining node
+        // that became a member while the peer's `Hello` was on its way): it has not had our
+        // digest yet, and a peer that holds no grants would never ask for it. Not when its `Hello`
+        // shows it holds what this node holds.
+        if let Some(digest) = self.held_digest()
+            && (again || (told != Some(digest) && digest_of_peer != Some(digest)))
+        {
+            if let Some(link) = self.links.get_mut(&peer) {
+                link.told = Some(digest);
+            }
             out.send(peer, &Message::Digest(digest));
         }
+        // The signed incarnations and words it holds come before the first heartbeat.
+        self.introduce(peer, out);
         if self.member_peer(&peer)
+            && !self.quiet()
             && let Some(message) = self.heartbeat()
         {
             out.send(peer, &message);
@@ -590,8 +697,15 @@ impl Node {
     }
 
     fn on_digest(&mut self, peer: NodeId, digest: Digest, out: &mut Out) {
+        let mut changed = false;
         if let Some(link) = self.links.get_mut(&peer) {
+            changed = link.digest != Some(digest);
             link.digest = Some(digest);
+        }
+        // The peer's grant set changed: it may know members now whose signed incarnations it
+        // dropped before, not knowing them (decision 0065). It hears them again.
+        if changed {
+            self.introduce(peer, out);
         }
         self.consider_sync(peer, out);
         self.try_join(out);
@@ -740,8 +854,9 @@ impl Node {
         joining.proven = members.iter().copied().collect();
         let digest = set.digest();
         let mesh = set.mesh();
-        for (peer, link) in &self.links {
+        for (peer, link) in &mut self.links {
             if link.hello == Some(Some(mesh)) {
+                link.told = Some(digest);
                 out.send(*peer, &Message::Digest(digest));
             }
         }
@@ -756,6 +871,7 @@ impl Node {
             conflicts: Vec::new(),
             digest: None,
             health: BTreeMap::new(),
+            pending: BTreeMap::new(),
         });
         self.next_beat = Some(self.now);
         self.grants_changed(out);
@@ -772,7 +888,9 @@ impl Node {
             if mesh.members.insert(*member) {
                 out.events.push(Event::MemberAdded(*member));
                 if *member != self.id {
-                    mesh.health.insert(*member.as_bytes(), Seen::new(*member));
+                    let mut seen = Seen::new(*member);
+                    seen.signed = mesh.pending.remove(member.as_bytes());
+                    mesh.health.insert(*member.as_bytes(), seen);
                 }
             }
         }
@@ -787,8 +905,9 @@ impl Node {
             mesh.digest = Some(digest);
             out.events.push(Event::DigestChanged(digest));
             let ours = Some(Some(mesh.grants.mesh()));
-            for (peer, link) in &self.links {
+            for (peer, link) in &mut self.links {
                 if link.hello == ours {
+                    link.told = Some(digest);
                     out.send(*peer, &Message::Digest(digest));
                 }
             }
@@ -807,37 +926,247 @@ impl Node {
         if !mesh.members.contains(&peer) {
             return;
         }
+        let mut raise = None;
         for beat in beats {
             let value = (beat.incarnation, beat.counter);
             if beat.node == *self.id.as_bytes() {
-                // Someone holds a later beat of ours than we do: this node restarted from
-                // state older than its last boot. Move past it.
-                if value > (self.incarnation, self.counter)
-                    && let Some(next) = beat.incarnation.checked_add(1)
-                {
-                    self.incarnation = next;
-                    self.counter = 0;
-                    out.persist = true;
+                // A later counter of ours in this incarnation: a beat said for us (decision 0065),
+                // or this node restarted from state older than its last boot. Move on to the next
+                // incarnation, which only this node can sign. A later incarnation of ours comes as
+                // our own signed incarnation (`on_incarnation`), never by a beat alone.
+                if beat.incarnation == self.incarnation && beat.counter > self.counter {
+                    raise.get_or_insert(beat.incarnation);
                 }
                 continue;
             }
             let Some(seen) = mesh.health.get_mut(&beat.node) else {
                 continue;
             };
-            if beat.age == TOO_OLD {
+            if beat.age == TOO_OLD || !seen.signed_for(beat.incarnation) {
+                // No beat of an incarnation the member has not signed (decision 0065).
                 continue;
             }
             // It rose `age` ms before now, by the sender's clock; the time it then spent on
             // the link is not counted, so it may look younger by that much, never more.
-            if seen.take(value, Moment::before(now, beat.age)) {
+            let heard = seen.heard();
+            if seen.take(value, Moment::before(now, beat.age), now) {
                 let health = seen.judge(now, &config);
-                if health != seen.health {
+                // The first word of a member is told even when it leaves it `suspect` (a beat
+                // already old), so that the store can tell it from one never heard of (decision
+                // 0063); since decision 0065 a beat others hand over never makes it `down`.
+                if health != seen.health || !heard {
                     seen.health = health;
                     out.events.push(Event::Health {
                         node: seen.node,
                         health,
                     });
                 }
+            }
+        }
+        if let Some(incarnation) = raise {
+            self.raise_past(incarnation, out);
+        }
+    }
+
+    /// A member's word that it is leaving (decision 0063), from a member peer: news, and
+    /// signed by the member that leaves, it leaves that member `down` until a beat of a later
+    /// incarnation, and goes on to every other member peer, once. Anything else is dropped.
+    fn on_leaving(&mut self, peer: NodeId, leaving: &Statement, bytes: &[u8], out: &mut Out) {
+        let now = self.now;
+        let config = self.config;
+        // A node that is leaving itself passes the word on, but reports nothing until it has
+        // done leaving: its store must not take copies it is about to take away.
+        let quiet = self.quiet();
+        if !self.member_peer(&peer) {
+            return;
+        }
+        let Some(mesh) = &mut self.mesh else {
+            return;
+        };
+        let id = mesh.grants.mesh();
+        let Some(seen) = mesh.health.get_mut(&leaving.node) else {
+            return;
+        };
+        if !seen.leaves(leaving.incarnation) {
+            return;
+        }
+        let signed = Statement::signed(&id, &leaving.node, leaving.incarnation);
+        if seen
+            .node
+            .verify_leaving(&signed, &leaving.signature)
+            .is_err()
+        {
+            return;
+        }
+        let heard = seen.heard();
+        seen.left = Some((leaving.incarnation, leaving.signature));
+        let health = seen.judge(now, &config);
+        if !quiet && (health != seen.health || !heard) {
+            seen.health = health;
+            out.events.push(Event::Health {
+                node: seen.node,
+                health,
+            });
+        }
+        let node = seen.node;
+        for p in self.links.keys() {
+            if *p != peer && *p != node && self.member_peer(p) {
+                out.sends.push(Output::Send {
+                    peer: *p,
+                    bytes: bytes.to_vec(),
+                });
+            }
+        }
+    }
+
+    // ---- Signed incarnations (decision 0065). ----
+
+    /// This node's signed incarnation, while it is a member.
+    fn own_statement(&self) -> Option<Statement> {
+        let mesh = self.mesh.as_ref()?;
+        let node = *self.id.as_bytes();
+        let signed = Statement::signed(&mesh.grants.mesh(), &node, self.incarnation);
+        Some(Statement {
+            node,
+            incarnation: self.incarnation,
+            signature: self.key.sign_incarnation(&signed),
+        })
+    }
+
+    /// Sends `peer` this node's signed incarnation, unless it has it already. Not while quiet:
+    /// a node that left beats again, and says its next incarnation, after the quiet time.
+    fn tell_own(&mut self, peer: NodeId, out: &mut Out) {
+        let incarnation = self.incarnation;
+        if self.quiet()
+            || self
+                .links
+                .get(&peer)
+                .is_none_or(|l| l.told_own == Some(incarnation))
+        {
+            return;
+        }
+        let Some(statement) = self.own_statement() else {
+            return;
+        };
+        if let Some(link) = self.links.get_mut(&peer) {
+            link.told_own = Some(incarnation);
+        }
+        out.send(peer, &Message::Incarnation(statement));
+    }
+
+    /// Sends `peer`, of this mesh, what it needs before beats: this node's signed incarnation,
+    /// every other member's it holds, and the words of members that left and are `down` since
+    /// (decision 0063: a place that comes after another left knows it at once).
+    fn introduce(&mut self, peer: NodeId, out: &mut Out) {
+        if self.mesh.is_none() || !self.same_mesh(&peer) {
+            return;
+        }
+        if let Some(link) = self.links.get_mut(&peer) {
+            link.told_own = None;
+        }
+        self.tell_own(peer, out);
+        let Some(mesh) = &self.mesh else {
+            return;
+        };
+        for seen in mesh.health.values() {
+            if seen.node == peer {
+                continue;
+            }
+            if let Some((incarnation, signature)) = seen.signed {
+                out.send(
+                    peer,
+                    &Message::Incarnation(Statement {
+                        node: *seen.node.as_bytes(),
+                        incarnation,
+                        signature,
+                    }),
+                );
+            }
+            if let Some((incarnation, signature)) = seen.left
+                && seen.beat.is_none_or(|((held, _), _)| held <= incarnation)
+            {
+                out.send(
+                    peer,
+                    &Message::Leaving(Statement {
+                        node: *seen.node.as_bytes(),
+                        incarnation,
+                        signature,
+                    }),
+                );
+            }
+        }
+    }
+
+    /// Moves this node past `incarnation`: to the next, from counter 0, persisted. At the
+    /// maximum there is no next: reported, and the node stays where it is (decision 0065).
+    fn raise_past(&mut self, incarnation: u64, out: &mut Out) {
+        match incarnation.checked_add(1) {
+            Some(next) => {
+                self.incarnation = next;
+                self.counter = 0;
+                out.persist = true;
+            }
+            None => out.events.push(Event::IncarnationSpent),
+        }
+    }
+
+    /// A member's signed incarnation (decision 0065), from a peer of this mesh: held if it is
+    /// later than the one held and verifies, and passed on once to every other member peer.
+    /// About this node itself: a later one it signed before booting from older state; it moves
+    /// past it. Anything else is dropped. One about a node this node does not count a member yet
+    /// is dropped too: it hears it again when its grant set changes (`on_digest`).
+    fn on_incarnation(&mut self, peer: NodeId, statement: &Statement, bytes: &[u8], out: &mut Out) {
+        let Some(mesh) = &mut self.mesh else {
+            return;
+        };
+        let id = mesh.grants.mesh();
+        let signed = Statement::signed(&id, &statement.node, statement.incarnation);
+        if statement.node == *self.id.as_bytes() {
+            if statement.incarnation > self.incarnation
+                && self
+                    .id
+                    .verify_incarnation(&signed, &statement.signature)
+                    .is_ok()
+            {
+                self.raise_past(statement.incarnation, out);
+            }
+            return;
+        }
+        let Some(seen) = mesh.health.get_mut(&statement.node) else {
+            // Not a member yet in this node's view: kept, verified, for when it is.
+            if let Ok(node) = NodeId::from_bytes(statement.node)
+                && mesh
+                    .pending
+                    .get(&statement.node)
+                    .is_none_or(|(held, _)| statement.incarnation > *held)
+                && (mesh.pending.len() < MAX_GRANTS || mesh.pending.contains_key(&statement.node))
+                && node
+                    .verify_incarnation(&signed, &statement.signature)
+                    .is_ok()
+            {
+                mesh.pending
+                    .insert(statement.node, (statement.incarnation, statement.signature));
+            }
+            return;
+        };
+        if seen
+            .signed
+            .is_some_and(|(held, _)| statement.incarnation <= held)
+            || seen
+                .node
+                .verify_incarnation(&signed, &statement.signature)
+                .is_err()
+        {
+            return;
+        }
+        seen.signed = Some((statement.incarnation, statement.signature));
+        let node = seen.node;
+        for p in self.links.keys() {
+            if *p != peer && *p != node && self.member_peer(p) {
+                out.sends.push(Output::Send {
+                    peer: *p,
+                    bytes: bytes.to_vec(),
+                });
             }
         }
     }
@@ -862,6 +1191,9 @@ impl Node {
             Err(MembershipError::AlreadyMember) => {
                 // Admitted before; sync will bring the joiner its `Add`.
                 let digest = mesh.digest.unwrap_or_else(|| mesh.grants.digest());
+                if let Some(link) = self.links.get_mut(&peer) {
+                    link.told = Some(digest);
+                }
                 out.send(peer, &Message::Digest(digest));
                 return;
             }
@@ -964,8 +1296,73 @@ impl Node {
                     Reply::Joining(mesh)
                 }
             }
+            Command::Enter { grants } => self.enter_command(grants, out),
+            Command::Leave => self.leave(out),
         };
         out.reply = Some(reply);
+    }
+
+    /// `leave` (decision 0063): sign the word that this node leaves its incarnation, send it to
+    /// every linked member, and go on with the next incarnation.
+    fn leave(&mut self, out: &mut Out) -> Reply {
+        let Some(mesh) = &self.mesh else {
+            return Reply::Refused(Error::Unclaimed);
+        };
+        let node = *self.id.as_bytes();
+        let incarnation = self.incarnation;
+        let signed = Statement::signed(&mesh.grants.mesh(), &node, incarnation);
+        let bytes = Message::Leaving(Statement {
+            node,
+            incarnation,
+            signature: self.key.sign_leaving(&signed),
+        })
+        .encode();
+        for peer in self.links.keys().filter(|p| self.member_peer(p)) {
+            out.sends.push(Output::Send {
+                peer: *peer,
+                bytes: bytes.clone(),
+            });
+        }
+        self.raise_past(incarnation, out);
+        // Silent for the `down` interval: a node that goes on is `down` that long, as if it had
+        // vanished, and then beats with its next incarnation.
+        let until = self.now.plus(self.config.down);
+        self.quiet_until = Some(until);
+        self.next_beat = Some(until);
+        Reply::Leaving
+    }
+
+    /// `enter` (decision 0059): become a member holding `grants`, if they count this node one;
+    /// on a member of the same mesh, merge them.
+    fn enter_command(&mut self, grants: GrantSet, out: &mut Out) -> Reply {
+        let mesh = grants.mesh();
+        if let Some(own) = &mut self.mesh {
+            if own.grants.mesh() != mesh {
+                return Reply::Refused(Error::Claimed);
+            }
+            // Parents first, as sync inserts them, within the same bound.
+            let mut gained = false;
+            for grant in grants.iter() {
+                if own.grants.len() < MAX_GRANTS && own.grants.insert(grant.clone()) == Ok(true) {
+                    gained = true;
+                }
+            }
+            if gained {
+                self.grants_changed(out);
+            }
+            return Reply::Entered(mesh);
+        }
+        if grants.len() > MAX_GRANTS {
+            return Reply::Refused(Error::Membership(bramble_membership::Error::TooLarge));
+        }
+        if !grants.resolve().contains(&self.id) {
+            return Reply::Refused(Error::NotAdmitted);
+        }
+        self.joining = None;
+        self.enter(grants, out);
+        out.events.push(Event::Joined(mesh));
+        self.say_hello(out);
+        Reply::Entered(mesh)
     }
 }
 

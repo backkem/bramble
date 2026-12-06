@@ -60,6 +60,25 @@ fn site_home_host_2() -> (Place, Parts) {
     )
 }
 
+/// The first box at the home site of a place that joins a mesh founded elsewhere, as the page makes
+/// a linked tab's box 0 (decision 0062): a reachable box at its home router's outside address, and
+/// joining through another place's reachable box, its contact.
+fn joined_place_reachable() -> (Place, Parts) {
+    let (mut place, mut parts) = site_home_host_2();
+    place.index = 0;
+    place.host = 1;
+    place.node_port = 0;
+    place.router_port = Some(1);
+    parts.front = Some("lan0:12".into());
+    parts.reach = Reach::Both {
+        outer: "203.0.113.1:6081".into(),
+        contact: "0202020202020202020202020202020202020202020202020202020202020202\
+                  @[fd62:7261:6d00::4]:7000 via 203.0.113.3:6081"
+            .into(),
+    };
+    (place, parts)
+}
+
 fn text(place: &Place, parts: &Parts) -> String {
     let w = wiring(place, parts).expect("a box");
     let mut out = format!(
@@ -92,6 +111,7 @@ fn the_boxes_hosts_make() {
     for (name, (place, parts)) in [
         ("brambled-box-2", brambled_box_2()),
         ("site-home-host-2", site_home_host_2()),
+        ("joined-place-reachable", joined_place_reachable()),
     ] {
         let got = text(&place, &parts);
         let file = dir.join(format!("{name}.txt"));

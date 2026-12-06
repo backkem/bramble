@@ -28,8 +28,18 @@
 //! `x-amz-checksum-crc32`, `-crc32c`, `-crc64nvme`, `-sha1`, `x-amz-trailer`, a streaming
 //! `x-amz-content-sha256`), and conditional writes (`If-Match`, `If-None-Match` on `PUT` or
 //! `DELETE`: they need agreement, which this store does not offer). Other methods are `405
-//! MethodNotAllowed`. Anything else in a request (`Authorization`, `x-amz-meta-*`, `Range`)
-//! is ignored: **nothing is authenticated** and no other metadata is stored.
+//! MethodNotAllowed`. Anything else in a request (`x-amz-meta-*`, `Range`) is ignored and no
+//! other metadata is stored.
+//!
+//! **Who may ask** (decision 0052) is the interface's (`clients.rs`, by `bramble-access`), once
+//! a head is read here: `Authorization`, `x-amz-date` and `x-amz-content-sha256` say who signed.
+//!
+//! **Desired state** (decision 0052): `PUT /_apps/<name>` with a Deployment of at most 16 KiB as
+//! its body, `DELETE /_apps/<name>` and `GET /_apps/<name>` are the console's `app-apply`,
+//! `app-delete` and `app-status`, the owner's only; `_apps` is a first segment no bucket can
+//! have. The answer is the console's `reply` line as `text/plain`: `200`, `404` for an app the
+//! map does not hold, `400` for a Deployment refused (or a name that is not the path's), `503`
+//! when the box cannot write desired state.
 //!
 //! # Answers
 //!
@@ -59,6 +69,8 @@ use bramble_store::{
     ContentType, List, Listed, Listing, MAX_DELIMITER, MAX_KEY, MAX_PAGE, ObjectHash,
 };
 
+use bramble_apps::MAX_DESIRED;
+
 use crate::http::{Head, Response};
 
 /// How long a `PUT` with `x-bramble-wait: safe` waits for `safe` when it does not say, in ms.
@@ -75,7 +87,16 @@ pub(crate) enum Method {
     Delete,
     /// `GET /<bucket>?list-type=2`: one page of a listing.
     List,
+    /// `PUT /_apps/<name>`: apply the Deployment in the body (decision 0052; the owner's).
+    Apply,
+    /// `DELETE /_apps/<name>`: delete the app.
+    AppDelete,
+    /// `GET /_apps/<name>`: the app's status.
+    AppStatus,
 }
+
+/// The first segment of a target that names desired state: no bucket can be named so.
+pub(crate) const DESIRED: &str = "_apps";
 
 /// A listing as a client asked it: S3's `ListObjectsV2` parameters, checked.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -198,6 +219,9 @@ pub(crate) enum Answer {
     Unavailable(ObjectHash),
     /// Nothing was done.
     Refused(Refusal),
+    /// What the reconciler answered a request for desired state: the status to give, and its
+    /// `reply` line, as the owner's command would have printed it.
+    Desired { status: u16, line: String },
 }
 
 impl std::fmt::Debug for Answer {
@@ -219,6 +243,7 @@ impl std::fmt::Debug for Answer {
             Answer::NotFound => f.write_str("NotFound"),
             Answer::Unavailable(h) => write!(f, "Unavailable({h:?})"),
             Answer::Refused(r) => write!(f, "Refused({r:?})"),
+            Answer::Desired { status, line } => write!(f, "Desired({status}, {})", line.trim_end()),
         }
     }
 }
@@ -298,8 +323,37 @@ pub(crate) fn request(head: &Head, max_object: u32) -> Result<Request, Response>
     {
         Target::Object(key) => (method, key, None),
         Target::List(list) => (Method::List, list.store().prefix, Some(list)),
+        Target::Desired(name) => match method {
+            Method::Put => (Method::Apply, name, None),
+            Method::Delete => (Method::AppDelete, name, None),
+            Method::Get => (Method::AppStatus, name, None),
+            _ => {
+                let mut r = refuse(
+                    405,
+                    "MethodNotAllowed",
+                    "desired state takes PUT, GET or DELETE",
+                );
+                r.fields.push(("Allow", "GET, PUT, DELETE".to_owned()));
+                return Err(r);
+            }
+        },
     };
     let length = match (method, length) {
+        (Method::Apply, None) => {
+            return Err(refuse(
+                411,
+                "MissingContentLength",
+                "a PUT needs Content-Length",
+            ));
+        }
+        (Method::Apply, Some(n)) if n > MAX_DESIRED as u64 => {
+            return Err(refuse(
+                400,
+                "EntityTooLarge",
+                "a Deployment is at most 16 KiB",
+            ));
+        }
+        (Method::Apply, Some(n)) => n,
         (Method::Put, None) => {
             return Err(refuse(
                 411,
@@ -434,7 +488,8 @@ pub(crate) fn request(head: &Head, max_object: u32) -> Result<Request, Response>
         content_sha256,
         if_match,
         if_none_match,
-        expect: method == Method::Put && head.has_token("expect", "100-continue"),
+        expect: matches!(method, Method::Put | Method::Apply)
+            && head.has_token("expect", "100-continue"),
         keep_alive,
     })
 }
@@ -445,6 +500,8 @@ enum Target {
     Object(Vec<u8>),
     /// A listing of a bucket.
     List(ListRequest),
+    /// An app's desired state, by the app's name.
+    Desired(Vec<u8>),
 }
 
 /// A refusal: status, S3 code, message.
@@ -463,6 +520,26 @@ fn target(target: &str, method: Method) -> Result<Target, Refused> {
         Some(query) => parameters(query)?,
         None => Vec::new(),
     };
+    if let Some(name) = path
+        .strip_prefix(DESIRED)
+        .and_then(|rest| rest.strip_prefix('/'))
+    {
+        let label = (1..=63).contains(&name.len())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !label {
+            return Err((
+                400,
+                "InvalidArgument",
+                "an app's name is 1 to 63 of a-z 0-9 -",
+            ));
+        }
+        if !params.is_empty() {
+            return Err((501, "NotImplemented", "desired state takes no query"));
+        }
+        return Ok(Target::Desired(name.as_bytes().to_vec()));
+    }
     let bucket_only = match path.split_once('/') {
         None => Some(path),
         Some((bucket, "")) => Some(bucket),
@@ -721,6 +798,11 @@ pub(crate) fn respond(request: &Request, answer: Answer) -> Response {
                 false,
             ),
         },
+        Answer::Desired { status, line } => Response::new(
+            status,
+            vec![("Content-Type", "text/plain".to_owned())],
+            line.into_bytes(),
+        ),
         Answer::Deleted => deleted(true),
         Answer::NotFound if request.method == Method::Delete => deleted(false),
         Answer::NotFound => error(404, "NoSuchKey", "the key names no object", head_only),

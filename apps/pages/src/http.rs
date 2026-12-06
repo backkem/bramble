@@ -180,9 +180,26 @@ pub fn reason(status: u16) -> &'static str {
     }
 }
 
-/// A request to the store interface: its whole bytes. One request per connection.
-pub fn store_request(method: &str, path: &str, store: SocketAddr) -> Vec<u8> {
-    format!("{method} {path} HTTP/1.1\r\nHost: {store}\r\nConnection: close\r\n\r\n").into_bytes()
+/// A request to the store interface: its whole bytes. One request per connection. With `key`,
+/// the replica's key and the wall clock in ms, the request is signed with it (decision 0052).
+pub fn store_request(
+    method: &str,
+    path: &str,
+    store: SocketAddr,
+    key: Option<(&crate::Key, u64)>,
+) -> Vec<u8> {
+    let host = store.to_string();
+    let mut out = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+    if let Some((key, now)) = key
+        && let Ok(s) =
+            bramble_access::sign_with_key(&key.id, &key.secret, method, path, &host, b"", now)
+    {
+        for (name, value) in s.fields() {
+            out.push_str(&format!("{name}: {value}\r\n"));
+        }
+    }
+    out.push_str("\r\n");
+    out.into_bytes()
 }
 
 /// The store interface's answer, as Pages uses it.
@@ -393,7 +410,8 @@ mod tests {
             store_request(
                 "GET",
                 "/web/index.html",
-                "[fd00:1a::1]:8080".parse().unwrap()
+                "[fd00:1a::1]:8080".parse().unwrap(),
+                None,
             ),
             b"GET /web/index.html HTTP/1.1\r\nHost: [fd00:1a::1]:8080\r\nConnection: close\r\n\r\n"
                 .to_vec()

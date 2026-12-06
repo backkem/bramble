@@ -353,6 +353,25 @@ await stopRelay();
     return l && /relay is unavailable/.test(l) ? l : null;
   }, 60_000);
   check(spent.status === 503 && said !== null, 'a relay over its daily allowance answers unavailable: the page says so, and keeps trying', `(info ${spent.status}; ${said ?? (await line(page))})`);
+  // Each attempt fails twice, its refused request and the WebSocket that then does not open, in
+  // either order: the relay's answer must stand, and "cannot be reached" never replace it while
+  // the relay keeps answering (decision 0060, found before publishing). Watched over several
+  // attempts.
+  let reached = 0;
+  let unreached = null;
+  const failures = async () => ((await state(page))?.signaller?.steps ?? []).filter((s) => / error (info|connect)/.test(s));
+  const before = new Set(await failures());
+  for (const end = performance.now() + 20_000; performance.now() < end; ) {
+    const l = await line(page);
+    if (l && /cannot be reached/.test(l)) {
+      unreached = l;
+      break;
+    }
+    if (l && /relay is unavailable/.test(l)) reached += 1;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  const attempts = (await failures()).filter((s) => !before.has(s)).length;
+  check(said !== null && unreached === null && attempts > 0, 'while the relay keeps answering unavailable, its answer stays on the line: never “cannot be reached”, whichever failure of an attempt comes last', `(${attempts} failures of attempts in 20 s, the line read ${reached} times; ${unreached ?? 'unavailable throughout'})`);
   await page.close();
   await stopRelay();
 }

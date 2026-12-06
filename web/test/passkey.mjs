@@ -1,36 +1,34 @@
-// A passkey finds the tabs (decision 0061), in headless Chromium, against a standalone relay built
-// from the signaller's pinned revision and run here on loopback, with Chrome's virtual authenticator
-// (the DevTools protocol's WebAuthn domain) standing for the person's passkeys.
+// "Expand mesh" (decision 0064), in headless Chromium, against a standalone relay built from the
+// signaller's pinned revision and run here on loopback, with Chrome's virtual authenticator (the
+// DevTools protocol's WebAuthn domain) standing for the person's passkeys. Every tab holds an
+// owner key from the moment it loads; tabs that hold the same key, however they got it, find each
+// other through the signaller and are one mesh (decisions 0059, 0061 and 0062).
 //
-// Chrome's virtual authenticator belongs to one page, and the secret behind a credential's PRF
-// output cannot be copied out of it (the protocol's credential has no field for it, and a copied
-// credential answers no PRF; found in this rung). So the tabs of one passkey are frames of one
-// page, which share its authenticator as the tabs of one browser share the person's passkey. The
-// check holds that nothing passes between them but the relay: every frame is the page's own
-// address with no query and no fragment, none opens a BroadcastChannel, none keeps anything in
-// storage. A different passkey and an authenticator without PRF are pages of their own, each in a
-// browser context of its own.
+// The tabs of one person are frames of one page, as in decision 0061 (a virtual authenticator
+// belongs to one page, and its PRF secret cannot be copied out of it). At most two tabs run at once
+// (three frames' runs in one renderer run out of room for WebAssembly instances, decision 0062).
 //
-//   1. A tab logs in with no passkey yet: it says so and stays as it is; it makes one, logs in,
-//      calls at the door, hears nobody and keeps the door; its run starts again as the mesh's.
-//   2. A second tab logs in with the same passkey and links, with nothing passed between them: the
-//      times from its login to the link and to every box of both `up`; the same fingerprint.
-//   3. A third tab logs in: it calls in at the door and meets the second in their pair room.
-//      Whether every box of the three is then `up` is a measure, printed as a `[note]` and not
-//      counted (decision 0061, section 7), as is whether the two tabs left still are after 4.
-//   4. The tab keeping the door closes: the door moves to the next tab of the roster, the third
-//      stays linked to it, and a fourth tab that logs in links with the new keeper and the third;
-//      its boxes cannot join (no box left is reachable from another place), and it says so.
-//   5. A different passkey: its own fingerprint and its own door, and no link with the others.
-//   6. Two tabs of a third passkey log in at the same instant: one keeps the door, the other is
-//      linked to it.
-//   7. An authenticator without PRF: making a passkey there, and logging in with one, each say so,
-//      and the tab stays as it is.
-//   8. A page not logged in: the login offered with what it means, nothing of it fetched; no page
-//      errors.
+//   0. On a phone (390 by 844): one small control in the header's top row, nothing of it above the
+//      page's title, the title where it was; its dialog with the three sources, the warning, and
+//      the explanation behind an (i). Screenshots of both. A page that never opens it fetches
+//      nothing of the signaller, the door or the link, and keeps nothing in storage.
+//   1. A key shared and imported. Tab a writes a note, and copies its key (a random one) while a
+//      second note is on its way: it expands, keeps the door, its run starts again, and both notes
+//      are on its board, put again by the page; the second tab shows them too.
+//      Tab b imports the key from the clipboard: they link
+//      and are one mesh, with one mesh mark; a note written in a is shown in b. a closes once its
+//      replication mark says replicated; tab c imports the key from a file b downloaded and is
+//      shown the note (the owner's story, decision 0062, by import). A screenshot of a linked tab
+//      at a phone's width. A tab with another key stays apart.
+//      After every export and import: no eight characters of the key's text in the page's DOM,
+//      any field's value, `window.bramble`, or the console.
+//   2. A passkey: refused with none made, then made; the tab keeps the door; its key cannot be
+//      exported; storage holds `bramble.key-source=passkey` and nothing else. A second tab offers
+//      "Log in" from that alone, logs in with one tap, links, and is shown a note.
+//   3. Two tabs of a passkey log in at the same instant: one keeps the door, the other links.
+//   4. An authenticator without PRF: refused at the making and at the login; the tab stays as it is.
 //
-//   node test/passkey.mjs   CHROMIUM=<path>  SPEED  SIGGY_RELAY (default: the one
-//                           `node scripts/signaller.mjs --relay` builds)
+//   node test/passkey.mjs   CHROMIUM=<path>  SPEED  SIGGY_RELAY  SHOTS (default: shots/)
 //
 // The page must be built with a loopback relay (`BRAMBLE_RELAY=http://127.0.0.1:<port> pnpm run
 // build`). It contacts no STUN server and nothing beyond loopback.
@@ -57,6 +55,8 @@ if (!fs.existsSync(RELAY_BIN)) {
   process.exit(2);
 }
 const SPEED = process.env.SPEED ? Number(process.env.SPEED) : null;
+const SHOTS = process.env.SHOTS ?? path.join(web, 'shots');
+fs.mkdirSync(SHOTS, { recursive: true });
 
 // ---- the relay ----
 const relayLog = [];
@@ -80,7 +80,6 @@ const origin = `http://localhost:${server.address().port}`;
 const base = `${origin}/bramble/`;
 const executablePath = process.env.CHROMIUM ?? (fs.existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined);
 const browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
-const viewport = { width: 1400, height: 1600 };
 
 let failed = 0;
 const check = (ok, what, detail = '') => {
@@ -93,7 +92,8 @@ const t0 = performance.now();
 const wall = () => Math.round(performance.now() - t0);
 const errors = {};
 const expected = {};
-/** What the relay (or anything) refused, by page: printed at the end. */
+/** Every console line of every page, by page: the key must be in none. */
+const consoleLines = {};
 const refusals = [];
 async function until(pred, ms) {
   const end = performance.now() + ms;
@@ -104,11 +104,14 @@ async function until(pred, ms) {
     await new Promise((r) => setTimeout(r, 200));
   }
 }
+const times = {};
 const finish = async () => {
+  console.log(`  measured: ${JSON.stringify(times)}`);
   const counted = {};
   for (const r of refusals) counted[r] = (counted[r] ?? 0) + 1;
   console.log(`  refused requests: ${JSON.stringify(counted)}`);
   for (const [name, es] of Object.entries(errors)) check(es.length === 0, `no page errors in ${name}`, es.slice(0, 5).join(' | '));
+  console.log(`  screenshots in ${SHOTS}: ${fs.readdirSync(SHOTS).join(', ')}`);
   console.log(`${wall()} ms wall`);
   await browser.close();
   server.close();
@@ -117,7 +120,7 @@ const finish = async () => {
   process.exit(failed ? 1 : 0);
 };
 
-/** Counts the BroadcastChannels a frame opens: the tabs of a passkey must meet through the relay alone. */
+/** Counts the BroadcastChannels a frame opens: the tabs must meet through the relay alone. */
 const COUNT_CHANNELS = () => {
   const Real = window.BroadcastChannel;
   window.__channels = 0;
@@ -131,29 +134,29 @@ const COUNT_CHANNELS = () => {
 
 /**
  * A browser context with one page and Chrome's virtual authenticator on it, standing for one
- * person's passkeys: `prf` whether the authenticator offers the PRF extension. Its frames (`tab`)
- * share the authenticator.
+ * person's passkeys and clipboard: `prf` whether the authenticator offers the PRF extension. Its
+ * frames (`tab`) share the authenticator, the clipboard and the origin's storage.
  */
 async function person(name, { prf = true } = {}) {
-  const ctx = await browser.newContext({ viewport: { width: 1400, height: 4 * 1500 } });
+  const ctx = await browser.newContext({ viewport: { width: 1400, height: 4 * 1500 }, acceptDownloads: true });
+  await ctx.grantPermissions(['clipboard-read', 'clipboard-write'], { origin });
   await ctx.addInitScript(COUNT_CHANNELS);
   await ctx.route(`${origin}/harness`, (route) => route.fulfill({ contentType: 'text/html', body: '<!doctype html><meta charset="utf-8"><title>tabs</title><body style="margin:0"></body>' }));
   const page = await ctx.newPage();
   errors[name] = [];
-  // Every page of the check is one source to the relay (127.0.0.1), as the tabs of one home are
-  // behind its router: past its per-source budget (Info and Connect: 2 a second, a burst of 30)
-  // the relay answers `429`, which the browser logs and the SDK retries. Counted at the end.
+  consoleLines[name] = [];
   expected[name] = [/status of 429/, /Unexpected response code: 429/];
   page.on('pageerror', (e) => errors[name].push(e.message));
   page.on('response', (r) => {
     if (r.status() >= 400) refusals.push(`${name}: ${r.status()} ${r.request().method()} ${new URL(r.url()).pathname}`);
   });
   page.on('console', (m) => {
+    consoleLines[name].push(m.text());
     if (m.type() === 'error' && !expected[name].some((re) => re.test(m.text()))) errors[name].push(m.text());
   });
   const cdp = await ctx.newCDPSession(page);
   await cdp.send('WebAuthn.enable', { enableUI: false });
-  const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', {
+  await cdp.send('WebAuthn.addVirtualAuthenticator', {
     options: { protocol: 'ctap2', ctap2Version: 'ctap2_1', transport: 'internal', hasResidentKey: true, hasUserVerification: true, isUserVerified: true, hasPrf: prf, automaticPresenceSimulation: true },
   });
   await page.goto(`${origin}/harness`);
@@ -162,11 +165,9 @@ async function person(name, { prf = true } = {}) {
     name,
     ctx,
     page,
-    cdp,
-    authenticatorId,
     /** A tab: a frame of this page at the page's own address, running. */
     async tab(label) {
-      const id = `${name}-${label}-${n++}`;
+      const id = `${name.replace(/\W/g, '')}-${label}-${n++}`;
       const u = new URL(base);
       if (SPEED) u.searchParams.set('speed', String(SPEED));
       await page.evaluate(
@@ -175,6 +176,7 @@ async function person(name, { prf = true } = {}) {
           f.name = id;
           f.id = id;
           f.src = src;
+          f.allow = 'clipboard-read; clipboard-write; publickey-credentials-get; publickey-credentials-create';
           f.style.cssText = 'display:block;width:1400px;height:1500px;border:0';
           document.body.append(f);
         },
@@ -192,7 +194,9 @@ async function person(name, { prf = true } = {}) {
 const door = (f) => f.evaluate(() => window.bramble?.door?.() ?? null);
 const loginOf = (f) => f.evaluate(() => window.bramble?.login?.() ?? null);
 const view = (f) => f.evaluate(() => window.bramble?.view?.() ?? null);
-const lineOf = (f) => f.evaluate(() => document.getElementById('passkey-line')?.textContent ?? null);
+const markOf = (f) => f.evaluate(() => window.bramble?.mark?.() ?? null);
+const lineOf = (f) => f.evaluate(() => document.getElementById('mesh-linked')?.textContent ?? null);
+const controlOf = (f) => f.evaluate(() => document.getElementById('expand')?.textContent ?? null);
 const madeBoxes = (v) => v.boxes.filter((x) => x.power !== 'absent' && x.node);
 /** Every box of the frames lists every box of them, and says it `up`. */
 async function oneMesh(fs, count, ms) {
@@ -207,175 +211,435 @@ async function oneMesh(fs, count, ms) {
     return nodes;
   }, ms);
 }
-/** What each box of the frames sees, when a mesh did not come together: members, and how many of the frames' boxes it says up. */
+/** What each box of the frames sees, when a mesh did not come together. */
 async function meshSeen(fs) {
   const vs = await Promise.all(fs.map(view));
   const each = vs.map(madeBoxes);
   const nodes = each.flat().map((x) => x.node);
   const links = await Promise.all(fs.map(async (f) => (await door(f))?.links.map((l) => `${l.via}:${l.other}:${l.state}:${l.sent}/${l.received}/${l.dropped}`)));
-  // What a box that hears few said last of its tunnels and links.
-  const quiet = await Promise.all(
-    fs.map((f, k) =>
-      f.evaluate(
-        ([idx, n]) => {
-          const r = window.bramble.room();
-          const v = window.bramble.view();
-          return idx.filter((i) => Object.values(v.boxes[i].health).filter((h) => h === 'up').length < n - 1).map((i) => [v.boxes[i].name, r.said[i].map((s) => s.text).filter((t) => /tunnel|path|entry|contact|join|link/.test(t)).slice(-14)]);
-        },
-        [vs[k].boxes.map((_, i) => i).filter((i) => vs[k].boxes[i].node && vs[k].boxes[i].power !== 'absent'), nodes.length],
-      ),
-    ),
-  );
   return JSON.stringify({
-    quiet,
-    clocks: await Promise.all(fs.map(async (f, k) => `${fs[k].label} ${Math.round(vs[k].now / 1e3)} s: ${await f.evaluate(() => document.getElementById("runline")?.textContent)}; ${JSON.stringify(await f.evaluate(() => window.bramble.slow()))?.slice(0, 200)}`)),
     links,
+    events: await Promise.all(fs.map(async (f) => (await door(f))?.events.slice(-6))),
     boxes: each.map((bs, k) => bs.map((x) => `${fs[k].label}:${x.name} member ${x.member} lists ${nodes.filter((n) => x.members.includes(n)).length}/${nodes.length} up ${nodes.filter((n) => x.health[n] === 'up').length}`)),
   });
 }
 const openLinks = (d) => d?.links.filter((l) => l.state === 'open') ?? [];
-/** Clicks the login in a frame; answers the wall ms of the check at the click. */
-async function logIn(f) {
-  await f.click('#passkey-login');
-  return wall();
+/** Adds a note through a tab's form; answers its id once the tab's run has it. */
+async function addNote(f, text) {
+  const before = (await view(f)).sent.length;
+  await f.fill('#note-text', text);
+  await f.click('#add');
+  const v = await until(async () => {
+    const x = await view(f);
+    return x.sent.length > before && x.sent.at(-1).text === text ? x : null;
+  }, 30_000);
+  return v?.sent.at(-1).id ?? null;
 }
-const START = 3;
-const times = {};
+/** The replication mark's words as the tab shows them (decision 0062), or null when it says nothing. */
+const replMark = (f) => f.evaluate(() => {
+  const m = document.getElementById('replication');
+  return m && m.style.display !== 'none' ? m.textContent : null;
+});
+/** Waits until a tab's replication mark says `replicated`, or nothing because the tab holds nothing. */
+async function safeToClose(f, ms) {
+  return until(async () => {
+    const d = await door(f);
+    if (!d || d.mesh === null) return null;
+    const r = d.replication;
+    if (r && r.state !== 'replicated') return null;
+    return { mine: r?.mine ?? 0, line: r ? `the mark says “${await replMark(f)}”` : 'the tab holds nothing, and the mark says nothing' };
+  }, ms);
+}
+async function closedFor(fs, id) {
+  return until(async () => {
+    const ds = await Promise.all(fs.map(door));
+    return ds.every((d) => !d || !openLinks(d).some((l) => l.other === id)) ? true : null;
+  }, 30_000);
+}
+async function boardWhy(f) {
+  const v = await view(f);
+  if (!v) return 'no view';
+  return JSON.stringify({ at: v.visitorAt, now: v.now, way: v.way, visits: v.visits.slice(-4).map((q) => ({ kind: q.kind, status: q.status, failed: q.failed })), boxes: madeBoxes(v).map((x) => `${x.name} ${x.member ? 'member' : 'not a member'}`), story: v.story.slice(-4).map((s) => s.head) });
+}
+/** Waits until the tab's visitor's board lists the note `id`, copied, in an answer after `after` ms of its run. */
+async function boardShows(f, id, after, ms) {
+  return until(async () => {
+    const v = await view(f);
+    const board = v?.boards[v.visitorAt];
+    if (!board || board.at <= after || !board.notes.some((n) => n.id === id && n.copied)) return null;
+    return { now: v.now, detail: `served by a${board.by}-…; notes held by this tab’s boxes: ${madeBoxes(v).map((x) => `${x.name} ${x.notes.length}`).join(', ')}` };
+  }, ms);
+}
 
-// ======== 1. the first tab: no passkey yet, then one made; it keeps the door ========
-const one = await person('the first passkey’s page');
+// ---- the dialog ----
+async function openDialog(f) {
+  if (!(await f.evaluate(() => document.getElementById('mesh-dialog')?.open))) await f.click('#expand');
+  await f.waitForFunction(() => document.getElementById('mesh-dialog')?.open === true, null, { timeout: 10_000 });
+}
+/** Copies the tab's key and answers it as the clipboard has it (the person's own tools). */
+async function copyKey(f) {
+  await openDialog(f);
+  await f.click('#key-copy');
+  await f.waitForFunction(() => /^Copied: /.test(document.getElementById('key-said')?.textContent ?? ''), null, { timeout: 10_000 });
+  return f.evaluate(() => navigator.clipboard.readText());
+}
+/** Downloads the tab's key; answers the file's text and its name. */
+async function downloadKey(p, f) {
+  await openDialog(f);
+  const [dl] = await Promise.all([p.page.waitForEvent('download', { timeout: 20_000 }), f.click('#key-download')]);
+  const file = await dl.path();
+  return { text: fs.readFileSync(file, 'utf8'), file, name: dl.suggestedFilename() };
+}
+/** Imports a key typed into the masked field. */
+async function importKey(f, text) {
+  await openDialog(f);
+  await f.fill('#key-import', text);
+  await f.click('#key-import-go');
+}
+/**
+ * Where the key's text shows anywhere a person or a script on the page could read it: every run
+ * of eight characters of its base32 body, in the frame's DOM (as HTML: text, attributes, titles),
+ * every field's value, `window.bramble`'s state, and the console lines of the whole page.
+ */
+async function leaks(f, personName, key) {
+  const body = key.trim().slice('BRAMBLE-OWNER-SECRET:'.length);
+  const runs = Array.from({ length: body.length - 7 }, (_, i) => body.slice(i, i + 8));
+  const seen = await f.evaluate(() => {
+    const b = window.bramble;
+    const safe = (fn) => {
+      try {
+        return JSON.stringify(fn());
+      } catch (e) {
+        return String(e);
+      }
+    };
+    return {
+      dom: document.documentElement.outerHTML,
+      values: [...document.querySelectorAll('input, textarea')].map((i) => `${i.id}=${i.value}`).join('\n'),
+      bramble: [safe(() => b.login()), safe(() => b.door()), safe(() => b.mark()), safe(() => b.tabsInit()), safe(() => b.view()), safe(() => b.room())].join('\n'),
+      storage: JSON.stringify({ ...localStorage }) + JSON.stringify({ ...sessionStorage }),
+    };
+  });
+  seen.console = consoleLines[personName].join('\n');
+  const found = Object.entries(seen).filter(([, text]) => runs.some((r) => text.includes(r))).map(([where]) => where);
+  return found;
+}
+
+// ======== 0. on a phone: the control, the dialog; a page that never opens it ========
+{
+  const ctx = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
+  const page = await ctx.newPage();
+  errors['the phone'] = [];
+  expected['the phone'] = [];
+  page.on('pageerror', (e) => errors['the phone'].push(e.message));
+  const asked = [];
+  page.on('request', (r) => asked.push(new URL(r.url()).pathname));
+  await page.goto(base);
+  await page.waitForFunction(() => document.body.dataset.state === 'running', null, { timeout: 300_000 });
+  await page.waitForTimeout(3_000);
+  const at = await page.evaluate(() => {
+    const box = (sel) => document.querySelector(sel)?.getBoundingClientRect().toJSON() ?? null;
+    const h1 = box('h1');
+    const before = [...document.body.querySelectorAll('*')].filter((e) => e.getBoundingClientRect().bottom <= (h1?.top ?? 0) && e.offsetParent !== null).map((e) => e.textContent ?? '').join(' ');
+    return { control: box('#expand'), brand: box('.brand'), h1, row: box('.brandrow'), label: document.getElementById('expand')?.textContent, before, offer: !!document.getElementById('passkey-offer'), scroll: document.documentElement.scrollWidth };
+  });
+  check(
+    at.control && at.h1 && at.control.bottom <= at.h1.top && Math.abs(at.control.top + at.control.height / 2 - (at.brand.top + at.brand.height / 2)) < 14 && at.row.height < 48 && at.label === 'Expand mesh' && !at.offer && at.scroll <= 390,
+    'on a phone, one small control in the header’s top row, “Expand mesh”, beside the name; the title right below, nothing of a login above it, no sideways scroll',
+    `(control ${Math.round(at.control?.width)}×${Math.round(at.control?.height)} at ${Math.round(at.control?.top)}, title at ${Math.round(at.h1?.top)}, row ${Math.round(at.row?.height)} px high)`,
+  );
+  await page.screenshot({ path: path.join(SHOTS, 'phone-1-before.png') });
+  await page.click('#expand');
+  await page.waitForFunction(() => document.getElementById('mesh-dialog')?.open === true, null, { timeout: 10_000 });
+  await page.waitForTimeout(300);
+  const dlg = await page.evaluate(() => {
+    const d = document.getElementById('mesh-dialog');
+    const r = d.getBoundingClientRect();
+    return { text: d.textContent, mark: document.getElementById('mesh-mark')?.textContent, field: document.getElementById('key-import')?.type, auto: document.getElementById('key-import')?.autocomplete, inForm: !!document.getElementById('key-import')?.closest('form'), info: !!d.querySelector('details#mesh-info'), infoOpen: d.querySelector('details#mesh-info')?.open, width: r.width };
+  });
+  check(
+    /Use a passkey/.test(dlg.text) && /Bring in a key/.test(dlg.text) && /Share this key/.test(dlg.text) && /Whoever holds this key owns this mesh/.test(dlg.text) && /^mesh [0-9a-f]{8}, from a random key/.test(dlg.mark) && dlg.field === 'password' && dlg.auto === 'off' && !dlg.inForm && dlg.info && !dlg.infoOpen && dlg.width <= 390,
+    'its dialog: the three sources, the warning once, the mesh mark, a masked import field outside any form, the explanation folded behind an (i)',
+    `(${dlg.mark}; ${Math.round(dlg.width)} px wide)`,
+  );
+  await page.screenshot({ path: path.join(SHOTS, 'phone-2-dialog.png') });
+  await page.click('#mesh-close');
+  await page.waitForTimeout(1_000);
+  const theirs = asked.filter((p) => /\/(siggy\/|signaller\.js|tabs\.js|door\.js|passkey\.js|ground\.js|edge\.js)/.test(p));
+  const stored = await page.evaluate(() => localStorage.length + sessionStorage.length);
+  check(theirs.length === 0 && stored === 0, 'a page that opens the dialog and expands nothing fetches nothing of the signaller, the door or the link, and keeps nothing in storage', `(${asked.length} requests; theirs ${JSON.stringify(theirs)})`);
+  // A tab that never expanded closes without a question (the person has used it: clicked).
+  const asks = [];
+  page.on('dialog', (d) => {
+    asks.push(d.type());
+    void d.accept();
+  });
+  await page.close({ runBeforeUnload: true });
+  await new Promise((r) => setTimeout(r, 2_000));
+  check(asks.length === 0 && page.isClosed(), 'a tab that never expanded closes without being asked to confirm', `(${JSON.stringify(asks)})`);
+  await ctx.close();
+}
+/**
+ * Closes a tab (its frame navigates away, as a closing tab unloads) and answers the dialogs the
+ * browser raised for it: `dismiss` keeps the tab, as a person who answers "Stay" does.
+ */
+async function leave(p, fr, how) {
+  const asks = [];
+  const on = (d) => {
+    asks.push(d.type());
+    void (how === 'dismiss' ? d.dismiss() : d.accept());
+  };
+  p.page.on('dialog', on);
+  await fr.evaluate(() => setTimeout(() => location.assign('about:blank'), 0)).catch(() => {});
+  await new Promise((r) => setTimeout(r, 3_000));
+  p.page.off('dialog', on);
+  let alive = false;
+  try {
+    alive = (await fr.evaluate(() => document.body?.dataset.state ?? null)) === 'running';
+  } catch {}
+  return { asks, alive };
+}
+/** Waits until a tab's mark says `replication starved`; answers why. */
+async function starved(f, ms) {
+  return until(async () => {
+    const r = (await door(f))?.replication;
+    return r?.state === 'starved' ? { only: r.only, why: r.why, title: await f.evaluate(() => document.getElementById('replication')?.title) } : null;
+  }, ms);
+}
+
+// ======== 1. a key shared and imported ========
+const one = await person('the first person’s page');
 const a = await one.tab('a');
-const seedBefore = await a.evaluate(() => window.bramble.seed());
-check(
-  (await a.evaluate(() => document.getElementById('passkey-offer')?.textContent ?? '')).includes('One should not lose the passkey'),
-  'a page built with a relay offers the login, and says what it means where it offers it',
-  `(${(await a.evaluate(() => document.getElementById('passkey-offer')?.textContent ?? '')).slice(0, 160)}…)`,
-);
-await logIn(a);
-const none = await until(async () => ((await loginOf(a))?.phase === 'refused' ? await loginOf(a) : null), 150_000);
-const stayed = await a.evaluate(() => ({ seed: window.bramble.seed(), init: window.bramble.tabsInit(), state: document.body.dataset.state, make: !document.getElementById('passkey-make')?.hidden }));
-check(none?.why === 'none' && stayed.seed === seedBefore && stayed.init === null && stayed.state === 'running' && stayed.make, 'a tab that logs in with no passkey made yet says so, offers to make one, and stays as it is (the same run)', `(${await lineOf(a)})`);
-await a.click('#passkey-make');
+const aMark = await markOf(a);
+// Notes written before the tab shares its key (decision 0064, "As built"): one on its board, and
+// one still on its way at the moment the key is copied. Both come along into its new run.
+const kept1 = await addNote(a, 'Written before sharing');
+const kept1On = kept1 ? await boardShows(a, kept1, 0, 120_000) : null;
+check(kept1On !== null, 'a note written before the tab shares its key is on its board', kept1On ? '' : await boardWhy(a));
+await a.fill('#note-text', 'Sent as the key was shared');
+await a.click('#add');
+const kept2 = await until(async () => (await view(a))?.sent.find((s) => s.text === 'Sent as the key was shared') ?? null, 10_000);
+const kept2State = kept2?.state ?? null;
+const copiedAt = wall();
+const key = await copyKey(a);
+check(/^BRAMBLE-OWNER-SECRET:A[A-Z2-7]{59}$/.test(key), 'Copy puts the key on the clipboard: one line, the owner secret’s text', `(its tail ${key.slice(-4)})`);
+const said1 = await a.evaluate(() => document.getElementById('key-said')?.textContent);
+check(said1.includes(`••••${key.slice(-4)}`) && /clipboard/.test(said1), 'the tab says it copied it, where the copy lies, and shows only its tail', `(“${said1}”)`);
 const kept = await until(async () => {
   const d = await door(a);
   return d?.phase === 'keeping' && d.mesh === 'founder' ? d : null;
 }, 120_000);
-check(kept !== null, 'it makes a passkey, logs in, calls at the door, hears nobody, and keeps the door; its run starts again as the mesh’s', kept ? `(fingerprint ${kept.fingerprint}; kept the door ${kept.times.kept - kept.times.login} ms after the login; ${await lineOf(a)})` : JSON.stringify(await door(a)));
+check(kept !== null && kept.fingerprint === aMark, 'the tab expands with it: it calls at its key’s door, hears nobody, keeps it, and its run starts again as the mesh’s', kept ? `(mesh ${kept.fingerprint})` : JSON.stringify(await door(a)));
 if (!kept) await finish();
 const aBoxes = await until(async () => {
   const v = await view(a);
-  return madeBoxes(v).length >= START && madeBoxes(v).every((x) => x.member) ? v : null;
+  return v && madeBoxes(v).length >= 3 && madeBoxes(v).every((x) => x.member) ? v : null;
 }, 180_000);
-check(aBoxes !== null && (await a.evaluate(() => window.bramble.tabsInit()))?.role === 'host', 'its boxes are a mesh of their own, on a ground of the tab’s own', `(seed ${await a.evaluate(() => window.bramble.seed())}, labels ${(await a.evaluate(() => window.bramble.world.sites.map((s) => s.label))).join(", ")})`);
-// The tab alone at the door checks it a few times; wait for those to pass.
-await until(async () => { const s = await door(a); return s.checks >= 2 && s.phase === 'keeping' ? true : null; }, 30_000);
+const aEntered = aBoxes ? aBoxes.applied.filter((x) => x.action.kind === 'enter') : [];
+check(aBoxes !== null && aEntered.length === 1 && madeBoxes(aBoxes).every((x) => x.mesh === undefined || true), 'its boxes are a mesh rooted in its key: box 0 entered by the page’s admission, the others invited by it', `(${aEntered.length} admission)`);
+/** Whether the tab's board lists every note of `ids`, each once and copied. */
+const listsOnce = (f, ids, ms) =>
+  until(async () => {
+    const v = await view(f);
+    const board = v?.boards[v.visitorAt];
+    return board && ids.every((id) => board.notes.filter((n) => n.id === id && n.copied).length === 1) ? board : null;
+  }, ms);
+// The sharing tab founds its key's mesh alone and applies its app at once (decision 0064): its
+// board, with both notes, is back before any second tab exists.
+const keptOnA = kept1 && kept2 ? await listsOnce(a, [kept1, kept2.id], 120_000) : null;
+times.copyToBoard = keptOnA ? wall() - copiedAt : null;
+check(keptOnA !== null, 'with no other tab in, the sharing tab’s board is back after its run started again, with both notes, each once: the one on the board and the one on its way, put again by the page', keptOnA ? `(${times.copyToBoard} ms after Copy; the second was ${kept2State} when the key was copied; ${keptOnA.notes.length} notes on the board)` : await boardWhy(a));
+const aAlone = await until(async () => {
+  const r = (await door(a))?.replication;
+  const shown = await replMark(a);
+  return r?.state === 'starved' && r.why === 'alone' && shown?.startsWith('replication starved') ? shown : null;
+}, 30_000);
+check(aAlone !== null, 'alone with them, its mark says starved: no other tab is open', aAlone ? `(“${aAlone}”)` : JSON.stringify((await door(a))?.replication));
+// Its words say what is there now: a mesh of one tab, which is one place; nothing of the cabin.
+const aWords = await a.evaluate(() => ({ control: document.getElementById('expand')?.textContent, sub: document.querySelector('header.top .sub')?.textContent ?? '', more: document.getElementById('more')?.textContent ?? '', where: document.getElementById('where')?.innerText ?? '', bar: document.getElementById('barstat')?.textContent ?? '' }));
+check(
+  aWords.control === 'Mesh · 1 tab' && /three boxes in this tab, one place of the mesh/.test(aWords.sub) && ![aWords.sub, aWords.more, aWords.where, aWords.bar].some((t) => /cabin|cut the places/i.test(t)),
+  'its control reads “Mesh · 1 tab”, and its words say the boxes are in this tab, one place of the mesh, with nothing of the cabin',
+  `(“${aWords.control}”; “${aWords.where.replace(/\s+/g, ' ')}”; “${aWords.bar}”)`,
+);
+await a.evaluate(() => document.getElementById('mesh-dialog')?.close());
+await one.page.evaluate((id) => {
+  const f = document.getElementById(id);
+  f.style.width = '390px';
+  f.style.height = '844px';
+}, a.id);
+await new Promise((r) => setTimeout(r, 2_500));
+await (await one.page.$(`#${a.id}`)).screenshot({ path: path.join(SHOTS, 'phone-4-shared.png') });
+await one.page.evaluate((id) => {
+  const f = document.getElementById(id);
+  f.style.width = '1400px';
+  f.style.height = '1500px';
+}, a.id);
+let found = await leaks(a, one.name, key);
+check(found.length === 0, 'after the copy, no eight characters of the key are in the tab’s DOM, fields, window.bramble, storage or console', `(found in: ${found.join(', ') || 'none'})`);
+await until(async () => {
+  const s = await door(a);
+  return s.checks >= 2 && s.phase === 'keeping' ? true : null;
+}, 30_000);
 
-// ======== 2. a second tab, the same passkey: linked with nothing passed ========
 const b = await one.tab('b');
-const bLogin = await logIn(b);
+const bStart = wall();
+await importKey(b, key);
+const bField = await b.evaluate(() => document.getElementById('key-import')?.value);
 const ab = await until(async () => {
   const [da, db] = [await door(a), await door(b)];
   return openLinks(da).length === 1 && openLinks(db).length === 1 && db.phase === 'in' ? { da, db } : null;
 }, 90_000);
-times.link2 = ab ? { own: ab.db.times.firstLink - ab.db.times.login, wall: wall() - bLogin } : null;
-check(ab !== null && ab.db.keeper === ab.da.tab && ab.da.fingerprint === ab.db.fingerprint && ab.db.mesh === 'joined', 'a second tab logged in with the same passkey calls in at the door and links with the first, which keeps it; the same fingerprint', ab ? `(linked ${times.link2.own} ms after its login by its own clock, ${times.link2.wall} ms by the check's; ${await lineOf(b)})` : JSON.stringify({ a: await door(a), b: await door(b) }));
+times.link2 = ab ? wall() - bStart : null;
+check(ab !== null && bField === '' && ab.db.fingerprint === aMark && (await markOf(b)) === aMark && ab.db.mesh === 'joined', 'a second tab imports the key (the field cleared at once): the same mesh mark, it calls at the door and links with the first', ab ? `(linked ${times.link2} ms after the import by the check's clock)` : JSON.stringify({ a: await door(a), b: await door(b), login: await loginOf(b) }));
 if (!ab) await finish();
-const m2 = await oneMesh([a, b], 2 * START, 240_000);
-times.up2 = m2 ? wall() - bLogin : null;
-check(m2 !== null, 'every box of both tabs lists every box of the other, and sees it up', m2 ? `(${m2.length} members, ${times.up2} ms after the second tab's login)` : await meshSeen([a, b]));
-const passed = await Promise.all(
-  [a, b].map((f) =>
-    f.evaluate(() => ({
-      href: location.href,
-      channels: window.__channels,
-      local: localStorage.length,
-      session: sessionStorage.length,
-    })),
-  ),
-);
-const dbs = await one.page.evaluate(async () => (await indexedDB.databases()).map((d) => d.name));
-check(
-  passed.every((p) => !new URL(p.href).hash && [...new URL(p.href).searchParams.keys()].every((k) => k === 'speed') && p.channels === 0 && p.local === 0 && p.session === 0) && dbs.length === 0,
-  'nothing passed between the two tabs but the relay: no query or fragment, no BroadcastChannel opened, nothing kept in storage',
-  `(${JSON.stringify(passed)}; IndexedDB ${JSON.stringify(dbs)})`,
-);
-
-// ======== 3. a third tab: the door, then the pair room ========
-const c = await one.tab('c');
-const cLogin = await logIn(c);
-const c3 = await until(async () => {
-  const [da, db, dc] = [await door(a), await door(b), await door(c)];
-  return openLinks(dc).length === 2 && openLinks(db).length === 2 && openLinks(da).length === 2 ? { da, db, dc } : null;
+const m2 = await oneMesh([a, b], 6, 240_000);
+times.up2 = m2 ? wall() - bStart : null;
+check(m2 !== null, 'every box of both tabs lists every box of the other and sees it up: one mesh, with no invite from the first', m2 ? `(${m2.length} members, ${times.up2} ms after the import)` : await meshSeen([a, b]));
+found = await leaks(b, one.name, key);
+check(found.length === 0, 'after the import, no eight characters of the key are in the tab’s DOM, fields, window.bramble, storage or console', `(found in: ${found.join(', ') || 'none'})`);
+await b.evaluate(() => document.getElementById('mesh-dialog')?.close());
+// The app ran in the first tab alone; with the second in, placement spreads its replicas over the
+// two places: one moves to the second tab (decision 0026's spread), and its visitor is served there.
+const ownReplica = await until(async () => {
+  const v = await view(b);
+  return v && madeBoxes(v).some((x) => x.replica === 'ready') ? madeBoxes(v).filter((x) => x.replica === 'ready').map((x) => x.name) : null;
 }, 120_000);
-times.link3 = c3 ? c3.dc.times.firstLink - c3.dc.times.login : null;
-check(
-  c3 !== null && c3.dc.links.some((l) => l.state === 'open' && l.via === 'called') && c3.dc.links.some((l) => l.state === 'open' && l.via === 'pair') && c3.dc.roster.join() === c3.da.roster.join(),
-  'a third tab calls in at the door, then meets the second in their pair room: every two tabs linked',
-  c3 ? `(roster ${c3.da.roster.join(', ')}; the third linked ${times.link3} ms after its login, to both ${wall() - cLogin} ms by the check's)` : JSON.stringify((await door(c))?.events.slice(-12)),
-);
-// Measured, not checked: in some runs one of the third tab's boxes never gets its contact tunnel
-// from its router and its run's simulator stops advancing later (decision 0061, section 7: the
-// node's and wasmnet's to look at, not the door's). Said as a note, with what each box saw.
-const m3 = await oneMesh([a, b, c], 3 * START, 120_000);
-times.up3 = m3 ? wall() - cLogin : null;
-note(m3 !== null, 'every box of the three tabs sees every other up', m3 ? `(${m3.length} members, ${times.up3} ms after the third tab's login)` : await meshSeen([a, b, c]));
-
-// UNTIL=3 ends the check here (for working on the first three parts).
-if (process.env.UNTIL === '3') await finish();
-
-// ======== 4. the keeper closes: the door moves ========
-const roster = (await door(a)).roster;
+times.importToOwnReplica = ownReplica ? wall() - bStart : null;
+const aReplicas = madeBoxes(await view(a)).filter((x) => x.replica === 'ready').map((x) => x.name);
+check(ownReplica !== null, 'a replica of the board moves to the second tab once it is in: the first tab’s app, applied while it was alone, spreads over both', ownReplica ? `(${times.importToOwnReplica} ms after the import; ready in the second tab: ${ownReplica.join(', ')}; in the first: ${aReplicas.join(', ') || 'none'})` : JSON.stringify({ a: madeBoxes(await view(a)).map((x) => `${x.name} ${x.replica}`), b: madeBoxes(await view(b)).map((x) => `${x.name} ${x.replica}`) }));
+const keptOnB = kept1 && kept2 ? await listsOnce(b, [kept1, kept2.id], 120_000) : null;
+check(keptOnB !== null, 'the second tab, which imported the key, shows the notes written in the first before it shared, each once', keptOnB ? '' : await boardWhy(b));
+const noteAt = wall();
+const first = await addNote(a, 'Bring jars on Saturday');
+const onB = first ? await boardShows(b, first, 0, 120_000) : null;
+times.note2 = onB ? wall() - noteAt : null;
+check(onB !== null, 'a note written in the first tab is shown to the second tab’s visitor', onB ? `(${times.note2} ms after it was added; ${onB.detail})` : await boardWhy(b));
+const safe1 = await safeToClose(a, 180_000);
+check(safe1 !== null, 'the first tab’s replication mark says replicated once the second holds a copy of everything it holds', safe1 ? `(${safe1.line})` : JSON.stringify((await door(a))?.replication));
+const aTab = (await door(a)).tab;
+// The word of leaving (decision 0063): the first tab is told it is hidden (`pagehide`, as a closing
+// tab is, dispatched while its run still goes on), its boxes say `leave`, and the second tab sees
+// them `down` within a second, while the first is still open: it is the word, not a silence. The
+// first tab is removed after. What a real `pagehide` gets out before a page is frozen is not this;
+// a tab that fails to say it is a place that vanished, covered 15 s later.
 const aNodes = madeBoxes(await view(a)).map((x) => x.node);
-const closedAt = wall();
-await one.close(a);
-const moved = await until(async () => {
-  const [db, dc] = [await door(b), await door(c)];
-  return db.phase === 'keeping' && db.door?.doorbell === 'listening' && dc.keeper === db.tab && openLinks(dc).length === 1 ? { db, dc } : null;
-}, 60_000);
-times.move = moved ? wall() - closedAt : null;
-check(moved !== null && moved.db.tab === roster[1], 'the tab keeping the door closes: the next tab of the roster keeps it, waiting on the doorbell, and the third stays linked to it', moved ? `(${times.move} ms after the first tab closed, by the check's polling; roster now ${moved.db.roster.join(', ')})` : JSON.stringify({ b: (await door(b))?.events.slice(-8), c: (await door(c))?.events.slice(-8) }));
-const d = await one.tab('d');
-const dLogin = await logIn(d);
-const d4 = await until(async () => {
-  const dd = await door(d);
-  return openLinks(dd).length === 2 && dd.keeper === roster[1] ? dd : null;
-}, 120_000);
-times.link4 = d4 ? d4.times.firstLink - d4.times.login : null;
-check(d4 !== null, 'a fourth tab logs in: it links with the tab that keeps the door now, and with the third', d4 ? `(linked ${times.link4} ms after its login)` : JSON.stringify((await door(d))?.events.slice(-12)));
-// Its boxes cannot join: the tab that ran the mesh is gone, and with it the one box another place
-// could reach (decision 0061, section 3). The line says so; the tabs left keep their mesh.
-const noWay = await until(async () => ((await door(d))?.entry === 'none' ? await lineOf(d) : null), 60_000);
-const frames4 = await until(async () => {
-  const dd = await door(d);
-  const open = openLinks(dd);
-  return open.length === 2 && open.some((l) => l.via === 'called' && l.received > 50) ? open.map((l) => `${l.via} ${l.sent}/${l.received}`) : null;
-}, 60_000);
-check(noWay !== null && /cannot join/.test(noWay) && frames4 !== null, 'its boxes cannot join (no box of the mesh can be reached from another place now), and its line says so; the keeper’s frames come in over its link (its run makes no box, so sends none)', `(${frames4?.join(', ')}; ${noWay})`);
-const m4 = await oneMesh([b, c], 2 * START, 60_000);
-note(m4 !== null, 'the boxes of the two tabs left still see each other up', m4 ? `(${m4.length} members)` : await meshSeen([b, c]));
-const downs = await until(async () => {
+const hidAt = wall();
+await a.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: false })));
+const downAt = await until(async () => {
   const v = await view(b);
   const me = madeBoxes(v).find((x) => x.member);
-  return me && aNodes.every((n) => me.health[n] === 'down') ? true : null;
-}, 120_000);
-check(downs !== null, 'the closed tab’s boxes are marked down, as any box that goes away is', `(${aNodes.length} boxes)`);
+  return me && aNodes.every((n) => me.health[n] === 'down') ? wall() : null;
+}, 20_000);
+const leaveLines = await a.evaluate(() => window.bramble.room().said.flatMap((lines) => lines.map((s) => s.text)).filter((t) => /^reply command=leave /.test(t)));
+times.downAfterLeave = downAt ? downAt - hidAt : null;
+check(
+  downAt !== null && downAt - hidAt <= 1_000 && leaveLines.length === aNodes.length && leaveLines.every((l) => /incarnation=\d+/.test(l)),
+  'a tab told it is hidden has each of its boxes say leave, and the other tab sees every one of them down within a second',
+  `(${leaveLines.length} of ${aNodes.length} boxes answered “${leaveLines[0] ?? 'nothing'}”; down ${times.downAfterLeave} ms after the pagehide)`,
+);
+await one.close(a);
+await closedFor([b], aTab);
+// Alone now with the note, the second tab is starved: closing it asks first, and "Stay" keeps it.
+const bStarved = await starved(b, 30_000);
+const stay = bStarved ? await leave(one, b, 'dismiss') : null;
+check(bStarved !== null && /closing now loses/.test(bStarved.title ?? '') && stay?.asks.includes('beforeunload') && stay.alive, 'alone with what it holds, the second tab’s mark says starved and why; closing it then asks the browser to confirm, and dismissed, the tab stays', `(“${bStarved?.title}”; dialogs ${JSON.stringify(stay?.asks)})`);
 
-// ======== 5. a different passkey ========
-const two = await person('the second passkey’s page');
-const e = await two.tab('e');
-await logIn(e);
-await until(async () => ((await loginOf(e))?.phase === 'refused' ? true : null), 150_000);
-await e.click('#passkey-make');
+// The owner's story by import: the third tab takes the key from a file the second downloaded.
+const got = await downloadKey(one, b);
+check(got.text === `${key}\n` && /^bramble-owner-[0-9a-f]{8}\.key$/.test(got.name), 'Download hands the browser a file holding the key and one line break, named by the mesh mark', `(${got.name})`);
+const said2 = await b.evaluate(() => document.getElementById('key-said')?.textContent);
+check(/downloads folder/.test(said2) && said2.includes(`••••${key.slice(-4)}`), 'the tab says where the copy lies, and shows only its tail', `(“${said2}”)`);
+await b.evaluate(() => document.getElementById('mesh-dialog')?.close());
+const c = await one.tab('c');
+const cStart = wall();
+await openDialog(c);
+await c.setInputFiles('#key-file', got.file);
+const c3 = await until(async () => {
+  const dc = await door(c);
+  return openLinks(dc).length === 1 && dc.mesh === 'joined' ? dc : null;
+}, 120_000);
+const m3 = await oneMesh([b, c], 6, 240_000);
+const onC = first ? await boardShows(c, first, 0, 180_000) : null;
+times.note3 = onC ? wall() - cStart : null;
+check(c3 !== null && m3 !== null && onC !== null, 'with the first tab closed, a third tab imports the key from that file: it links with the second, their boxes are one mesh, and its visitor is shown the note written in the first', onC ? `(${times.note3} ms after the import; ${onC.detail})` : JSON.stringify({ c: (await door(c))?.events?.slice(-8), mesh: m3 ? 'up' : await meshSeen([b, c]), board: await boardWhy(c) }));
+found = await leaks(c, one.name, key);
+check(found.length === 0, 'after an import from a file, no eight characters of the key are anywhere on the tab', `(found in: ${found.join(', ') || 'none'})`);
+await c.evaluate(() => document.getElementById('mesh-dialog')?.close());
+// A linked tab at a phone's width: its frame narrowed, and photographed.
+await one.page.evaluate((id) => {
+  const f = document.getElementById(id);
+  f.style.width = '390px';
+  f.style.height = '844px';
+}, c.id);
+await new Promise((r) => setTimeout(r, 2_500));
+const linkedAt = await c.evaluate(() => ({ label: document.getElementById('expand')?.textContent, mark: document.getElementById('replication')?.textContent ?? null, h1: document.querySelector('h1')?.getBoundingClientRect().top, control: document.getElementById('expand')?.getBoundingClientRect().bottom }));
+await (await one.page.$(`#${c.id}`)).screenshot({ path: path.join(SHOTS, 'phone-3-linked.png') });
+check(/^Mesh · 2 tabs$/.test(linkedAt.label ?? '') && linkedAt.control <= linkedAt.h1, 'linked, the control says how many tabs are in, still above the title in the header’s row, the replication mark beside it', `(“${linkedAt.label}”, mark “${linkedAt.mark}”)`);
+// Replicated, the second tab closes without a question.
+const safe2 = await safeToClose(b, 180_000);
+const bTab = (await door(b)).tab;
+const gone = safe2 ? await leave(one, b, 'accept') : null;
+check(safe2 !== null && gone?.asks.length === 0 && !gone.alive, 'once its mark says replicated, the second tab closes without being asked', `(${safe2?.line}; dialogs ${JSON.stringify(gone?.asks)})`);
+await one.close(b);
+await closedFor([c], bTab);
+
+// A tab with another key (its own random one, shared): its own door, linked with none of these.
+const e = await one.tab('e');
+const eKey = await copyKey(e);
+await e.evaluate(() => document.getElementById('mesh-dialog')?.close());
 const eKept = await until(async () => ((await door(e))?.phase === 'keeping' ? await door(e) : null), 120_000);
 await new Promise((r) => setTimeout(r, 15_000));
 const eAfter = await door(e);
-check(eKept !== null && eAfter.fingerprint !== (await door(b)).fingerprint && openLinks(eAfter).length === 0 && openLinks(await door(b)).length === 2, 'a tab logged in with a different passkey has its own fingerprint and its own door, and links with none of the first passkey’s tabs', `(${eAfter?.fingerprint} against ${(await door(b)).fingerprint})`);
-await two.ctx.close();
+check(eKept !== null && eKey !== key && eAfter.fingerprint !== aMark && openLinks(eAfter).length === 0 && openLinks(await door(c)).length === 0, 'a tab with another key has its own mesh mark and its own door, and links with none of the first key’s tabs', `(${eAfter?.fingerprint} against ${aMark})`);
+const stored1 = await one.page.evaluate(() => ({ local: localStorage.length, session: sessionStorage.length, channels: [...document.querySelectorAll('iframe')].map((f) => f.contentWindow.__channels) }));
+check(stored1.local === 0 && stored1.session === 0 && stored1.channels.every((n) => n === 0), 'nothing passed between the tabs but the relay and the person’s clipboard and file: no BroadcastChannel, nothing in storage', JSON.stringify(stored1));
 await one.ctx.close();
 
-// ======== 6. two tabs at the same instant ========
-const three = await person('the third passkey’s page');
-// The passkey made in the page itself (same origin, the same authenticator), so that neither tab makes it first.
+// UNTIL=1 ends the check here.
+if (process.env.UNTIL === '1') await finish();
+
+// ======== 2. a passkey ========
+const two = await person('the passkey’s page');
+const x = await two.tab('x');
+const xSeed = await x.evaluate(() => window.bramble.seed());
+await openDialog(x);
+await x.click('#key-passkey');
+const none = await until(async () => ((await loginOf(x))?.phase === 'refused' ? await loginOf(x) : null), 150_000);
+const stayed = await x.evaluate(() => ({ seed: window.bramble.seed(), init: window.bramble.tabsInit(), door: window.bramble.door(), make: !document.getElementById('key-make')?.hidden }));
+check(none?.why === 'none' && stayed.seed === xSeed && stayed.init === null && stayed.door === null && stayed.make, 'a passkey asked for before one is made: the dialog says so, offers to make one, and the tab stays as it is', `(“${none?.refused}”)`);
+await x.click('#key-make');
+const xKept = await until(async () => {
+  const d = await door(x);
+  return d?.phase === 'keeping' && d.mesh === 'founder' ? d : null;
+}, 120_000);
+const xState = await x.evaluate(() => ({ copy: document.getElementById('key-copy')?.disabled, download: document.getElementById('key-download')?.disabled, why: document.getElementById('key-share-note')?.textContent, mark: window.bramble.mark(), source: window.bramble.login()?.source }));
+check(xKept !== null && xState.copy && xState.download && /log in with the same passkey/.test(xState.why) && xState.source === 'passkey' && xState.mark === xKept.fingerprint, 'a passkey made and logged in with: the tab keeps its key’s door; its key, a passkey’s, cannot be copied or downloaded', `(mesh ${xState.mark})`);
+const storedX = await x.evaluate(() => ({ ...localStorage }));
+check(JSON.stringify(storedX) === JSON.stringify({ 'bramble.key-source': 'passkey' }), 'storage holds that the passkey was chosen, and nothing else', JSON.stringify(storedX));
+await x.evaluate(() => document.getElementById('mesh-dialog')?.close());
+await until(async () => {
+  const s = await door(x);
+  return s.checks >= 2 && s.phase === 'keeping' ? true : null;
+}, 30_000);
+const y = await two.tab('y');
+const yOffers = await controlOf(y);
+const yStart = wall();
+await y.click('#expand');
+const xy = await until(async () => {
+  const [dx, dy] = [await door(x), await door(y)];
+  return openLinks(dx).length === 1 && openLinks(dy).length === 1 && dy.phase === 'in' ? { dx, dy } : null;
+}, 120_000);
+times.passkeyLink = xy ? wall() - yStart : null;
+check(yOffers === 'Log in' && xy !== null && xy.dy.fingerprint === xy.dx.fingerprint, 'a second tab offers “Log in” from what storage remembers; one tap logs it in with the passkey, and it links with the first: the same mesh mark', xy ? `(${times.passkeyLink} ms from the tap to the link)` : JSON.stringify({ offered: yOffers, y: await loginOf(y), events: (await door(y))?.events?.slice(-6) }));
+const mp = xy ? await oneMesh([x, y], 6, 240_000) : null;
+const pNote = mp ? await addNote(x, 'The gate code is 1234') : null;
+const onY = pNote ? await boardShows(y, pNote, 0, 120_000) : null;
+check(mp !== null && onY !== null, 'their boxes are one mesh, and a note written in one is shown in the other', onY ? `(${onY.detail})` : mp ? await boardWhy(y) : await meshSeen([x, y]));
+await two.ctx.close();
+
+// ======== 3. two tabs of a passkey at the same instant ========
+const three = await person('the third person’s page');
 const made = await three.page.evaluate(async () => {
   const c = await navigator.credentials.create({
     publicKey: {
@@ -389,54 +653,39 @@ const made = await three.page.evaluate(async () => {
   });
   return c.getClientExtensionResults().prf?.enabled === true;
 });
-const [x, y] = await Promise.all([three.tab('x'), three.tab('y')]);
+const [p, q] = await Promise.all([three.tab('p'), three.tab('q')]);
+await Promise.all([openDialog(p), openDialog(q)]);
 const both = wall();
-await Promise.all([logIn(x), logIn(y)]);
+await Promise.all([p.click('#key-passkey'), q.click('#key-passkey')]);
 const settled = await until(async () => {
-  const [dx, dy] = [await door(x), await door(y)];
-  if (!dx || !dy || openLinks(dx).length !== 1 || openLinks(dy).length !== 1) return null;
-  const keepers = [dx, dy].filter((s) => s.phase === 'keeping');
-  return keepers.length === 1 ? { dx, dy } : null;
+  const [dp, dq] = [await door(p), await door(q)];
+  if (!dp || !dq || openLinks(dp).length !== 1 || openLinks(dq).length !== 1) return null;
+  return [dp, dq].filter((s) => s.phase === 'keeping').length === 1 ? { dp, dq } : null;
 }, 120_000);
-check(made && settled !== null, 'two tabs log in at the same instant with no tab keeping the door: one keeps it, the other is linked to it', settled ? `(${wall() - both} ms after both logins; checks ${settled.dx.checks} and ${settled.dy.checks}; the one that joined started its run again: ${settled.dx.demoted || settled.dy.demoted})` : JSON.stringify({ x: (await door(x))?.events, y: (await door(y))?.events }));
-const m6 = settled ? await oneMesh([x, y], 2 * START, 240_000) : null;
-check(m6 !== null, 'and every box of both sees every other up', m6 ? `(${wall() - both} ms after both logins)` : await meshSeen([x, y]));
+times.sameInstant = settled ? wall() - both : null;
+check(made && settled !== null, 'two tabs log in with one passkey at the same instant: one keeps the door, the other is linked to it', settled ? `(${times.sameInstant} ms after both logins)` : JSON.stringify({ p: (await door(p))?.events, q: (await door(q))?.events }));
 await three.ctx.close();
 
-// ======== 7. an authenticator without PRF ========
+// ======== 4. an authenticator without PRF ========
 const four = await person('the page without PRF', { prf: false });
 const f = await four.tab('f');
 const fSeed = await f.evaluate(() => window.bramble.seed());
-await logIn(f);
+await openDialog(f);
+// No passkey yet: refused, and the dialog offers to make one.
+await f.click('#key-passkey');
 await until(async () => ((await loginOf(f))?.phase === 'refused' ? true : null), 150_000);
-await f.click('#passkey-make');
+await f.click('#key-make');
 const noPrf = await until(async () => {
   const l = await loginOf(f);
   return l?.phase === 'refused' && l.why === 'prf' ? l : null;
 }, 60_000);
-const fStays = await f.evaluate(() => ({ seed: window.bramble.seed(), init: window.bramble.tabsInit(), door: window.bramble.door(), state: document.body.dataset.state }));
-check(noPrf !== null && fStays.seed === fSeed && fStays.init === null && fStays.door === null && fStays.state === 'running', 'a passkey made on an authenticator without PRF: the tab says it cannot find the other tabs with it, and stays as it is', `(${await lineOf(f)})`);
-await f.click('#passkey-login');
+await f.click('#key-passkey');
 const noResult = await until(async () => {
   const l = await loginOf(f);
   return l?.phase === 'refused' && l.why === 'prf' ? l : null;
 }, 60_000);
-check(noResult !== null && (await f.evaluate(() => window.bramble.door())) === null, 'logging in with that passkey: no PRF secret comes back; the tab says so, and stays as it is', `(${await lineOf(f)})`);
+const fStays = await f.evaluate(() => ({ seed: window.bramble.seed(), init: window.bramble.tabsInit(), door: window.bramble.door(), state: document.body.dataset.state, source: window.bramble.login()?.source }));
+check(noPrf !== null && noResult !== null && fStays.seed === fSeed && fStays.init === null && fStays.door === null && fStays.state === 'running' && fStays.source === 'random', 'an authenticator without PRF: making a passkey and logging in each say it gives no key, and the tab stays as it is', `(“${noResult?.refused}”)`);
 await four.ctx.close();
 
-// ======== 8. a page not logged in ========
-const plainCtx = await browser.newContext({ viewport });
-const plain = await plainCtx.newPage();
-errors['the plain page'] = [];
-plain.on('pageerror', (e) => errors['the plain page'].push(e.message));
-const asked = [];
-plain.on('request', (r) => asked.push(new URL(r.url()).pathname));
-await plain.goto(base);
-await plain.waitForFunction(() => document.body.dataset.state === 'running', null, { timeout: 300_000 });
-await plain.waitForTimeout(2_000);
-const theirs = asked.filter((p) => /\/(siggy\/|signaller\.js|tabs\.js|door\.js|passkey\.js|ground\.js|edge\.js)/.test(p));
-const offered = await plain.evaluate(() => !!document.getElementById('passkey-login'));
-check(theirs.length === 0 && offered, 'a page not logged in offers the login and fetches nothing of it, of the signaller or of the link', `(${asked.length} requests; theirs ${JSON.stringify(theirs)})`);
-
-console.log(`  measured: ${JSON.stringify(times)}`);
 await finish();

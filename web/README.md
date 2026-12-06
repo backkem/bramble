@@ -24,8 +24,11 @@ wall clock, four seconds of the boxes' time per wall second unless the person ch
   (10.0.0.250, noticeboard.local) are made by the box itself through wasmnet:infra
 ```
 
-The owner types what an owner would, once what it waits for has been printed: `claim` on shed;
-then the other boxes are made, with shed as their contact, and each is given `join <invite>`;
+The owner types what an owner would, once what it waits for has been printed: `enter
+<admission>` on shed, the admission the page makes with the tab's owner key (below), so the
+mesh is rooted in that key (the laptop holds no key, so decision 0052 lets it only read);
+then the other boxes are made, with shed as their contact, and each is given `join <invite>`
+from shed's `invite`;
 then the noticeboard's Deployment (with its LAN name) and each place's service address
 (`front-set`). The visitor at the place the person stands at has nothing configured but an
 address: it asks `noticeboard.local` for the board every 2 s, and sends the notes the person
@@ -99,19 +102,25 @@ server, when one is set, is asked too, and the page says what each learns. The S
 packs it from the revision `signaller.json` pins, checks its SHA-256, and puts it in `vendor/`
 for pnpm.
 
-A page built with a relay offers a login (decision 0061), optional, by a passkey only: the
-passkey's PRF extension gives a secret, the root, from which the signaller's own derivation makes
-every room the tabs meet in, so tabs logged in with one passkey find each other with nothing
-passed between them. One tab keeps the door (a room every tab of the passkey derives alike) and
-the others call in; each two tabs then meet in their pair room, so every two are linked
-directly; when the tab keeping the door closes, the next tab in keeps it. The first tab in runs
-the mesh and the others' boxes join it with invites, as with `?tabs=`; once that tab has closed,
-a tab that comes in is linked with the others but its boxes cannot join (its first box was the
-one another place could reach), and its line says so. The passkey belongs to the
-host name the page is served under (on GitHub Pages, the account's, which all its project pages
-share; the page says so where it offers the login). Nothing of it is stored: a reload logs the
-tab out. A passkey without PRF is refused, and the tab stays as it is. A page not logged in is
-the page as before, and fetches nothing of the login.
+Every tab holds an owner key from the moment it loads (decision 0064, `src/owner.ts`): a random
+one by default. Its first box is entered by an admission the page makes with it (`enter
+BRAMBLE-ADMISSION:…`, an action of the run; the key itself never reaches the run), and box 0
+invites the others, so every tab's mesh is rooted in its key. A page built with a relay shows one
+small control at the right end of the header's top row, "Expand mesh", whose dialog offers where
+the key comes from (a passkey, under the page's own PRF input `bramble/v1/owner`; a key pasted or
+opened from a file) and to share this tab's key (Copy, Download; never shown whole, only its
+tail). A tab that shares, imports or logs in expands: it goes to its key's door (decision 0061),
+whose rooms come from the key's signaller root whatever its source, and its run starts again as
+a linked tab's (a tab that shared its key keeps its notes: the page puts them again); tabs that
+hold one key are one mesh by construction. The key is in the tab's memory while it is open;
+storage keeps only `bramble.key-source=passkey`, so that the next load offers "Log in". The
+passkey belongs to the host name the page is served under: on GitHub Pages the account's, which
+every project page of that account shares, so any of them can ask the passkey for the same secret,
+read what this page keeps in storage, or open this page in a frame and act in it as the page
+itself, the key in its memory included; the dialog's (i) says so there. While the replication mark
+says `starved`, closing the tab asks the browser to confirm, and starting over or taking another
+key asks in the page's own words. A tab that never expands fetches nothing of the signaller, the
+door or the link, and closes without a question.
 
 | Path | What |
 |---|---|
@@ -126,15 +135,17 @@ the page as before, and fetches nothing of the login.
 | `src/term.ts` | the Terminal's screen: a laptop's console bytes turned into lines (CR, LF, backspace, tabs, erasing a line; other escapes dropped); bounded |
 | `src/ground.ts`, `src/edge.ts`, `src/tabs.ts` | two tabs linked, only with `?tabs=host` or `?tabs=join` (decision 0058), fetched only then: a tab's ground (its seed, outside addresses, system addresses, labels), the run's edge at its Internet, and the page's link (the meeting, the `RTCPeerConnection`, the owners' lines) |
 | `src/signaller.ts`, `signaller.json`, `scripts/signaller.mjs`, `scripts/policy.mjs` | two tabs through the signaller (decision 0060), fetched only with `meet=signaller`: the room, the invitation, the SDK's driver and what the line says of it; the pinned revision; the tarball packed from it (and with `--relay` the relay for the check); the settings and the content security policy the build writes |
-| `src/passkey.ts`, `src/door.ts` | tabs found by a passkey (decision 0061), fetched only when the person logs in: the ceremony (the signaller's) and what the login line says; the door, the roster, the pair rooms, the links and which frame goes over which, and where a tab's boxes get into the mesh |
+| `src/owner.ts`, `src/expand.ts` | the tab's owner key (decision 0064): its text, the mesh, the signaller root, a passkey's key and each box's admission, with WebCrypto, byte for byte as `bramble-owner`; the header's control and its dialog (sources, Copy, Download, import), what storage remembers |
+| `src/passkey.ts`, `src/door.ts` | the door a key opens (decisions 0061 and 0064), fetched only when the tab expands: the passkey's ceremony under Bramble's own PRF input, the door's line and the replication mark, the confirmation while starved; the door, the roster, the pair rooms, the links and which frame goes over which |
 | `src/main.ts`, `page/` | loading, the visitor's pane, the controls, the tail, `window.bramble` for tests |
 | `scripts/build.mjs` | `dist/`: tsc, the kit's browser modules, the simulator, each component transpiled with the kit |
 | `scripts/serve.mjs` | a static server for `dist/` under `/bramble/`; also the test's |
 | `test/run.mjs` | the check, in headless Chromium: the page used as a person would; it never opens the Terminal, and checks that nothing of it was fetched |
-| `test/terminal.mjs` | the Terminal's check: its fetch (and a failed one), lines typed and answered, a note deleted from the laptop, the cabin's laptop, the guard, memory, a replay |
+| `test/terminal.mjs` | the Terminal's check: its fetch (and a failed one), lines typed and answered, a delete from the laptop refused, the cabin's laptop, the guard, memory, a replay |
 | `test/box.mjs` | the page's box (`boxConfig`) against `bramble-box`'s golden vector `site-home-host-2.txt` (decision 0057, way (a)): every key, the devices and the cables, with the few differences it names and why |
 | `test/signaller.mjs` | two tabs through the signaller (decision 0060): pages in browser contexts that share nothing, against a standalone relay on loopback; the policy, a relay that never answers, none, one; the link and one mesh by the invitation alone, the check code, notes across; an expired invitation, one opened twice and by two at once, a clock ahead, a relay unavailable, proof of work |
-| `test/passkey.mjs` | tabs found by a passkey (decision 0061), with Chrome's virtual authenticator, against a standalone relay on loopback: the login refused without a passkey and made; the door kept; a second tab linked with nothing passed, a third by the door and its pair room; the keeper closed and the door moved, a fourth tab linked with the new keeper; a different passkey apart; two tabs at once; an authenticator without PRF; a page not logged in fetching nothing of it |
+| `test/owner.mjs` | the page's owner key against `bramble-owner`'s golden vectors (decision 0064): the text, owner key, mesh, signaller root, a passkey's key, an admission byte for byte, and every refused text refused for the same reason (no browser) |
+| `test/passkey.mjs` | "Expand mesh" (decision 0064), with Chrome's virtual authenticator, against a standalone relay on loopback: the control and dialog at a phone's width (screenshots in `shots/`); a key copied and imported, one mesh, a note across; the first tab closed once replicated, a third importing from a downloaded file and shown the note; no eight characters of the key anywhere on a tab; the confirmation while starved and none once replicated or never expanded; another key apart; a passkey refused, made, remembered and "Log in" in a second tab; two at once; an authenticator without PRF |
 | `test/tabs.mjs` | two tabs, one mesh (decision 0058): two pages of one browser linked through a `BroadcastChannel` (the link, one mesh, every box up, one map, the app in both, notes across, a box added in the joining tab, a replay of the joining tab, the joining tab closed and another in its place, a page without the switch untouched), then two browser contexts met by hand, and "Start over" in a linked tab |
 
 `network.ts` and `codec.ts` (wasmnet's TypeScript binding) and the host kit's tarball are not
@@ -153,7 +164,7 @@ cd web
 node scripts/signaller.mjs     # the signaller's package from its pinned revision, into vendor/ (git, pnpm)
 pnpm install --frozen-lockfile
 pnpm run build                 # dist/
-pnpm test                      # the box check, then both headless checks; CHROMIUM=/path/to/chromium; SPEED (default: the page's, 4); SHOT=<png>; REST_S=1800 for the memory at rest (the simulator, the devices and the run's Worker flat after 5 minutes, each within a ceiling; with the machine room open and the Terminal used once, REST_DRAWER=0 to keep it closed)
+pnpm test                      # the box and owner key checks, then both headless checks; CHROMIUM=/path/to/chromium; SPEED (default: the page's, 4); SHOT=<png>; REST_S=1800 for the memory at rest (the simulator, the devices and the run's Worker flat after 5 minutes, each within a ceiling; with the machine room open and the Terminal used once, REST_DRAWER=0 to keep it closed)
 node test/box.mjs              # the page's box against bramble-box's golden vector alone (no browser)
 node test/terminal.mjs         # the Terminal's alone; REST_S (default 20) for its rest with the terminal open
 pnpm run serve                 # http://127.0.0.1:8080/bramble/ (?speed=1, ?seed=3; two tabs of one browser: ?tabs=host in one, ?tabs=join in the other, &room=<name>, &meet=hand to pass the envelopes by hand)
@@ -162,7 +173,7 @@ pnpm run test:tabs             # two tabs, one mesh (decision 0058), about 2 min
 # (cargo), and the page built with a loopback relay, which the check starts there.
 node scripts/signaller.mjs --relay
 BRAMBLE_RELAY=http://127.0.0.1:47843 pnpm run build && pnpm run test:signaller
-# Tabs found by a passkey (decision 0061), on the same build, about 6 minutes.
+# "Expand mesh" (decision 0064): keys shared, imported and from a passkey, on the same build, about 2 minutes.
 pnpm run test:passkey
 ```
 
@@ -171,5 +182,6 @@ import names, their interfaces as `wasm-tools component wit` prints them, the co
 composed ones were made from, and each key's file name; in `inputs/on-demand/` the
 terminal, stripped, with its import names, interface, composition and the wasmshim commit it
 was built from; and in `inputs/vectors/` `bramble-box`'s golden vectors, which `test/box.mjs`
-reads), `src/network.ts`, `src/codec.ts` and `vendor/codelib-web-*.tgz`, all ignored. If
+reads, and in `inputs/vectors/owner/` `bramble-owner`'s, which `test/owner.mjs` reads),
+`src/network.ts`, `src/codec.ts` and `vendor/codelib-web-*.tgz`, all ignored. If
 the Node step runs on another machine, copy `web/` without `node_modules/` and `dist/`.

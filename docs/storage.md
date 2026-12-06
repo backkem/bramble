@@ -33,7 +33,7 @@ Possible path: Garage as a sidecar behind Bramble's own store interface, then de
 
 ## User-facing
 
-- **Buckets** are the share equivalent. *Built:* `PUT`, `GET`, `HEAD`, `DELETE` and listing on `/<bucket>/<key>` over HTTP, with content types; no authentication yet.
+- **Buckets** are the share equivalent. *Built:* `PUT`, `GET`, `HEAD`, `DELETE` and listing on `/<bucket>/<key>` over HTTP, with content types; a write through it needs the owner's signature (an app's key, in its own bucket), and reads are open to the LAN. The signature guards that interface only: a member box writes the store directly (the [README](../README.md#what-is-not-there-yet) says who else can). A signature holds for 15 minutes of the box's clock, so the owner's device needs a clock within that of the box's; `bramble-access` says what that window allows.
 - **Files:** WebDAV and a web file browser over buckets. Desktop file managers mount WebDAV, not S3. *Intent.*
 
 ## Open

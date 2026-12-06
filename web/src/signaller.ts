@@ -113,6 +113,13 @@ const KEEP_STEPS = 80;
  * (the SDK's 24 bits, seconds in a Worker), and before a person gives up on the tab.
  */
 const HANG_MS = 20_000;
+/**
+ * How long an answer of the relay (a refusal, unavailable, the clock) stands against a failure to
+ * reach it: one attempt's failures (its refused request, and the WebSocket that then fails to
+ * open) arrive well within this of each other, in either order. Past it, an attempt that got no
+ * answer at all says the relay cannot be reached.
+ */
+const ANSWER_STANDS_MS = 10_000;
 
 /**
  * One tab's side of the room: a driver at a time (a new one after each link, as the SDK asks),
@@ -123,6 +130,8 @@ export class SignallerMeeting {
   private driver: SignalingDriver | null = null;
   private timers: WorkerTimerPort | null = null;
   private problemSince = 0;
+  /** When the relay last answered with what stands in the way ([`answer`]); never: -Infinity. */
+  private answeredAt = -Infinity;
 
   constructor(
     /**
@@ -166,7 +175,7 @@ export class SignallerMeeting {
     this.guard = setInterval(() => {
       if (this.connectingSince === null || this.state.phase !== 'greeting' || now() - this.connectingSince < HANG_MS) return;
       this.step('guard: the relay did not answer; starting again');
-      this.problem(`The relay at ${this.settings.relay} does not answer: its connection has not opened in ${HANG_MS / 1000} seconds; trying again.`);
+      this.unreached(`The relay at ${this.settings.relay} does not answer: its connection has not opened in ${HANG_MS / 1000} seconds; trying again.`);
       this.start(true);
     }, 1_000);
     // Events of a driver stopped since (the guard's restart) are not this one's.
@@ -208,7 +217,27 @@ export class SignallerMeeting {
     // A refusal said once is not taken back by the next attempt's "connecting".
     if (text === null && now() - this.problemSince < 1_000) return;
     if (text !== null) this.problemSince = now();
+    else this.answeredAt = -Infinity;
     this.state.problem = text;
+  }
+
+  /** What the relay answered stands in the way: it outranks a failure to reach it ([`unreached`]). */
+  private answer(text: string): void {
+    this.answeredAt = now();
+    this.problem(text);
+  }
+
+  /**
+   * The relay was not reached (no answer, a WebSocket that did not open, the guard): said only when
+   * the relay has not answered within `ANSWER_STANDS_MS`, so that the less exact of one attempt's
+   * two failures never overwrites the answer, whichever arrives last.
+   */
+  private unreached(text: string): void {
+    if (now() - this.answeredAt < ANSWER_STANDS_MS) {
+      this.step('not reached, after an answer of the relay: the answer stands');
+      return;
+    }
+    this.problem(text);
   }
 
   private heard(e: DriverEvent): void {
@@ -222,7 +251,7 @@ export class SignallerMeeting {
           s.subscribed ??= now();
           this.problem(null);
         }
-        if (e.state === 'closed' && e.close && !e.close.local && e.close.error) this.problem(refusal(e.close.error));
+        if (e.state === 'closed' && e.close && !e.close.local && e.close.error) this.answer(refusal(e.close.error));
         break;
       case 'protocol': {
         const p = e.event;
@@ -254,10 +283,10 @@ export class SignallerMeeting {
         this.step(`sas failed: ${e.reason}`);
         break;
       case 'roleContention':
-        this.problem(`Another tab seems to hold this invitation too; trying again at ${new Date(e.backOffUntil).toLocaleTimeString()}. An invitation is for one tab.`);
+        this.answer(`Another tab seems to hold this invitation too; trying again at ${new Date(e.backOffUntil).toLocaleTimeString()}. An invitation is for one tab.`);
         break;
       case 'clockSkew':
-        this.problem(
+        this.answer(
           e.offset === undefined
             ? 'The relay refuses this device’s requests: its clock seems off. Set the clock right and reload.'
             : `This device’s clock is ${minutes(Math.abs(e.offset))} ${e.offset > 0 ? 'ahead of' : 'behind'} the relay’s, and the relay refuses its requests: set the clock right and reload.`,
@@ -273,13 +302,13 @@ export class SignallerMeeting {
           });
           return;
         }
-        this.problem('The invitation has expired: make a new one in a new host tab.');
+        this.answer('The invitation has expired: make a new one in a new host tab.');
         break;
       case 'error':
         this.step(`error ${e.context}: ${e.error instanceof Error ? `${e.error.name} ${e.error.message}` : String(e.error)}`);
-        if (e.error instanceof PowDifficultyError) this.problem('The relay asks more proof of work than this page will do: it is refusing work it cannot pay for; try later.');
-        else if (e.error instanceof SiggyError && e.error.name !== 'HandshakeError') this.problem(refusal(e.error.code));
-        else if (e.context === 'info' || e.context === 'connect' || e.context === 'listen') this.problem(`The relay at ${this.settings.relay} cannot be reached; trying again.`);
+        if (e.error instanceof PowDifficultyError) this.answer('The relay asks more proof of work than this page will do: it is refusing work it cannot pay for; try later.');
+        else if (e.error instanceof SiggyError && e.error.name !== 'HandshakeError') this.answer(refusal(e.error.code));
+        else if (e.context === 'info' || e.context === 'connect' || e.context === 'listen') this.unreached(`The relay at ${this.settings.relay} cannot be reached; trying again.`);
         break;
       default:
         break;

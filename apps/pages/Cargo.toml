@@ -27,6 +27,8 @@ package = "bramble:app-pages"
 [dependencies]
 # Request and response heads.
 httparse.workspace = true
+# Its store requests signed with the key its box issued it (decision 0052).
+bramble-access.workspace = true
 wit-bindgen = { workspace = true, features = ["macros", "realloc", "async"] }
 # The standard WASI 0.3 bindings: sockets, clocks, stdout, `wasi:cli/run`.
 wasip3 = { workspace = true, features = ["std"] }

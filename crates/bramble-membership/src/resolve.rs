@@ -69,18 +69,27 @@ pub(crate) fn resolve(set: &GrantSet, scope: Option<&BTreeSet<GrantId>>) -> Reso
                 before.extend(m.iter().copied());
             }
         }
-        let admits = match grant.kind() {
-            GrantKind::Seed { .. } => Some(grant.issuer()),
+        // Whether the grant counts, and whom it admits.
+        let (counts, admits) = match grant.kind() {
+            GrantKind::Seed { .. } => (true, grant.issuer().node()),
+            // The owner is no node: a rooted seed counts and admits nobody (decision 0059).
+            GrantKind::Root { .. } => (true, None),
+            // Admissible only by the seed's owner key, which nothing in the causal pass can
+            // take away (removal by the owner is R7's).
+            GrantKind::OwnerAdd { subject } => (true, Some(*subject)),
             GrantKind::Add { subject, invite } => {
-                let counts = before.contains(&grant.issuer()) && before.contains(&invite.issuer());
-                counts.then_some(*subject)
+                let counts = grant.issuer().node().is_some_and(|n| before.contains(&n))
+                    && before.contains(&invite.issuer());
+                (counts, counts.then_some(*subject))
             }
             // Rung 4: the removal rule goes here. A grant set refuses `Remove` for now, so
             // none reaches this point.
-            GrantKind::Remove { .. } => None,
+            GrantKind::Remove { .. } => (false, None),
         };
-        if let Some(node) = admits {
+        if counts {
             effective.insert(grant.id());
+        }
+        if let Some(node) = admits {
             members.insert(node);
             before.insert(node);
         }
@@ -97,8 +106,9 @@ pub(crate) fn resolve(set: &GrantSet, scope: Option<&BTreeSet<GrantId>>) -> Reso
 
 /// Who is in the mesh, as resolved from a grant set by [`GrantSet::resolve`].
 ///
-/// The seed's issuer is a member, and so is the subject of every effective `Add`. Two nodes
-/// holding the same grants get equal `Members`.
+/// The issuer of a claimed mesh's seed is a member, and so is the subject of every effective
+/// `Add` and owner add. A rooted seed admits nobody. Two nodes holding the same grants get equal
+/// `Members`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Members {
     members: BTreeSet<NodeId>,
@@ -117,10 +127,16 @@ impl Members {
         self.members.iter()
     }
 
-    /// How many members there are. Never zero: the seed's issuer is always one.
-    #[allow(clippy::len_without_is_empty, reason = "never empty")]
+    /// How many members there are. In a claimed mesh never zero, since the seed's issuer is one;
+    /// zero only for a rooted seed alone, which no member holds (it enters with its own
+    /// admission).
     pub fn len(&self) -> usize {
         self.members.len()
+    }
+
+    /// Whether there are no members: a rooted seed alone (decision 0059).
+    pub fn is_empty(&self) -> bool {
+        self.members.is_empty()
     }
 
     /// Whether the grant with this id is effective: it is in the set and counts after the whole

@@ -24,6 +24,12 @@
 //! | `list <id> <addr> /<bucket>` | `GET /<bucket>?list-type=2&encoding-type=url`, with the options `prefix=`, `delimiter=`, `max-keys=` and `start-after=` (values in byte text) as query parameters; with `pages=all`, the next page and the next, by `NextContinuationToken`, until the last |
 //! | `raw <id> <addr> <bytes>` | the bytes as they are, in the node's byte text (`%0D%0A` for a line end; `%20` for a space), for requests the other commands cannot make |
 //!
+//! **The key it signs with** (decision 0052): the line `owner <64 hex digits>` gives the device
+//! the owner key's secret, and every later request but a `raw` one is signed as the owner
+//! (`Authorization`, `x-amz-date` on the device's wall clock, `x-amz-content-sha256`);
+//! `key <id> <secret>` signs with an app's key instead, as Signature Version 4 does, and
+//! `unsigned` stops signing. Neither line is answered.
+//!
 //! Options: `type=<content type>` (a `PUT`'s `Content-Type`, in byte text: `%20` for a space),
 //! `wait=safe` and `wait-ms=<n>` (a `PUT` that waits for `safe`: `x-bramble-wait`),
 //! `pad=<n>` (append `n` bytes `x` to a `raw` request), `chunk=<n>` with `every=<ms>` (send `n`
@@ -155,6 +161,75 @@ pub struct Command {
     pub again: u32,
     /// How the request went out: filled in by the glue for the answer line.
     pub via: Option<Via>,
+    /// The key the request is signed with, if the device holds one: set by the glue from the
+    /// last `owner` or `key` line.
+    pub signing: Option<Signing>,
+    /// The device's wall clock when the request is made, in ms since the Unix epoch: the
+    /// signature's date. Set by the glue.
+    pub now: u64,
+}
+
+/// The key a client device signs its requests with (decision 0052).
+#[derive(Clone, PartialEq, Eq)]
+pub enum Signing {
+    /// The owner key's 32 secret bytes: requests are the owner's.
+    Owner([u8; 32]),
+    /// An app's key: its id and secret, as a box issues them to a replica.
+    Key {
+        /// The key's id.
+        id: String,
+        /// The key's secret.
+        secret: String,
+    },
+}
+
+impl std::fmt::Debug for Signing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Signing::Owner(_) => f.write_str("Signing::Owner(..)"),
+            Signing::Key { id, .. } => write!(f, "Signing::Key({id}, ..)"),
+        }
+    }
+}
+
+/// Reads a line that sets the device's key, if it is one: `owner <64 hex digits>` (the owner
+/// key's secret: every later request is signed as the owner), `key <id> <secret>` (an app's
+/// key), or `unsigned` (later requests carry no signature). `None` for any other line.
+pub fn signing_line(line: &str) -> Option<Result<Option<Signing>, String>> {
+    let words: Vec<&str> = line.split(' ').filter(|w| !w.is_empty()).collect();
+    match words.as_slice() {
+        ["owner", hex] => Some(
+            unhex32(hex)
+                .map(|k| Some(Signing::Owner(k)))
+                .ok_or_else(|| "owner: expected 64 lowercase hex digits".to_owned()),
+        ),
+        ["key", id, secret] => Some(Ok(Some(Signing::Key {
+            id: (*id).to_owned(),
+            secret: (*secret).to_owned(),
+        }))),
+        ["unsigned"] => Some(Ok(None)),
+        ["owner", ..] | ["key", ..] | ["unsigned", ..] => Some(Err(
+            "expected `owner <key>`, `key <id> <secret>` or `unsigned`".to_owned(),
+        )),
+        _ => None,
+    }
+}
+
+fn unhex32(text: &str) -> Option<[u8; 32]> {
+    let digits = text.as_bytes();
+    if digits.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (byte, pair) in out.iter_mut().zip(digits.chunks(2)) {
+        let d = |c: u8| match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            _ => None,
+        };
+        *byte = d(*pair.first()?)? << 4 | d(*pair.get(1)?)?;
+    }
+    Some(out)
 }
 
 /// How a request to a name went out: what the answer line reports besides the answer.
@@ -247,6 +322,8 @@ impl Command {
             cache: 0,
             again: 0,
             via: None,
+            signing: None,
+            now: 0,
         };
         let (mut chunk, mut every) = (None, None);
         for option in options {
@@ -391,6 +468,21 @@ impl Command {
             if let Some(ms) = wait {
                 head.push_str(&format!("x-bramble-wait-ms: {ms}\r\n"));
             }
+        }
+        let (method, target) = (self.method(), self.target());
+        let signature = match &self.signing {
+            None => None,
+            Some(Signing::Owner(secret)) => {
+                let owner = bramble_membership::OwnerSecret::from_bytes(secret);
+                bramble_access::sign_as_owner(&owner, method, &target, &host, &body, self.now).ok()
+            }
+            Some(Signing::Key { id, secret }) => {
+                bramble_access::sign_with_key(id, secret, method, &target, &host, &body, self.now)
+                    .ok()
+            }
+        };
+        for (name, value) in signature.iter().flat_map(|s| s.fields()) {
+            head.push_str(&format!("{name}: {value}\r\n"));
         }
         head.push_str("\r\n");
         let hash = (self.verb == Verb::Put).then(|| sha256(&body));
@@ -851,6 +943,58 @@ mod tests {
         ] {
             assert!(Command::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    /// A device that holds the owner key signs every request but `raw`, and a box takes the
+    /// signature as the owner's; `unsigned` and `key` lines change what it signs with.
+    #[test]
+    fn requests_are_signed_with_the_key_the_device_holds() {
+        let secret = [0x0e; 32];
+        let owner = bramble_membership::OwnerSecret::from_bytes(&secret).owner_key();
+        let line = format!("owner {}", hex(&secret));
+        let Some(Ok(signing)) = signing_line(&line) else {
+            panic!("{line}")
+        };
+        assert_eq!(signing, Some(Signing::Owner(secret)));
+        assert_eq!(signing_line("unsigned"), Some(Ok(None)));
+        assert!(matches!(
+            signing_line("key k1 s1"),
+            Some(Ok(Some(Signing::Key { .. })))
+        ));
+        assert!(matches!(signing_line("owner 00"), Some(Err(_))));
+        assert_eq!(signing_line("put p1 10.0.0.1:8080 /a/b 1 1"), None);
+
+        let mut put = Command::parse("put p1 [fd00:1a::1]:8080 /board/n1 body=hello")
+            .unwrap()
+            .unwrap();
+        put.signing = signing;
+        put.now = 1_767_225_600_000;
+        let (bytes, _) = put.request();
+        let text = String::from_utf8(bytes).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        assert_eq!(body, "hello");
+        let mut lines = head.split("\r\n");
+        let start = lines.next().unwrap();
+        assert_eq!(start, "PUT /board/n1 HTTP/1.1");
+        let fields: Vec<(String, Vec<u8>)> = lines
+            .map(|l| {
+                let (n, v) = l.split_once(": ").unwrap();
+                (n.to_ascii_lowercase(), v.as_bytes().to_vec())
+            })
+            .collect();
+        let fields: Vec<(&str, &[u8])> = fields
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_slice()))
+            .collect();
+        let request = bramble_access::Request {
+            method: "PUT",
+            target: "/board/n1",
+            fields: &fields,
+        };
+        assert_eq!(
+            bramble_access::signer(&request, put.now, Some(&owner), |_| None),
+            Ok(Some(bramble_access::Signer::Owner))
+        );
     }
 
     #[test]

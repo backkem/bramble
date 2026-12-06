@@ -3,6 +3,7 @@
 //! ```text
 //!  key ──signs──▶ grant ──collected in──▶ grant set ──resolve──▶ members
 //!  NodeId         Seed · Add · Remove     merge = set union      who is in
+//!  OwnerKey       Root · OwnerAdd
 //! ```
 //!
 //! This crate is pure data. It has no clock, no randomness and no I/O: the caller supplies key
@@ -14,15 +15,22 @@
 //! # The model
 //!
 //! **Identity.** Each node has an Ed25519 [`SecretKey`], made from 32 bytes the caller
-//! supplies. Its public key is its [`NodeId`].
+//! supplies. Its public key is its [`NodeId`]. A mesh may also have an **owner key**
+//! ([`OwnerKey`], decision 0059): the public half of an [`OwnerSecret`] that the owner's
+//! devices and tools hold and never give to a box. The owner is a person, never a node and never a member.
 //!
 //! **Grants.** A [`Grant`] is an immutable signed statement about membership. It has a kind
-//! ([`GrantKind`]), an issuer (the node that signed it), the mesh it belongs to, and parents:
+//! ([`GrantKind`]), an issuer ([`Issuer`]: the node that signed it, or the owner key), the mesh it belongs to, and parents:
 //! the ids of the heads its issuer held when signing. Parents put grants in causal order; a
 //! grant's *causal past* is all of its ancestors.
 //!
-//! - A **seed** founds a mesh. Its issuer is the first member. It has no parents and carries a
-//!   caller-supplied nonce. Its id is the [`MeshId`].
+//! - A **seed** founds a **claimed mesh**. Its issuer is the first member. It has no parents and
+//!   carries a caller-supplied nonce. Its id is the [`MeshId`].
+//! - A **rooted seed** founds a **rooted mesh**: signed by the owner key, it names no node and
+//!   admits nobody. Its id, the mesh id, depends on the owner key and its nonce alone, so every
+//!   place that holds both makes the same mesh. Every member holds the owner key with it.
+//! - An **owner add** admits a node on the owner's word, with no invite: signed by the owner
+//!   key the rooted seed names, and refused in any other mesh.
 //! - An **add** admits a node (its subject). It carries the [`Invite`] the subject presented.
 //! - A **remove** removes a node. It is encoded and decoded, but a grant set refuses it with
 //!   [`Error::RemoveNotSupported`] until its rule is settled.
@@ -47,7 +55,9 @@
 //! [`GrantSet::insert`]):
 //!
 //! - its parents are all present and none is an ancestor of another;
-//! - its issuer was a member in its causal past;
+//! - its issuer had authority there: a node that was a member in its causal past, or, for an
+//!   owner add, the owner key the set's rooted seed names (the seed is in every causal past);
+//! - no grant admits the owner key as a node;
 //! - for an `Add`: the invite is for this mesh, the invite's issuer was a member in the causal
 //!   past, and the token had not already admitted a *different* node in the causal past.
 //!
@@ -67,12 +77,13 @@
 //!    overruled: both nodes stay. Only concurrent uses get this far, since a member that has
 //!    seen a token used refuses it for another node. Several `Add`s for the same node with the
 //!    same token are not a conflict.
-//! 2. **Causal pass.** In parents-first order: the seed is effective and admits its issuer. An
-//!    `Add` is effective if both its issuer and its invite's issuer were admitted by effective
-//!    grants in its causal past.
+//! 2. **Causal pass.** In parents-first order: a seed is effective and admits its issuer; a
+//!    rooted seed is effective and admits nobody; an owner add is effective and admits its
+//!    subject. An `Add` is effective if both its issuer and its invite's issuer were admitted by
+//!    effective grants in its causal past.
 //!
-//! The members are the seed's issuer and the subjects of effective `Add`s. Admitting an
-//! existing member again changes nothing.
+//! The members are a claimed mesh's first node and the subjects of effective `Add`s and owner
+//! adds. Admitting an existing member again changes nothing.
 //!
 //! # Bytes
 //!
@@ -143,9 +154,9 @@ mod resolve;
 mod set;
 
 pub use error::Error;
-pub use grant::{Grant, GrantKind};
+pub use grant::{Grant, GrantKind, Issuer};
 pub use id::{Digest, GrantId, MeshId};
 pub use invite::Invite;
-pub use key::{NodeId, SecretKey};
+pub use key::{NodeId, OwnerKey, OwnerSecret, SecretKey};
 pub use resolve::{Conflict, Members};
 pub use set::GrantSet;

@@ -67,25 +67,39 @@
 //! estimate handed back to it, a little younger for the trip, changes nothing. An age too
 //! large for its four bytes (some 49 days) means "too old to tell", and is ignored.
 //!
+//! **Signed incarnations** (decision 0065). A member signs, with its node key, the mesh id, its
+//! node id and its incarnation, and sends this signed incarnation on each link to a member before
+//! its first heartbeat of that incarnation. A member that takes one (it verifies, and is later than
+//! the one held) holds it and passes it on once to its other member peers; it hands every one it
+//! holds to a new link of its mesh, and again to a peer whose grant set changed (which may not
+//! have counted the member before). No beat of an incarnation later than the one its member
+//! signed is taken: others can relay a member's incarnation, never mint one.
+//!
 //! A member whose beat rose [`Config::suspect`] (default 5 s) ago or more is
-//! [`Health::Suspect`], [`Config::down`] (default 15 s) or more [`Health::Down`], and
-//! [`Health::Up`] again as soon as a later beat arrives that is younger than that. A beat that
-//! arrives already old does not make its member `up`. A member not heard from since this node
-//! booted or learned of it is `down`. Because beats travel through intermediaries, A learns
+//! [`Health::Suspect`], and [`Health::Up`] again as soon as a later beat arrives that is younger
+//! than that. A beat that arrives already old does not make its member `up`. [`Health::Down`] is
+//! this node's own observation (decision 0065): a member is `down` once its beat has not risen
+//! here (a later beat taken) for [`Config::down`] (default 15 s), or once it said it leaves;
+//! what others say of a beat's age can make it `suspect`, never `down`. A member not heard from
+//! since this node booted or learned of it is `down`. Because beats travel through intermediaries, A learns
 //! that C is alive through B. Only members have health, health is never persisted, and it
 //! never changes membership.
 //!
 //! If a node restarts from state older than its last boot, it may reuse an incarnation. A
-//! node that receives a beat of its own later than its current one moves its incarnation past
-//! it, so even then a restart is neither silence nor the past.
+//! node handed its own signed incarnation later than its current one moves past it; one handed a
+//! later counter of its current incarnation (said for it, or from its own earlier life) moves to
+//! its next incarnation, which only it can sign. So even then a restart is neither silence nor
+//! the past. An incarnation at the maximum is not moved past: the node reports
+//! [`Event::IncarnationSpent`], and a stored incarnation at the maximum refuses to boot.
 //!
 //! **Bounds.** Call a heartbeat's **delay** the time from the call that made it on its sender
 //! to the call that takes it in on its receiver, and a beat's delay to a node the sum over the
 //! heartbeats that carried it there. If a member `x` falls silent at `T` (sends nothing after
-//! `T`), then from `T + suspect + D` on no node `y` sees `x` `up`, and from `T + down + D` on
-//! every `y` sees it `down`, where `D` is the greatest delay of a beat of `x` that reached
-//! `y`. This holds whatever links come and go and whoever restarts: a reconnection hands over
-//! old beats, but with their age. With hops of at most `L` ms over at most `h` hops,
+//! `T`), then from `T + suspect + D` on no node `y` sees `x` `up`, and from `A + down` on `y` sees
+//! it `down`, where `D` is the greatest delay of a beat of `x` that reached `y` and `A` is when
+//! the last beat of `x` reached `y` (`A ≤ T + D` when beats reach `y` as they rise). This holds
+//! whatever links come and go and whoever restarts: a reconnection hands over old beats, but with
+//! their age (a node that took the last beat late, or restarted since, is `suspect` until then). With hops of at most `L` ms over at most `h` hops,
 //! `D ≤ h·L`; with links that deliver at once, `D = 0`.
 //!
 //! **Reach.** A relay passes beats on at its own heartbeat, so a beat ages by up to a
@@ -98,9 +112,31 @@
 //! and then, because its beats really are that old when they arrive (it is never `down` while
 //! `(h + 1)·heartbeat + h·L < down`).
 //!
+//! The first time a node hears of a member, it reports the member's health even if it is
+//! unchanged (`suspect`, from a beat that arrives already old), so that the caller can tell a
+//! member heard of from one never heard of.
+//!
+//! **Leaving** (decision 0063). [`Command::Leave`] signs a word that this node leaves its
+//! incarnation, over the mesh id, its node id and the incarnation, and sends it on every link to
+//! a member. A member that takes in such a word, signed by that member and newer than any it
+//! holds (and not older than the beat it holds), sees the member `down` at once, until a beat of
+//! a later incarnation arrives, and passes the word on to its other member peers, once; anything
+//! else is dropped. So the word crosses each link at most once each way and reaches every member
+//! linked, however far. The node that left is then silent for the `down` interval: it sends no
+//! heartbeat and reports no member `down` by a word of leaving (it passes the word on), so it is
+//! `down` everywhere, as if it had vanished, and its own store takes no copy for a member that
+//! leaves with it. After that it beats with its next incarnation: a node that kept running is
+//! `up` again. Only the member itself can say it leaves, and a word replayed after its next beat
+//! changes nothing. A member also hands the words it holds, of members `down` since, to
+//! every new link to a member, so a node that comes later, or was away, knows at once.
+//!
 //! # Joining
 //!
 //! - [`Command::Claim`] makes an unclaimed node the first member of a new mesh.
+//! - [`Command::Enter`] makes a node a member of the mesh of the grants it is given, if they
+//!   count it one: an **admission** (decision 0059), a rooted seed and an owner add naming the
+//!   node, made where the owner key is. No member is asked. A pending join is dropped; a node
+//!   of another mesh refuses; a member of the same mesh merges the grants.
 //! - [`Command::Invite`] on a member replies with an invite, for the owner to carry to the
 //!   new node out of band.
 //! - [`Command::Join`] on an unclaimed node stores the invite (it survives a restart). The node

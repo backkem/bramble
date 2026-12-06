@@ -10,7 +10,9 @@
 //! then on. A client that sends anything else first is told `host ctl refused` and closed. The
 //! host routes lines and reads none of the node's words.
 //!
-//! `brambled ctl <dir>` is the client ([`client`]).
+//! `brambled ctl <dir>` is the client ([`client`]); `brambled ctl <dir> enter <key file>` the owner's
+//! tool that enters a box into the mesh of an owner secret without the secret reaching it
+//! ([`enter`], decision 0064).
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher as _;
@@ -192,9 +194,8 @@ fn write_private(file: &Path, text: &str) -> std::io::Result<()> {
     f.sync_all()
 }
 
-/// `brambled ctl <dir>`: speaks to the box whose directory is `dir`. Lines on stdin go to the
-/// box; its lines come out on stdout; it ends when the box closes the connection or stdin ends.
-pub(crate) fn client(dir: &Path) -> Result<(), String> {
+/// Connects to the box whose directory is `dir`, by its ctl file, and sends the token.
+fn connect(dir: &Path) -> Result<TcpStream, String> {
     let file = file_of(dir);
     let text = std::fs::read_to_string(&file)
         .map_err(|e| format!("{}: {e} (is the box running?)", file.display()))?;
@@ -207,6 +208,123 @@ pub(crate) fn client(dir: &Path) -> Result<(), String> {
     let mut stream =
         TcpStream::connect(address).map_err(|e| format!("connecting to {address}: {e}"))?;
     writeln!(stream, "{token}").map_err(|e| format!("sending the token: {e}"))?;
+    Ok(stream)
+}
+
+/// The largest key file `enter` reads: a key is one line of 81 characters.
+const KEY_FILE_MAX: u64 = 4096;
+
+/// How long `enter` waits for each answer of the box.
+const ANSWER_TIME: Duration = Duration::from_secs(30);
+
+/// `brambled ctl <dir> enter <key file>`: the owner's tool (decision 0064). Reads the owner
+/// secret text from `key` (one line; one line break after it is taken off), asks the box its
+/// node id (`id`), makes the box's admission here, off the box, and types `enter` with it. Prints
+/// the box's answer; fails unless the box entered. The secret never reaches the box's process (it
+/// is read here, in this process, on the box's machine, since `ctl` reaches the box at a loopback
+/// address only), and is not printed: a key file that does not decode is refused saying why, without its contents.
+///
+/// On Unix the file must be readable by its owner only (`chmod 600`), as `ssh` asks of a private
+/// key: a key readable by others is refused. Windows has no such bits; its file's access is the
+/// folder's. Deleting the file afterwards is the person's: the box needs the key only once.
+pub(crate) fn enter(dir: &Path, key: &Path) -> Result<(), String> {
+    let secret = read_key(key)?;
+    let stream = connect(dir)?;
+    stream
+        .set_read_timeout(Some(ANSWER_TIME))
+        .map_err(|e| format!("the connection: {e}"))?;
+    let mut writer = stream
+        .try_clone()
+        .map_err(|e| format!("the connection: {e}"))?;
+    let mut lines = BufReader::new(stream).lines();
+    let mut answer = |what: &str| -> Result<String, String> {
+        for line in lines.by_ref() {
+            let line = line.map_err(|e| format!("waiting for the box's {what}: {e}"))?;
+            if line == "host ctl refused" {
+                return Err("the box refused the token".to_owned());
+            }
+            if line.starts_with(&format!("reply command={what} ")) {
+                return Ok(line);
+            }
+        }
+        Err(format!("the box closed before its {what}"))
+    };
+
+    writeln!(writer, "id").map_err(|e| format!("asking the box its id: {e}"))?;
+    let id = answer("id")?;
+    let node = field(&id, "node")
+        .and_then(node_id)
+        .ok_or_else(|| format!("the box's id is not a node id: {id}"))?;
+    let admission =
+        bramble_owner::admission_text(&secret, node).map_err(|e| format!("the admission: {e}"))?;
+    drop(secret);
+    writeln!(writer, "enter {admission}").map_err(|e| format!("typing enter: {e}"))?;
+    let entered = answer("enter")?;
+    println!("{entered}");
+    let _ = writer.shutdown(std::net::Shutdown::Write);
+    if field(&entered, "mesh").is_some() {
+        Ok(())
+    } else {
+        Err("the box did not enter".to_owned())
+    }
+}
+
+/// The owner secret in a key file, checked as [`enter`] says.
+fn read_key(key: &Path) -> Result<bramble_owner::OwnerSecret, String> {
+    let shown = key.display();
+    let meta = std::fs::metadata(key).map_err(|e| format!("{shown}: {e}"))?;
+    if !meta.is_file() || meta.len() > KEY_FILE_MAX {
+        return Err(format!(
+            "{shown}: not a key file (one line of 81 characters)"
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 != 0 {
+            return Err(format!(
+                "{shown}: readable by others (mode {mode:o}); a key file is for its owner only: chmod 600 {shown}"
+            ));
+        }
+    }
+    let mut bytes = std::fs::read(key).map_err(|e| format!("{shown}: {e}"))?;
+    let result = {
+        let text = std::str::from_utf8(&bytes).unwrap_or_default();
+        let line = text
+            .strip_suffix("\r\n")
+            .or_else(|| text.strip_suffix('\n'))
+            .unwrap_or(text);
+        bramble_owner::decode(line).map_err(|e| format!("{shown}: not a Bramble key: {e}"))
+    };
+    // Best effort: the file's bytes are overwritten here; the secret wipes itself when dropped.
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
+    result
+}
+
+/// The value of `key` in a console line (`... key=value ...`).
+fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    line.split(' ')
+        .find_map(|w| w.strip_prefix(key).and_then(|r| r.strip_prefix('=')))
+}
+
+/// A node id from its 64 hex digits.
+fn node_id(hex: &str) -> Option<bramble_membership::NodeId> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut bytes = [0u8; 32];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        *b = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    bramble_membership::NodeId::from_bytes(bytes).ok()
+}
+
+/// `brambled ctl <dir>`: speaks to the box whose directory is `dir`. Lines on stdin go to the
+/// box; its lines come out on stdout; it ends when the box closes the connection or stdin ends.
+pub(crate) fn client(dir: &Path) -> Result<(), String> {
+    let stream = connect(dir)?;
     let mut writer = stream
         .try_clone()
         .map_err(|e| format!("the connection: {e}"))?;

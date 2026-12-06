@@ -17,6 +17,18 @@ wasmnet-host.workspace = true
 wasmnet-disk.workspace = true
 # The hello to other hosts on the LAN (decision 0054): `SO_REUSEADDR` and a multicast interface.
 socket2.workspace = true
+# `ctl enter`, the owner's tool (decision 0064): the owner secret's text, and the box's
+# admission made from it off the box; a node id from the box's `id`.
+bramble-owner.workspace = true
+bramble-membership.workspace = true
 
-[lints]
-workspace = true
+# The workspace's lints, written out, but for `unsafe_code`: `deny` here, not `forbid`, so that
+# `src/signals.rs`, and only it, may allow it (the system's own calls to catch a stop signal;
+# decision 0063). Keep in step with `[workspace.lints]` in the root manifest.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

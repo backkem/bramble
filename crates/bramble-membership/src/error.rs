@@ -53,6 +53,11 @@ pub enum Error {
     AlreadyMember,
     /// `Remove` grants decode, but a grant set does not accept them yet.
     RemoveNotSupported,
+    /// An owner add signed by a key that is not the owner key the mesh's rooted seed names, or
+    /// any owner add in a claimed mesh, which has no owner key (decision 0059).
+    NotOwner,
+    /// A grant that would admit the owner key as a node. The owner is never a node.
+    OwnerAsNode,
 }
 
 impl fmt::Display for Error {
@@ -82,6 +87,8 @@ impl fmt::Display for Error {
             Self::TokenUsed => f.write_str("invite token already used for another node"),
             Self::AlreadyMember => f.write_str("already a member"),
             Self::RemoveNotSupported => f.write_str("remove grants are not supported yet"),
+            Self::NotOwner => f.write_str("not signed by the mesh's owner key"),
+            Self::OwnerAsNode => f.write_str("the owner key is never a node"),
         }
     }
 }

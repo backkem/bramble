@@ -345,3 +345,41 @@ What must be added:
 - **Health for routes.** Routes follow `down` (15 s), the layer 7 router `up` (5 s) and failures
   (at once). A route to a box that is only suspect stays, which keeps layer 3 apps working
   through a short hiccup; a box that is truly gone is routed to for 15 s, its packets lost.
+
+## Proposed addendum (2026-12-06, not built): a replica whose box stops being `up`
+
+Status: proposed; to be built as a rung of its own after the next publication (`PLAN.md`,
+parking lot, "A request in flight to a box that goes silent").
+
+**The gap.** Once a request has been sent to a replica, the router waits up to 10 s for the
+answer head and then answers `504`; it never tries another replica, because the replica may be
+alive and slow ("Failure mid-way", above). When the replica's box loses its cable or its power
+while it answers, the answer is behind the cable and the request waits the whole 10 s. A visitor
+whose patience is 10 s (the page's) gives up first, so the request is lost. Decision 0035's
+addendum of the same date measured it on wasmnet (`front-cable-replica`): a look sent 20 ms
+before the cable of the box running home's replica was pulled ended in the visitor's timeout
+10 s later, and the router's `504`, naming that box, came 12 ms after that.
+
+**The proposal.** While a request waits for its answer head, the router also watches the
+replica's owner. Once gossip no longer sees it `up` (rule 1 of `Net`'s liveness: `suspect` comes
+4 to 5 s after a box goes silent), the replica is treated as one that closed before any answer.
+An idempotent request (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`) is left out for 5 s and tried at
+the next live replica, within the same three tries; any other request is answered `502` at once
+instead of `504` 10 s later. A replica whose box is still `up` keeps its 10 s, so a slow replica
+is not asked twice.
+
+**What it changes for a visitor.** A request in flight to a box that goes silent is answered
+about 5 s late instead of lost: inside a 10 s patience, with about 5 s to spare. A request that
+is not idempotent learns at once that it may not have been carried out. Nothing changes while
+the boxes are up, and nothing new is sent: the router reads the health it already reads.
+
+**Its size.** In `ingress.rs`, the tick's check of connections waiting for an answer head gains
+a second condition (the owner no longer `up`), handled as a close before any answer with the
+request sent; `Net` gains one question (whether an owner is `up` now). About 20 lines, a unit
+test among the router's, and the in-flight case of `front-cable-replica` turned from "lost" to
+"answered within about 6 s"; the page's check of its section 6 and the README's limit then say
+the same.
+
+**Not chosen, for now.** A shorter answer timeout for every request: a slow replica would be
+asked twice, and a request that is not idempotent cannot be. A retry after a fixed bound below
+the visitor's patience: it guesses that patience, and repeats work a slow replica is still doing.

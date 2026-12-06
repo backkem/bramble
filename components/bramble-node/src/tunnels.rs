@@ -23,10 +23,17 @@
 //!   after `.1` ms of silence. Through it pass only TCP to a system address at a member's link
 //!   port, and answers.
 //! - **Paths.** Each member at another place is reached over the pair tunnel while it is up
-//!   (`direct`); otherwise over the pair tunnel to a **relay**, the reachable member (one whose
-//!   reach record has a given endpoint) of lowest node id whose pair tunnel is up (`relay`);
-//!   otherwise not at all (`none`). Every change of a member's path is a `path` line; the routes
+//!   (`direct`); otherwise, from a box that is not reachable, over the pair tunnel to a **relay**,
+//!   the reachable member (one whose reach record has a given endpoint) of lowest node id whose
+//!   pair tunnel is up (`relay`); otherwise not at all (`none`). **A reachable box never relays**
+//!   (decision 0062): with several reachable boxes, two of them with no tunnel to a newcomer would each
+//!   choose the other, and its packets would go back and forth between them. Where a reachable box has
+//!   no path, its entry tunnel's route for the whole system prefix carries the packets, to the
+//!   newcomer that came in by it. Every change of a member's path is a `path` line; the routes
 //!   go to the router with the next program.
+//! - **Every place may have a reachable box** (decision 0062): a box with both an outer address and a
+//!   contact joins through its contact and, once a member, keeps its own entry tunnel beside its
+//!   pair tunnels, for the newcomers that come in by it.
 //!
 //! Tunnels are added once the router has been programmed (it must exist). What happens to them
 //! comes from the router's events, through `bramble:node/fabric`'s `tunnel-events`, which waits
@@ -389,6 +396,36 @@ impl Tunnels {
         out
     }
 
+    /// A contact given at run time, by the owner's `contact` line (decision 0059): from now on
+    /// the box keeps the contact tunnel as a box configured with that `contact` does from its
+    /// boot, and adds it now if its router is programmed. The same contact again changes
+    /// nothing. Refused for a box with no system address, and while another contact is still
+    /// being tried.
+    pub(crate) fn set_contact(&mut self, contact: Contact) -> Result<Vec<Request>, &'static str> {
+        if self.system.is_none() {
+            return Err("this box has no system address");
+        }
+        if !self.contact_done && self.contact.is_some_and(|c| c != contact) {
+            return Err("another contact is being tried");
+        }
+        if self.contact == Some(contact) && !self.contact_done {
+            return Ok(Vec::new());
+        }
+        self.contact = Some(contact);
+        self.contact_done = false;
+        self.retry = None;
+        let mut out = Vec::new();
+        if self.router {
+            for spec in self.wanted(self.member) {
+                if self.added.insert(spec.name.clone()) {
+                    out.push(add_line(&spec));
+                    out.push(Request::Tunnel(TunnelOp::Add(spec)));
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// The router was programmed (the box a `member` or not): adds what is wanted and not
     /// added yet.
     pub(crate) fn router_programmed(&mut self, member: bool) -> Vec<Request> {
@@ -561,9 +598,17 @@ impl Tunnels {
             .find(|id| self.is_up(&pair_name(id)))
     }
 
+    /// The way to `to`: direct over its pair tunnel while that is up; else, for a box that is no
+    /// reachable box, through the relay. A reachable box never relays through another box (decision 0062):
+    /// another reachable box may have no tunnel to `to` either and choose this box as its relay, and the
+    /// two would hand `to`'s packets back and forth. With no path, what a reachable box sends to `to`
+    /// takes its entry tunnel's route for the whole system prefix, which is where a newcomer that
+    /// came in by its entry tunnel is.
     fn path(&self, to: &NodeId) -> Path {
         if self.is_up(&pair_name(to)) {
             Path::Direct
+        } else if self.outer.is_some() {
+            Path::None
         } else if let Some(relay) = self.relay(to) {
             Path::Relay(relay)
         } else {

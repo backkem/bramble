@@ -20,6 +20,8 @@ pub enum Error {
     Unclaimed,
     /// The grant set refused the operation.
     Membership(bramble_membership::Error),
+    /// The grants given to `enter` do not count this node a member.
+    NotAdmitted,
 }
 
 impl fmt::Display for Error {
@@ -30,6 +32,7 @@ impl fmt::Display for Error {
             Self::Claimed => f.write_str("already a member of a mesh"),
             Self::Unclaimed => f.write_str("not a member of any mesh"),
             Self::Membership(e) => write!(f, "membership: {e}"),
+            Self::NotAdmitted => f.write_str("the grants do not admit this node"),
         }
     }
 }

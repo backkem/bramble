@@ -1,5 +1,5 @@
-// The door (decision 0061): tabs logged in with one passkey find each other through the
-// signaller, with nothing passed between them. Loaded only after a login (`passkey.ts`).
+// The door (decisions 0061 and 0064): tabs that hold one owner key find each other through the
+// signaller, with nothing passed between them. Loaded only once a tab expands (`passkey.ts`).
 //
 // - **Rooms from the passkey.** Every room is derived from the passkey's root by the signaller's
 //   own derivation (siggy's `PasskeyRoot.room`, specs/passkey-keys.md), under the application
@@ -9,15 +9,14 @@
 // - **One tab keeps the door**, as the door's responder, waiting on the relay's doorbell; a tab
 //   that logs in calls in as the initiator and rings. Heard by nobody within `FIND_MS`, it keeps
 //   the door itself. Its first link decides its run: the tab that keeps the door first runs the
-//   mesh (its run claims), every tab that called in joins it (its run waits for invites).
+//   mesh, every tab that called in joins it (its run waits for the keeper's contact).
 // - **Pair rooms after.** The keeper keeps the roster (its own name first, then each tab in the
 //   order it came in) and sends it over every link; each tab meets every other in their pair room,
 //   so every two tabs are linked directly and none carries another's frames.
 // - **The door moves** when its keeper's link closes: the first tab of the roster still here (this
 //   one, or one it is linked to) takes it, at once; the others are linked to it already. A tab
-//   that comes in after the tab running the mesh closed is linked with the others, but its boxes
-//   cannot join: only that tab's box 0 was reachable from another place (its entry, 0019), and a
-//   tab that joined has none (decision 0061, section 3, says why).
+//   that comes in after the tab running the mesh closed is linked with the others, and its boxes
+//   join through the new keeper's box 0: every tab's box 0 is its place's reachable box (decision 0062).
 // - **Two at once.** Two tabs that log in within `FIND_MS` of each other with no keeper both keep a
 //   door, alone. A tab keeping the door alone checks it, `CHECKS` times at random moments in its
 //   first seconds, by calling in for `CHECK_MS`; heard by another keeper, it is that keeper's
@@ -26,10 +25,13 @@
 //   hands out over the link that leads to its destination MAC (learnt from the frames each link
 //   brings), and broadcasts and unknown destinations over every link. A frame that came in over a
 //   link goes to the run only, never to another link.
-// - **How a tab's boxes get into the mesh** is the one place T5 changes (`enter`, `pump`): here, as in
-//   0058, the joining tab asks the keeper for invites over `owner`, and the box 0 of the keeper
-//   that runs the mesh gives them, one asking tab at a time; a keeper that joined says there is
-//   no way in.
+// - **How a tab's boxes get into the mesh** (decision 0064): every tab's box 0 is entered by the
+//   tab's owner key, and its other boxes by box 0's invites, so a tab needs nothing of another but
+//   a box to reach. The joining tab asks the keeper over `owner` for none of its invites
+//   (`boxes: 0`), and the keeper's run answers with its box 0's contact alone, whether its tab
+//   founded the mesh or joined it (decision 0062).
+// - **The rooms come from the key, whatever its source** (decision 0064): `root` is made from the
+//   owner key's signaller root (`passkey.ts`), so the door is one per key, not per passkey.
 
 import { Binding, Role, homeLabel, pairRoom, type CredentialBundle, type PasskeyRoot } from '@siggy/client';
 
@@ -56,6 +58,17 @@ const CAPABILITY_S = 3_600;
 /** Bytes waiting in a channel past which a frame is dropped (as tabs.ts). */
 const BUFFERED_MAX = 1 << 20;
 const KEEP_EVENTS = 100;
+/** How often a tab tells the tabs it is linked to which objects its boxes hold (decision 0062), in ms; and the most hashes it tells. */
+const HELD_EVERY_MS = 2_000;
+const HELD_MAX = 1_000;
+/** How old the last word of a linked tab on what it holds may be and still count: two of its tellings and a second. */
+const HELD_FRESH_MS = 2 * HELD_EVERY_MS + 1_000;
+/**
+ * How long after a tab that held copies closed the copies are said to wait for its share (decision
+ * 0063): its boxes' share moves once the others see them `down`, at once if the tab said it was
+ * leaving, 15 s after their last beat if it vanished; then a few seconds for the copies to arrive.
+ */
+const CLOSED_SHARE_MS = 20_000;
 const now = () => Math.round(performance.now());
 
 /** What the tab's page gives the door: its run, started when the door decides, and what goes to it. */
@@ -66,6 +79,8 @@ export interface DoorHooks {
   act(a: Action): void;
   /** The boxes of a run's start: how many invites a joining tab asks for. */
   boxes: number;
+  /** The objects this tab's boxes that are on and members hold a copy of, by hash (decision 0062). */
+  held(): string[];
   changed(): void;
 }
 
@@ -103,12 +118,20 @@ export interface DoorState {
   /** Checks made while keeping the door alone; whether a check found another keeper. */
   checks: number;
   demoted: boolean;
-  /** A tab that joined: given the keeper's contact and invites, or told that no box of the mesh can be reached from another place. */
-  entry: 'given' | 'none' | null;
+  /** A tab that joined: given the keeper's contact and invites. */
+  entry: 'given' | null;
+  /**
+   * The replication indicator (decision 0062): every object this tab's boxes hold has a copy at
+   * another place that is up, an open tab (`replicated`), or some are only here (`starved`: `only`
+   * of `mine`, because no other tab is open, a tab that held copies closed in the last
+   * `CLOSED_SHARE_MS`, or the copies are still on their way). Null when there is nothing to say: no
+   * run yet, or nothing held.
+   */
+  replication: { state: 'replicated' | 'starved'; mine: number; only: number; why: 'alone' | 'closed' | 'moving' | null } | null;
   events: string[];
 }
 
-type Line = { tab: { id: string; keeper: boolean } } | { roster: string[] } | { want: 'invites'; boxes: number } | { mesh: { contact: string; invites: string[] } } | { entry: 'none' };
+type Line = { tab: { id: string; keeper: boolean } } | { roster: string[] } | { want: 'invites'; boxes: number } | { mesh: { contact: string; invites: string[] } } | { held: string[] };
 
 class Link {
   readonly s: LinkState = { other: null, via: 'pair', state: 'meeting', opened: null, sent: 0, received: 0, dropped: 0 };
@@ -193,6 +216,11 @@ export class Door {
   private asking: Link | null = null;
   private given = false;
   private asked = false;
+  /** What each linked tab said its boxes hold (decision 0062), and the timer that says this tab's. */
+  private heldBy = new Map<Link, { held: Set<string>; at: number }>();
+  private heldTimer: ReturnType<typeof setInterval>;
+  /** When an open tab that had said its boxes held copies last closed, wall ms of this page. */
+  private closedAt: number | null = null;
 
   constructor(
     /** The passkey's root: in this page's memory only (decision 0061), never stored. */
@@ -203,7 +231,8 @@ export class Door {
     login: number,
   ) {
     const tab = Array.from(crypto.getRandomValues(new Uint8Array(4)), (b) => b.toString(16).padStart(2, '0')).join('');
-    this.state = { tab, fingerprint, phase: 'calling', keeper: null, roster: [], mesh: null, links: [], door: null, pairs: [], times: { login, decided: null, firstLink: null, kept: null }, checks: 0, demoted: false, entry: null, events: [] };
+    this.state = { tab, fingerprint, phase: 'calling', keeper: null, roster: [], mesh: null, links: [], door: null, pairs: [], times: { login, decided: null, firstLink: null, kept: null }, checks: 0, demoted: false, entry: null, replication: null, events: [] };
+    this.heldTimer = setInterval(() => this.tellHeld(), HELD_EVERY_MS);
   }
 
   /** The relay the tabs meet through. */
@@ -218,6 +247,7 @@ export class Door {
 
   close(): void {
     if (this.timer) clearTimeout(this.timer);
+    clearInterval(this.heldTimer);
     for (const t of this.checkTimers) clearTimeout(t);
     this.doorMeeting?.stop();
     for (const p of this.pairs.values()) {
@@ -369,6 +399,8 @@ export class Door {
 
   closed(link: Link, wasOpen: boolean): void {
     this.links = this.links.filter((l) => l !== link);
+    if (wasOpen && this.heldBy.get(link)?.held.size) this.closedAt = now();
+    this.heldBy.delete(link);
     for (const [mac, l] of this.macs) if (l === link) this.macs.delete(mac);
     if (this.asking === link) {
       this.asking = null;
@@ -426,22 +458,58 @@ export class Door {
     } else if ('roster' in l && Array.isArray(l.roster) && this.state.phase !== 'keeping') {
       this.heardRoster(l.roster.filter((t): t is string => typeof t === 'string' && /^[0-9a-f]{8}$/.test(t)).slice(0, 16));
     } else if ('want' in l && l.want === 'invites' && this.state.phase === 'keeping') {
-      // Only the tab that runs the mesh has a box another place can reach (its box 0, the entry,
-      // 0019); a tab that joined keeps the door without one (section 3 of the decision).
-      if (this.state.mesh === 'founder') {
-        this.asks.push(link);
-        this.pump();
-      } else link.say({ entry: 'none' });
+      // Every tab's box 0 is its place's reachable box (decision 0062): the keeper's run answers, the
+      // founding tab's or one that joined, once its box 0 is a member.
+      this.asks.push(link);
+      this.pump();
+    } else if ('held' in l && Array.isArray(l.held)) {
+      this.heldBy.set(link, { held: new Set(l.held.filter((h): h is string => typeof h === 'string' && /^[0-9a-f]{64}$/.test(h)).slice(0, HELD_MAX)), at: now() });
+      this.weighReplication();
     } else if ('mesh' in l && typeof l.mesh?.contact === 'string' && Array.isArray(l.mesh.invites) && this.state.mesh === 'joined' && !this.given) {
       this.given = true;
       this.state.entry = 'given';
       this.hooks.act({ kind: 'mesh', contact: l.mesh.contact, invites: l.mesh.invites.filter((x): x is string => typeof x === 'string').slice(0, 8) });
       this.event('given the keeper’s contact and invites');
-    } else if ('entry' in l && l.entry === 'none' && this.state.mesh === 'joined' && !this.given) {
-      this.state.entry = 'none';
-      this.event('no box of the mesh can be reached from another place: this tab’s boxes cannot join');
     }
     this.changed();
+  }
+
+  /** Tells every linked tab which objects this tab's boxes hold, and weighs its replication. */
+  private tellHeld(): void {
+    if (this.state.mesh === null) return;
+    const held = this.hooks.held().slice(0, HELD_MAX);
+    for (const l of this.openLinks()) l.say({ held });
+    this.weighReplication();
+    this.changed();
+  }
+
+  /**
+   * Whether every object this tab's boxes hold has a copy at another place that is up, an open
+   * tab (decision 0062): the store's rule, two copies at two places, met from this tab's side. From
+   * what the boxes printed (`stored`, `replicated`, `dropped`) and what the open tabs said theirs
+   * hold; weighed again whenever the state is read, with what this tab's boxes hold then. It comes
+   * true some seconds after a copy is put or a tab joins, and after a tab that held copies closed,
+   * some seconds after it if it said it was leaving and about 15 s more if it vanished (decision
+   * 0063: its share moves once its boxes are seen `down`).
+   */
+  weighReplication(): void {
+    if (this.state.mesh === null) return;
+    const mine = this.hooks.held();
+    if (mine.length === 0) {
+      this.state.replication = null;
+      return;
+    }
+    const open = this.openLinks();
+    const there = new Set<string>();
+    // Only what an open tab said lately: a tab that has just closed may still look open for a while.
+    for (const l of open) {
+      const said = this.heldBy.get(l);
+      if (said && now() - said.at <= HELD_FRESH_MS) for (const h of said.held) there.add(h);
+    }
+    const only = mine.filter((h) => !there.has(h)).length;
+    const closedLately = this.closedAt !== null && now() - this.closedAt < CLOSED_SHARE_MS;
+    const why = only === 0 ? null : open.length === 0 ? 'alone' : closedLately ? 'closed' : 'moving';
+    this.state.replication = { state: only === 0 ? 'replicated' : 'starved', mine: mine.length, only, why };
   }
 
   private tellRoster(): void {
@@ -470,10 +538,10 @@ export class Door {
 
   // ---- how a tab's boxes get into the mesh (T5's seam) ----
   //
-  // Here as in 0058: the tab that joined asks the keeper for invites over `owner` once, and the
-  // keeper's run, if it runs the mesh, has its box 0 give them, with its contact, one asking tab
-  // at a time. T5 replaces the ask and the invites with boxes admitted by the owner key; which box
-  // another place can reach (the contact) stays a question of the node's (decision 0061).
+  // The tab that joined asks the keeper over `owner` once, and the keeper's run answers with its
+  // box 0's contact, one asking tab at a time, whether its tab founded the mesh or joined it
+  // (decision 0062: every tab's box 0 is a way in). The tab's boxes are entered by its own owner
+  // key (decision 0064), so it asks for no invites (`boxes: 0`); 0058's `?tabs=` link still does.
 
   /** A tab that joins asks the keeper it called for invites, once. */
   private enter(link: Link): void {

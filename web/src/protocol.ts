@@ -47,8 +47,11 @@ export type Action =
    */
   | { kind: 'terminal' }
   /**
-   * A line typed on the laptop at site `site`, to its shell. Nothing is refused (the owner's
-   * decision 19): a laptop on the LAN may do whatever any host there may.
+   * A line typed on the laptop at site `site`, to its shell. The page refuses nothing (the
+   * owner's decision 19): a laptop on the LAN may do whatever any host there may. Since decision
+   * 0052 that is to read the boxes' stores, not to write to them or change what runs: the
+   * playground's mesh is rooted in the tab's owner key (decision 0064), which no device on the LAN
+   * holds, so nothing there may write. A line holding an owner secret is not taken (`termLine`).
    */
   | { kind: 'term'; site: number; line: string }
   /** Ctrl-C on the laptop at site `site`: the shell's foreground program is interrupted. */
@@ -64,7 +67,19 @@ export type Action =
    * boxes of the start, in order, as the link carried them. The boxes are made with that contact
    * and each joins with its invite.
    */
-  | { kind: 'mesh'; contact: string; invites: string[] };
+  | { kind: 'mesh'; contact: string; invites: string[] }
+  /**
+   * Box `box` entered by the tab's owner key (decision 0064): `enter <text>` typed to it, `text`
+   * the admission the page made for its node id (`BRAMBLE-ADMISSION:…`), which names the box and
+   * is no secret. The owner secret itself never reaches the run.
+   */
+  | { kind: 'enter'; box: number; text: string }
+  /**
+   * The tab is leaving (decision 0063's word of leaving, the page's seam): `leave` typed to every
+   * box of the tab that is on, each to its own node, so that the other places cover for them at
+   * once rather than 15 s later.
+   */
+  | { kind: 'leave' };
 
 /** An action and the step at whose end the run carried it out. */
 export interface Applied {
@@ -223,7 +238,9 @@ export type FromRun =
   /** A linked tab (decision 0058): the frames its network sent towards the other tab in the step so far, for the link. */
   | { type: 'edge'; frames: Uint8Array[] }
   /** A linked tab's host: its box 0's contact and the invites the joining tab asked for, for the link. */
-  | { type: 'mesh'; contact: string; invites: string[] };
+  | { type: 'mesh'; contact: string; invites: string[] }
+  /** Box `box` booted as `node` and is to be entered by the tab's owner key (decision 0064): the page answers with `enter`. */
+  | { type: 'node'; box: number; node: string };
 
 /** Page to run. */
 export type ToRun =
@@ -274,13 +291,15 @@ export interface Done {
  * the page tells.
  */
 export const READ_COMMANDS = ['map', 'get', 'objects', 'object-list', 'object-get', 'appnet', 'front', 'app-status', 'stats', 'memory'] as const;
-export const OWNER_COMMANDS = ['claim', 'invite', 'join', 'put', 'delete', 'fill', 'object-put', 'object-make', 'object-delete', 'endpoint-put', 'endpoint-delete', 'front-set', 'front-delete', 'app-apply', 'app-delete'] as const;
+export const OWNER_COMMANDS = ['claim', 'invite', 'join', 'enter', 'put', 'delete', 'fill', 'object-put', 'object-make', 'object-delete', 'endpoint-put', 'endpoint-delete', 'front-set', 'front-delete', 'app-apply', 'app-delete'] as const;
 /** The longest line the console takes. */
 export const TYPED_MAX = 200;
 /** A typed line as the run takes it (one line of printable ASCII, trimmed), or why it is not taken. */
 export function typable(line: string): { line: string } | { refused: string } {
   const t = line.trim();
   if (!t) return { refused: 'nothing typed' };
+  // An owner secret is never typed to a box, and never kept in the run's actions (decision 0064).
+  if (t.includes('BRAMBLE-OWNER-SECRET')) return { refused: 'an owner secret is never typed to a box; this page brings its boxes in itself' };
   if (t.length > TYPED_MAX || !/^[\x20-\x7e]+$/.test(t)) return { refused: `one line of printable ASCII, at most ${TYPED_MAX} characters` };
   const word = t.split(' ')[0]!;
   if ((OWNER_COMMANDS as readonly string[]).includes(word)) return { refused: `${word} changes the mesh: it is the owner’s, and the page plays the owner here` };
@@ -295,6 +314,8 @@ export const TERM_MAX = 1000;
  */
 export function termLine(line: string): string | null {
   const t = line.replace(/\s+$/, '');
+  // But an owner secret, which would be kept in the run's actions (decision 0064).
+  if (t.includes('BRAMBLE-OWNER-SECRET')) return null;
   return t.length <= TERM_MAX && /^[\x20-\x7e]*$/.test(t) ? t : null;
 }
 

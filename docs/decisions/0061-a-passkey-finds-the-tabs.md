@@ -32,8 +32,8 @@ still join by invites, as in 0058.
 - **Pair rooms after.** The keeper keeps a roster and sends it over every link; each two tabs
   meet in the pair room of their two names, so every two are linked directly.
 - **The door moves** when its keeper closes: the next tab of the roster takes it at once. Tabs
-  that come in after the tab running the mesh closed are linked, but their boxes cannot join: no
-  box left is reachable from another place (section 3, a limit of the node's to settle).
+  that come in after the tab running the mesh closed are linked, and since decision 0062 their
+  boxes join through the keeper's box 0 (section 3; as first built they could not).
 - **Measured** (section 8): a second tab is linked about 0.15 s after its login, and every box
   of both is `up` about 3 s after it.
 
@@ -78,7 +78,7 @@ that admits boxes into the mesh should be computed by Bramble's code alone.
 | Rings | The relay counts rings per room and role (six a minute by default) and refuses the rest (`429`). A tab calling in rings up to twice (the SDK's default), a check once, a pair meeting once, the keeper never (it is the one rung; ringing at each of its restarts spent the door's allowance in the first runs and delayed a second tab's link by seconds). |
 | Two calling in at the same instant at a kept door | They contend for the initiator's role (siggy's spec, 13.2): the SDK backs one off, and it links when the keeper is back at the door; not measured here (T3 measured its like at about 21 s). |
 | The keeper closes | Its links close. Every tab drops it from its roster; the first tab of the roster that is still here (itself, or one it is linked to) takes the door at once; the others are linked to that tab already and do nothing. In the check the next tab was waiting on the doorbell about 0.25 to 0.4 s after the keeper closed (the check's polling included), and a tab that logged in after linked with it and with the third. |
-| **The limit: no way in after the mesh's tab closes** | A box at another place joins through a contact, a box with an entry tunnel at its home router's outside address (0019). Only the first tab's box 0 has one: a tab that joined keeps 0058's wiring, its boxes with a contact and no outside address. So once the tab that runs the mesh has closed, the tabs left keep their mesh, the door moves and newcomers link, but **no newcomer's boxes can join**: the keeper says so over `owner` and the newcomer's line says so. Giving a joined tab's box 0 an outside address as well (an entry beside its contact) was built and tried: joins then failed (in two of three runs a joined tab's boxes stayed unheard; its routers' pair tunnels to the others never came up, the entry's route for the whole system prefix taking what the contact and pair tunnels should carry). Without it, two tabs were one mesh within 5 s in every run, and three in most (section 7). Which box another place can reach is the node's question (parking lot), and T5's to meet. |
+| **A reachable box after the mesh's tab closes** (was this record's limit; settled by 0062) | A box at another place joins through a contact, a box with an entry tunnel at its home router's outside address (0019). As first built, only the first tab's box 0 had one, so once the tab that ran the mesh closed no newcomer's boxes could join; giving a joined tab's box 0 an outside address as well made joins fail in two of three runs. The cause was not the entry's route for the whole system prefix but a relay loop: with two reachable boxes, the founding box routed a newcomer it reached only through its entry tunnel through the other reachable box, and that one routed it back (0062). Since 0062 a reachable box never relays, every tab's box 0 is its place's reachable box (an outside address and the forward, and the keeper's contact in a tab that joined), a tab's other boxes join through their own box 0, and the keeper answers an ask for invites with its own box 0's contact whether its tab founded the mesh or joined it: after the founding tab closes, a fourth tab's boxes join through the second tab's box 0 and every box of the tabs left is `up` (`test:passkey`, section 4). |
 | What is not handled | Two keepers that are linked to each other (a roster the tabs do not agree on, after a link that failed on one side): nothing resolves it, and a tab that calls in then meets both. The checks never produced it. |
 
 **Not chosen:** a star around the keeper (one link per caller, the keeper carrying frames between
@@ -108,8 +108,8 @@ A logged-in tab that reloads is logged out; logged in again, it is a new tab tha
 door, and nothing is pasted or reopened. If no other tab of the passkey is open, it keeps the door
 and its mesh is new. If the tab that runs the mesh is open, the reloaded tab's new boxes join it
 (its old ones stay members, `down`). If the reloaded tab was the one that ran the mesh, the door
-has moved to the next tab, the tabs left keep their mesh, and the reloaded tab links with them but
-its boxes cannot join (section 3's limit). 0058's `?tabs=host` is unchanged.
+has moved to the next tab, the tabs left keep their mesh, and the reloaded tab links with them and
+its boxes join through the keeper's box 0 (decision 0062; section 3). 0058's `?tabs=host` is unchanged.
 
 ## 6. What the page shows
 

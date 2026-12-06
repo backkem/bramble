@@ -12,10 +12,12 @@
 //! (`safe`). Two sides of a split can both add notes: each note has a key of its own, so after
 //! the heal both are there and nothing is merged.
 //!
-//! **No authentication.** The store interface has none, and neither has the noticeboard: anyone
-//! who can reach the app (through any box's layer 7 router) can add a note, and anything that
-//! can reach a box's store interface can write the bucket directly. Run it where every device
-//! is trusted: the scenarios, the playground. It is in no default composition.
+//! **Who may write.** The noticeboard has no sign-in: anyone who can reach the app (through any
+//! box's layer 7 router) can add a note. The bucket itself is the app's: the replica signs every
+//! store request with the key its box issued it, for the bucket named as the app (decision
+//! 0052), and a device on the LAN without the owner's key can read the bucket but not write it.
+//! A noticeboard told to keep its board in another app's bucket is refused by the store
+//! (`403`), and says so in every exchange it reports (`list:403`).
 //!
 //! # What a visitor can ask
 //!
@@ -47,6 +49,7 @@
 //! | `app.bramble.store` | this box's store interface, `[address]:port` (told by the app host) | **required** |
 //! | `app.bramble.site` | the site label its box states (told by the app host, decision 0028) | none |
 //! | `app.bramble.app`, `app.bramble.replica`, `app.bramble.node` | told by the app host | none |
+//! | `app.bramble.access-key-id`, `app.bramble.secret-access-key` | the key its box issued it for the app's bucket (decision 0052); every store request is signed with it | unsigned |
 //! | `app.bramble-app-noticeboard.bucket` | the bucket the board is kept in | `board` |
 //! | `app.bramble-app-noticeboard.listen` | where it listens for visitors | `[::]:8080` |
 //! | `app.bramble-app-noticeboard.instance` | a name sent in every answer as `x-instance` | `app.bramble.replica` |
@@ -125,6 +128,22 @@ pub mod limits {
     pub const RETRY_AFTER: u32 = 2;
 }
 
+/// The key a replica's box issued it for the app's bucket (decision 0052): its store requests
+/// are signed with it, as Signature Version 4 signs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Key {
+    /// The key's id.
+    pub id: String,
+    /// The key's secret.
+    pub secret: String,
+}
+
+impl fmt::Debug for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Key({}, ..)", self.id)
+    }
+}
+
 /// What a replica is told: the host's facts and the noticeboard's own settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -144,6 +163,8 @@ pub struct Settings {
     pub listen: SocketAddr,
     /// The name sent as `x-instance`, if any.
     pub instance: Option<String>,
+    /// The key its box issued it, if it was told one: its store requests are signed with it.
+    pub key: Option<Key>,
 }
 
 impl Settings {
@@ -152,6 +173,7 @@ impl Settings {
         let own = format!("app.{APP}.");
         let (mut store, mut site) = (None, None);
         let (mut app, mut replica, mut node) = (None, None, None);
+        let (mut key_id, mut secret) = (None, None);
         let mut keys = std::collections::BTreeMap::new();
         for (key, value) in all {
             if let Some(k) = key.strip_prefix(HOST_PREFIX) {
@@ -161,6 +183,8 @@ impl Settings {
                     "app" => app = Some(value),
                     "replica" => replica = Some(value),
                     "node" => node = Some(value),
+                    "access-key-id" => key_id = Some(value),
+                    "secret-access-key" => secret = Some(value),
                     // A fact the noticeboard has no use for.
                     _ => {}
                 }
@@ -222,6 +246,7 @@ impl Settings {
             bucket,
             listen,
             instance,
+            key: key_id.zip(secret).map(|(id, secret)| Key { id, secret }),
         })
     }
 }

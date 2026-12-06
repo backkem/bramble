@@ -6,7 +6,7 @@ mod common;
 use std::collections::{BTreeMap, BTreeSet};
 
 use bramble_store::{
-    ContentType, IndexRecord, Input, List, Listed, ObjectHash, Output, Reply, Store,
+    ContentType, Health, IndexRecord, Input, List, Listed, ObjectHash, Output, Reply, Store,
 };
 use common::*;
 use proptest::prelude::*;
@@ -148,6 +148,106 @@ proptest! {
             let after = net.slots[0].store.clone().unwrap();
             prop_assert_eq!(probe(before, &net), probe(after, &net));
         }
+    }
+
+    /// Decision 0063, the surplus copy. A box that is only `suspect` moves nothing, however
+    /// long. A box reported `down` is covered at once: with no time passing, every current
+    /// object has `copies` copies on the running boxes again, each made by at most one new copy
+    /// (one fetch of the object), none of an object the box was not chosen for, and no object
+    /// has fewer copies on running boxes at any step on the way than when the box went. When
+    /// the box comes back with its disk, the surplus copies go, and placement is the chosen
+    /// boxes again.
+    #[test]
+    fn a_box_reported_down_is_covered_at_once_and_its_surplus_goes_when_it_returns(
+        ops in proptest::collection::vec(op(5), 1..20),
+        victim in 0..5usize,
+        suspect_for in 0..60_000u64,
+        noise in proptest::collection::vec(any::<u32>(), 0..2_000),
+    ) {
+        let mut net = run(5, &ops, noise);
+        let copies = usize::from(net.config.copies);
+        let current = net.current_objects();
+        let before = net.placement();
+        let gone = net.slots[victim].id;
+        let others: Vec<usize> = (0..5).filter(|&i| i != victim).collect();
+        net.crash(victim);
+        let tell = |net: &mut Net, health| {
+            for &i in &others {
+                net.apply(i, Input::Health { node: gone, health });
+            }
+        };
+        tell(&mut net, Health::Suspect);
+        net.advance(suspect_for);
+        prop_assert_eq!(&net.placement(), &before, "a suspect box moved copies");
+
+        let live = |net: &Net, h: &ObjectHash| -> BTreeSet<usize> {
+            net.placement().get(h).map(|s| s.iter().copied().filter(|&i| i != victim).collect())
+                .unwrap_or_default()
+        };
+        let at_report: BTreeMap<ObjectHash, usize> =
+            current.iter().map(|h| (*h, live(&net, h).len())).collect();
+        tell(&mut net, Health::Down);
+        // Reports of one instant are taken together, once it has passed.
+        net.now += 1;
+        for &i in &others {
+            net.apply(i, Input::Tick);
+        }
+        while net.step() {
+            for h in &current {
+                prop_assert!(live(&net, h).len() >= at_report[h], "{:?} lost a copy on the way", h);
+            }
+        }
+        for h in &current {
+            let was: BTreeSet<usize> = before.get(h).cloned().unwrap_or_default();
+            let now = live(&net, h);
+            prop_assert!(now.len() >= copies, "{:?} has {} copies on running boxes", h, now.len());
+            let new = now.difference(&was).count();
+            if was.contains(&victim) {
+                prop_assert!(new <= 1, "{:?} was copied {} times", h, new);
+            } else {
+                prop_assert_eq!(new, 0, "{:?} was copied, though the box did not hold it", h);
+            }
+        }
+
+        net.boot(victim);
+        tell(&mut net, Health::Up);
+        net.connect_all();
+        net.settle();
+        net.advance(net.config.grace + 1);
+        let expected: BTreeMap<ObjectHash, BTreeSet<usize>> =
+            current.iter().map(|h| (*h, net.chosen(h))).collect();
+        prop_assert_eq!(&net.placement(), &expected);
+    }
+
+    /// Decision 0063: a box that hears every other member `down` at once (it slept, and its own
+    /// view is what is stale), and later every one `up` again at once, copies nothing and sends
+    /// no object bytes, whenever before the stand-in (which is decision 0029's, and unchanged)
+    /// it hears them again.
+    #[test]
+    fn a_box_that_hears_every_member_down_at_once_copies_nothing(
+        ops in proptest::collection::vec(op(5), 1..20),
+        sleeper in 0..5usize,
+        gap in 1..30_000u64,
+        noise in proptest::collection::vec(any::<u32>(), 0..2_000),
+    ) {
+        let mut net = run(5, &ops, noise);
+        let before = net.placement();
+        let logged = net.log.len();
+        let ids = net.ids();
+        let tell = |net: &mut Net, health| {
+            for (j, id) in ids.iter().enumerate() {
+                if j != sleeper {
+                    net.apply(sleeper, Input::Health { node: *id, health });
+                }
+            }
+        };
+        tell(&mut net, Health::Down);
+        net.advance(gap);
+        tell(&mut net, Health::Up);
+        net.advance(net.config.grace + 1);
+        prop_assert_eq!(&net.placement(), &before);
+        let data = net.log[logged..].iter().filter(|(_, b)| b.get(1) == Some(&4)).count();
+        prop_assert_eq!(data, 0, "object bytes moved");
     }
 }
 

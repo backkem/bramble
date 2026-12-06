@@ -201,9 +201,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "bramble-access"
+version = "0.0.0"
+dependencies = [
+ "bramble-membership",
+ "proptest",
+ "sha2 0.11.1",
+]
+
+[[package]]
 name = "bramble-app-noticeboard"
 version = "0.0.0"
 dependencies = [
+ "bramble-access",
  "httparse",
  "proptest",
  "sha2 0.11.1",
@@ -215,6 +225,7 @@ dependencies = [
 name = "bramble-app-pages"
 version = "0.0.0"
 dependencies = [
+ "bramble-access",
  "httparse",
  "proptest",
  "wasip3",
@@ -252,6 +263,8 @@ dependencies = [
 name = "bramble-client"
 version = "0.0.0"
 dependencies = [
+ "bramble-access",
+ "bramble-membership",
  "httparse",
  "proptest",
  "sha2 0.11.1",
@@ -329,11 +342,13 @@ name = "bramble-node"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "bramble-access",
  "bramble-appnet",
  "bramble-apps",
  "bramble-facts",
  "bramble-gossip",
  "bramble-membership",
+ "bramble-owner",
  "bramble-state",
  "bramble-store",
  "httparse",
@@ -345,6 +360,15 @@ dependencies = [
  "tokio",
  "wasip3",
  "wit-bindgen",
+]
+
+[[package]]
+name = "bramble-owner"
+version = "0.0.0"
+dependencies = [
+ "bramble-membership",
+ "proptest",
+ "sha2 0.11.1",
 ]
 
 [[package]]
@@ -384,6 +408,8 @@ name = "brambled"
 version = "0.0.0"
 dependencies = [
  "bramble-box",
+ "bramble-membership",
+ "bramble-owner",
  "socket2",
  "wasmnet-disk",
  "wasmnet-host",
@@ -3410,6 +3436,7 @@ dependencies = [
 name = "xtask"
 version = "0.0.0"
 dependencies = [
+ "bramble-owner",
  "serde_json",
  "wasmshim-image-pack",
 ]

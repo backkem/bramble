@@ -74,7 +74,7 @@ impl fmt::Display for InviteTextError {
 impl std::error::Error for InviteTextError {}
 
 /// RFC 4648 base32, upper case, no padding.
-fn base32(bytes: &[u8]) -> String {
+pub(crate) fn base32(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(5) * 8);
     let (mut acc, mut bits) = (0u16, 0u32);
     for &b in bytes {
@@ -93,7 +93,7 @@ fn base32(bytes: &[u8]) -> String {
 }
 
 /// The inverse of [`base32`]; `None` for anything it would not write.
-fn unbase32(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn unbase32(text: &str) -> Option<Vec<u8>> {
     // A final group of 1, 3 or 6 characters cannot come from whole bytes.
     if matches!(text.len() % 8, 1 | 3 | 6) {
         return None;

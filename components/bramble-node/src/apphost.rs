@@ -32,7 +32,11 @@
 //!   `app.bramble.app` (the app), `app.bramble.replica` (its name on this box),
 //!   `app.bramble.node` (this box's node id), if the node's config names it,
 //!   `app.bramble.store` (where it reaches this box's store interface), and if the box states
-//!   one, `app.bramble.site` (its site label, decision 0026; the noticeboard records it, 0028). A template whose
+//!   one, `app.bramble.site` (its site label, decision 0026; the noticeboard records it, 0028),
+//!   and its **key** (decision 0052): `app.bramble.access-key-id` (its name) and
+//!   `app.bramble.secret-access-key` (32 bytes of the box's random source, in hex), which this
+//!   box's store interface takes for the bucket named as the app, to read and write, while the
+//!   replica runs, and from no one else. A template whose
 //!   environment sets a key under [`FACTS`] is refused: the facts are the host's to tell.
 //! - **Bounds.** At most [`MAX_REPLICAS`] replicas at once; a start past that is `failed`.
 
@@ -146,6 +150,8 @@ enum State {
 
 struct Replica {
     app: String,
+    /// Its key's secret, 64 hex digits; the key's id is its name.
+    secret: String,
     name: String,
     template: Template,
     address: Ipv6Addr,
@@ -201,20 +207,30 @@ impl AppHost {
         self
     }
 
+    /// The keys of the replicas this box runs now (decision 0052), by id: each one's secret and
+    /// the bucket it is for, the bucket named as its app. A replica that stops, fails or is
+    /// removed takes its key with it.
+    pub(crate) fn keys(&self) -> BTreeMap<String, (String, String)> {
+        self.replicas
+            .values()
+            .map(|r| (r.name.clone(), (r.secret.clone(), r.app.clone())))
+            .collect()
+    }
+
     /// Whether `id` is a probe's connection.
     pub(crate) fn owns(id: ClientId) -> bool {
         id & PROBE_BIT != 0
     }
 
     /// Starts replica `id` of `app`, running `template`; `incarnation` names it apart from
-    /// those of earlier boots.
+    /// those of earlier boots, and `secret` is its key's (decision 0052).
     pub(crate) fn start(
         &mut self,
         cx: &mut Ctx,
         id: u64,
         app: &str,
         template: Template,
-        incarnation: u64,
+        (incarnation, secret): (u64, [u8; 32]),
     ) {
         let name = format!("{app}-{incarnation}-{id}");
         let refuse = |cx: &mut Ctx, why: String| {
@@ -262,6 +278,7 @@ impl AppHost {
         let now = cx.now.as_millis();
         let replica = Replica {
             app: app.to_owned(),
+            secret: secret.iter().map(|b| format!("{b:02x}")).collect(),
             name,
             template,
             address,
@@ -308,6 +325,8 @@ impl AppHost {
         if let Some(site) = &self.site {
             env.push((format!("{FACTS}site"), site.clone()));
         }
+        env.push((format!("{FACTS}access-key-id"), r.name.clone()));
+        env.push((format!("{FACTS}secret-access-key"), r.secret.clone()));
         cx.line(
             "replica-start",
             &[

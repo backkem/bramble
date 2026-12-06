@@ -508,6 +508,8 @@ pub(crate) const GRANTS: u8 = 4;
 pub(crate) const HEARTBEAT: u8 = 5;
 pub(crate) const JOIN: u8 = 6;
 pub(crate) const REFUSED: u8 = 7;
+pub(crate) const LEAVING: u8 = 8;
+pub(crate) const INCARNATION: u8 = 9;
 
 /// The kind byte of a message.
 pub(crate) fn kind(bytes: &[u8]) -> u8 {
@@ -580,6 +582,34 @@ pub(crate) fn join(invite: &[u8]) -> Vec<u8> {
 
 pub(crate) fn refused(reason: u8) -> Vec<u8> {
     vec![V, REFUSED, reason]
+}
+
+/// A signed incarnation: the node id, the incarnation, and the node's signature under the
+/// incarnation domain over the mesh id, the node id and the incarnation.
+pub(crate) fn incarnation(key: &SecretKey, mesh: [u8; 32], incarnation: u64) -> Vec<u8> {
+    let node = *key.node_id().as_bytes();
+    let mut signed = mesh.to_vec();
+    signed.extend_from_slice(&node);
+    signed.extend_from_slice(&incarnation.to_be_bytes());
+    let mut out = vec![V, INCARNATION];
+    out.extend_from_slice(&node);
+    out.extend_from_slice(&incarnation.to_be_bytes());
+    out.extend_from_slice(&key.sign_incarnation(&signed));
+    out
+}
+
+/// A word of leaving: the node id, the incarnation, and the node's signature under the leaving
+/// domain over the mesh id, the node id and the incarnation.
+pub(crate) fn leaving(key: &SecretKey, mesh: [u8; 32], incarnation: u64) -> Vec<u8> {
+    let node = *key.node_id().as_bytes();
+    let mut signed = mesh.to_vec();
+    signed.extend_from_slice(&node);
+    signed.extend_from_slice(&incarnation.to_be_bytes());
+    let mut out = vec![V, LEAVING];
+    out.extend_from_slice(&node);
+    out.extend_from_slice(&incarnation.to_be_bytes());
+    out.extend_from_slice(&key.sign_leaving(&signed));
+    out
 }
 
 /// Stored state: version, key, incarnation, then the grant set and the invite, each behind a

@@ -27,6 +27,8 @@ package = "bramble:app-noticeboard"
 [dependencies]
 # Request and response heads.
 httparse.workspace = true
+# Its store requests signed with the key its box issued it (decision 0052).
+bramble-access.workspace = true
 # The SHA-256 a note's `ETag` names, to see that its key still names the note it follows.
 sha2.workspace = true
 wit-bindgen = { workspace = true, features = ["macros", "realloc", "async"] }

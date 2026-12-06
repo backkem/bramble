@@ -102,11 +102,25 @@ export const WORLD: World = {
  * its boxes' system addresses and its places' labels. Null: the page's own, the values below.
  */
 let ground: Ground | null = null;
-/** Makes `g` this realm's ground, and the places' labels with it: the page and the run each set it once, before anything reads the world. */
+/**
+ * Makes `g` this realm's ground, and the places' labels with it: the page and the run each set it
+ * once, before anything reads the world. A linked tab is one place (decision 0062): its boxes all
+ * at its first place, behind one home router, with one visitor, so that the store, which keeps an
+ * object's copies at two places while it can, keeps them in two tabs.
+ */
 export function setGround(g: Ground): void {
   ground = g;
+  WORLD.sites.splice(1);
+  for (const b of WORLD.boxes) b.site = 0;
+  WORLD.visitors.splice(0, WORLD.visitors.length, ...WORLD.visitors.filter((v) => v.site === 0));
+  WORLD.visitorAt = 0;
   for (const [s, site] of WORLD.sites.entries()) site.label = g.labels[s] ?? site.label;
+  // The one place is the tab: the page says so wherever it names a place.
+  for (const site of WORLD.sites) site.place = 'this tab';
 }
+
+/** Whether this realm's world is a linked tab's, one place (decision 0062). */
+export const linked = () => ground !== null;
 
 // ---- addresses and config, as the harness derives them ----
 
@@ -195,8 +209,9 @@ export const contact = (node0: string) => `${node0}@[${systemAddress(0)}]:${LINK
 /**
  * Box `i`'s config: the harness's `box_config` for the sites scenarios with `fronts` on. Box 0
  * is reachable (`outer`); every other box has box 0 as its contact, so its config needs box 0's
- * node id. A box of a linked tab that joins another tab's mesh (decision 0058), box 0 too, is
- * given that mesh's contact instead (`reach`).
+ * node id. In a linked tab that joins a mesh another tab runs (decisions 0058 and 0062), box 0 is
+ * given that mesh's contact as well (`reach`): it joins through it and is still its own place's
+ * reachable box; the tab's other boxes join through their box 0, as the founding tab's do.
  */
 export function boxConfig(world: World, i: number, node0: string | null, ports: [node: number, router: number] = [nodePort(world, i), routerPort(world, i)], reach?: string): Record<string, string> {
   const h = hostOf(world, i);
@@ -232,9 +247,11 @@ export function boxConfig(world: World, i: number, node0: string | null, ports: 
     'app.bramble-fabric.front-uplink': site.lan,
     'app.bramble-fabric.image.board:1': 'bramble-app-noticeboard app.bramble-app-noticeboard.listen=[::]:{port} app.bramble-app-noticeboard.instance={replica}',
   };
+  // Box 0 is its place's reachable box, in every tab (decision 0062): reachable at its home router's
+  // outside address, which forwards the tunnel port to its router.
+  if (i === 0) config['app.bramble-node.outer'] = `${outerIp(0)}:${TUNNEL_PORT}`;
   if (reach !== undefined) config['app.bramble-node.contact'] = reach;
-  else if (i === 0) config['app.bramble-node.outer'] = `${outerIp(0)}:${TUNNEL_PORT}`;
-  else if (node0 !== null) config['app.bramble-node.contact'] = contact(node0);
+  else if (i !== 0 && node0 !== null) config['app.bramble-node.contact'] = contact(node0);
   return config;
 }
 

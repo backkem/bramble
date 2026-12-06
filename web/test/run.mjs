@@ -35,7 +35,9 @@
 //      every note, copied, and the story says the notes caught up. While apart the Wiring draws
 //      the uplink cut and no tunnel between the places; after the join, the tunnels again.
 //   6. A box's network cable is pulled (it keeps power): the others mark it down, home's way in
-//      stays where it is; it is put back and every box reports one view.
+//      stays where it is; it is put back and every box reports one view. Every request at home
+//      sent after the run carried the pull out is answered (but for a 503 in the second after the
+//      cable's return); one already sent to a replica on that box is lost, and only counted.
 //   7. A fourth box is added at the cabin and invited: it joins, and every box lists it.
 //   8. Every box at the cabin is switched off: the cabin's visitor is told the noticeboard cannot
 //      be reached there, and home's is not affected. They are switched back on.
@@ -438,6 +440,12 @@ if (v) {
   const tm = v.timings;
   console.log(`boot: every box a member at virtual ${tm['three-members']?.virtualMs} ms, wall ${tm['three-members']?.wallMs} ms; the board first served at virtual ${tm['first-board']?.virtualMs} ms, wall ${tm['first-board']?.wallMs} ms (pace ${PACE}x); the way in: ${v.way.map((w, s) => `${world.sites[s].place}: ${v.boxes[w]?.name}`).join(', ')}`);
   check(present(v).length === 3 && present(v).every((b) => b.member && b.power === 'on'), 'every box is a member and on', `(${v.boxes.map((b) => `${b.name}: ${b.status}`).join(', ')})`);
+  // Every tab's mesh is rooted in its owner key (decision 0064): box 0 is entered by an admission
+  // the page made, an action of the run; nothing typed or recorded holds the owner secret.
+  const entered = v.applied.filter((a) => a.action.kind === 'enter');
+  const mark = await page.evaluate(() => window.bramble.mark());
+  const formed = said(v, /formed one mesh/);
+  check(entered.length === 1 && entered[0].action.box === 0 && /^BRAMBLE-ADMISSION:[A-Z2-7]+$/.test(entered[0].action.text) && !JSON.stringify(v.applied).includes('BRAMBLE-OWNER-SECRET') && /owner key/.test(formed?.detail ?? '') && /^[0-9a-f]{8}$/.test(mark ?? ''), 'box 0 is entered by the tab’s owner key: the page’s admission is an action of the run, and no action holds the owner secret', `(mesh ${mark}; ${formed?.detail})`);
   check(new Set(v.boxes.filter((b) => b.replica === 'ready').map((b) => b.site)).size === 2, 'the noticeboard runs at each place', `(${v.boxes.filter((b) => b.replica === 'ready').map((b) => b.name).join(', ')})`);
   const c = await cards();
   check(c.filter((x) => x.status === 'serving visitors').length === 2, 'two cards say "serving visitors"', `(${c.map((x) => x.status).join(', ')})`);
@@ -595,7 +603,14 @@ if (v) {
   check(!!said(v, /^No word from/, pullAt) && !!said(v, /is marked down/, pullAt), 'the others suspected it and marked it down', `(${[said(v, /^No word from/, pullAt), said(v, /is marked down/, pullAt)].map((s) => s?.cause).join(', ')})`);
   const c = await cards();
   check(/off · marked down/.test(c[victim].status) && !c[victim].way && c[newHolder]?.way, 'its card reads what the others say of it, and the way in is on the new holder’s card', `(${c[victim].status}; way in on ${v.boxes[newHolder]?.name})`);
-  if (victimRan) check(!!said(v, /starts running the noticeboard/, pullAt), 'a stand-in started', `(${said(v, /starts running/, pullAt)?.head})`);
+  // A stand-in starts once the victim has been `down` for the apps' stand-in interval (about 14 s
+  // and 30 s): that can come after the copies are restored and the 38 s above, so it is waited
+  // for (up to a minute more) rather than taken from the same moment.
+  if (victimRan) {
+    const standIn = /starts running the noticeboard/;
+    const stood = said(v, standIn, pullAt) ?? said((await until('a stand-in for the noticeboard', (x) => !!said(x, standIn, pullAt), 60_000)) ?? v, standIn, pullAt);
+    check(!!stood, 'a stand-in started', `(${stood?.head} at ${Math.round((stood?.at ?? pullAt) - pullAt)} ms after the pull)`);
+  }
   const copies = v.sent.map((s) => v.boxes.filter((b) => b.power === 'on' && b.notes.includes(s.id)).map((b) => b.name));
   check(copies.every((h) => h.length >= 2), 'every note has two copies on boxes that are on', `(${copies.map((h) => h.join('+')).join(', ')})`);
   console.log(`the browser’s wait: ${said(v, /browser waited/, pullAt)?.head ?? '(no request was in flight across the move)'}`);
@@ -809,17 +824,48 @@ await page.click(`#nets .net[data-box="${cabled}"]`);
 v = await until('one view with the cable back', (x) => !!said(x, /agree again/, backAt), 120_000);
 if (v) check(v.oneView && v.boxes[cabled].cable && v.way[HOME] === wayBefore, 'its cable back in, every box reports one view, and the way in is where it was', `(the way in at home: ${v.boxes[v.way[HOME]]?.name})`);
 {
-  // The box whose cable was out took a way in of its own behind it; with the cable back, it lets
-  // go once it hears the holder again, and until then its front may answer a request with its
-  // router's 503 (decision 0035, finding 1: up to about 0.6 s). Any request at home not answered
-  // from the cable pull on must be one of those: a 503 answered within a second of the cable's
-  // return.
+  // What holds from a cable pulled (decision 0035, addendum of 2026-12-06). Counted from the step
+  // at which the run carried the pull out, not from the page's clock at the click, which lags it
+  // (as section 5 counts from cutDone):
+  // - every request at home sent after the pull is answered: one sent to a replica on the box
+  //   behind the cable fails to connect within 300 ms and is tried at another replica (0015).
+  //   The exception: the box whose cable was out took a way in of its own behind it; with the
+  //   cable back it lets go once it hears the holder again, and until then its front may answer
+  //   a request with its router's 503 (0035, finding 1: up to about 0.6 s). So a request not
+  //   answered must be a 503 answered within a second of the cable's return.
+  // - a request already sent when the cable is pulled, and being answered by a replica on that
+  //   box, is lost: its answer is behind the cable, and the router waits 10 s for an answer head
+  //   (0015), as long as the visitor. Such requests are counted and printed, not failed.
   const x = await view();
+  const out = x.applied.find((p) => p.action.kind === 'cable' && p.action.box === cabled && !p.action.up && p.step * 50 >= cableAt - 50);
+  const outMs = out ? out.step * 50 : cableAt;
   const back = x.applied.findLast((p) => p.action.kind === 'cable' && p.action.box === cabled && p.action.up);
   const backMs = back ? back.step * 50 : Infinity;
-  const missed = x.visits.filter((q) => q.site === HOME && sentAt(q) > cableAt && !ok(q));
-  console.log(`requests at home from the cable pull on, not answered: ${missed.map((q) => `${q.id} sent ${Math.round(sentAt(q))} ms, answered ${Math.round(q.at)} ms: ${q.status || q.failed}`).join(', ') || 'none'} (the cable back at ${backMs} ms)`);
-  check(missed.every((q) => q.status === 503 && q.at >= backMs && q.at <= backMs + 1_000), 'from the cable pull on, every request at home is answered, but for a 503 within a second of the cable’s return', `(${missed.length} such)`);
+  const home = x.visits.filter((q) => q.site === HOME);
+  // The pull is carried out at the end of its step, before what the visitor sends there; a
+  // visitor sends only at a step's end, so a request sent before the pull was sent at least a
+  // step (50 ms) before it. Half a step tells them apart, whatever the rounding of the times.
+  const afterPull = (q) => sentAt(q) >= outMs - 25;
+  const missed = home.filter((q) => afterPull(q) && !ok(q));
+  const inFlight = home.filter((q) => !afterPull(q) && q.at > outMs && !ok(q));
+  const ls = await page.evaluate(() => window.bramble.lines());
+  // Where a request not answered went: what the routers at home said in the 12 s after it was sent.
+  const where = (q) => {
+    const s = sentAt(q);
+    const near = ls.filter((l) => l.rec === 'out' && ['n0', 'n1', 'n2'].includes(l.device) && l.at >= s - 200 && l.at <= s + 12_000 && ((l.kind === 'ingress' && l.f.status !== '200') || l.kind === 'ingress-retry' || l.kind === 'health'));
+    return near.map((l) => `${Math.round(l.at)} ${l.device} ${l.kind} ${Object.entries(l.f).map(([k, w]) => `${k}=${k === 'owner' || k === 'node' ? `${String(w).slice(0, 6)}${w === x.boxes[cabled].node ? ` (${x.boxes[cabled].name})` : ''}` : w}`).join(' ')}`).join('; ') || 'no router line';
+  };
+  const ready = ls.filter((l) => l.rec === 'out' && l.kind === 'replica-ready' && l.at <= outMs).map((l) => `${l.device} ${l.f.replica}`);
+  console.log(`the cable of ${x.boxes[cabled].name} (n${cabled}): clicked at the page's ${Math.round(cableAt)} ms, carried out at ${outMs} ms, back at ${backMs} ms; replicas ready before: ${ready.join('; ') || 'none read'}; the looks at home in the 20 s before, sent and taken (ms): ${home.filter((q) => !afterPull(q) && sentAt(q) > outMs - 20_000).map((q) => `${Math.round(sentAt(q))}+${q.elapsedMs}${ok(q) ? '' : ` ${q.status || q.failed}`} by ${x.boxes[q.by]?.name ?? '-'}`).join(', ')}`);
+  console.log(`requests at home sent from the pull on, not answered: ${missed.map((q) => `${q.id} sent ${Math.round(sentAt(q))} ms, answered ${Math.round(q.at)} ms: ${q.status || q.failed}`).join(', ') || 'none'}`);
+  console.log(`requests at home in flight when the cable was pulled, lost: ${inFlight.length}${inFlight.map((q) => `; ${q.id} sent ${Math.round(sentAt(q))} ms, ended ${Math.round(q.at)} ms: ${q.status || q.failed} [${where(q)}]`).join('')}`);
+  for (const q of missed) console.log(`  around ${q.id}: ${where(q)}`);
+  const after = home.filter((q) => afterPull(q) && sentAt(q) < backMs);
+  check(out !== undefined && after.length >= 2 && missed.every((q) => q.status === 503 && q.at >= backMs && q.at <= backMs + 1_000), 'every request at home sent after the cable was pulled is answered, but for a 503 within a second of the cable’s return', `(${after.filter(ok).length} of ${after.length} sent while it was out answered; ${missed.length} not answered; ${inFlight.length} in flight at the pull lost)`);
+  // A request lost in flight was being answered on the box behind the cable: the router that
+  // sent it there says so when it gives up on it, 10 s on (`504`, owner that box).
+  const onCabled = (q) => ls.some((l) => l.rec === 'out' && l.kind === 'ingress' && l.f.status === '504' && l.f.owner === x.boxes[cabled].node && l.at >= sentAt(q) && l.at <= sentAt(q) + 12_000);
+  check(inFlight.every(onCabled), 'a request lost in flight at the pull was being answered by a replica on the box whose cable was pulled', `(${inFlight.length} such${inFlight.length ? `: ${inFlight.map((q) => `${q.id} [${where(q)}]`).join('; ')}` : ''})`);
 }
 {
   // What the boxes at home said of the way in from the cable pull on (decision 0032, finding 2).
@@ -1002,6 +1048,9 @@ check(whole.digest === d.digest && whole.entries === d.entries, 'a replay that k
 // 160, 168 and 180 s (each + 1 ms; an action at step n is carried out at n x 50 ms + 1 ms).
 const RESTARTS = [[2, 200, 240], [1, 300, 520], [2, 1_000, 1_320], [3, 2_000, 2_080], [2, 2_684, 2_800], [2, 2_900, 2_960], [2, 2_980, 3_000], [2, 3_100, 3_160], [2, 3_180, 3_200], [2, 3_300, 3_360], [2, 3_500, 3_600]];
 const restarts = [
+  // Box 0 entered by the live run's owner key, at the step the live run did it (decision 0064):
+  // the same seed boots the same box 0, so its admission is the live run's.
+  ...applied.filter((a) => a.action.kind === 'enter'),
   { step: 1_400, action: { kind: 'add', box: 3 } },
   { step: 1_401, action: { kind: 'invite', box: 3 } },
   ...RESTARTS.flatMap(([box, off, on]) => [{ step: off, action: { kind: 'unplug', box } }, { step: on, action: { kind: 'plug', box } }]),

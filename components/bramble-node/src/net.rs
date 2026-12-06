@@ -36,8 +36,10 @@
 //!
 //! Commands: `endpoint-put <app> <replica> <address> <port> [http|socket]`, `endpoint-delete
 //! <app> <replica>` (this box's own endpoints only; the address must lie in this box's subnet),
-//! and `appnet` (what the node knows). Events: `appnet-net`, `route-added`, `route-removed`,
-//! `router-programmed`, `endpoint-live`, `appnet-conflict`.
+//! `appnet` (what the node knows), and `contact <node id>@[<system address>]:<port> via <outer
+//! address>` (decision 0059): a contact given at run time, kept as config `contact` is from the
+//! boot (its tunnel, then a dial of its system address). Events: `appnet-net`, `route-added`,
+//! `route-removed`, `router-programmed`, `endpoint-live`, `appnet-conflict`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
@@ -969,6 +971,32 @@ impl Net {
 
     /// An owner's `front-set <site> <address>/<length>` or `front-delete <site>`: a site's
     /// service address in the shared map (decision 0030).
+    /// `contact <text>` (decision 0059): another place's box, given at run time, kept as config
+    /// `contact` keeps one from the boot. The page types it on one of two linked tabs, so that
+    /// boxes admitted by one owner key that never met find each other across the link.
+    fn contact_command(&mut self, now: Time, words: &[&str]) -> Vec<Request> {
+        let reply = |field: (&str, String)| {
+            vec![Request::Print(event_line(
+                "reply",
+                &[("command", "contact".to_owned()), field],
+            ))]
+        };
+        let text = words.get(1..).unwrap_or_default().join(" ");
+        let Some(contact) = crate::config::Contact::parse(&text) else {
+            let why = "expected `contact <node id>@[<system address>]:<port> via <outer address>`";
+            return reply(("refused", why.to_owned()));
+        };
+        match self.tunnels.set_contact(contact) {
+            Err(why) => reply(("refused", why.to_owned())),
+            Ok(mut out) => {
+                out.push(Request::Reach(SocketAddr::V6(contact.system)));
+                out.extend(self.refresh(now));
+                out.extend(reply(("contact", contact.node.to_string())));
+                out
+            }
+        }
+    }
+
     fn front_command(&mut self, words: &[&str]) -> Vec<Request> {
         let command = if words.first() == Some(&"front-set") {
             "front-set"
@@ -1117,6 +1145,7 @@ impl Consumer for Net {
             "front",
             "front-set",
             "front-delete",
+            "contact",
         ]
     }
 
@@ -1134,6 +1163,7 @@ impl Consumer for Net {
                 vec![Request::Print(event_line("reply", &fields))]
             }
             Some(&("front-set" | "front-delete")) => self.front_command(words),
+            Some(&"contact") => self.contact_command(now, words),
             _ => self.endpoint_command(words),
         }
     }

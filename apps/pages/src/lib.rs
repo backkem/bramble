@@ -39,6 +39,7 @@
 //! |---|---|---|
 //! | `app.bramble.store` | this box's store interface, `[address]:port` (told by the app host) | **required** |
 //! | `app.bramble.app`, `app.bramble.replica`, `app.bramble.node` | the app, this replica's name on its box, its box's node id (told by the app host) | none |
+//! | `app.bramble.access-key-id`, `app.bramble.secret-access-key` | the key its box issued it for the app's bucket (decision 0052); every store request is signed with it | unsigned |
 //! | `app.bramble-app-pages.bucket` | the bucket Pages is served from | **required** |
 //! | `app.bramble-app-pages.prefix` | a key prefix inside the bucket, ending in `/` (`public/`) | none |
 //! | `app.bramble-app-pages.listen` | where it listens for visitors | `[::]:8080` |
@@ -117,6 +118,22 @@ pub mod limits {
 /// The default cache: 4 MiB of object bytes.
 pub const DEFAULT_CACHE: u64 = 4 << 20;
 
+/// The key a replica's box issued it for the app's bucket (decision 0052): its store requests
+/// are signed with it, as Signature Version 4 signs.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Key {
+    /// The key's id.
+    pub id: String,
+    /// The key's secret.
+    pub secret: String,
+}
+
+impl fmt::Debug for Key {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Key({}, ..)", self.id)
+    }
+}
+
 /// What a replica is told: the host's facts and Pages' own settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
@@ -142,6 +159,8 @@ pub struct Settings {
     pub cache_bytes: u64,
     /// The name sent as `x-instance`, if any.
     pub instance: Option<String>,
+    /// The key its box issued it, if it was told one: its store requests are signed with it.
+    pub key: Option<Key>,
 }
 
 impl Settings {
@@ -150,6 +169,7 @@ impl Settings {
         let own = format!("app.{APP}.");
         let mut store = None;
         let (mut app, mut replica, mut node) = (None, None, None);
+        let (mut key_id, mut secret) = (None, None);
         let mut keys = std::collections::BTreeMap::new();
         for (key, value) in all {
             if let Some(k) = key.strip_prefix(HOST_PREFIX) {
@@ -158,6 +178,8 @@ impl Settings {
                     "app" => app = Some(value),
                     "replica" => replica = Some(value),
                     "node" => node = Some(value),
+                    "access-key-id" => key_id = Some(value),
+                    "secret-access-key" => secret = Some(value),
                     // A fact Pages has no use for.
                     _ => {}
                 }
@@ -254,6 +276,7 @@ impl Settings {
             not_found,
             cache_bytes,
             instance,
+            key: key_id.zip(secret).map(|(id, secret)| Key { id, secret }),
         })
     }
 }

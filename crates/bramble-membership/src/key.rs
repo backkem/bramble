@@ -6,7 +6,7 @@ use core::fmt;
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 
 use crate::Error;
-use crate::codec::{LINK_PROOF, write_hex};
+use crate::codec::{GRANT_SIGNATURE, INCARNATION, LEAVING, LINK_PROOF, OWNER_REQUEST, write_hex};
 
 /// A node's Ed25519 secret key.
 ///
@@ -49,6 +49,22 @@ impl SecretKey {
     /// [`NodeId::verify_link_proof`].
     pub fn sign_link_proof(&self, message: &[u8]) -> [u8; 64] {
         self.sign(LINK_PROOF, message)
+    }
+
+    /// Signs `message` as a node's word that it is **leaving** (decision 0063): what gossip
+    /// relays so that every member passes the node over at once. Under a domain prefix of its
+    /// own, like a link proof; what `message` binds (the mesh, the node, its incarnation) is
+    /// gossip's to decide. Check it with [`NodeId::verify_leaving`].
+    pub fn sign_leaving(&self, message: &[u8]) -> [u8; 64] {
+        self.sign(LEAVING, message)
+    }
+
+    /// Signs `message` as a node's **signed incarnation** (decision 0065): that it runs in an
+    /// incarnation, which only it may raise. Under a domain prefix of its own; what `message` binds
+    /// (the mesh, the node, the incarnation) is gossip's to decide. Check it with
+    /// [`NodeId::verify_incarnation`].
+    pub fn sign_incarnation(&self, message: &[u8]) -> [u8; 64] {
+        self.sign(INCARNATION, message)
     }
 }
 
@@ -107,6 +123,20 @@ impl NodeId {
     pub fn verify_link_proof(&self, message: &[u8], signature: &[u8; 64]) -> Result<(), Error> {
         self.verify(LINK_PROOF, message, signature)
     }
+
+    /// Checks a word of leaving made by this node's key over `message`
+    /// ([`SecretKey::sign_leaving`]): a strict Ed25519 signature under its own domain. Fails
+    /// with [`Error::BadSignature`] otherwise.
+    pub fn verify_leaving(&self, message: &[u8], signature: &[u8; 64]) -> Result<(), Error> {
+        self.verify(LEAVING, message, signature)
+    }
+
+    /// Checks a signed incarnation made by this node's key over `message`
+    /// ([`SecretKey::sign_incarnation`]): a strict Ed25519 signature under its own domain. Fails
+    /// with [`Error::BadSignature`] otherwise.
+    pub fn verify_incarnation(&self, message: &[u8], signature: &[u8; 64]) -> Result<(), Error> {
+        self.verify(INCARNATION, message, signature)
+    }
 }
 
 impl fmt::Display for NodeId {
@@ -118,6 +148,106 @@ impl fmt::Display for NodeId {
 impl fmt::Debug for NodeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("NodeId(")?;
+        write_hex(f, &self.0)?;
+        f.write_str(")")
+    }
+}
+
+/// The secret half of a mesh's **owner key**: an Ed25519 key that the owner's devices and tools
+/// hold and never give to a box.
+///
+/// Made from 32 bytes the caller supplies, like a [`SecretKey`]. Its public half, the
+/// [`OwnerKey`], is the issuer of the mesh's **rooted seed** ([`GrantSet::root`](crate::GrantSet::root),
+/// decision 0059), so every member holds it and can check what the owner signs with no one to ask.
+/// It signs two things: **grants** (a rooted seed, and owner adds that admit nodes,
+/// [`GrantSet::admit_as_owner`](crate::GrantSet::admit_as_owner)), under the grant signature's
+/// domain like every grant; and **requests** to a box (the store interface's, by
+/// `bramble-access`, decision 0052) under a domain of their own, so an owner's request is never a
+/// valid grant, invite or link proof signature, and none of those is an owner's request. The
+/// key is wiped from memory when dropped, and its `Debug` output shows only the public half.
+#[derive(Clone)]
+pub struct OwnerSecret(SigningKey);
+
+impl OwnerSecret {
+    /// Makes an owner key from 32 secret bytes.
+    pub fn from_bytes(bytes: &[u8; 32]) -> Self {
+        Self(SigningKey::from_bytes(bytes))
+    }
+
+    /// The 32 secret bytes, for the owner to keep.
+    pub fn to_bytes(&self) -> [u8; 32] {
+        self.0.to_bytes()
+    }
+
+    /// The public owner key, as a rooted seed names it.
+    pub fn owner_key(&self) -> OwnerKey {
+        // A public key derived from a secret key is always a valid strict key.
+        OwnerKey(self.0.verifying_key().to_bytes())
+    }
+
+    /// Signs `message` as an owner's request; checked by [`OwnerKey::verify_request`]. What
+    /// `message` binds (the request, its time, the box it is for) is the caller's to decide.
+    pub fn sign_request(&self, message: &[u8]) -> [u8; 64] {
+        self.0.sign(&concat(OWNER_REQUEST, message)).to_bytes()
+    }
+
+    /// Signs a grant's body, as a node's key signs one.
+    pub(crate) fn sign_grant(&self, body: &[u8]) -> [u8; 64] {
+        self.0.sign(&concat(GRANT_SIGNATURE, body)).to_bytes()
+    }
+}
+
+impl fmt::Debug for OwnerSecret {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnerSecret")
+            .field("owner_key", &self.owner_key())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A mesh's **owner key**: the public half of an [`OwnerSecret`], 32 bytes, the issuer of a
+/// rooted seed.
+///
+/// Valid as a [`NodeId`] is: the canonical encoding of a curve point not of small order. It
+/// names no node: the owner is a person, whose devices hold the secret half. Ordered by its
+/// bytes; displays as 64 lowercase hex digits.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct OwnerKey([u8; 32]);
+
+impl OwnerKey {
+    /// Checks and wraps 32 bytes of public key. Fails with [`Error::BadKey`] as
+    /// [`NodeId::from_bytes`] does.
+    pub fn from_bytes(bytes: [u8; 32]) -> Result<Self, Error> {
+        NodeId::from_bytes(bytes).map(|_| Self(bytes))
+    }
+
+    /// The 32 bytes of public key.
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Checks an owner's request signed over `message` ([`OwnerSecret::sign_request`]): a
+    /// strict Ed25519 signature under the owner request's domain. Fails with
+    /// [`Error::BadSignature`] otherwise.
+    pub fn verify_request(&self, message: &[u8], signature: &[u8; 64]) -> Result<(), Error> {
+        NodeId(self.0).verify(OWNER_REQUEST, message, signature)
+    }
+
+    /// Checks a grant's signature by this key, under the grant signature's domain.
+    pub(crate) fn verify_grant(&self, body: &[u8], signature: &[u8; 64]) -> Result<(), Error> {
+        NodeId(self.0).verify(GRANT_SIGNATURE, body, signature)
+    }
+}
+
+impl fmt::Display for OwnerKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_hex(f, &self.0)
+    }
+}
+
+impl fmt::Debug for OwnerKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("OwnerKey(")?;
         write_hex(f, &self.0)?;
         f.write_str(")")
     }

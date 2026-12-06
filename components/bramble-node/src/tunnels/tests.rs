@@ -453,3 +453,203 @@ fn pair_names_are_router_names() {
         );
     }
 }
+
+/// The places of the law below: box `n` behind its own router at `203.0.113.<n + 1>`.
+fn outer_of(n: u8) -> SocketAddr {
+    sa(&format!("203.0.113.{}:6081", n + 1))
+}
+
+/// Where box `n` was seen from outside, if it is not reachable.
+fn seen_of(n: u8) -> SocketAddr {
+    sa(&format!("203.0.113.{}:1024", n + 1))
+}
+
+/// A world of boxes, each at a place of its own: box `k` is reachable if `reachable[k]` (an outer
+/// address, a reach record that gives it); a box that is not reachable has the first reachable box as its
+/// contact, and has published where it was seen if `known[k]`, else it is a newcomer the others
+/// know only through an entry. `up(a, b)`, `a < b`: the pair tunnel between them is up. The
+/// tunnels as each box keeps them once its router said which of its pair tunnels are up.
+fn world(reachable: &[bool], known: &[bool], up: impl Fn(u8, u8) -> bool) -> Vec<Tunnels> {
+    let n = u8::try_from(reachable.len()).unwrap();
+    let is_reachable = |k: u8| reachable[usize::from(k)];
+    let first = (0..n).find(|k| is_reachable(*k)).unwrap_or(0);
+    let reach = |k: u8| {
+        if is_reachable(k) {
+            given(&outer_of(k).to_string())
+        } else if known[usize::from(k)] {
+            seen(&seen_of(k).to_string())
+        } else {
+            None
+        }
+    };
+    (0..n)
+        .map(|me| {
+            let outer = is_reachable(me).then(|| outer_of(me));
+            let contact = (!is_reachable(me)).then(|| Contact {
+                node: id(first + 1),
+                system: sys(u16::from(first) + 1),
+                outer: outer_of(first),
+            });
+            let mut b = Tunnels::new(id(me + 1), Some(sys(u16::from(me) + 1)), outer, contact);
+            b.router_programmed(true);
+            // Where it was seen, as it publishes it (from its contact tunnel's checks).
+            if !is_reachable(me) && known[usize::from(me)] {
+                b.heard(
+                    t(0),
+                    page(&[(CONTACT, TunnelChange::Reflexive(seen_of(me)))]),
+                );
+            }
+            let others: Vec<(u8, Option<Reach>)> = (0..n)
+                .filter(|k| *k != me)
+                .map(|k| (k + 1, reach(k)))
+                .collect();
+            b.members(true, remotes(&others));
+            let ups: Vec<String> = (0..n)
+                .filter(|k| *k != me && up(me.min(*k), me.max(*k)))
+                .map(|k| pair_name(&id(k + 1)))
+                .collect();
+            let events: Vec<(&str, TunnelChange)> = ups
+                .iter()
+                .map(|name| (name.as_str(), TunnelChange::Up(outer_of(0))))
+                .collect();
+            b.heard(t(1), page(&events));
+            b
+        })
+        .collect()
+}
+
+/// Where a packet from box `from` to box `to` ends, following each box's path: `Ok(hops)` once
+/// at `to`; `Err((box, reachable))` at a box with no path (a reachable box hands it to its entry tunnel's
+/// route). Panics if the walk comes back to a box it left.
+fn walk(boxes: &[Tunnels], from: u8, to: u8) -> Result<usize, (u8, bool)> {
+    let n = u8::try_from(boxes.len()).unwrap();
+    let mut at = from;
+    let mut been = BTreeSet::from([from]);
+    let mut hops = 0;
+    loop {
+        let b = &boxes[usize::from(at)];
+        let next = match b.path(&id(to + 1)) {
+            Path::Direct => to,
+            Path::Relay(r) => (0..n).find(|k| id(k + 1) == r).unwrap(),
+            Path::None => return Err((at, b.outer.is_some())),
+        };
+        hops += 1;
+        if next == to {
+            return Ok(hops);
+        }
+        assert!(
+            been.insert(next),
+            "{from} to {to}: back at {next} after {hops} hops"
+        );
+        at = next;
+    }
+}
+
+/// 0061's tabs, seed 1 of the `places` scenario: two reachable boxes (boxes 0 and 1) with their pair
+/// tunnel up, and a newcomer (box 2) that came in by box 0's entry tunnel, has published nothing
+/// yet and has no pair tunnel up. Box 0 used to route it through box 1, and box 1 through box 0.
+#[test]
+fn two_reachable_boxes_do_not_hand_a_newcomer_back_and_forth() {
+    let boxes = world(&[true, true, false], &[true, true, false], |a, b| {
+        (a, b) == (0, 1)
+    });
+    // Each reachable box hands it to its entry tunnel's route: box 0's is where the newcomer is.
+    assert_eq!(walk(&boxes, 0, 2), Err((0, true)));
+    assert_eq!(walk(&boxes, 1, 2), Err((1, true)));
+    assert!(boxes[0].routes().iter().all(|(a, _)| *a != *sys(3).ip()));
+    // Once its pair tunnels are up, direct.
+    let boxes = world(&[true, true, false], &[true, true, true], |_, _| true);
+    assert_eq!(walk(&boxes, 0, 2), Ok(1));
+    assert_eq!(walk(&boxes, 1, 2), Ok(1));
+}
+
+/// A box that is not reachable relays through the reachable box of lowest id whose tunnel is up; when that
+/// reachable box goes silent (switched off), through the next one at once, and no route is left on the
+/// silent one.
+#[test]
+fn a_relay_that_goes_away_gives_way_to_the_next_reachable_box() {
+    // Boxes 0 and 1 reachable, 2 and 3 not, with no tunnel between 2 and 3.
+    let mut boxes = world(&[true, true, false, false], &[true; 4], |a, b| {
+        a < 2 || b < 2
+    });
+    let b = &mut boxes[2];
+    let relay = |b: &Tunnels| match b.path(&id(4)) {
+        Path::Relay(r) => r,
+        other => panic!("{other:?}"),
+    };
+    let first = relay(b);
+    assert!(first == id(1) || first == id(2));
+    let out = b.heard(t(10), page(&[(&pair_name(&first), TunnelChange::Down)]));
+    let path = lines(&out, "path");
+    assert!(
+        path.iter()
+            .any(|l| l.contains("via=relay") && !l.contains(&first.to_string())),
+        "{path:?}"
+    );
+    assert_ne!(relay(b), first);
+    assert!(b.routes().iter().all(|(_, via)| *via != pair_name(&first)));
+}
+
+proptest::proptest! {
+    /// The law of paths (decision 0062): from any box to any other, following each box's path
+    /// ends at the destination, at a reachable box with no path (its entry tunnel's route), or at the
+    /// box it started from with none, in at most two hops, and never comes back to a box it left;
+    /// whichever boxes are reachable, which have said where they are, and which pair tunnels are up.
+    #[test]
+    fn paths_never_loop(
+        reachable in proptest::collection::vec(proptest::bool::ANY, 2..7),
+        known in proptest::collection::vec(proptest::bool::ANY, 6),
+        up in proptest::collection::vec(proptest::bool::ANY, 15),
+    ) {
+        let n = reachable.len();
+        // The pair tunnel between a < b of six: its bit.
+        let bit = |a: u8, b: u8| {
+            let (a, b) = (usize::from(a), usize::from(b));
+            up[a * (11 - a) / 2 + (b - a - 1)]
+        };
+        let boxes = world(&reachable, &known[..n], bit);
+        for from in 0..u8::try_from(n).unwrap() {
+            for to in (0..u8::try_from(n).unwrap()).filter(|k| *k != from) {
+                match walk(&boxes, from, to) {
+                    Ok(hops) => proptest::prop_assert!(hops <= 2),
+                    Err((at, entry)) => proptest::prop_assert!(at == from || entry),
+                }
+            }
+        }
+    }
+}
+
+/// A contact given at run time (`contact`, decision 0059) is kept as a configured one is: the
+/// contact tunnel is added at once on a programmed router, the same contact again changes
+/// nothing, another is refused while the first is tried, and a box without a system address
+/// takes none.
+#[test]
+fn a_contact_given_at_run_time_is_kept_as_a_configured_one() {
+    let mut b = Tunnels::new(id(2), Some(sys(2)), None, None);
+    assert!(!b.wants_router());
+    b.router_programmed(true);
+    let out = b.set_contact(contact()).unwrap();
+    assert!(
+        matches!(&ops(&out)[..], [TunnelOp::Add(s)] if s.name == CONTACT && s.peers == vec![contact().outer])
+    );
+    assert!(b.wants_router());
+    assert_eq!(b.contact_route(), Some(*sys(1).ip()));
+    assert!(b.set_contact(contact()).unwrap().is_empty());
+    let other = Contact {
+        node: id(3),
+        system: sys(3),
+        outer: A.parse().unwrap(),
+    };
+    assert_eq!(b.set_contact(other), Err("another contact is being tried"));
+    // Before its router is programmed, the tunnel waits for it, as a configured one does.
+    let mut c = Tunnels::new(id(4), Some(sys(4)), None, None);
+    assert!(c.set_contact(contact()).unwrap().is_empty());
+    assert!(
+        matches!(&ops(&c.router_programmed(false))[..], [TunnelOp::Add(s)] if s.name == CONTACT)
+    );
+    let mut lan = Tunnels::new(id(5), None, None, None);
+    assert_eq!(
+        lan.set_contact(contact()),
+        Err("this box has no system address")
+    );
+}

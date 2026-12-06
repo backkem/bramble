@@ -50,7 +50,7 @@ fn malformed_grants_are_rejected() {
         Err(Error::UnknownVersion(2))
     );
 
-    for kind in [0u8, 4, 255] {
+    for kind in [0u8, 6, 255] {
         let mut unknown = good.clone();
         unknown[1] = kind;
         assert_eq!(
@@ -337,4 +337,84 @@ fn one_statement_two_signatures_keeps_the_lower() {
     assert_eq!(ab, ba);
     assert_eq!(ab.to_bytes(), ba.to_bytes());
     assert_eq!(with_high.digest(), with_low.digest());
+}
+
+/// A rooted seed (kind 4) and an owner add (kind 5) are read strictly: a seed's shape with no
+/// parents, an owner add's with at least one, a valid owner key as issuer, signed by it, and
+/// nothing after (decision 0059).
+#[test]
+fn rooted_seeds_and_owner_adds_are_strict() {
+    const OWNER: u8 = 0x0e;
+    let root_body = |count: u16| {
+        let mut body = vec![1u8, 4];
+        body.extend_from_slice(node(OWNER).as_bytes());
+        body.extend_from_slice(&count.to_be_bytes());
+        for _ in 0..count {
+            body.extend_from_slice(&[7; 32]);
+        }
+        body.extend_from_slice(&NONCE);
+        body
+    };
+    let root = sign_onto(OWNER, GRANT_SIGNATURE, root_body(0));
+    let seed = Grant::decode(&root).unwrap();
+    let set = GrantSet::from_seed(seed.clone()).unwrap();
+    assert_eq!(
+        set.owner().map(|o| *o.as_bytes()),
+        Some(*node(OWNER).as_bytes())
+    );
+    // A rooted seed with a parent.
+    assert_eq!(
+        Grant::decode(&sign_onto(OWNER, GRANT_SIGNATURE, root_body(1))),
+        Err(Error::Parents)
+    );
+    // Signed by another key than its issuer field names.
+    assert_eq!(
+        Grant::decode(&sign_onto(1, GRANT_SIGNATURE, root_body(0))),
+        Err(Error::BadSignature)
+    );
+    // A small-order point as the owner key.
+    let mut weak = root_body(0);
+    weak[2..34].copy_from_slice(&[0; 32]);
+    assert_eq!(
+        Grant::decode(&sign_onto(OWNER, GRANT_SIGNATURE, weak)),
+        Err(Error::BadKey)
+    );
+    // A byte more, or one less.
+    let mut longer = root.clone();
+    longer.push(0);
+    assert!(Grant::decode(&longer).is_err());
+    assert!(Grant::decode(&root[..root.len() - 1]).is_err());
+
+    // An owner add: the layout of a remove, kind 5.
+    let add_body = |parents: &[GrantId], subject: NodeId| {
+        let mut body = body_head(5, OWNER, set.mesh(), parents);
+        body.extend_from_slice(subject.as_bytes());
+        body
+    };
+    let good = sign_onto(OWNER, GRANT_SIGNATURE, add_body(&[seed.id()], node(2)));
+    assert_eq!(good.len(), 196);
+    assert!(set.clone().insert(Grant::decode(&good).unwrap()).is_ok());
+    assert_eq!(
+        Grant::decode(&sign_onto(OWNER, GRANT_SIGNATURE, add_body(&[], node(2)))),
+        Err(Error::Parents)
+    );
+    let mut bad_subject = add_body(&[seed.id()], node(2));
+    let at = bad_subject.len() - 32;
+    bad_subject[at..].copy_from_slice(&[0; 32]);
+    assert_eq!(
+        Grant::decode(&sign_onto(OWNER, GRANT_SIGNATURE, bad_subject)),
+        Err(Error::BadKey)
+    );
+    // Signed under another domain than a grant.s (an invite.s): refused.
+    let as_invite = sign_onto(OWNER, INVITE_SIGNATURE, add_body(&[seed.id()], node(2)));
+    assert_eq!(Grant::decode(&as_invite), Err(Error::BadSignature));
+    // A rooted seed is never inserted into a set: a second seed is another mesh.
+    let other = bramble_membership::OwnerSecret::from_bytes(&[OWNER; 32]);
+    let second = GrantSet::root(&other, [1; 32])
+        .iter()
+        .next()
+        .unwrap()
+        .clone();
+    assert_eq!(set.clone().insert(second), Err(Error::WrongMesh));
+    assert_eq!(set.clone().insert(seed), Ok(false));
 }

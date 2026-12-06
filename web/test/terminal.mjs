@@ -10,8 +10,8 @@
 //      its LAN, and "Open the terminal" opens it.
 //   2. Lines typed at home: `ping` a box and an address nobody holds; `host noticeboard.local` and
 //      the board by name; a box's store listing at its IPv6 address, and the IPv4 store address
-//      refused; a note added on the page deleted through the store, and gone from the board
-//      (the owner's decision 19: the laptop may do what any host on the LAN may).
+//      refused; a note added on the page, a delete of it through the store refused (decision 0052:
+//      the laptop holds no owner's key), and the note still on the board.
 //   3. The visitor moves to the cabin: the tab follows, and the same address answers with the
 //      cabin's box (the laptop's netstack resolved it to that box's MAC).
 //   4. The guard: `sleep` stopped by Ctrl-C; a busy loop stopped by the run after 30 s of the
@@ -244,20 +244,22 @@ const answered = (out, ...want) => {
   out = await type('curl -sS http://10.0.0.1:8080/board?list-type=2');
   check(/Failed to connect to 10\.0\.0\.1 port 8080|Connection reset by peer/.test(out), 'curl: the store is not on IPv4', `(${out.trim().split('\n')[0]})`);
 }
-// Decision 19: the laptop may change things. A note added on the page, deleted through the store.
+// Decision 19, as decision 0052 left it: the laptop may do what any host on the LAN may, which is
+// to read the stores, not to write them. A note added on the page, a delete through the store
+// refused, and the note still there.
 {
   const before = (await view()).sent.length;
-  await page.fill('#note-text', 'to be deleted from the laptop');
+  await page.fill('#note-text', 'not to be deleted from the laptop');
   await page.click('#add');
   const sent = await until('the note is sent', view, (x) => x.sent.length > before);
   const id = sent?.sent.at(-1).id;
   await until('the note is on the board, copied', view, (x) => !!x.boards[HOME]?.notes.some((n) => n.id === id && n.copied), 60_000);
   const out = await type(`curl -sS -i -X DELETE 'http://[fd00:1a::1]:8080/board/notes/${id}'`);
-  check(/HTTP\/1\.1 204/.test(out) && /x-bramble-existed: yes/i.test(out), 'a note deleted through the store from the laptop: 204, it existed', `(${out.trim().split('\n')[0]})`);
+  check(/HTTP\/1\.1 403/.test(out) && /<Code>AccessDenied<\/Code>/.test(out), 'a delete through the store from the laptop is refused: 403 AccessDenied', `(${out.trim().split('\n')[0]})`);
   const listing = await type("curl -sS 'http://[fd00:1a::1]:8080/board?list-type=2&prefix=notes/'");
-  check(!listing.includes(`notes/${id}`), 'the store no longer lists it');
-  const gone = await until('the note is gone from the board', view, (x) => x.boards[HOME] !== null && !x.boards[HOME].notes.some((n) => n.id === id) && x.now > 0, 60_000);
-  check(!!gone, 'and it is gone from the board the visitor sees', `(${gone?.boards[HOME].notes.length} notes left)`);
+  check(listing.includes(`notes/${id}`), 'the store still lists it');
+  const still = await view();
+  check(!!still.boards[HOME]?.notes.some((n) => n.id === id), 'and it is still on the board the visitor sees', `(${still.boards[HOME]?.notes.length} notes)`);
 }
 
 // ---- 3. at the cabin: the same address, the cabin's box ----

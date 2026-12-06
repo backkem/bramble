@@ -11,8 +11,10 @@
 // the simulator journalled, and the frames on the cables the page draws; the page reads them
 // (reader.ts, frames.ts).
 //
-// The owner, as the front scenarios' harness does, acts on what the devices printed: `claim` on
-// box 0 at 100 ms; once box 0 is a member, the other boxes of the start are made (their contact
+// The owner, as the front scenarios' harness does, acts on what the devices printed: box 0 is entered
+// by the tab's owner key (decision 0064: the run tells the page its node id, the page answers with an
+// admission, `enter`, an action of the run) where it once typed `claim`, at 100 ms at the earliest;
+// once box 0 is a member, the other boxes of the start are made (their contact
 // names box 0's node id, read from its `booted` line) and box 0 is asked for an `invite` for
 // each; each box is given `join <invite>` once it has booted and its invite is there; once every
 // box lists every member, box 0 is given the noticeboard's Deployment and each place's service
@@ -189,9 +191,10 @@ serveRun<Init, Done>(async (init, ctx) => {
   const inviteFor: (string | null)[] = Array(boxes).fill(null);
   const joinSent: boolean[] = Array(boxes).fill(false);
   /**
-   * A linked tab (decision 0058). The host: what the joining tab asked for (`invites`), whether box
-   * 0 was asked, the invites it gave for it (in `awaiting` as `REMOTE`), and whether they were sent.
-   * The joining tab: the host's contact and invites (`mesh`).
+   * A linked tab (decisions 0058 and 0062). Any tab whose box 0 is a member: what another tab
+   * asked for (`invites`), whether box 0 was asked, the invites it gave for it (in `awaiting` as
+   * `REMOTE`), and whether they were sent. A joining tab: the contact and invites it was given
+   * (`mesh`).
    */
   const REMOTE = -1;
   // Typed by `as`: they are set in `carryOut`, which the loop calls, so a plain `= null` would
@@ -465,8 +468,8 @@ serveRun<Init, Done>(async (init, ctx) => {
       linkState(uplink(action.site), action.up, at);
       uplinkUp[action.site] = action.up;
     } else if (action.kind === 'add' && !made[action.box] && world.boxes[action.box]?.added && ids[0] !== null) {
-      // In a tab that joined another's mesh, the added box reaches that mesh through its contact.
-      await make(action.box, ids[0]!, joining ? mesh?.contact : undefined);
+      // In every tab, an added box joins through its tab's box 0, its place's reachable box (decision 0062).
+      await make(action.box, ids[0]!);
       linksChanged = true;
     } else if (action.kind === 'invite' && made[action.box] && inviteFor[action.box] === null && !awaiting.includes(action.box)) {
       stdin(world.boxes[0]!.device, 'invite', at);
@@ -499,7 +502,14 @@ serveRun<Init, Done>(async (init, ctx) => {
           l.interrupted = null;
         }
       } else net.op({ kind: 'stdin', device: laptop(action.site), bytes: '\x03', at });
-    } else if (action.kind === 'invites' && tabs?.role === 'host' && (remote === null || remote.told) && action.boxes > 0) {
+    } else if (action.kind === 'enter' && made[action.box] && on[action.box] && /^BRAMBLE-ADMISSION:[A-Z2-7]{1,4096}$/.test(action.text)) {
+      // The page's admission for a box (decision 0064): its owner key's rooted seed and an owner
+      // add of the box's node id. No secret: it names its box.
+      stdin(world.boxes[action.box]!.device, `enter ${action.text}`, at);
+    } else if (action.kind === 'leave') {
+      // The word of leaving (decision 0063): each box says it for itself.
+      for (let i = 0; i < boxes; i++) if (made[i] && on[i]) stdin(world.boxes[i]!.device, 'leave', at);
+    } else if (action.kind === 'invites' && tabs !== null && (remote === null || remote.told) && action.boxes >= 0) {
       // A first ask, or a joining tab that came again (reloaded, or another): new invites.
       remote = { boxes: action.boxes, asked: false, told: false, invites: [] };
     } else if (action.kind === 'mesh' && joining && mesh === null) {
@@ -592,35 +602,42 @@ serveRun<Init, Done>(async (init, ctx) => {
     for (let i = 0; i < boxes; i++) if (made[i] && on[i] && !cabled[i]) cut(i, cables(i, [front(i)]), at);
 
     const member = (i: number) => ids[i] !== null && members[i]!.has(ids[i]!);
-    if (!claimed && !joining && ms >= 100) {
-      stdin(world.boxes[0]!.device, 'claim', at);
+    // Box 0 is entered by the tab's owner key (decision 0064): the run tells the page its node id
+    // once it booted, and the page answers with an admission (`enter`, an action of the run). Every
+    // tab's box 0 alike, but for a tab joining by invites another tab gave (0058's `?tabs=join`).
+    if (!claimed && made[0] && ids[0] !== null && ms >= 100 && (!joining || (mesh !== null && inviteFor[0] === null))) {
+      if (!replay) post({ type: 'node', box: 0, node: ids[0]! });
       claimed = true;
     }
-    // Box 0 is a member: the other boxes of the start are made, with box 0 as their contact.
+    // A linked tab that joins (decisions 0058 and 0062): its box 0 first, with the contact of the
+    // tab that gave the invites (any tab whose box 0 is a member) and the first of them. Box 0 is
+    // its own place's reachable box as well.
+    if (!made[0] && joining && mesh) {
+      await make(0, null, mesh.contact);
+      inviteFor[0] = mesh.invites[0] ?? null;
+      linksChanged = true;
+    }
+    // Box 0 is a member: the other boxes of the start are made, with box 0 as their contact, in
+    // every tab alike. A joining tab gives them the invites it was given; past those, and in the
+    // founding tab, box 0 invites them.
     if (!started && member(0)) {
+      let k = 1;
       for (let i = 1; i < boxes; i++) {
         if (world.boxes[i]!.added) continue;
         await make(i, ids[0]!);
-        stdin(world.boxes[0]!.device, 'invite', at);
-        awaiting.push(i);
+        const given = joining ? (mesh?.invites[k++] ?? null) : null;
+        if (given !== null) inviteFor[i] = given;
+        else {
+          stdin(world.boxes[0]!.device, 'invite', at);
+          awaiting.push(i);
+        }
       }
       started = true;
       linksChanged = true;
     }
-    // A linked tab that joins: every box of the start at once, each with the host's contact and
-    // its own invite from the host's box 0.
-    if (!started && joining && mesh) {
-      let k = 0;
-      for (let i = 0; i < boxes; i++) {
-        if (world.boxes[i]!.added) continue;
-        await make(i, null, mesh.contact);
-        inviteFor[i] = mesh.invites[k++] ?? null;
-      }
-      started = true;
-      linksChanged = true;
-    }
-    // A linked tab's host: box 0, once a member, is asked for the joining tab's invites, which go
-    // back over the link with its contact once it gave them all.
+    // A linked tab whose box 0 is a member, the founding one or one that joined (decision 0062):
+    // asked for another tab's invites, box 0 gives them, and they go back over the link with its
+    // contact once it gave them all.
     if (remote && !remote.asked && member(0)) {
       for (let k = 0; k < remote.boxes; k++) {
         stdin(world.boxes[0]!.device, 'invite', at);
@@ -628,7 +645,7 @@ serveRun<Init, Done>(async (init, ctx) => {
       }
       remote.asked = true;
     }
-    if (remote && !remote.told && remote.invites.length >= remote.boxes) {
+    if (remote && remote.asked && !remote.told && remote.invites.length >= remote.boxes) {
       post({ type: 'mesh', contact: contact(ids[0]!), invites: remote.invites });
       remote.told = true;
     }
@@ -645,7 +662,10 @@ serveRun<Init, Done>(async (init, ctx) => {
     // A linked tab's host waits for the joining tab's boxes too, so that the app's replicas spread
     // over both tabs' places; the joining tab sets its own places' service address, and applies
     // nothing.
-    const linkedReady = !tabs || joining || (remote !== null && remote.told && members[0]!.size >= present.length + remote.boxes);
+    // A tab that founds a mesh behind the door (decision 0064) applies at once: its board must not
+    // wait for another tab that may never come; the app's placement moves a replica to a tab that
+    // joins later, as it does for any place that comes.
+    const linkedReady = !tabs || joining || tabs.alone === true || (remote !== null && remote.told && members[0]!.size >= present.length + remote.boxes);
     if (all && linkedReady && !applies) {
       if (!joining) stdin(world.boxes[0]!.device, `app-apply ${text(deployment(app))}`, at);
       for (const site of world.sites) stdin(world.boxes[0]!.device, `front-set ${site.label} ${SERVICE}`, at);

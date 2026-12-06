@@ -13,7 +13,13 @@ Build the components first (`cargo run -p xtask -- build`, see `AGENTS.md`), the
 cargo run --release -p brambled -- --components target/components --dir boxes/one --box 1
 ```
 
-and type to the node on stdin: `claim`, `invite`, `join <invite>`, `map`, `put <key> <value>`.
+and type to the node on stdin: `claim`, `invite`, `join <invite>`, `enter <admission>`, `contact
+<node id>@[<address>]:<port> via <address>` (a box at another place), `leave`, `map`, `put <key>
+<value>`, `id`. A stop asked of the host (`host quit`, Ctrl-C, or on Unix SIGINT, SIGTERM or
+SIGHUP; a signal the process was started with ignored stays ignored, as `nohup` does SIGHUP) has
+the node say `leave` first, so the other boxes see it `down` at once (decision 0063). On Windows a
+closed console, a log-off or a shutdown is not held for that: the box vanishes, and the others
+see it `down` 15 s after its last beat.
 
 The host runs whatever is in the `--components` directory: it does not check which bytes they
 are, so that directory is as trusted as the program itself.
@@ -46,6 +52,38 @@ one tunnel take two numbers.
 A running box listens on a loopback port and writes `<dir>.ctl` beside its directory (the address
 and a token; removed when it stops). `brambled ctl <dir>` speaks to it as stdin does. With
 `--daemon` the box reads no stdin, and `ctl` is its console.
+
+## A key file: the owner's mesh
+
+A mesh rooted in an owner key (decisions 0059 and 0064) takes a box with no member inviting it.
+The owner's key is one line, `BRAMBLE-OWNER-SECRET:…`, the file the page's "Expand mesh" dialog
+downloads (or the line it copies, written into a file):
+
+```sh
+chmod 600 owner.key                                   # on Unix: refused otherwise, as ssh does
+brambled ctl boxes/one enter owner.key                # prints reply command=enter mesh=...
+```
+
+`ctl enter` reads the file, asks the box its node id, makes the box's admission and types it:
+the box is a member of the key's mesh, the same mesh whichever tab, device or box holds the key,
+and boxes of one key on one LAN find each other. **The key is never given to the box's process
+or written to its directory**: only the admission, which is no secret, is typed to it. But `ctl`
+reaches a box only at the loopback address in `<dir>.ctl`, so `ctl enter` runs, and reads the key
+file, on the machine the box runs on. No command yet makes an admission on another machine for a
+box's node id (the node's `enter` would take one typed on its console): a person who does not
+want the key on the box's machine at all has no way to admit the box there yet. Never pass the
+key as an argument.
+
+On Unix a key file that its group or others may read is refused. **On Windows its permissions
+are not checked**: there are no such bits, and the file is as private as its folder. A secret
+typed to a box's console by mistake (`BRAMBLE-OWNER-SECRET…` anywhere in a line) is refused and
+not repeated, but the line may sit in the host's in-memory journal of what was typed, which is
+bounded, until newer lines push it out.
+
+Whoever holds that file owns the mesh: they can bring in any box and act as its owner, from
+anywhere, with no end in time. It is kept in the clear (keys by hand, decision 0052's addendum).
+The box needs it once, and is a member from its own files after that: put the file back in a
+password manager and delete it. A key file left beside a box goes with the box if it is stolen.
 
 ## Its files
 
@@ -84,5 +122,8 @@ the files away to start one. `lost-*` files are kept until you remove them.
 ## Checks
 
 `cargo test -p brambled` starts native processes with the components in `target/components/`
-(or `$BRAMBLE_COMPONENTS`): `restart`, `mesh`, `moved`, `running_copy`, `damage`, `ctl`, `lan`
-(boxes given no address that find each other) and `apps` (three boxes with their app spaces).
+(or `$BRAMBLE_COMPONENTS`): `restart`, `mesh`, `moved`, `running_copy`, `damage`, `ctl` (with two
+boxes entering one mesh from one key file, the key in nothing they wrote), `leave` (a box
+stopped with `host quit` seen `down` at once and its copy taken; on Unix one sent SIGTERM, and
+SIGHUP stopping a box but not one started under `nohup`), `lan` (boxes given no address that find
+each other) and `apps` (three boxes with their app spaces).

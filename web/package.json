@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "The playground: Bramble's boxes in a browser tab, the node's component bytes on wasmnet's browser simulator (decisions 0024, 0027, 0029 and 0032); two tabs linked through the signaller (decisions 0058 and 0060); tabs found by a passkey (decision 0061).",
+  "description": "The playground: Bramble's boxes in a browser tab, the node's component bytes on wasmnet's browser simulator (decisions 0024, 0027, 0029 and 0032); two tabs linked through the signaller (decisions 0058 and 0060); every tab a mesh rooted in its owner key, from a passkey, an import or at random, and tabs of one key one mesh (decisions 0061, 0062 and 0064).",
   "license": "MIT OR Apache-2.0",
   "packageManager": "pnpm@10.12.4",
   "engines": {
@@ -16,7 +16,7 @@
     "test:tabs": "node test/tabs.mjs",
     "test:signaller": "node test/signaller.mjs",
     "test:passkey": "node test/passkey.mjs",
-    "test": "node test/box.mjs && node test/run.mjs && node test/terminal.mjs"
+    "test": "node test/box.mjs && node test/owner.mjs && node test/run.mjs && node test/terminal.mjs"
   },
   "devDependencies": {
     "@siggy/client": "file:vendor/siggy-client-0.1.0.tgz",

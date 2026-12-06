@@ -8,10 +8,10 @@ A set of WebAssembly components on WASI 0.3, the same bytes on every host, alway
 
 | Layer | Job | Possible source |
 |---|---|---|
-| Identity | Per-node key generated at first boot; signed member list | *Built:* an Ed25519 key per node and a set of signed grants (`bramble-membership`); the first box is claimed, others join by an invite from any member |
+| Identity | Per-node key generated at first boot; signed member list | *Built:* an Ed25519 key per node and a set of signed grants (`bramble-membership`); a mesh rooted in an owner key, which admits boxes by admissions, or founded by a first box that is claimed; any member may invite another box (`bramble-owner` carries the owner's secret) |
 | Links | Discovery, mutually authenticated links | *Built:* [karyon](https://github.com/karyontech/karyon)'s `karyon_p2p` over TCP, whose transport proves each end's node id; not encrypted yet; boxes on one LAN find each other and an unclaimed box by mDNS (`bramble-mdns`). *Intent:* encryption |
 | Gossip | Membership, health, desired state | *Built:* `bramble-gossip` (grants and health) and `bramble-state` (a replicated map for desired state), sans-IO state machines |
-| Store | Independent disks, replicated objects, S3 API | *Built:* `bramble-store` and an S3-shaped HTTP interface; see [storage.md](storage.md) |
+| Store | Independent disks, replicated objects, S3 API | *Built:* `bramble-store` and an S3-shaped HTTP interface, written to through it only with the owner's key or an app's key for its own bucket, and read by anyone on the LAN (the key guards that interface only: the [README](../README.md#what-is-not-there-yet) says who can still write); see [storage.md](storage.md) |
 | Host | Wasmtime, one virtual network per app | wasmnet. *Built:* an app network with a segment and a subnet per box, which every app on the box shares, and a router per box |
 | Reconciler | Runs whatever desired state assigns to this node | *Built:* `bramble-apps` and the node's app host, which runs each replica as a device of its own |
 | Gateway | Serves the dashboard, routes HTTP to apps | *Built:* a layer 7 router in every node, and a front per place that answers apps' LAN names. *Intent:* the dashboard |
@@ -19,8 +19,8 @@ A set of WebAssembly components on WASI 0.3, the same bytes on every host, alway
 ## Node to node
 
 - **Same LAN:** mDNS finds peers, links connect them, the member list says which keys to accept. *Built:* all three, on the simulated network and between processes on one machine: a new box hears the mesh and joins with an invite and no address.
-- **First node:** advertises as unclaimed; the first browser to reach it claims it. *Built:* the `claim` command on the node; a browser that claims is intent.
-- **Later nodes:** "add a node" in the dashboard produces an install one-liner or image carrying the mesh public key and a one-time join token. The box boots and joins without a ceremony. *Built:* the token (an invite from any member, presented to any member it can reach); the dashboard and the installer are intent.
+- **First node:** advertises as unclaimed; the first browser to reach it claims it. *Built:* the `claim` command on the node; and a mesh rooted in the owner's key instead, which a box enters with an admission the owner's tool signs (`brambled ctl <dir> enter <key file>`, or the playground for its own boxes); a browser that brings in a real box is intent.
+- **Later nodes:** "add a node" in the dashboard produces an install one-liner or image carrying the mesh public key and a one-time join token. The box boots and joins without a ceremony. *Built:* the token (an invite from any member, presented to any member it can reach), and the owner's admission, which needs no member; the dashboard and the installer are intent.
 - **Across sites:** *Built:* boxes at two places behind home routers reach each other over tunnels between those routers, directly where one side is reachable and otherwise through a member both can reach. NAT traversal through a signalling server later.
 
 ## Browser to mesh
@@ -36,4 +36,4 @@ A ladder, because LP2P and Local HTTPS are not in browsers yet.
 - **Browser tab or phone as a node:** component host and network stack in a tab, a data channel or WebTransport as the link, a service worker mapping fetches onto mesh sockets. *Built:* the node's components run in a tab on wasmnet's network there (the [playground](https://backkem.github.io/bramble/)), and a box may say it is low power or ephemeral, so that it holds copies and serves only when its place has nothing else. Two tabs join their simulated networks over a WebRTC data channel, meeting through a signalling relay, and are one mesh. A tab as a member of a mesh of real boxes is intent.
 - **Phone as witness:** a vote-only member for two-node meshes (see [coordination.md](coordination.md)).
 - **Multi-hop overlay:** open whether identity-addressed streams are enough or an IP overlay with a routing protocol is needed. *Built so far:* an IP overlay of wasmnet's: system addresses for the boxes, app subnets routed between them, tunnels between places.
-- **Passkey as the owner credential.**
+- **Passkey as the owner credential.** *Built, in the playground:* the owner's key comes from a passkey, an imported key or a random one, and tabs of one key are one mesh. A passkey for a real box, and keys narrower than the owner's, are intent.

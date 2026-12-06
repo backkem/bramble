@@ -6,7 +6,10 @@ use core::fmt;
 
 use crate::codec::{Reader, SET_DIGEST, VERSION, put_u32, sha256};
 use crate::resolve::{Resolution, resolve};
-use crate::{Digest, Error, Grant, GrantId, GrantKind, Invite, Members, MeshId, NodeId, SecretKey};
+use crate::{
+    Digest, Error, Grant, GrantId, GrantKind, Invite, Issuer, Members, MeshId, NodeId, OwnerKey,
+    OwnerSecret, SecretKey,
+};
 
 /// The grants one node holds for one mesh.
 ///
@@ -40,12 +43,43 @@ impl GrantSet {
         Self::rooted(Grant::seed(key, nonce))
     }
 
+    /// Roots a new mesh at an owner key (decision 0059): signs a rooted seed with `owner` and
+    /// returns the set holding it. The mesh id is a function of the owner key and `nonce` alone,
+    /// so whoever holds the same two makes the same mesh. The set has no members yet: the owner
+    /// is never a node, and admits nodes with [`admit_as_owner`](Self::admit_as_owner).
+    pub fn root(owner: &OwnerSecret, nonce: [u8; 32]) -> Self {
+        Self::rooted(Grant::root(owner, nonce))
+    }
+
+    /// An **admission** (decision 0059): the rooted seed of `owner` and `nonce` and one owner add
+    /// of `subject`, whose one parent is the seed. Whoever holds the owner key can make it
+    /// without holding any other grant; a node given it is a member of the mesh with no member
+    /// asked. It names its subject, so it is not a secret. Fails with [`Error::OwnerAsNode`] if
+    /// `subject` is the owner key.
+    pub fn admission(owner: &OwnerSecret, nonce: [u8; 32], subject: NodeId) -> Result<Self, Error> {
+        let mut set = Self::root(owner, nonce);
+        set.admit_as_owner(owner, subject)?;
+        Ok(set)
+    }
+
     /// Starts a grant set from a seed received from elsewhere, for example by a node that has
-    /// just been admitted. Fails with [`Error::NotSeed`] if `seed` is not a seed.
+    /// just been admitted: a seed of a claimed mesh or a rooted seed. Fails with
+    /// [`Error::NotSeed`] if `seed` is neither.
     pub fn from_seed(seed: Grant) -> Result<Self, Error> {
         match seed.kind() {
-            GrantKind::Seed { .. } => Ok(Self::rooted(seed)),
+            GrantKind::Seed { .. } | GrantKind::Root { .. } => Ok(Self::rooted(seed)),
             _ => Err(Error::NotSeed),
+        }
+    }
+
+    /// The mesh's owner key: the issuer of its rooted seed (decision 0059), which admits nodes
+    /// with owner adds and signs the owner's requests to a box (decision 0052). `None` for a
+    /// claimed mesh, which has no owner key.
+    pub fn owner(&self) -> Option<OwnerKey> {
+        let seed = self.grants.get(&self.mesh_seed_id())?;
+        match (seed.grant.kind(), seed.grant.issuer()) {
+            (GrantKind::Root { .. }, Issuer::Owner(owner)) => Some(owner),
+            _ => None,
         }
     }
 
@@ -125,16 +159,19 @@ impl GrantSet {
     /// hold.
     ///
     /// A grant is admissible if it belongs to this mesh, its parents are all in the set and
-    /// none is an ancestor of another, its issuer was a member in its causal past (its
-    /// ancestors, resolved on their own), and its kind's own rule holds. For `Add`: the invite
-    /// is for this mesh, the invite's issuer was a member in the causal past, and the token had
-    /// not already admitted a different node there. Admissibility depends only on ancestors,
-    /// which never change, so the order grants arrive in does not matter.
+    /// none is an ancestor of another, its issuer had authority in its causal past (its
+    /// ancestors, resolved on their own), and its kind's own rule holds. The issuer had
+    /// authority if it is a node that was a member there, or, for an owner add, if it is the
+    /// owner key the set's rooted seed names. For `Add`: the invite is for this mesh, the
+    /// invite's issuer was a member in the causal past, and the token had not already admitted
+    /// a different node there. For `Add` and an owner add in a rooted mesh: the subject is not
+    /// the owner key. Admissibility depends only on ancestors, which never change, so the order
+    /// grants arrive in does not matter.
     ///
     /// Errors: [`Error::WrongMesh`], [`Error::MissingParents`] (naming them; insert those
-    /// first), [`Error::RedundantParent`], [`Error::IssuerNotMember`],
-    /// [`Error::InviterNotMember`], [`Error::TokenUsed`], [`Error::RemoveNotSupported`] and
-    /// [`Error::TooLarge`]. On error the set is unchanged.
+    /// first), [`Error::RedundantParent`], [`Error::IssuerNotMember`], [`Error::NotOwner`],
+    /// [`Error::OwnerAsNode`], [`Error::InviterNotMember`], [`Error::TokenUsed`],
+    /// [`Error::RemoveNotSupported`] and [`Error::TooLarge`]. On error the set is unchanged.
     ///
     /// If the set already holds the grant's id with other signature bytes (only the issuer can
     /// make a second valid signature), it keeps the lexicographically lower bytes, so that merge
@@ -196,16 +233,38 @@ impl GrantSet {
         let mut past = above;
         past.extend(grant.parents().iter().copied());
         let view = resolve(self, Some(&past));
-        if !view.members.contains(&grant.issuer()) {
-            return Err(Error::IssuerNotMember);
+        match grant.issuer() {
+            Issuer::Node(node) => {
+                if !view.members.contains(&node) {
+                    return Err(Error::IssuerNotMember);
+                }
+            }
+            // The seed is in every grant's causal past, and with it the owner key.
+            Issuer::Owner(owner) => {
+                if self.owner() != Some(owner) {
+                    return Err(Error::NotOwner);
+                }
+            }
         }
         match grant.kind() {
-            GrantKind::Seed { .. } => return Err(Error::WrongMesh),
-            GrantKind::Add { subject, invite } => self.check_add(&view, subject, invite)?,
+            GrantKind::Seed { .. } | GrantKind::Root { .. } => return Err(Error::WrongMesh),
+            GrantKind::Add { subject, invite } => {
+                self.check_subject(subject)?;
+                self.check_add(&view, subject, invite)?;
+            }
+            GrantKind::OwnerAdd { subject } => self.check_subject(subject)?,
             // Rung 4: the removal rule goes here, judged on `view` like `Add`.
             GrantKind::Remove { .. } => return Err(Error::RemoveNotSupported),
         }
         Ok(depth)
+    }
+
+    /// The owner is never a node: no grant admits the owner key (decision 0059).
+    fn check_subject(&self, subject: &NodeId) -> Result<(), Error> {
+        match self.owner() {
+            Some(owner) if owner.as_bytes() == subject.as_bytes() => Err(Error::OwnerAsNode),
+            _ => Ok(()),
+        }
     }
 
     /// The rule for an `Add` of `subject` with `invite`, judged against `view`.
@@ -303,6 +362,7 @@ impl GrantSet {
         if view.members.contains(&subject) {
             return Err(Error::AlreadyMember);
         }
+        self.check_subject(&subject)?;
         self.check_add(&view, &subject, invite)?;
         let parents: Vec<GrantId> = self.heads.iter().copied().collect();
         let kind = GrantKind::Add {
@@ -310,6 +370,27 @@ impl GrantSet {
             invite: invite.clone(),
         };
         let grant = Grant::sign(key, self.mesh, &parents, &kind)?;
+        self.insert(grant.clone())?;
+        Ok(grant)
+    }
+
+    /// Admits `subject` on the owner's word (decision 0059): signs an owner add with `owner`,
+    /// whose parents are the current heads, inserts it, and returns it for spreading. No invite
+    /// and no member is needed.
+    ///
+    /// Fails, leaving the set unchanged, if `owner` is not the owner key this set's rooted seed
+    /// names ([`Error::NotOwner`]; always, in a claimed mesh), `subject` is the owner key
+    /// ([`Error::OwnerAsNode`]), or `subject` is already a member ([`Error::AlreadyMember`]).
+    pub fn admit_as_owner(&mut self, owner: &OwnerSecret, subject: NodeId) -> Result<Grant, Error> {
+        if self.owner() != Some(owner.owner_key()) {
+            return Err(Error::NotOwner);
+        }
+        self.check_subject(&subject)?;
+        if resolve(self, None).members.contains(&subject) {
+            return Err(Error::AlreadyMember);
+        }
+        let parents: Vec<GrantId> = self.heads.iter().copied().collect();
+        let grant = Grant::owner_add(owner, self.mesh, &parents, subject)?;
         self.insert(grant.clone())?;
         Ok(grant)
     }

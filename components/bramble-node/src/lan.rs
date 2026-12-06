@@ -9,7 +9,11 @@
 //! - **joining** with an invite: every box that says it is of the invite's mesh, so a newcomer
 //!   joins without being given an address;
 //! - **a member**: every box that says it is of its mesh and is a member it holds no link to, so
-//!   a box restarted with no configured peers finds its mesh again.
+//!   a box restarted with no configured peers finds its mesh again;
+//! - **a member of a rooted mesh** (decision 0059): also a box that says it is of its mesh and is
+//!   not a member it knows, once for what it says: boxes admitted by one owner key that never met
+//!   are one mesh before they meet, and learn it on the link. A box that links and is still no
+//!   member is not dialed again until it says something new.
 //!
 //! An unclaimed box, or a box of another mesh, is shown and never dialed. Links prove node ids
 //! (decision 0021), and admission is the members' as before: a box that says a mesh it is not a
@@ -57,6 +61,8 @@ pub enum Change {
 #[derive(Clone, Debug, Default)]
 pub struct Lan {
     heard: BTreeMap<NodeId, Heard>,
+    /// The boxes that are not members dialed as a rooted mesh's, with what they said then.
+    strangers: BTreeMap<NodeId, Heard>,
 }
 
 impl Lan {
@@ -94,23 +100,39 @@ impl Lan {
 
     /// The addresses to dial, in order of node id: while `joining` a mesh, every box heard that
     /// says it is of that mesh; as a member of `mesh`, every box heard that says it is of it and
-    /// is one of `members` with no link (`linked`); otherwise none.
+    /// is one of `members` with no link (`linked`), and if the mesh is `rooted` (decision 0059),
+    /// every other box heard that says it is of it with no link, once for what it says;
+    /// otherwise none.
     pub fn to_dial(
-        &self,
+        &mut self,
         mesh: Option<MeshId>,
+        rooted: bool,
         joining: Option<MeshId>,
         members: &BTreeSet<NodeId>,
         linked: impl Fn(&NodeId) -> bool,
     ) -> Vec<SocketAddr> {
-        self.heard
-            .values()
-            .filter(|h| match (mesh, joining) {
-                (Some(m), _) => h.mesh == Some(m) && members.contains(&h.node) && !linked(&h.node),
+        let mut out = Vec::new();
+        for h in self.heard.values() {
+            let dial = match (mesh, joining) {
+                (Some(m), _) if h.mesh == Some(m) && !linked(&h.node) => {
+                    if members.contains(&h.node) {
+                        true
+                    } else if rooted && self.strangers.get(&h.node) != Some(h) {
+                        self.strangers.insert(h.node, *h);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                (Some(_), _) => false,
                 (None, Some(j)) => h.mesh == Some(j),
                 (None, None) => false,
-            })
-            .map(|h| h.address)
-            .collect()
+            };
+            if dial {
+                out.push(h.address);
+            }
+        }
+        out
     }
 
     /// The boxes heard now.
@@ -165,18 +187,58 @@ mod tests {
         let nine = Some(MeshId::from_bytes([9; 32]));
         let none = BTreeSet::new();
         // Unclaimed and not joining: nobody.
-        assert!(lan.to_dial(None, None, &none, |_| false).is_empty());
+        assert!(lan.to_dial(None, false, None, &none, |_| false).is_empty());
         // Joining mesh 9: both boxes that say it, whatever their order.
-        let mut joining = lan.to_dial(None, nine, &none, |_| false);
+        let mut joining = lan.to_dial(None, false, nine, &none, |_| false);
         joining.sort();
         assert_eq!(joining, vec![at(2), at(3)]);
         // A member of mesh 9: members only, and only those without a link.
         let members = BTreeSet::from([node(2), node(3)]);
         assert_eq!(
-            lan.to_dial(nine, None, &members, |n| *n == node(2)),
+            lan.to_dial(nine, false, None, &members, |n| *n == node(2)),
             vec![at(3)]
         );
         let only_two = BTreeSet::from([node(2)]);
-        assert_eq!(lan.to_dial(nine, None, &only_two, |_| false), vec![at(2)]);
+        assert_eq!(
+            lan.to_dial(nine, false, None, &only_two, |_| false),
+            vec![at(2)]
+        );
+    }
+
+    /// A member of a rooted mesh (decision 0059) also dials a box that says its mesh and is not a
+    /// member it knows, once for what that box says.
+    #[test]
+    fn a_rooted_mesh_dials_a_stranger_of_its_mesh_once() {
+        let mut lan = Lan::default();
+        lan.take(vec![
+            Change::Found(heard(2, Some(9))),
+            Change::Found(heard(3, Some(9))),
+            Change::Found(heard(4, Some(8))),
+        ]);
+        let at = |n: u8| SocketAddr::from(([10, 0, 0, n], 7000));
+        let nine = Some(MeshId::from_bytes([9; 32]));
+        let members = BTreeSet::from([node(2)]);
+        // A claimed mesh: members only, as before.
+        assert_eq!(
+            lan.to_dial(nine, false, None, &members, |_| false),
+            vec![at(2)]
+        );
+        // A rooted mesh: box 3 too, which is no member here yet; box 4 says another mesh.
+        assert_eq!(
+            lan.to_dial(nine, true, None, &members, |_| false),
+            vec![at(2), at(3)]
+        );
+        // Box 3 linked, synced and is still no member: not again, until it says something new.
+        assert_eq!(
+            lan.to_dial(nine, true, None, &members, |_| false),
+            vec![at(2)]
+        );
+        let mut moved = heard(3, Some(9));
+        moved.address = SocketAddr::from(([10, 0, 0, 33], 7000));
+        lan.take(vec![Change::Found(moved)]);
+        assert_eq!(
+            lan.to_dial(nine, true, None, &members, |_| false),
+            vec![at(2), moved.address]
+        );
     }
 }

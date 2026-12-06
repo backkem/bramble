@@ -5,9 +5,9 @@
 //! # One connection
 //!
 //! ```text
-//!   idle â”€â”€first byteâ”€â”€â–¶ head â”€â”€head readâ”€â”€â–¶ (room) â”€â”€â–¶ body (a PUT) â”€â”€â–¶ asked â”€â”€â–¶ writing â”€â”
-//!     â–²                                                     â”‚            the store answers   â”‚
-//!     â””â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€ keep-alive: the next request â”€â”€â”´â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”˜
+//!   idle ──first byte──▶ head ──head read──▶ (room) ──▶ body (a PUT) ──▶ asked ──▶ writing ─┐
+//!     ▲                                                     │            the store answers   │
+//!     └───────────────────── keep-alive: the next request ──┴────────────────────────────────┘
 //! ```
 //!
 //! A connection is read only when the interface asks the glue for bytes
@@ -36,13 +36,15 @@
 //! is over). When the node stops, every request not yet answered is answered `503` and every
 //! connection is closed.
 
-use std::collections::BTreeMap;
-use std::net::SocketAddr;
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{IpAddr, SocketAddr};
 
+use bramble_access::{self as access, Act, Reach, Seen, Signer, Who};
 use bramble_gossip::Time;
+use bramble_membership::OwnerKey;
 
 use crate::host::Effect;
-use crate::http::{self, MAX_HEAD, Parsed, Response};
+use crate::http::{self, Head, MAX_HEAD, Parsed, Response};
 use crate::lines::event_line;
 use crate::objects::ClientOp;
 use crate::s3::{self, Answer, Method, Request};
@@ -86,6 +88,8 @@ enum Phase {
 
 struct Client {
     remote: SocketAddr,
+    /// Where it came from: the LAN, or this box's app network.
+    reach: Reach,
     buf: Vec<u8>,
     /// How much of `buf` was searched for the end of a head.
     scanned: usize,
@@ -106,12 +110,26 @@ struct Client {
     asked: (String, String),
 }
 
+/// A request for desired state, for the apps consumer (decision 0052): what `app-apply`,
+/// `app-delete` and `app-status` ask on a box's console.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Desire {
+    /// `PUT /_apps/<name>`: the Deployment's text, as sent; `name` is the one the path gave.
+    Apply { name: String, text: Vec<u8> },
+    /// `DELETE /_apps/<name>`.
+    Delete(String),
+    /// `GET /_apps/<name>`.
+    Status(String),
+}
+
 /// What one call of [`Clients`] asks of the host: effects for the glue, and requests for the
 /// store consumer, each with the token its answer will carry.
 #[derive(Default)]
 pub(crate) struct Out {
     pub(crate) effects: Vec<Effect>,
     pub(crate) asks: Vec<(u64, ClientOp)>,
+    /// Requests for the apps consumer: desired state, by token.
+    pub(crate) desires: Vec<(u64, Desire)>,
 }
 
 /// Every client connection of the store interface.
@@ -124,10 +142,26 @@ pub(crate) struct Clients {
     /// How many of [`MAX_BODIES`] are taken.
     rooms: usize,
     max_object: u32,
+    /// The box's wall clock, in ms since the Unix epoch: what a signature's date is held to.
+    wall: fn() -> u64,
+    /// The owner key the mesh's seed names, as the host last told it.
+    owner: Option<OwnerKey>,
+    /// The keys of this box's replicas, as the host last told them: by id, the secret and the
+    /// bucket it is for.
+    keys: BTreeMap<String, (String, String)>,
+    /// The signatures of writes taken within the window, so that none is taken twice.
+    seen: Seen,
+    /// The addresses a signed request may name: this box's.
+    addressed: BTreeSet<IpAddr>,
 }
 
+/// The most signatures of writes the interface remembers at once ([`Seen`]): 4,096 of about
+/// 50 bytes each.
+pub const MAX_SEEN: usize = 4_096;
+
 impl Clients {
-    pub(crate) fn new(max_object: u32) -> Clients {
+    /// The interface of a box whose wall clock is `wall`, started now by that clock.
+    pub(crate) fn new(max_object: u32, wall: fn() -> u64) -> Clients {
         Clients {
             clients: BTreeMap::new(),
             next: 1,
@@ -135,18 +169,109 @@ impl Clients {
             next_token: 1,
             rooms: 0,
             max_object,
+            wall,
+            owner: None,
+            keys: BTreeMap::new(),
+            seen: Seen::new(wall(), MAX_SEEN),
+            addressed: BTreeSet::new(),
         }
     }
 
-    /// A connection from `remote` was accepted.
-    /// A connection from `remote` was accepted; `refused` says why it may not be served, if it
-    /// may not (a device on the app network outside this box's subnet): it is answered
-    /// `403 AccessDenied` and closed.
+    /// The owner key the mesh's seed names now (none while unclaimed, or for a mesh without
+    /// an owner), and the keys of the replicas the box runs now.
+    /// The addresses a signed request may name in its `Host`: this box's own.
+    pub(crate) fn addressed(mut self, addressed: BTreeSet<IpAddr>) -> Clients {
+        self.addressed = addressed;
+        self
+    }
+
+    pub(crate) fn set_keys(
+        &mut self,
+        owner: Option<OwnerKey>,
+        keys: BTreeMap<String, (String, String)>,
+    ) {
+        self.owner = owner;
+        self.keys = keys;
+    }
+
+    /// Who signed `head`, and whether they may do what `request` asks from `reach`
+    /// (decision 0052): the answer that refuses it, if not. A write's signature, or one that
+    /// changes desired state, is taken once.
+    fn authorize(&mut self, head: &Head, request: &Request, reach: Reach) -> Result<(), Response> {
+        let fields: Vec<(&str, &[u8])> = head
+            .fields
+            .iter()
+            .map(|(n, v)| (n.as_str(), v.as_slice()))
+            .collect();
+        let signed = access::Request {
+            method: &head.method,
+            target: &head.target,
+            fields: &fields,
+        };
+        let refuse = |status, code: &str, message: &str| {
+            let mut r = s3::error(status, code, message, request.method == Method::Head);
+            r.close = request.length > 0 || !request.keep_alive;
+            r
+        };
+        let refused = |refusal: access::Refusal| {
+            refuse(refusal.status(), refusal.code(), &refusal.to_string())
+        };
+        let now = (self.wall)();
+        let keys = &self.keys;
+        let secret = |id: &str| keys.get(id).map(|(secret, _)| secret.as_str());
+        let who = match access::signer(&signed, now, self.owner.as_ref(), secret) {
+            Err(refusal) => return Err(refused(refusal)),
+            Ok(Some(Signer::Owner)) => Who::Owner,
+            Ok(Some(Signer::Key(id))) => match keys.get(&id) {
+                Some((_, bucket)) => Who::App { bucket },
+                None => return Err(refused(access::Refusal::UnknownKey)),
+            },
+            Ok(Some(_)) => return Err(refused(access::Refusal::UnknownKey)),
+            Ok(None) => Who::Anyone,
+        };
+        // A signature holds for the address it names (`Host`, signed): it must be this box's,
+        // or a request signed for one box could be sent to another. A name is taken as it is.
+        if who != Who::Anyone
+            && let Some(ip) = host_ip(head)
+            && !self.addressed.contains(&ip)
+        {
+            let why = "the request was signed for another address than this box's";
+            return Err(refuse(403, "AccessDenied", why));
+        }
+        // The bucket, and the key within it (for a listing, its prefix).
+        let whole = std::str::from_utf8(&request.key).unwrap_or_default();
+        let (bucket, key) = whole.split_once('/').unwrap_or((whole, ""));
+        let act = match request.method {
+            Method::Get | Method::Head | Method::List => Act::Read { bucket, key },
+            Method::Put | Method::Delete => Act::Write { bucket, key },
+            Method::Apply | Method::AppDelete | Method::AppStatus => Act::Desire,
+        };
+        if !access::allows(who, reach, act) {
+            let why = match (who, act) {
+                (Who::Anyone, Act::Desire) => "desired state is the owner's: sign as the owner",
+                (Who::Anyone, Act::Write { .. }) => {
+                    "a write needs the owner's signature or an app's"
+                }
+                (Who::Anyone, _) => "a request from the app network needs its app's signature",
+                (Who::App { .. }, Act::Desire) => "desired state is the owner's",
+                _ => "this app's key is for its own bucket only",
+            };
+            return Err(refuse(403, "AccessDenied", why));
+        }
+        if !matches!(act, Act::Read { .. }) {
+            self.seen.take(&signed, now).map_err(refused)?;
+        }
+        Ok(())
+    }
+
+    /// A connection from `remote`, on the LAN or this box's app network (`reach`), was
+    /// accepted; `refused` says why it may not be served, if it may not (a device on the app
+    /// network outside this box's subnet): it is answered `403 AccessDenied` and closed.
     pub(crate) fn accepted(
         &mut self,
         now: Time,
         remote: SocketAddr,
-        refused: Option<String>,
+        (reach, refused): (Reach, Option<String>),
         out: &mut Out,
     ) -> ClientId {
         let id = self.next;
@@ -169,6 +294,7 @@ impl Clients {
             id,
             Client {
                 remote,
+                reach,
                 buf: Vec::new(),
                 scanned: 0,
                 phase: Phase::Idle,
@@ -397,9 +523,13 @@ impl Clients {
             Parsed::Invalid(why) => return self.fail(now, id, 400, "InvalidRequest", why, out),
         };
         c.asked = (head.method.clone(), head.target.clone());
+        let reach = c.reach;
         match s3::request(&head, self.max_object) {
             Err(response) => self.respond(now, id, response, out),
-            Ok(request) => self.start(now, id, request, out),
+            Ok(request) => match self.authorize(&head, &request, reach) {
+                Err(response) => self.respond(now, id, response, out),
+                Ok(()) => self.start(now, id, request, out),
+            },
         }
     }
 
@@ -409,9 +539,9 @@ impl Clients {
             return;
         };
         let holds = match request.method {
-            Method::Put => request.length > 0,
+            Method::Put | Method::Apply => request.length > 0,
             Method::Get | Method::List => true,
-            Method::Head | Method::Delete => false,
+            Method::Head | Method::Delete | Method::AppDelete | Method::AppStatus => false,
         };
         if holds {
             if self.rooms >= MAX_BODIES {
@@ -432,7 +562,7 @@ impl Clients {
         };
         let key = request.key.clone();
         match request.method {
-            Method::Put => {
+            Method::Put | Method::Apply => {
                 if request.expect && request.length > c.buf.len() as u64 {
                     c.writes += 1;
                     out.effects.push(Effect::ClientWrite {
@@ -452,7 +582,27 @@ impl Clients {
                 Some(list) => self.ask(id, request, ClientOp::List(list), out),
                 None => self.fail(now, id, 400, "InvalidRequest", "a listing without one", out),
             },
+            Method::AppDelete => {
+                let op = Desire::Delete(String::from_utf8_lossy(&key).into_owned());
+                self.ask_desire(id, request, op, out);
+            }
+            Method::AppStatus => {
+                let op = Desire::Status(String::from_utf8_lossy(&key).into_owned());
+                self.ask_desire(id, request, op, out);
+            }
         }
+    }
+
+    /// Hands a request for desired state to the apps consumer, under a token of its own.
+    fn ask_desire(&mut self, id: ClientId, request: Request, op: Desire, out: &mut Out) {
+        let Some(c) = self.clients.get_mut(&id) else {
+            return;
+        };
+        let token = self.next_token;
+        self.next_token += 1;
+        self.tokens.insert(token, id);
+        c.phase = Phase::Asked(request);
+        out.desires.push((token, op));
     }
 
     /// Moves body bytes from `id`'s buffer; a whole body is checked and handed to the store.
@@ -482,6 +632,10 @@ impl Clients {
         }
         match s3::check_body(&request, &body) {
             Err(response) => self.respond(now, id, response, out),
+            Ok(()) if request.method == Method::Apply => {
+                let name = String::from_utf8_lossy(&request.key).into_owned();
+                self.ask_desire(id, request, Desire::Apply { name, text: body }, out);
+            }
             Ok(()) => {
                 let op = ClientOp::Put {
                     key: request.key.clone(),
@@ -581,6 +735,20 @@ impl Clients {
 }
 
 /// When `c`'s phase runs out, in ms.
+/// The address a request's `Host` names, if it names one (`10.0.0.1:8080`, `[fd00::1]:8080`,
+/// or either without a port); `None` for a name or for no `Host`.
+fn host_ip(head: &Head) -> Option<IpAddr> {
+    let host = std::str::from_utf8(head.one("host").ok()??).ok()?.trim();
+    if let Ok(at) = host.parse::<SocketAddr>() {
+        return Some(at.ip());
+    }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.parse::<IpAddr>().ok()
+}
+
 fn deadline(c: &Client) -> Option<u64> {
     let limit = match c.phase {
         Phase::Idle => IDLE,
