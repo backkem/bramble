@@ -410,6 +410,8 @@ dependencies = [
  "bramble-box",
  "bramble-membership",
  "bramble-owner",
+ "getrandom 0.4.3",
+ "sha2 0.11.1",
  "socket2",
  "wasmnet-disk",
  "wasmnet-host",

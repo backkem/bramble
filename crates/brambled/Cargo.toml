@@ -21,6 +21,10 @@ socket2.workspace = true
 # admission made from it off the box; a node id from the box's `id`.
 bramble-owner.workspace = true
 bramble-membership.workspace = true
+# The manifest of a release's components, checked by SHA-256 (decision 0066).
+sha2.workspace = true
+# `key new`: an owner key from the operating system's generator (decision 0066).
+getrandom.workspace = true
 
 # The workspace's lints, written out, but for `unsafe_code`: `deny` here, not `forbid`, so that
 # `src/signals.rs`, and only it, may allow it (the system's own calls to catch a stop signal;

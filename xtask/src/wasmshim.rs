@@ -29,7 +29,7 @@ const WASMSHIM_PACKAGE: &str = "wasmshim-linux-node";
 const PROVIDER: (&str, &str) = ("wasmshim-linux-image", "wasmshim_linux_image");
 
 /// The provider's name in compositions: `wasmshim:linux-image`, at `<deps>/wasmshim/linux-image.wasm`.
-const PROVIDER_WAC: (&str, &str) = ("wasmshim", "linux-image");
+pub(crate) const PROVIDER_WAC: (&str, &str) = ("wasmshim", "linux-image");
 
 /// The image a workspace member asks for, and where wasmshim is.
 pub(crate) struct Image {

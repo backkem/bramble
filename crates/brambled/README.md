@@ -5,9 +5,37 @@ node in it, paced by the wall clock, the node's disks kept as files, its edge a 
 to other `brambled` processes over UDP (decisions 0051 and 0053). It holds no protocol logic: it
 reads no byte of a frame or of a file, and no word of a line it routes.
 
+## Install it
+
+A release (decision 0066) is an archive per platform on the repository's GitHub Releases:
+`brambled` and, beside it, `components/`, the components a box reads, with `SHA256SUMS`, their
+manifest. The installers at the repository's root put it in `~/.bramble/bin` (the README's "Try
+it" has the one-liners and the first five minutes). `brambled --version` prints the release, its
+commit and the manifest's SHA-256:
+
+```text
+brambled v0.1.0-preview.1 commit=<40 hex> components=<64 hex>
+```
+
+A release's binary reads `components/` beside itself unless `--components` names another
+directory, and refuses to start unless that `SHA256SUMS` is the one it was released with and each
+component it reads hashes to its line there; each file is read once, and the bytes checked are the
+bytes compiled. A directory named by `--components` is checked against its own `SHA256SUMS` if it
+has one, and read unchecked if it has none; `host ready` ends with `manifest=<64 hex>` or
+`manifest=none` to say which. A build tree's binary (`brambled 0.0.0-dev ...`) reads
+`target/components` by default. A directory read unchecked is as trusted as the program itself.
+
+`crates/brambled/release/` holds what makes a release: `pack.sh` (the components and their
+manifest; the build, with the tag, the commit and the manifest's hash compiled in; the archive and
+its `.sha256`), `components.txt` (which components, checked against `bramble-box` by a unit test),
+`first-five.sh` (the first five minutes, with checks, run against every archive on its own
+platform) and the archive's `README.md`. The workflow is `.github/workflows/release.yml` in the
+public repository.
+
 ## Run a box
 
-Build the components first (`cargo run -p xtask -- build`, see `AGENTS.md`), then:
+From a build tree, build the components first (`cargo run -p xtask -- build`, see `AGENTS.md`),
+then:
 
 ```sh
 cargo run --release -p brambled -- --components target/components --dir boxes/one --box 1
@@ -21,8 +49,6 @@ the node say `leave` first, so the other boxes see it `down` at once (decision 0
 closed console, a log-off or a shutdown is not held for that: the box vanishes, and the others
 see it `down` 15 s after its last beat.
 
-The host runs whatever is in the `--components` directory: it does not check which bytes they
-are, so that directory is as trusted as the program itself.
 The node's lines come back as they are; `host stats` and `host quit` speak to the host.
 
 Several boxes on one machine find each other with nothing typed but their numbers (decision
@@ -57,7 +83,16 @@ and a token; removed when it stops). `brambled ctl <dir>` speaks to it as stdin 
 
 A mesh rooted in an owner key (decisions 0059 and 0064) takes a box with no member inviting it.
 The owner's key is one line, `BRAMBLE-OWNER-SECRET:…`, the file the page's "Expand mesh" dialog
-downloads (or the line it copies, written into a file):
+downloads (or the line it copies, written into a file), or the file `brambled key new` writes:
+
+```sh
+brambled key new owner.key                            # key written file=owner.key mesh=<8 hex>
+```
+
+`key new` takes 32 bytes from the operating system's generator, writes the key's text to a file
+that must not exist yet (a key is never overwritten), readable by its owner only on Unix (on
+Windows the file has its folder's access, and nothing checks it), and prints the mesh's mark,
+never the key. A key from elsewhere:
 
 ```sh
 chmod 600 owner.key                                   # on Unix: refused otherwise, as ssh does

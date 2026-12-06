@@ -323,6 +323,8 @@ fn node_id(hex: &str) -> Option<bramble_membership::NodeId> {
 
 /// `brambled ctl <dir>`: speaks to the box whose directory is `dir`. Lines on stdin go to the
 /// box; its lines come out on stdout; it ends when the box closes the connection or stdin ends.
+/// A box that stops (`host quit`) ends it too: on Windows the box's end of the connection may
+/// be reset rather than closed, which is the same end here.
 pub(crate) fn client(dir: &Path) -> Result<(), String> {
     let stream = connect(dir)?;
     let mut writer = stream
@@ -339,7 +341,18 @@ pub(crate) fn client(dir: &Path) -> Result<(), String> {
     });
     let stdout = std::io::stdout();
     for line in BufReader::new(stream).lines() {
-        let line = line.map_err(|e| format!("the connection: {e}"))?;
+        let line = match line {
+            Ok(line) => line,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) =>
+            {
+                break;
+            }
+            Err(e) => return Err(format!("the connection: {e}")),
+        };
         let mut out = stdout.lock();
         let _ = writeln!(out, "{line}");
         let _ = out.flush();

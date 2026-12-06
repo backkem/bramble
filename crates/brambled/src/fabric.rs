@@ -25,7 +25,7 @@
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -35,6 +35,7 @@ use wasmnet_host::sim::{CaptureOptions, DeviceId, FrameAction, Instantiate, Keep
 use wasmnet_host::wasmtime::component::Component;
 use wasmnet_host::{DeviceConfig, DeviceOptions, Error, Guard, Host, Network, PortRef, SimConfig};
 
+use crate::components::Components;
 use crate::files::Files;
 
 /// What the node and each replica may spend in one virtual instant: the scenarios' budget.
@@ -74,7 +75,7 @@ pub(crate) struct Spec {
 pub(crate) struct Parts {
     switch: Component,
     node: Component,
-    dir: PathBuf,
+    components: Components,
 }
 
 /// Frames the switch sent towards an edge port, taken by the transmit hook: (edge port, bytes).
@@ -108,23 +109,23 @@ pub(crate) fn host() -> Result<Host, String> {
         .map_err(|e| format!("wasmtime host: {e}"))
 }
 
-/// Loads the switch and the composed node from `dir`.
-pub(crate) fn load(host: &Host, dir: &Path) -> Result<Parts, String> {
+/// Loads the switch and the composed node from the components directory, each read once and
+/// checked against its manifest if it has one (decision 0066), then compiled from those bytes.
+pub(crate) fn load(host: &Host, components: &Components) -> Result<Parts, String> {
     let one = |name: &str| {
-        let path = dir.join(name);
-        host.load(&path)
-            .map_err(|e| format!("loading {}: {e}", path.display()))
+        let bytes = components.require(name)?;
+        Component::from_binary(host.engine(), &bytes)
+            .map_err(|e| format!("loading {}: {e}", components.dir().join(name).display()))
     };
     Ok(Parts {
         switch: one("switch.wasm")?,
         node: one("node-bramble-node.wasm")?,
-        dir: dir.to_owned(),
+        components: components.clone(),
     })
 }
 
-/// Builds the box.
-pub(crate) fn build<'h>(host: &'h Host, parts: &Parts, spec: &Spec) -> Result<Fabric<'h>, String> {
-    let fail = |what: &str, e: Error| format!("{what}: {e}");
+/// What `bramble-box` says the box of `spec` is made of (decision 0057).
+fn wiring(spec: &Spec) -> Result<bramble_box::Wiring, String> {
     let place = bramble_box::Place {
         index: spec.n.saturating_sub(1),
         host: spec.n,
@@ -135,7 +136,7 @@ pub(crate) fn build<'h>(host: &'h Host, parts: &Parts, spec: &Spec) -> Result<Fa
     };
     let mut images = bramble_box::images();
     images.extend(spec.images.iter().cloned());
-    let wiring = bramble_box::wiring(
+    bramble_box::wiring(
         &place,
         &bramble_box::Parts {
             store: true,
@@ -148,7 +149,13 @@ pub(crate) fn build<'h>(host: &'h Host, parts: &Parts, spec: &Spec) -> Result<Fa
             ..bramble_box::Parts::default()
         },
     )
-    .map_err(|e| format!("--box {}: {e}", spec.n))?;
+    .map_err(|e| format!("--box {}: {e}", spec.n))
+}
+
+/// Builds the box.
+pub(crate) fn build<'h>(host: &'h Host, parts: &Parts, spec: &Spec) -> Result<Fabric<'h>, String> {
+    let fail = |what: &str, e: Error| format!("{what}: {e}");
+    let wiring = wiring(spec)?;
 
     // The devices' wall clock reads the host's: virtual time 0 is now.
     let epoch = std::time::SystemTime::now()
@@ -176,7 +183,13 @@ pub(crate) fn build<'h>(host: &'h Host, parts: &Parts, spec: &Spec) -> Result<Fa
     network.set_output_defaults(Keep::Newest(64 << 10));
     network.add_extension(Files::new(spec.dir.clone(), wiring.node.clone()));
     let notes = Notes::default();
-    let catalog = resolver(&mut network, host, &parts.dir, &wiring.config, &notes);
+    let catalog = resolver(
+        &mut network,
+        host,
+        &parts.components,
+        &wiring.config,
+        &notes,
+    )?;
 
     // The LAN switch, and the box's two segments.
     let switch_ports = FIRST_EDGE + spec.edges;
@@ -271,23 +284,28 @@ enum Entry {
 
 /// Gives the network a resolver for the catalog names the box's config asks for
 /// (`bramble_box::catalog`: its router, its images' components). Each name's file
-/// (`bramble_box::component_file`) is read from `dir` now, so that a build that rewrites the
+/// (`bramble_box::component_file`) is read from the components directory now, and checked
+/// against its manifest if it has one (decision 0066), so that a build that rewrites the
 /// directory later changes nothing this box runs, and is compiled when a device first needs it
 /// (wasmtime validates it then, and the linker checks its imports when it is instantiated). Any
-/// other name, a file that was missing or one that does not compile is refused: that device's
-/// start fails, not the box. Returns what was read.
+/// other name, a file that is not there or one that does not compile is refused: that device's
+/// start fails, not the box. A file that cannot be read, or that the manifest lists and that is
+/// missing or differs, refuses the box. Returns what was read.
 fn resolver<'h>(
     network: &mut Network<'h>,
     host: &'h Host,
-    dir: &Path,
+    components: &Components,
     config: &BTreeMap<String, String>,
     notes: &Notes,
-) -> Vec<String> {
+) -> Result<Vec<String>, String> {
     let mut entries = BTreeMap::new();
     let mut found = Vec::new();
     for name in bramble_box::catalog(config) {
-        let file = bramble_box::component_file(&name);
-        match file.and_then(|f| std::fs::read(dir.join(f)).ok()) {
+        let bytes = match bramble_box::component_file(&name) {
+            Some(file) => components.read(&file)?,
+            None => None,
+        };
+        match bytes {
             Some(bytes) => {
                 found.push(format!("{name}={}", bytes.len()));
                 entries.insert(name, Entry::Read(bytes));
@@ -322,5 +340,42 @@ fn resolver<'h>(
             instantiate(&component)
         },
     ));
-    found
+    Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    /// A release carries every component a box reads, and nothing else (decision 0066): the
+    /// switch and the node, and each catalog name the box's config asks for.
+    #[test]
+    fn a_release_carries_the_components_a_box_reads() {
+        let spec = Spec {
+            n: 1,
+            dial: Vec::new(),
+            edges: 0,
+            dir: PathBuf::new(),
+            seed: 0,
+            discovery: true,
+            images: Vec::new(),
+        };
+        let wiring = wiring(&spec).expect("box 1's wiring");
+        let mut read: BTreeSet<String> = ["switch.wasm", "node-bramble-node.wasm"]
+            .map(String::from)
+            .into();
+        read.extend(
+            bramble_box::catalog(&wiring.config)
+                .iter()
+                .filter_map(|name| bramble_box::component_file(name)),
+        );
+        let listed: BTreeSet<String> = include_str!("../release/components.txt")
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(String::from)
+            .collect();
+        assert_eq!(listed, read);
+    }
 }

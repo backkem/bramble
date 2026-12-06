@@ -143,3 +143,6 @@ wasmnet-disk = { git = "https://github.com/backkem/wasmnet", rev = "bbb5f7f24e3b
 # hosts on one machine share (`SO_REUSEADDR`) and the multicast interface of the tunnel's socket,
 # which the standard library lacks. Already in the lockfile at this version, as a dependency of others.
 socket2 = { version = "=0.6.5", default-features = false }
+# `brambled key new`: 32 bytes from the operating system's generator, for a new owner key
+# (decision 0066). Already in the lockfile at this version, as a dependency of others.
+getrandom = { version = "=0.4.3", default-features = false }

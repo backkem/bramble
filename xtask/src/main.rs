@@ -13,6 +13,11 @@
 //!                                   everything the tab needs into web/ (`web/README.md`)
 //! ```
 //!
+//! `build --without-image` leaves out the root filesystem image a member asks for (the
+//! terminal's: its programs are downloaded from outside crates.io), wasmshim's provider and the
+//! compositions that need it; every other file is the same bytes. A release of `brambled` is
+//! built so (decision 0066), so that it hangs on no host but crates.io and GitHub.
+//!
 //! Everything lands in `<target>/components/`: `netstack.wasm`, `switch.wasm`, `router.wasm`;
 //! for each of our components, `<package>.wasm`; and for each composition, `node-<name>.wasm`.
 //!
@@ -147,7 +152,8 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let result = match args.as_slice() {
-        ["build"] => build().map(|_| ()),
+        ["build"] => build(Image::Packed).map(|_| ()),
+        ["build", "--without-image"] => build(Image::LeftOut).map(|_| ()),
         ["wit"] => wit(),
         ["web"] => web(),
         _ => Err(USAGE.into()),
@@ -161,8 +167,10 @@ fn main() -> ExitCode {
     }
 }
 
-const USAGE: &str = "usage: cargo run -p xtask -- build | wit | web
+const USAGE: &str = "usage: cargo run -p xtask -- build [--without-image] | wit | web
   build      build wasmnet's netstack, switch and router and our components, compose and validate them
+             (--without-image: no root filesystem image, so nothing downloaded but crates, and no
+             composition that needs one: what a release of brambled holds, decision 0066)
   wit        copy the wasmnet WIT our components use into wit/deps
   web        build, then stage the tab's inputs in web/ (the page itself needs Node 24)";
 
@@ -408,7 +416,19 @@ fn check_tools() -> Result<Vec<String>> {
     Ok(found)
 }
 
-fn build() -> Result<Workspace> {
+/// Whether `build` packs the root filesystem image a member asks for (the terminal's).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Image {
+    /// Packed (its programs downloaded once, checked by SHA-256), its provider built, and every
+    /// composition made.
+    Packed,
+    /// Left out (`--without-image`): nothing is downloaded but crates, and a composition that
+    /// instantiates the image's provider is not made. A release of `brambled` needs none of them
+    /// (decision 0066); every other file is the same bytes as a full build's.
+    LeftOut,
+}
+
+fn build(image: Image) -> Result<Workspace> {
     let mut steps = Steps::new(8);
     println!("xtask build: components for {TARGET}");
 
@@ -512,13 +532,38 @@ fn build() -> Result<Workspace> {
         copy(&from, &deps.join(namespace).join(format!("{name}.wasm")))?;
         built.push(to);
     }
-    wasmshim_image(&ws, &deps, &mut steps)?;
-
     let mut wacs: Vec<PathBuf> = fs::read_dir(ws.root.join("compositions"))?
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.extension() == Some(OsStr::new("wac")))
         .collect();
     wacs.sort();
+    if image == Image::Packed {
+        wasmshim_image(&ws, &deps, &mut steps)?;
+    } else {
+        // The compositions that instantiate the image's provider cannot be made without it.
+        let provider = format!(
+            "new {}:{} ",
+            wasmshim::PROVIDER_WAC.0,
+            wasmshim::PROVIDER_WAC.1
+        );
+        let mut left = Vec::new();
+        for wac in std::mem::take(&mut wacs) {
+            if fs::read_to_string(&wac)?.contains(&provider) {
+                left.push(wac.file_name().map(|n| n.to_string_lossy().into_owned()));
+            } else {
+                wacs.push(wac);
+            }
+        }
+        let left: Vec<String> = left.into_iter().flatten().collect();
+        steps.step(&format!(
+            "no root filesystem image (--without-image): nothing downloaded; left out: {}",
+            if left.is_empty() {
+                "nothing".to_owned()
+            } else {
+                left.join(", ")
+            }
+        ));
+    }
     // wasmnet's own nodes of the apps asked for, read from its checkout as they are.
     wacs.extend(
         ws.wasmnet_apps
@@ -655,7 +700,7 @@ const WEB_COMPONENTS: [(&str, &str); 6] = [
 /// pinned wasmnet checkout. Staged into `web/` (ignored paths); the page is then built and
 /// tested with Node 24 (`web/README.md`).
 fn web() -> Result<()> {
-    let ws = build()?;
+    let ws = build(Image::Packed)?;
     let web = ws.root.join("web");
     println!("xtask web: wasmnet's page simulator with disks (wasm32-unknown-unknown)");
     let wasmnet_target = wasmnet_target(&ws);

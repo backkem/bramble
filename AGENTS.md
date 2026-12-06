@@ -92,8 +92,9 @@ cargo run -p xtask -- build
 # key in nothing they wrote, decision 0064), and three boxes given no address that find each
 # other by a hello on loopback multicast and by mDNS (decision 0054), and three boxes each with
 # its app space (decision 0057): Pages applied through one box's console runs on two, one is
-# killed and the third stands in (about 2.5 min); `bramble-box`'s laws and vectors; and
-# `bramble-disk`'s laws.
+# killed and the third stands in (about 2.5 min); what a release relies on (decision 0066:
+# `key new`, `--version`, components checked against their manifest, a changed one refused);
+# `bramble-box`'s laws and vectors; and `bramble-disk`'s laws.
 cargo test --workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 # The protocol crates and the components also run their tests as wasm, inside wasmtime:
@@ -133,6 +134,37 @@ The `ci` workflow runs all of these but `test:tabs`, `test:signaller` and `test:
 are run by hand when the page's link or its key change; `test:passkey` holds the check that the
 key is never shown on the page. The `pages` workflow, which publishes the page, runs `pnpm test`
 only before it does.
+
+`brambled`'s releases (decision 0066), when `crates/brambled`, `crates/brambled/release/`, the
+installers (`install.sh`, `install.ps1`) or `.github/workflows/release.yml` change. The `release`
+workflow does it all on a tag, for five targets each on its own platform, and on a manual run,
+which releases nothing: run it by hand from the Actions tab before tagging. Locally, in a Linux
+environment with `musl-tools` (for `musl-gcc`), `python3` and `dash`, and `wasm-tools` and `wac`
+as above:
+
+```sh
+# Builds with `xtask build --without-image` (no terminal image, nothing fetched but crates),
+# prints the manifest's SHA-256; with a full build's directory as a second argument it builds
+# nothing, and gives the same manifest.
+sh crates/brambled/release/pack.sh components dist/components
+for t in v0.0.1-test.1 v0.0.1-test.2; do
+  sh crates/brambled/release/pack.sh archive $t x86_64-unknown-linux-musl dist/components dist/out
+done
+# The first five minutes against an archive, unpacked: three boxes, one mesh, a value read across.
+(mkdir -p dist/five && cd dist/five && tar -xzf ../out/brambled-v0.0.1-test.1-x86_64-unknown-linux-musl.tar.gz \
+  && sh ../../crates/brambled/release/first-five.sh brambled-v0.0.1-test.1-x86_64-unknown-linux-musl run)
+# install.sh against the two releases served on loopback: installed through a pipe, updated, a
+# wrong checksum, an archive of another shape, an unknown platform and an unreadable API refused
+# in words, half the script doing nothing.
+sh crates/brambled/release/check-install.sh install.sh dist/out v0.0.1-test.1 v0.0.1-test.2 dist/inst
+shellcheck install.sh crates/brambled/release/*.sh
+```
+
+On Windows, `install.ps1` against two archives laid out as local files (a `.zip` of
+`brambled-<tag>-x86_64-pc-windows-msvc/` with `brambled.exe` built with the release's three
+variables, `components/` and its manifest, and a `.sha256` beside it), into a directory of its own
+(nothing installed elsewhere, no `Path` changed):
+`powershell -ExecutionPolicy Bypass -File crates\brambled\release\check-install.ps1 -Script install.ps1 -Archives <dir> -One <tag 1> -Two <tag 2> -Work <dir>`.
 
 The seeded simulator, the scenario tests on wasmnet and the measures that the decision records
 cite are kept in the development tree and are not part of these checks yet

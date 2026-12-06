@@ -8,7 +8,13 @@
 //!          [--discovery mdns|off] [--image <image>=<value>]... [--ctl <ip:port>] [--daemon]
 //! brambled ctl <box dir>
 //! brambled ctl <box dir> enter <key file>
+//! brambled key new <key file>
+//! brambled --version
 //! ```
+//!
+//! `--components` defaults to `components/` beside the executable for a release's binary,
+//! checked against the manifest the release was built with, and to `target/components` for a
+//! build tree's (`components`, decision 0066).
 //!
 //! The box is what `bramble-box` says a box is (decision 0057): its node at `10.0.0.<N>/24`
 //! with its store interface, its layer 7 router and its app space, its system and app
@@ -41,10 +47,12 @@
 //! and types `enter` with it (decision 0064). The secret never reaches the box's process; the tool
 //! reads it on the box's machine.
 
+mod components;
 mod ctl;
 mod edge;
 mod fabric;
 mod files;
+mod key;
 mod pace;
 mod signals;
 
@@ -71,6 +79,14 @@ fn main() {
                     .to_owned(),
             ),
         },
+        Some("key") => match (argv.next().as_deref(), argv.next(), argv.next()) {
+            (Some("new"), Some(file), None) => key::new(&PathBuf::from(file)),
+            _ => Err("usage: brambled key new <key file>".to_owned()),
+        },
+        Some("--version") if argv.next().is_none() => {
+            println!("{}", components::version());
+            Ok(())
+        }
         _ => run(),
     };
     if let Err(message) = result {
@@ -81,7 +97,8 @@ fn main() {
 
 /// The command line.
 struct Args {
-    components: PathBuf,
+    /// `--components`; `None`: the default (`components::Components::open`).
+    components: Option<PathBuf>,
     dir: Option<PathBuf>,
     n: u8,
     listen: SocketAddr,
@@ -102,7 +119,7 @@ struct Args {
 fn args() -> Result<Args, String> {
     let loopback = SocketAddr::from(([127, 0, 0, 1], 0));
     let mut args = Args {
-        components: PathBuf::from("target/components"),
+        components: None,
         dir: None,
         n: 0,
         listen: loopback,
@@ -119,7 +136,7 @@ fn args() -> Result<Args, String> {
     while let Some(flag) = it.next() {
         let mut value = || it.next().ok_or(format!("{flag} needs a value"));
         match flag.as_str() {
-            "--components" => args.components = PathBuf::from(value()?),
+            "--components" => args.components = Some(PathBuf::from(value()?)),
             "--dir" => args.dir = Some(PathBuf::from(value()?)),
             "--box" => args.n = value()?.parse().map_err(|_| "--box: 1 to 99")?,
             "--listen" => args.listen = value()?.parse().map_err(|_| "--listen: ip:port")?,
@@ -178,6 +195,9 @@ fn os_seed() -> u64 {
 
 fn run() -> Result<(), String> {
     let args = args()?;
+    // The components first: a release whose components are not its own refuses before anything
+    // else is made (decision 0066).
+    let components = components::Components::open(args.components)?;
     let dir = args.dir.ok_or("--dir: the box's directory is needed")?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("making {}: {e}", dir.display()))?;
     let started = Instant::now();
@@ -197,7 +217,7 @@ fn run() -> Result<(), String> {
         .map_err(|e| format!("binding {}: {e}", args.listen))?;
 
     let host = fabric::host()?;
-    let parts = fabric::load(&host, &args.components)?;
+    let parts = fabric::load(&host, &components)?;
     let loaded = started.elapsed();
     let spec = fabric::Spec {
         n: args.n,
@@ -230,7 +250,7 @@ fn run() -> Result<(), String> {
     signals::running();
 
     println!(
-        "host ready box={} listen={} peers={} hello={} ctl={} load-ms={} components={}",
+        "host ready box={} listen={} peers={} hello={} ctl={} load-ms={} components={} manifest={}",
         args.n,
         edge.local(),
         args.peers.len(),
@@ -239,6 +259,7 @@ fn run() -> Result<(), String> {
         ctl.address(),
         loaded.as_millis(),
         box_.catalog.join(","),
+        components.manifest(),
     );
     let result = pace::run(&mut box_, &edge, &ctl, &receiver, &inputs);
     ctl.close();

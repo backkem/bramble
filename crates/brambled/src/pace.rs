@@ -122,6 +122,14 @@ fn receive(inputs: &Receiver<Input>, stopping: Option<&Stopping>) -> Received {
     }
 }
 
+/// A console line as typed: without trailing white space, and without the byte order mark that
+/// Windows PowerShell puts before what it pipes to a program when its output encoding is UTF-8
+/// with one (`"host quit" | brambled ctl <dir>`; decision 0066).
+fn typed(line: &str) -> &str {
+    let line = line.trim_end();
+    line.strip_prefix('\u{feff}').unwrap_or(line)
+}
+
 /// One line of the console: on stdout, and to every `ctl` client.
 fn say(ctl: &Ctl, line: &str) {
     let mut out = std::io::stdout().lock();
@@ -165,7 +173,7 @@ pub(crate) fn run(
                     net.add_op(Op::inject(from, bytes), Placement::StartOf(t))
                         .map_err(|e| format!("injecting a frame: {e}"))?;
                 }
-                Input::Line(line) => match line.trim_end() {
+                Input::Line(line) => match typed(&line) {
                     "host quit" => quit = true,
                     "host stats" => say(ctl, &stats.line(start.elapsed())),
                     "" => {}
@@ -294,5 +302,20 @@ pub(crate) fn run(
             pending.push(input);
             pending.extend(inputs.try_iter());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::typed;
+
+    #[test]
+    fn a_line_is_read_as_typed() {
+        assert_eq!(typed("host quit"), "host quit");
+        assert_eq!(typed("host quit \r"), "host quit");
+        assert_eq!(typed("\u{feff}host quit"), "host quit");
+        assert_eq!(typed("\u{feff}"), "");
+        // Only a mark at the start is the shell's; one inside a line is the line's.
+        assert_eq!(typed("put a \u{feff}b"), "put a \u{feff}b");
     }
 }

@@ -1,4 +1,6 @@
 /target/
+# Release archives made by crates/brambled/release/pack.sh (decision 0066).
+/dist/
 *.wasm
 *.exe
 .DS_Store

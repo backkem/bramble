@@ -1,0 +1,207 @@
+name: release
+
+# Releases of `brambled` (decision 0066). On a tag `v<major>.<minor>.<patch>[-<pre-release>]`: the
+# components are built once, `brambled` is built for five targets with that one set of
+# components, each archive is unpacked and its first five minutes run on its own platform, the
+# archives are attested, and a pre-release is made with them. A manual run does all of it but the
+# attestation and the release, and keeps the archives as the run's artifacts (named `dev-<commit>`),
+# so the workflow can be tried before any tag.
+#
+# Each job asks for only what it needs: `contents: write` only to make the release, `id-token` and
+# `attestations` only to attest. The release is made with `gh`, which the runner has.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # The components a box reads, built once: WebAssembly, the same bytes for every platform. The
+  # manifest's SHA-256 is this job's output; every build job checks its copy against it.
+  components:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    outputs:
+      manifest: ${{ steps.pack.outputs.manifest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # No cache in a release: every build starts from the lockfile and nothing else.
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          rustflags: ""
+          build-warnings: ""
+          cache: false
+      - uses: cargo-bins/cargo-binstall@4d49f1d1ac88532b821c23d8f99c7ead3753d536 # v1.29.0
+      - name: wasm-tools and wac, at the versions AGENTS.md names
+        run: cargo binstall --no-confirm --locked wasm-tools@1.261.0 wac-cli@0.12.0
+      # `xtask build --without-image`, validated: no terminal image, which a release does not
+      # hold, so nothing is fetched but crates (the image's programs come from other hosts). The
+      # files it makes are the same bytes as a full build's.
+      - name: The components a box reads, built, and their manifest
+        id: pack
+        run: |
+          manifest=$(sh crates/brambled/release/pack.sh components dist/components)
+          echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
+          cat dist/components/SHA256SUMS
+          echo "manifest SHA-256: $manifest"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: components
+          path: dist/components/
+          if-no-files-found: error
+
+  # brambled for each target, each built and run on a runner of its own platform.
+  build:
+    needs: components
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-24.04
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+          - target: x86_64-apple-darwin
+            os: macos-15-intel
+          - target: aarch64-apple-darwin
+            os: macos-15
+          - target: x86_64-pc-windows-msvc
+            os: windows-2025
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Windows' runner checks text out with CRLF line ends by default; the scripts and the list of
+      # components are read with LF, as committed.
+      - name: Line ends as committed
+        if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          target: ${{ matrix.target }}
+          rustflags: ""
+          build-warnings: ""
+          cache: false
+      # wasmtime's build compiles a little C: for a static musl binary, with musl's compiler.
+      - name: musl's compiler
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: components
+          path: dist/components
+      - name: The release's name
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/*) tag="$GITHUB_REF_NAME" ;;
+            *) tag="dev-${GITHUB_SHA:0:7}" ;;
+          esac
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+      # Checks the components against the manifest hash the components job published, builds
+      # brambled with the tag, the commit and that hash in it, and packs the archive.
+      - name: Build and pack
+        env:
+          BRAMBLE_COMPONENTS_SHA256: ${{ needs.components.outputs.manifest }}
+        run: sh crates/brambled/release/pack.sh archive "$TAG" "${{ matrix.target }}" dist/components dist/out
+      # The archive as a person gets it: unpacked into a directory of its own and run from there,
+      # three boxes, one mesh, a value read across, each stopped.
+      - name: The first five minutes, from the archive
+        run: |
+          mkdir -p try
+          cd try
+          case "${{ matrix.target }}" in
+            *-windows-*) 7z x "../dist/out/brambled-$TAG-${{ matrix.target }}.zip" > /dev/null ;;
+            *) tar -xzf "../dist/out/brambled-$TAG-${{ matrix.target }}.tar.gz" ;;
+          esac
+          sh ../crates/brambled/release/first-five.sh "brambled-$TAG-${{ matrix.target }}" five
+      - name: The first five minutes' logs
+        if: failure()
+        run: tail -n 50 try/five/*.log || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: brambled-${{ matrix.target }}
+          path: dist/out/
+          if-no-files-found: error
+
+  # Signed build provenance for every archive, through Sigstore: checked with
+  # `gh attestation verify <archive> --repo <this repository>`. Tags only. No checkout, no build.
+  attest:
+    needs: [components, build]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: brambled-*
+          path: dist
+          merge-multiple: true
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/*.zip
+
+  # The pre-release, with every archive and its checksum. Tags only.
+  release:
+    needs: [components, build, attest]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: brambled-*
+          path: dist
+          merge-multiple: true
+      # Five archives, each whole, each with the components the components job built.
+      - name: Check the archives
+        working-directory: dist
+        env:
+          MANIFEST: ${{ needs.components.outputs.manifest }}
+        run: |
+          set -eu
+          case "$GITHUB_REF_NAME" in
+            v[0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "not a release tag: $GITHUB_REF_NAME" >&2; exit 1 ;;
+          esac
+          ls -l
+          [ "$(ls *.tar.gz *.zip | wc -l)" -eq 5 ] || { echo "not five archives" >&2; exit 1; }
+          for sum in *.sha256; do sha256sum -c "$sum"; done
+          for a in *.tar.gz; do
+            got=$(tar -xOzf "$a" "${a%.tar.gz}/components/SHA256SUMS" | sha256sum | cut -d' ' -f1)
+            [ "$got" = "$MANIFEST" ] || { echo "$a: its components are not the ones built" >&2; exit 1; }
+          done
+          for a in *.zip; do
+            got=$(unzip -p "$a" "${a%.zip}/components/SHA256SUMS" | sha256sum | cut -d' ' -f1)
+            [ "$got" = "$MANIFEST" ] || { echo "$a: its components are not the ones built" >&2; exit 1; }
+          done
+      - name: Make the pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME"
+          --repo "$GITHUB_REPOSITORY"
+          --verify-tag
+          --prerelease
+          --title "brambled $GITHUB_REF_NAME"
+          --generate-notes
+          dist/*.tar.gz dist/*.zip dist/*.sha256
