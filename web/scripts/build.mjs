@@ -1,4 +1,4 @@
-// Assembles the tab in dist/ (`npm run build`), after wasmnet's own page build
+// Assembles the tab in dist/ (`pnpm run build`), after wasmnet's own page build
 // (`web/scripts/build.mjs` there). `cargo run -p xtask -- web` stages the inputs first:
 //
 //   inputs/simulator.wasm          wasmnet's page simulator with its disks (wasmnet-disk-page)
@@ -13,11 +13,14 @@
 //   src/network.ts, src/codec.ts   wasmnet's browser binding
 //   vendor/codelib-web-*.tgz       the host kit (its transpiler and browser modules)
 //
-// It writes:
+// and `node scripts/signaller.mjs` the signaller's package, vendor/siggy-client-*.tgz (decision
+// 0060). It writes:
 //
 //   dist/index.html, style.css     the page (page/)
 //   dist/main.js, run.js, ...      the page's modules (src/; run.js is the Worker), the binding
 //   dist/codelib-web/dist/         the kit's browser modules
+//   dist/siggy/                    the signaller's browser package and what it imports (decision
+//                                  0060), fetched only by a tab that meets through it
 //   dist/simulator.wasm
 //   dist/components/<key>/         each component transpiled with the kit
 //   dist/cores/<hash>.wasm         their core modules, once per content
@@ -35,6 +38,8 @@ import { fileURLToPath } from 'node:url';
 
 import { transpile } from 'codelib-web/transpile';
 
+import { linkSettings, pageHead, policy } from './policy.mjs';
+
 const web = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const out = join(web, 'dist');
 const inputs = join(web, 'inputs');
@@ -50,6 +55,79 @@ if (missing.length > 0) {
 
 rmSync(out, { recursive: true, force: true });
 mkdirSync(out, { recursive: true });
+const walk = (dir) => readdirSync(dir).flatMap((n) => (statSync(join(dir, n)).isDirectory() ? walk(join(dir, n)) : [join(dir, n)]));
+
+/**
+ * The signaller (decision 0060), for linked tabs that meet through it (`?tabs=…&meet=signaller`),
+ * set when the page is built and never after: `BRAMBLE_RELAY` and `BRAMBLE_STUN`, none by default
+ * (`scripts/policy.mjs` says what each takes).
+ *
+ * Writes into dist/index.html a content security policy whose `connect-src` is the page itself
+ * and that relay's two origins, nothing else; both settings as `<meta>`
+ * (read only by a linked tab); and an import map for the signaller's browser package and the three
+ * packages it imports, whose modules it copies to dist/siggy/. The map fetches nothing: a page
+ * that never imports the package fetches none of it.
+ */
+function signaller() {
+  const fail = (why) => {
+    console.error(`build: ${why}`);
+    process.exit(2);
+  };
+  let settings;
+  try {
+    settings = linkSettings(process.env);
+  } catch (err) {
+    fail(err.message);
+  }
+
+  // The package and what it imports, module by module from its index, as their own files under
+  // dist/siggy/: the modules it can load and no others (each package keeps its own layout).
+  const sdkIndex = fileURLToPath(import.meta.resolve('@siggy/client'));
+  const fromSdk = createRequire(sdkIndex);
+  const roots = { '@siggy/client': dirname(sdkIndex) };
+  for (const [name, probe] of [['hashes', 'sha2.js'], ['curves', 'ed25519.js'], ['ciphers', 'aes.js']]) roots[`@noble/${name}`] = dirname(fromSdk.resolve(`@noble/${name}/${probe}`));
+  // One copy of each: the curves the package imports must import the same hashes it does.
+  const curvesHashes = dirname(createRequire(join(roots['@noble/curves'], 'ed25519.js')).resolve('@noble/hashes/sha2.js'));
+  if (curvesHashes !== roots['@noble/hashes']) fail('@noble/curves imports another @noble/hashes than the signaller does: one import map cannot hold both');
+  const served = (pkg) => join(out, 'siggy', pkg === '@siggy/client' ? 'client' : `noble/${pkg.slice('@noble/'.length)}`);
+  const imports = {};
+  for (const pkg of Object.keys(roots)) {
+    const at = `./${relative(out, served(pkg)).split(/[\\/]/).join('/')}`;
+    imports[pkg] = `${at}/index.js`;
+    if (pkg !== '@siggy/client') imports[`${pkg}/`] = `${at}/`;
+  }
+  /** A module's file, and the package it belongs to, from a specifier in `from` (a file of `pkg`). */
+  const target = (spec, from, pkg) => {
+    if (spec.startsWith('.')) return { pkg, file: resolve(dirname(from), spec) };
+    const owner = Object.keys(roots).find((p) => spec === p || spec.startsWith(`${p}/`));
+    if (!owner) fail(`the signaller's modules import ${spec}, which the import map does not hold`);
+    return { pkg: owner, file: join(roots[owner], spec === owner ? 'index.js' : spec.slice(owner.length + 1)) };
+  };
+  let bytes = 0;
+  const seen = new Set();
+  const queue = [{ pkg: '@siggy/client', file: sdkIndex }];
+  while (queue.length) {
+    const { pkg, file } = queue.pop();
+    if (seen.has(file)) continue;
+    seen.add(file);
+    if (!existsSync(file)) fail(`the signaller's modules import ${file}, which is not there`);
+    const text = readFileSync(file, 'utf8');
+    const to = join(served(pkg), relative(roots[pkg], file));
+    mkdirSync(dirname(to), { recursive: true });
+    writeFileSync(to, text);
+    bytes += text.length;
+    for (const m of text.matchAll(/(?:^|[;\s])(?:import|export)\s(?:[^'"`;]*?\sfrom\s)?["']([^"']+)["']|\bimport\(\s*["']([^"']+)["']\s*\)/gm)) queue.push(target(m[1] ?? m[2], file, pkg));
+  }
+
+  const head = pageHead(settings, imports);
+  const index = join(out, 'index.html');
+  const html = readFileSync(index, 'utf8');
+  const at = html.indexOf('<meta name="viewport"');
+  const end = at < 0 ? -1 : html.indexOf('\n', at);
+  if (end < 0) fail('page/index.html has no viewport <meta> to put the policy after');
+  writeFileSync(index, `${html.slice(0, end + 1)}${head}\n${html.slice(end + 1)}`);
+  console.log(`  signaller: ${(bytes / 1e3).toFixed(0)} kB in ${seen.size} modules in siggy/; relay ${settings.relay ?? '(none)'}; STUN ${settings.stun.join(', ') || '(none)'}; ${policy(settings)}`);
+}
 
 const require = createRequire(import.meta.url);
 const tsc = join(dirname(require.resolve('typescript/package.json')), 'bin', 'tsc');
@@ -60,8 +138,8 @@ try {
   process.exit(1);
 }
 cpSync(join(web, 'page'), out, { recursive: true });
+signaller();
 
-const walk = (dir) => readdirSync(dir).flatMap((n) => (statSync(join(dir, n)).isDirectory() ? walk(join(dir, n)) : [join(dir, n)]));
 const kitCli = join(dirname(require.resolve('codelib-web/package.json')), 'dist', 'cli.js');
 execFileSync(process.execPath, [kitCli, 'browser-files', '-o', join(out, 'codelib-web', 'dist')], { encoding: 'utf8' });
 

@@ -71,7 +71,7 @@ import { serve } from '../scripts/serve.mjs';
 const web = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const site = path.join(web, 'dist');
 if (!fs.existsSync(path.join(site, 'main.js'))) {
-  console.error('dist/ is not built: run `npm run build` first');
+  console.error('dist/ is not built: run `pnpm run build` first');
   process.exit(2);
 }
 const SPEED = process.env.SPEED ? Number(process.env.SPEED) : null;

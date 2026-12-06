@@ -1,0 +1,48 @@
+[package]
+name = "bramble-mdns"
+version = "0.0.0"
+description = "Discovery on a box's LAN: a component that serves bramble:node/discovery by DNS-SD over Multicast DNS (_bramble._tcp.local), saying the box's node id and mesh and hearing the other boxes'."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A component composed into the box beside the netstack and the node
+# (`compositions/bramble-node.wac`): it exports `bramble:node/discovery` and imports
+# `wasmnet:sockets-ext/multicast` and `wasi:config/store` besides standard WASI 0.3 (world
+# `bramble:node/mdns-provider`). `src/lib.rs` is the logic (the records a box says, its answers,
+# what it hears), with no I/O and no clock, tested natively and inside wasmtime;
+# `src/component.rs` is the glue, compiled for wasm only. Built by `cargo run -p xtask -- build`.
+
+[lib]
+# The artifact is `bramble_mdns.wasm`.
+name = "bramble_mdns"
+crate-type = ["cdylib"]
+
+# Built as a component by `cargo run -p xtask -- build`; compositions name it `bramble:mdns`.
+[package.metadata.component]
+package = "bramble:mdns"
+
+[dependencies]
+# The DNS-SD browser over Multicast DNS (`wasmnet_app_kit::mdns::Browser`, sans-IO), from the
+# wasmnet revision already pinned: what `PLAN.md` asked of wasmnet as "service browsing".
+wasmnet-app-kit.workspace = true
+# The DNS codec of mDNS messages, from the same revision.
+wasmnet-wire.workspace = true
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async"] }
+# The standard WASI 0.3 bindings: sockets, clocks, random.
+wasip3 = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+proptest.workspace = true
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
+# wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module
+# (`component.rs`). Our own code stays free of it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

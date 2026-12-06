@@ -3,17 +3,22 @@
   "version": "0.0.0",
   "private": true,
   "type": "module",
-  "description": "The playground: Bramble's boxes in a browser tab, the node's component bytes on wasmnet's browser simulator (decisions 0024, 0027, 0029 and 0032).",
+  "description": "The playground: Bramble's boxes in a browser tab, the node's component bytes on wasmnet's browser simulator (decisions 0024, 0027, 0029 and 0032); two tabs linked through the signaller (decisions 0058 and 0060).",
   "license": "MIT OR Apache-2.0",
+  "packageManager": "pnpm@10.12.4",
   "engines": {
     "node": ">=24"
   },
   "scripts": {
     "build": "node scripts/build.mjs",
     "serve": "node scripts/serve.mjs dist 8080 /bramble/",
-    "test": "node test/run.mjs && node test/terminal.mjs"
+    "signaller": "node scripts/signaller.mjs",
+    "test:tabs": "node test/tabs.mjs",
+    "test:signaller": "node test/signaller.mjs",
+    "test": "node test/box.mjs && node test/run.mjs && node test/terminal.mjs"
   },
   "devDependencies": {
+    "@siggy/client": "file:vendor/siggy-client-0.1.0.tgz",
     "codelib-web": "file:vendor/codelib-web-0.1.3.tgz",
     "playwright-core": "1.64.0",
     "typescript": "7.0.2"

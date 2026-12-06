@@ -19,7 +19,7 @@ A mesh version of unRAID: the same forgiving, appliance-like experience, spread 
 
 - **Single owner at first.** Every enrolled node is fully trusted. Rights and multiple users come later.
 - **Per-node keys from day one.** Membership is a list of keys, never a shared mesh secret. This keeps node removal and later rights possible without a redesign.
-- **Hardware order.** Linux-class boxes first, then browsers and phones as nodes and GPU boxes. Microcontrollers are in scope but not a first target. *So far* the node runs only on a simulated network, in tests and in a browser tab; real boxes are next.
+- **Hardware order.** Linux-class boxes first, then browsers and phones as nodes and GPU boxes. Microcontrollers are in scope but not a first target. *So far* the node runs on a simulated network, in tests and in a browser tab, and as a native process per box on one machine (`brambled`); boxes on real machines are next.
 - **Components only.** No container compatibility lane (see [apps.md](apps.md)).
 - **No Kubernetes API to preserve.** K3s is a test workload, not the control plane. Desired state borrows the shape of a Deployment, not the API.
 

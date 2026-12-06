@@ -396,6 +396,61 @@ interface fabric {
     front-events: async func(since: u64) -> result<front-page, string>;
 }
 
+/// The box's LAN as the node asks things of it (decision 0054): what the box says of itself
+/// there, and the boxes it hears. Served by a provider composed into the box:
+/// `components/bramble-mdns`, which speaks DNS-SD over Multicast DNS (`_bramble._tcp.local`) on
+/// the netstack's multicast, the same on every host. A host may compose another provider; the
+/// node does not know which it has.
+///
+/// A node with discovery on keeps one call of `changes` waiting at all times: the provider does
+/// its work (answering others' questions, asking its own, noticing records that ran out) while
+/// it is called, and nothing at all before its first call.
+interface discovery {
+    /// An IPv4 or IPv6 address.
+    variant address {
+        ipv4(tuple<u8, u8, u8, u8>),
+        ipv6(tuple<u16, u16, u16, u16, u16, u16, u16, u16>),
+    }
+
+    /// What a box says of itself on its LAN.
+    record advert {
+        /// Its node id: 32 bytes.
+        node: list<u8>,
+        /// The TCP port its links listen on.
+        port: u16,
+        /// Its mesh's id, 32 bytes; none while it is unclaimed, joining included.
+        mesh: option<list<u8>>,
+    }
+
+    /// A box heard on the LAN, as it says of itself, and where.
+    record found {
+        /// Its node id: 32 bytes.
+        node: list<u8>,
+        /// Its mesh's id, 32 bytes; none if it says it is unclaimed.
+        mesh: option<list<u8>>,
+        /// Where its links listen.
+        address: address,
+        port: u16,
+    }
+
+    /// A change in the boxes heard.
+    variant change {
+        /// A box is heard for the first time, or says something else of itself than before.
+        found(found),
+        /// A box is no longer heard (it said goodbye, or what it said ran out): its node id.
+        gone(list<u8>),
+    }
+
+    /// Says `advert` on the LAN from now on, in place of what was said before, and returns once
+    /// it has been announced; `none` says nothing from now on. Fails, with a reason for people,
+    /// if the provider cannot use the LAN or the advert is not well formed.
+    advertise: async func(advert: option<advert>) -> result<_, string>;
+
+    /// Waits until the boxes heard change, and returns the changes since the last call returned,
+    /// oldest first: at the first call, from the start. This box itself is never among them.
+    changes: async func() -> result<list<change>, string>;
+}
+
 /// The node (`components/bramble-node`).
 world node {
     /// The node's config: the keys under `app.bramble-node.`.
@@ -407,10 +462,24 @@ world node {
     /// The box's router, which the node programs with the app network's routes, and its app
     /// replicas, which the node starts and stops.
     import fabric;
+    /// The box's LAN: what the box says of itself there and the boxes it hears (decision 0054).
+    /// Called only when the node's config turns discovery on.
+    import discovery;
     /// `TCP_NODELAY` on link sockets, which WASI 0.3 lacks: Nagle's algorithm would hold a
     /// small frame behind an unacknowledged one for a delayed ACK (decision 0021). Served by
     /// the box's netstack, as `wasi:sockets` is.
     import wasmnet:sockets-ext/tcp@0.1.0;
+}
+
+/// The box's discovery on its LAN (`components/bramble-mdns`, decision 0054): `discovery` over
+/// Multicast DNS on the netstack's sockets. Composed into the box beside the netstack and the
+/// node; the only part of a box that joins a multicast group.
+world mdns-provider {
+    /// The box's IPv4 address (the netstack's key `ipv4`), which its answers carry.
+    import wasi:config/store@0.2.0-rc.1;
+    /// Joining the mDNS group, which WASI 0.3 lacks. Served by the box's netstack.
+    import wasmnet:sockets-ext/multicast@0.1.0;
+    export discovery;
 }
 
 /// The box's fabric (`components/bramble-fabric`): `fabric` over wasmnet's interface for

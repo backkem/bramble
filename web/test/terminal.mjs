@@ -36,14 +36,14 @@ import { serve } from '../scripts/serve.mjs';
 const web = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const site = path.join(web, 'dist');
 if (!fs.existsSync(path.join(site, 'main.js'))) {
-  console.error('dist/ is not built: run `npm run build` first');
+  console.error('dist/ is not built: run `pnpm run build` first');
   process.exit(2);
 }
 const assets = JSON.parse(fs.readFileSync(path.join(site, 'assets.json'), 'utf8'));
 const TERM = 'bramble-terminal';
 const demand = assets.onDemand?.[TERM];
 if (!demand) {
-  console.error('dist/ has no on-demand terminal: stage it with `cargo run -p xtask -- web`, then `npm run build`');
+  console.error('dist/ has no on-demand terminal: stage it with `cargo run -p xtask -- web`, then `pnpm run build`');
   process.exit(2);
 }
 const REST_S = Number(process.env.REST_S ?? 20);

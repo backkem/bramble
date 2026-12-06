@@ -67,7 +67,7 @@ wasm, at the versions the wasmnet revision uses:
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 # Each component, for its own target:
-for p in bramble-node bramble-client bramble-fabric bramble-front bramble-disk \
+for p in bramble-node bramble-client bramble-fabric bramble-front bramble-mdns bramble-disk \
          bramble-app-pages bramble-app-noticeboard bramble-terminal karyon-wasi; do
   cargo clippy --target wasm32-wasip2 -p $p --all-targets -- -D warnings
 done
@@ -77,23 +77,46 @@ done
 # https once (toybox from landley.net, curl from github.com) and checked by SHA-256. Writes
 # target/components/. The first run builds wasmnet's components (a few minutes).
 cargo run -p xtask -- build
+# Includes `brambled`'s checks (`crates/brambled`, decision 0053), which start native processes
+# on the loopback address with the composed node from target/components/: boxes that claim and
+# join, one refused, one killed and seen `down`, one back from its files, one moved by a copy of
+# its directory, files damaged on purpose, `ctl`, and three boxes given no address that find each
+# other by a hello on loopback multicast and by mDNS (decision 0054), and three boxes each with
+# its app space (decision 0057): Pages applied through one box's console runs on two, one is
+# killed and the third stands in (about 2.5 min); `bramble-box`'s laws and vectors; and
+# `bramble-disk`'s laws.
 cargo test --workspace
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 # The protocol crates and the components also run their tests as wasm, inside wasmtime:
 for p in bramble-membership bramble-gossip bramble-state bramble-store bramble-apps \
-         bramble-facts bramble-appnet bramble-fabric bramble-front bramble-disk bramble-node \
-         bramble-client bramble-app-pages bramble-app-noticeboard bramble-terminal karyon-wasi; do
+         bramble-facts bramble-appnet bramble-fabric bramble-front bramble-mdns bramble-disk \
+         bramble-node bramble-client bramble-app-pages bramble-app-noticeboard \
+         bramble-terminal karyon-wasi; do
   CARGO_TARGET_WASM32_WASIP2_RUNNER=wasmtime cargo test --target wasm32-wasip2 -p $p
 done
 ```
 
-The page (`web/`) when it or a component it runs changes, with Node 24 and a Chromium
+The page (`web/`) when it or a component it runs changes, with Node 24, pnpm (the version
+`web/package.json` names; `corepack enable` provides it) and a Chromium
 (`web/README.md`):
 
 ```sh
 cargo run -p xtask -- web     # the components, wasmnet's page simulator, staged in web/
-cd web && npm ci && npm run build && npm test
+cd web && node scripts/signaller.mjs   # the signaller's package, packed from the revision web/signaller.json pins
+pnpm install --frozen-lockfile && pnpm run build && pnpm test
+# Two tabs, one mesh (decision 0058), its own command: two pages linked in one browser, then two
+# browser contexts met by hand. Chrome binds its ICE sockets to every interface, so run it in a
+# sandbox or a CI runner, not on a machine whose network you care about.
+pnpm run test:tabs
+# Two tabs through the signaller (decision 0060), its own command and its own build: the
+# signaller's standalone relay built from the same pin (cargo), the page built with a loopback
+# relay, which the check starts there. Nothing beyond loopback. Build again without BRAMBLE_RELAY
+# afterwards.
+node scripts/signaller.mjs --relay && BRAMBLE_RELAY=http://127.0.0.1:47843 pnpm run build && pnpm run test:signaller
 ```
+
+The `ci` workflow runs all of these but `test:tabs` and `test:signaller`, which are run by hand
+when the page's link changes.
 
 The seeded simulator, the scenario tests on wasmnet and the measures that the decision records
 cite are kept in the development tree and are not part of these checks yet

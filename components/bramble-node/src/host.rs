@@ -87,6 +87,7 @@ use crate::consumer::{Consumer, Note, Request};
 use crate::front::FrontPlan;
 use crate::gossip::{self, Gossip};
 use crate::ingress::{self, Ingress};
+use crate::lan::{Advert, Change as LanChange, Lan};
 use crate::lines::{event_line, words};
 use crate::link::{self, Channel, Control};
 use crate::net::{Net, RouterPlan};
@@ -376,6 +377,9 @@ pub struct Host<S, D, E> {
     /// node never dials them (decision 7 in `PLAN.md`).
     own: BTreeSet<IpAddr>,
     targets: Vec<Target>,
+    /// The boxes heard on the LAN, and this box's links' port as it says it there (decision 0054).
+    lan: Lan,
+    lan_port: u16,
     notices: VecDeque<Notice>,
     counters: [Counters; CHANNELS.len()],
     stopped: bool,
@@ -432,6 +436,7 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         if !config.listen.ip().is_unspecified() {
             own.insert(config.listen.ip());
         }
+        let listen_port = config.listen.port();
         let net = Net::new(id, config.net_transit)
             .between_sites(config.system, config.outer, config.contact)
             .with_front(config.front, config.site.as_ref().map(|s| s.as_str()));
@@ -454,6 +459,8 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
             members: BTreeSet::new(),
             own,
             targets: Vec::new(),
+            lan: Lan::default(),
+            lan_port: listen_port,
             notices: VecDeque::new(),
             counters: [Counters::default(); CHANNELS.len()],
             stopped: false,
@@ -747,6 +754,8 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
             )));
         }
         self.serve(requests, &mut out);
+        // A join just asked for dials the boxes heard of its mesh at once.
+        self.lan_dial();
         out
     }
 
@@ -794,6 +803,43 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         let requests = self.net.front_events(self.now, page);
         self.serve(tag(Channel::NET, requests), &mut out);
         out
+    }
+
+    /// The boxes heard on the LAN changed (decision 0054): a line for each change, and a dial of
+    /// each box heard that this node has a reason to link to ([`Lan::to_dial`]).
+    pub fn lan_changes(&mut self, now: Time, changes: Vec<LanChange>) -> Vec<Effect> {
+        self.advance(now);
+        let out = self
+            .lan
+            .take(changes)
+            .into_iter()
+            .map(Effect::Print)
+            .collect();
+        if !self.stopped {
+            self.lan_dial();
+        }
+        out
+    }
+
+    /// What this box says of itself on its LAN now: its node id, its links' port and its mesh.
+    pub fn lan_advert(&self) -> Advert {
+        Advert {
+            node: self.id,
+            port: self.lan_port,
+            mesh: self.gossip.node().grants().map(|g| g.mesh()),
+        }
+    }
+
+    /// Adds the boxes heard that this node has a reason to link to as addresses to dial.
+    fn lan_dial(&mut self) {
+        let node = self.gossip.node();
+        let mesh = node.grants().map(|g| g.mesh());
+        let to_dial = self.lan.to_dial(mesh, node.joining(), &self.members, |n| {
+            self.links.contains_key(n)
+        });
+        for addr in to_dial {
+            self.add_target(addr);
+        }
     }
 
     /// The fabric answered [`Effect::ListTunnels`]: the router's tunnels now, or why it could

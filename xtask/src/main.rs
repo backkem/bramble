@@ -750,6 +750,23 @@ fn web() -> Result<()> {
         format!("{}\n", serde_json::to_string_pretty(&stage)?),
     )?;
     web_on_demand(&ws, &inputs)?;
+    // `bramble-box`'s golden vectors, which the page's box check reads (`web/test/box.mjs`,
+    // decision 0057, way (a)): the page writes its boxes' config itself, and is checked against
+    // the crate's description of the same box.
+    let vectors = inputs.join("vectors");
+    fs::create_dir_all(&vectors)?;
+    let from = ws
+        .root
+        .join("crates")
+        .join("bramble-box")
+        .join("tests")
+        .join("vectors");
+    for entry in fs::read_dir(&from)? {
+        let path = entry?.path();
+        if path.extension() == Some(OsStr::new("txt")) {
+            copy(&path, &vectors.join(path.file_name().unwrap_or_default()))?;
+        }
+    }
 
     // wasmnet's browser binding, compiled with the page's own sources (beside them: it imports
     // the kit by a path relative to itself), and its host kit.
@@ -760,8 +777,10 @@ fn web() -> Result<()> {
             &binding.join(file),
         )?;
     }
-    // The kit wasmnet vendors, and only it: a tarball left from an earlier pin goes, and the one
-    // the page installs (`web/package.json`) must be the one staged.
+    // The kit wasmnet vendors, and only it: a tarball of the kit left from an earlier pin goes, and
+    // the one the page installs (`web/package.json`) must be the one staged. The signaller's
+    // tarball beside it (decision 0060) is not wasmnet's: `web/scripts/signaller.mjs` makes it,
+    // with Node, and it stays.
     let vendor = web.join("vendor");
     fs::create_dir_all(&vendor)?;
     let mut staged = Vec::new();
@@ -776,7 +795,8 @@ fn web() -> Result<()> {
     for entry in fs::read_dir(&vendor)? {
         let path = entry?.path();
         let name = path.file_name().unwrap_or_default();
-        if path.extension() == Some(OsStr::new("tgz")) && !staged.iter().any(|s| s == name) {
+        let kit = name.to_str().is_some_and(|n| n.starts_with("codelib-web-"));
+        if kit && path.extension() == Some(OsStr::new("tgz")) && !staged.iter().any(|s| s == name) {
             fs::remove_file(&path)?;
         }
     }
@@ -787,7 +807,7 @@ fn web() -> Result<()> {
     };
     if !staged.iter().any(|n| installs(n)) {
         return Err(format!(
-            "web/package.json installs no tarball wasmnet vendors (staged: {}): name the one staged, and its integrity in web/package-lock.json",
+            "web/package.json installs no tarball wasmnet vendors (staged: {}): name the one staged, and its integrity in web/pnpm-lock.yaml",
             staged
                 .iter()
                 .map(|n| n.to_string_lossy())
@@ -797,7 +817,7 @@ fn web() -> Result<()> {
         .into());
     }
     println!(
-        "xtask web: staged in {}\n  next, with Node 24 and a Chromium: cd web && npm ci && npm run build && npm test",
+        "xtask web: staged in {}\n  next, with Node 24, pnpm and a Chromium: cd web && pnpm install --frozen-lockfile && pnpm run build && pnpm test",
         web.display()
     );
     Ok(())

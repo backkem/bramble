@@ -25,7 +25,7 @@
 // board holds are the boxes' own.
 
 import { serveRun } from './codelib-web/dist/worker/index.js';
-import { Network, type JournalEntry, type Outcome } from './network.js';
+import { Network, type EdgeFrame, type JournalEntry, type Outcome } from './network.js';
 import { FrameReader, RECORDS, bound } from './frames.js';
 import { STEP_MS, readLine, termLine, typable, type Action, type Applied, type Done, type FromRun, type Init, type Line, type Memory, type Said, type ToRun } from './protocol.js';
 import {
@@ -49,6 +49,7 @@ import {
   WAN,
   WORLD,
   boxConfig,
+  contact,
   deployment,
   front,
   homeConfig,
@@ -58,6 +59,7 @@ import {
   routerPort,
   router,
   segment,
+  setGround,
   systemSegment,
   text,
   visitorConfig,
@@ -98,8 +100,14 @@ function entryText(e: JournalEntry): string {
 serveRun<Init, Done>(async (init, ctx) => {
   const post = (m: FromRun) => ctx.post(m);
   const world = WORLD;
+  // A linked tab (decision 0058): its ground first, before anything reads an address; whether it
+  // joins the other tab's mesh. Its app, applied by the host, has a replica for every place of
+  // both tabs.
+  const tabs = init.tabs ?? null;
+  if (tabs) setGround(tabs.ground);
+  const joining = tabs?.role === 'join';
   const boxes = world.boxes.length;
-  const app = world.app;
+  const app = tabs ? { ...world.app, replicas: world.sites.length * 2 } : world.app;
   const name = `${lanName(app)}:80`;
   const visitorOf = world.sites.map((_, s) => world.visitors.find((c) => c.site === s)?.device ?? null);
   const isVisitor = (d: string) => visitorOf.includes(d);
@@ -136,9 +144,13 @@ serveRun<Init, Done>(async (init, ctx) => {
     const dev = await net.device(v.device, 'bramble-client', visitorConfig(k), { journalStdio: true });
     net.link(dev.port(0), lans[v.site]!.port(VISITOR_PORT + k), LATENCY, drawn);
   }
-  /** Makes box `i`: its app and system segments, the composed node with its two disks, its cables. */
+  // A linked tab's edge: the other tab's Internet attaches at this one's (edge.ts). Its code is
+  // fetched only here, in a linked tab.
+  const replaying = init.script !== undefined;
+  const edge = tabs ? await (await import('./edge.js')).Edge.make(net, wan, world.sites.length, INTERNET_LATENCY, drawn, replaying ? (init.injected ?? []) : null, tabs.keep) : null;
+  /** Makes box `i`: its app and system segments, the composed node with its two disks, its cables; `reach`: another tab's mesh's contact (decision 0058). */
   const made: boolean[] = Array(boxes).fill(false);
-  const make = async (i: number, node0: string | null) => {
+  const make = async (i: number, node0: string | null, reach?: string) => {
     const b = world.boxes[i]!;
     const lan = world.sites[b.site]!.lan;
     // A box of the start takes the harness's ports; one the person adds, the first two its LAN
@@ -152,7 +164,7 @@ serveRun<Init, Done>(async (init, ctx) => {
     }
     await net.device(segment(i), 'switch', { ports: String(SEGMENT_PORTS) });
     const sys = await net.device(systemSegment(i), 'switch', { ports: String(SYSTEM_PORTS) });
-    const box = await net.device(b.device, 'bramble-node', boxConfig(world, i, node0, ports), {
+    const box = await net.device(b.device, 'bramble-node', boxConfig(world, i, node0, ports, reach), {
       journalStdio: true,
       infra: true,
       'disk.specs': [
@@ -165,7 +177,8 @@ serveRun<Init, Done>(async (init, ctx) => {
     net.link(box.port(1), sys.port(0), LATENCY, { capture: { record: false } });
     made[i] = true;
   };
-  await make(0, null);
+  // A tab that joins another's mesh makes its boxes once it has that mesh's contact (`mesh`).
+  if (!joining) await make(0, null);
   post({ type: 'started', seed: init.seed, stepMs: STEP_MS, devices: 1 + world.sites.length * 2 + world.visitors.length + 3 });
 
   // ---- what the owner reads ----
@@ -175,6 +188,16 @@ serveRun<Init, Done>(async (init, ctx) => {
   const awaiting: number[] = [];
   const inviteFor: (string | null)[] = Array(boxes).fill(null);
   const joinSent: boolean[] = Array(boxes).fill(false);
+  /**
+   * A linked tab (decision 0058). The host: what the joining tab asked for (`invites`), whether box
+   * 0 was asked, the invites it gave for it (in `awaiting` as `REMOTE`), and whether they were sent.
+   * The joining tab: the host's contact and invites (`mesh`).
+   */
+  const REMOTE = -1;
+  // Typed by `as`: they are set in `carryOut`, which the loop calls, so a plain `= null` would
+  // narrow them to null for the whole loop.
+  let remote = null as { boxes: number; asked: boolean; told: boolean; invites: string[] } | null;
+  let mesh = null as { contact: string; invites: string[] } | null;
   /** The replicas each box said are ready and has not said stopped since (their devices are `a<i>-<replica>`), and whether it holds its place's front, by its own lines: what pulling its plug stops, as the harness's `power` does. */
   const replicas: Set<string>[] = Array.from({ length: boxes }, () => new Set());
   const holdsFront: boolean[] = Array(boxes).fill(false);
@@ -294,7 +317,8 @@ serveRun<Init, Done>(async (init, ctx) => {
         if (kind === 'front-release') holdsFront[box] = false;
         if (box === 0 && kind === 'reply' && f.command === 'invite' && f.invite) {
           const to = awaiting.shift();
-          if (to !== undefined) inviteFor[to] = f.invite;
+          if (to === REMOTE) remote?.invites.push(f.invite);
+          else if (to !== undefined) inviteFor[to] = f.invite;
         }
       }
       if (isVisitor(e.device) && kind === 'response' && f.id) {
@@ -351,6 +375,7 @@ serveRun<Init, Done>(async (init, ctx) => {
       terminal = true;
     }
     else if (m.type === 'screen') screen = { want: m.want, site: m.site, from: m.from };
+    else if (m.type === 'edge' && !replay) edge?.take(m.frames);
   };
   /** What the page asked of the captures, answered between steps: never while the simulator runs. */
   const asks: Extract<ToRun, { type: 'frame' | 'pcap' }>[] = [];
@@ -440,7 +465,8 @@ serveRun<Init, Done>(async (init, ctx) => {
       linkState(uplink(action.site), action.up, at);
       uplinkUp[action.site] = action.up;
     } else if (action.kind === 'add' && !made[action.box] && world.boxes[action.box]?.added && ids[0] !== null) {
-      await make(action.box, ids[0]!);
+      // In a tab that joined another's mesh, the added box reaches that mesh through its contact.
+      await make(action.box, ids[0]!, joining ? mesh?.contact : undefined);
       linksChanged = true;
     } else if (action.kind === 'invite' && made[action.box] && inviteFor[action.box] === null && !awaiting.includes(action.box)) {
       stdin(world.boxes[0]!.device, 'invite', at);
@@ -473,6 +499,11 @@ serveRun<Init, Done>(async (init, ctx) => {
           l.interrupted = null;
         }
       } else net.op({ kind: 'stdin', device: laptop(action.site), bytes: '\x03', at });
+    } else if (action.kind === 'invites' && tabs?.role === 'host' && (remote === null || remote.told) && action.boxes > 0) {
+      // A first ask, or a joining tab that came again (reloaded, or another): new invites.
+      remote = { boxes: action.boxes, asked: false, told: false, invites: [] };
+    } else if (action.kind === 'mesh' && joining && mesh === null) {
+      mesh = { contact: action.contact, invites: action.invites };
     } else return;
     applied.push(done);
     // Told to the page after this step's lines, which all happened before it (decision 0032,
@@ -533,13 +564,18 @@ serveRun<Init, Done>(async (init, ctx) => {
     step += 1;
     const deadline = BigInt(step * STEP_MS) * MS;
     stepStarted = performance.now();
-    outcome = await net.run({ deadline, onJournal: read });
+    // A linked tab hands out what its Internet sent towards the other tab as it is sent (a replay
+    // has no edge, and nothing to send).
+    outcome = await net.run({ deadline, onJournal: read, ...(edge && !replay ? { onEdge: (fs: EdgeFrame[]) => post({ type: 'edge', frames: edge.handOut(fs) }) } : {}) });
     stepStarted = null;
     if (outcome.kind === 'failed') throw new Error(`the network failed at ${outcome.at} ns: ${outcome.message}`);
     digest = hex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${digest}\n${batchText}`)));
     batchText = '';
     const ms = step * STEP_MS;
     const at = deadline + MS;
+    // What the other tab sent during the step goes in now, one nanosecond after its deadline, before
+    // anything else this step's end does (a replay: what the live run put in at this step).
+    if (edge) await edge.putIn(step, deadline + 1n);
 
     // A box started again that said `booted` in this step is typed what waited for it.
     for (const [i, held] of booting.entries()) {
@@ -556,7 +592,7 @@ serveRun<Init, Done>(async (init, ctx) => {
     for (let i = 0; i < boxes; i++) if (made[i] && on[i] && !cabled[i]) cut(i, cables(i, [front(i)]), at);
 
     const member = (i: number) => ids[i] !== null && members[i]!.has(ids[i]!);
-    if (!claimed && ms >= 100) {
+    if (!claimed && !joining && ms >= 100) {
       stdin(world.boxes[0]!.device, 'claim', at);
       claimed = true;
     }
@@ -571,7 +607,32 @@ serveRun<Init, Done>(async (init, ctx) => {
       started = true;
       linksChanged = true;
     }
-    for (let i = 1; i < boxes; i++) {
+    // A linked tab that joins: every box of the start at once, each with the host's contact and
+    // its own invite from the host's box 0.
+    if (!started && joining && mesh) {
+      let k = 0;
+      for (let i = 0; i < boxes; i++) {
+        if (world.boxes[i]!.added) continue;
+        await make(i, null, mesh.contact);
+        inviteFor[i] = mesh.invites[k++] ?? null;
+      }
+      started = true;
+      linksChanged = true;
+    }
+    // A linked tab's host: box 0, once a member, is asked for the joining tab's invites, which go
+    // back over the link with its contact once it gave them all.
+    if (remote && !remote.asked && member(0)) {
+      for (let k = 0; k < remote.boxes; k++) {
+        stdin(world.boxes[0]!.device, 'invite', at);
+        awaiting.push(REMOTE);
+      }
+      remote.asked = true;
+    }
+    if (remote && !remote.told && remote.invites.length >= remote.boxes) {
+      post({ type: 'mesh', contact: contact(ids[0]!), invites: remote.invites });
+      remote.told = true;
+    }
+    for (let i = joining ? 0 : 1; i < boxes; i++) {
       if (!joinSent[i] && made[i] && ids[i] !== null && inviteFor[i] !== null) {
         stdin(world.boxes[i]!.device, `join ${inviteFor[i]}`, at);
         joinSent[i] = true;
@@ -581,8 +642,12 @@ serveRun<Init, Done>(async (init, ctx) => {
     const all = present.every((i) => ids[i] !== null) && present.every((i) => present.every((j) => members[i]!.has(ids[j]!)));
     // Every box is a member: the app, and each place's service address, as the front scenarios
     // give them through box 0.
-    if (all && !applies) {
-      stdin(world.boxes[0]!.device, `app-apply ${text(deployment(app))}`, at);
+    // A linked tab's host waits for the joining tab's boxes too, so that the app's replicas spread
+    // over both tabs' places; the joining tab sets its own places' service address, and applies
+    // nothing.
+    const linkedReady = !tabs || joining || (remote !== null && remote.told && members[0]!.size >= present.length + remote.boxes);
+    if (all && linkedReady && !applies) {
+      if (!joining) stdin(world.boxes[0]!.device, `app-apply ${text(deployment(app))}`, at);
       for (const site of world.sites) stdin(world.boxes[0]!.device, `front-set ${site.label} ${SERVICE}`, at);
       applies = true;
       nextLook = ms + 500;
@@ -692,7 +757,7 @@ serveRun<Init, Done>(async (init, ctx) => {
   // Each laptop's console output, for a replay to compare: the newest bytes the simulator keeps,
   // how many it wrote, and the digest of all of it.
   const screensAtEnd = laptops.map((l) => (l.dev ? { kept: new TextDecoder().decode(net.output(l.dev)), total: Number(l.read), digest: l.digest } : null));
-  return { step, digest, entries, applied, memory: memory(), laptops: screensAtEnd };
+  return { step, digest, entries, applied, memory: memory(), laptops: screensAtEnd, edge: edge?.done() ?? null };
 
   function memory(): Memory {
     const simulator = (net as unknown as { x: { memory: WebAssembly.Memory } }).x.memory.buffer.byteLength;

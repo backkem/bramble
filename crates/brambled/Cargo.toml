@@ -1,0 +1,22 @@
+[package]
+name = "brambled"
+version = "0.0.0"
+description = "The native host of a Bramble box: wasmnet's fabric with the composed node in one process, paced by the wall clock, its disks kept as files, its edge a tunnel of frames to other hosts."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# What a box is made of: its devices, cables and config from `--box N` (decision 0057).
+bramble-box.workspace = true
+# The fabric, its paced run and the wasmtime host that runs the components.
+wasmnet-host.workspace = true
+# The typed adapter that links the node's disk imports to the host's file server, and the
+# names of the interfaces it serves (decision 0053).
+wasmnet-disk.workspace = true
+# The hello to other hosts on the LAN (decision 0054): `SO_REUSEADDR` and a multicast interface.
+socket2.workspace = true
+
+[lints]
+workspace = true

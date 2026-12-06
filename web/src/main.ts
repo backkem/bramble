@@ -16,7 +16,9 @@ import { STEP_MS, type Action, type Applied, type Done, type Frame, type FrameBy
 import { Reader, T, type View, type Visit } from './reader.js';
 import { Room } from './room.js';
 import { Shelf, drawBranding } from './shelf.js';
-import { NOTE_MAX, TERMINAL, WORLD, lanName, laptop } from './world.js';
+import { NOTE_MAX, TERMINAL, WORLD, lanName, laptop, setGround } from './world.js';
+import type { Injected } from './edge.js';
+import type { TabsInit, TabsLink } from './tabs.js';
 
 type AssetComponent = { module: string; moduleBytes: number; componentBytes: number; coreModules: { file: string; path: string; bytes: number }[]; imports: string[]; digest: string };
 interface Assets {
@@ -45,7 +47,14 @@ const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&l
 const params = new URLSearchParams(location.search);
 /** The speed a run starts at: virtual seconds per wall second (`?speed=`). Four to one by the owner's decision 8. */
 const SPEED = Number(params.get('speed') ?? 4) || 4;
-const SEED = params.get('seed') ?? '1';
+let SEED = params.get('seed') ?? '1';
+/**
+ * Two tabs linked (decision 0058): only with `?tabs=host` or `?tabs=join`, whose code is fetched
+ * then (`main`); a page without it never fetches or makes any of it.
+ */
+const TABS = params.get('tabs') === 'host' || params.get('tabs') === 'join';
+let tabsInit: TabsInit | null = null;
+let tabsLink: TabsLink | null = null;
 /** A step's wall time past which the page takes the simulator to have stopped keeping time. */
 const STALL_MS = 6_000;
 /** What the page keeps of the run for tests and the curious: the last lines, the memory reports, the slow steps. */
@@ -199,7 +208,7 @@ class Live implements Source {
     private readonly onChange: (live: Live) => void,
   ) {
     this.run = runInWorker<Init, Done>(new URL('run.js', import.meta.url), {
-      init: { seed, simulator: loaded.simulator, components: loaded.components, speed: SPEED },
+      init: { seed, simulator: loaded.simulator, components: loaded.components, speed: SPEED, ...(tabsInit ? { tabs: tabsInit } : {}) },
       onMessage: (p) => this.message(p as FromRun),
     });
     this.outcome = this.run.outcome.then((o) => {
@@ -295,7 +304,7 @@ class Live implements Source {
       }
     } else if (m.type === 'started') {
       this.mark('devices', 0);
-    }
+    } else if (m.type === 'edge' || m.type === 'mesh') tabsLink?.fromRun(m);
   }
 
   send(m: ToRun): void {
@@ -622,6 +631,16 @@ async function main(): Promise<void> {
     return;
   }
   const t0 = performance.now();
+  // A linked tab: its seed drawn (or given), its ground from it, before anything draws the world.
+  const tabsModule = TABS ? await import('./tabs.js') : null;
+  const asked = tabsModule?.tabsFromQuery(params) ?? null;
+  if (asked) {
+    const { drawGround, drawSeed } = await import('./ground.js');
+    SEED = params.get('seed') ?? drawSeed();
+    const ground = drawGround(SEED, WORLD.sites.length, WORLD.boxes.length, WORLD.sites.map((s) => s.label));
+    setGround(ground);
+    tabsInit = { role: asked.role, ground, keep: asked.keep };
+  }
   let loaded: Loaded;
   try {
     loaded = await load();
@@ -657,6 +676,28 @@ async function main(): Promise<void> {
     draw(live);
   };
   start();
+  // The link, once (decision 0058): it sends to whichever run is live.
+  if (tabsModule && asked) {
+    tabsLink = new tabsModule.TabsLink(
+      asked,
+      SEED,
+      WORLD.boxes.filter((b) => !b.added).length,
+      (m) => live?.send(m),
+      (a) => live?.act(a),
+      () => {
+        // The other tab's boxes, as the first member of this tab sees them (its `health` lines).
+        const v = live?.reader.view;
+        const me = v?.boxes.find((b) => b.member && b.power === 'on');
+        if (!v || !me) return '';
+        const own = new Set(v.boxes.map((b) => b.node));
+        const theirs = [...me.members].filter((n) => !own.has(n));
+        if (theirs.length === 0) return '';
+        // A box holds a member down, silently, until it first hears its heartbeat: no line yet is "not heard from".
+        const count = (s: string) => theirs.filter((n) => (me.health.get(n) ?? 'unheard') === s).length;
+        return `the other tab’s ${theirs.length} boxes as ${me.name} sees them: ${count('up')} up, ${count('suspect')} suspected, ${count('down')} down, ${count('unheard')} not heard from yet`;
+      },
+    );
+  }
   new IntersectionObserver((seen) => {
     tailSeen = seen.some((e) => e.isIntersecting);
     live?.send({ type: 'tail', want: tailSeen });
@@ -698,7 +739,8 @@ async function main(): Promise<void> {
   });
   $('pause').addEventListener('click', () => live?.pause(!live.paused));
   $('speed').addEventListener('change', (e) => live?.send({ type: 'speed', speed: Number((e.target as HTMLSelectElement).value) }));
-  $('reset').addEventListener('click', start);
+  // A linked tab starts over by loading again: a new run would be a new mesh, or new boxes, under a link made for the old (decision 0058).
+  $('reset').addEventListener('click', () => (asked ? (tabsLink ? tabsLink.again() : location.reload()) : start()));
 
   (window as unknown as { bramble: unknown }).bramble = {
     loadMs,
@@ -739,6 +781,12 @@ async function main(): Promise<void> {
       news: live?.laptopNews ?? [],
       screens: live?.screens.map((s) => ({ text: s.text(400), offset: s.offset, reading: s.reading, dropped: s.dropped })) ?? [],
     }),
+    /** A linked tab's link (decision 0058): its role, state and counts; null without `?tabs=`. */
+    tabs: () => (tabsLink ? plain(tabsLink.state) : null),
+    /** A linked tab's role and ground, as its run was given them (a replay of it needs them). */
+    tabsInit: () => tabsInit,
+    /** A linked tab's link as the browser counted it: the `frames` channel's messages, the chosen pair's datagrams. */
+    tabsStats: () => tabsLink?.stats() ?? null,
     memoryLog: () => live?.memoryLog ?? [],
     lines: () => live?.lines ?? [],
     slow: () => ({ lag: live?.lag, slow: live?.slow ?? [] }),
@@ -754,12 +802,12 @@ async function main(): Promise<void> {
      * Runs `seed` with `script` in a Worker of its own, as fast as it can, to `untilStep`; answers its digest, and when each box said `booted`.
      * `records`: what the simulator keeps of the run's records, if not the page's own (decisions 0037 and 0041).
      */
-    replay: async (seed: string, script: Applied[], untilStep: number, timeoutMs = 600_000, records?: Init['records'], grep?: string) => {
+    replay: async (seed: string, script: Applied[], untilStep: number, timeoutMs = 600_000, records?: Init['records'], grep?: string, linked?: { tabs: TabsInit; injected: Injected[] }) => {
       // `grep`: the boxes' lines (printed or typed) that match it, as the machine room's console has them.
       const seen: { slow: FromRun[]; step: number; booted: { at: number; device: string }[]; said: Said[] } = { slow: [], step: 0, booted: [], said: [] };
       const pick = grep ? new RegExp(grep) : null;
       const run = runInWorker<Init, Done>(new URL('run.js', import.meta.url), {
-        init: { seed, simulator: loaded.simulator, components: loaded.components, speed: 0, script, untilStep, ...(records ? { records } : {}) },
+        init: { seed, simulator: loaded.simulator, components: loaded.components, speed: 0, script, untilStep, ...(records ? { records } : {}), ...(linked ?? {}) },
         timeoutMs,
         onMessage: (p) => {
           const m = p as FromRun;

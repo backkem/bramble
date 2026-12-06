@@ -4,15 +4,15 @@ Potential direction, partly done. See [README.md](README.md) for framing. The fi
 
 ## Where it stands
 
-Everything built runs on a simulated network: in tests, and in a browser tab (the [playground](https://backkem.github.io/bramble/)). Nothing has run on real hardware. Next, before anyone can run a mesh at home: a host program that starts a node of your own on a real box, encrypted links, authentication on the store's interface, discovery on the LAN, and removing a member.
+Everything built runs on a simulated network: in tests, and in a browser tab (the [playground](https://backkem.github.io/bramble/)). A first host program, `brambled`, runs the same node as a native process per box, with its state in files and discovery on the LAN; its checks run several boxes on one machine, and nothing has run across real machines. Two tabs of the playground can be one mesh, meeting through a signalling relay. Next, before anyone can run a mesh at home: encrypted links, authentication on the store's interface, and removing a member.
 
 ## Stages
 
-1. **Two daemons find each other.** Claim, join, gossip. Done when killing one shows up on the other, and the same scenario passes in the deterministic simulator. *Done in simulation*, at both levels; there are no daemons yet.
+1. **Two daemons find each other.** Claim, join, gossip. Done when killing one shows up on the other, and the same scenario passes in the deterministic simulator. *Done in simulation*, at both levels, and as native processes on one machine (`brambled`): a box killed is seen `down` by the others, and comes back from its files.
 2. **Dashboard.** Nodes, disks, capacity, health, "unclaimed node found". Any node renders the whole mesh from gossip. Done when a second node can be claimed from a browser. *Not started.* The playground shows boxes, health and copies, but it is a page about a simulated mesh, not a dashboard of a real one.
 3. **Buckets and Files.** Done when pulling the plug on a node loses nothing. *Buckets done in simulation:* every object on two boxes, restored when a box is lost, served over an S3-shaped HTTP interface with no authentication. Files (WebDAV, a file browser) not started.
 4. **Apps.** Component host, manifests, per-node reconciler, hostile-app test. Done when an app moves to another node on its own. *Done in simulation, but for the hostile-app test:* a reconciler on every box, an app host that runs replicas as devices, two apps (static pages, and a noticeboard that writes), and a stand-in when a replica's box is gone.
-5. **Secure ingress and remote access.** PWA, passkey as owner credential, signalling server. *Not started.* A visitor on the LAN reaches an app by its name over plain HTTP; places are joined by tunnels between their routers.
+5. **Secure ingress and remote access.** PWA, passkey as owner credential, signalling server. *Started:* two tabs meet through a signalling relay ([siggy](https://github.com/backkem/siggy)) and link directly; the passkey and remote access to a box are not built. A visitor on the LAN reaches an app by its name over plain HTTP; places are joined by tunnels between their routers.
 6. **Bootable image, phone as witness, GPU apps.** *Not started.*
 
 The `cas` primitive lands between stages 4 and 5, when the first at-most-one app needs it.
@@ -29,7 +29,7 @@ The `cas` primitive lands between stages 4 and 5, when the first at-most-one app
 | K3s without quorum | What breaks, and which workload guarantee classes fall out? |
 | Component app on the store | Can a stateless component plus a bucket move between nodes with a browser connected? *Yes, in simulation:* Pages and the noticeboard |
 | Hostile-app test | Does the platform contain malicious components? |
-| Browser tab as a node | Is ingress simply "the browser joins the overlay"? *Partly:* the node's components run in a tab, on a simulated network there |
+| Browser tab as a node | Is ingress simply "the browser joins the overlay"? *Partly:* the node's components run in a tab, on a simulated network there, and two tabs join their networks over a WebRTC data channel |
 | Multi-hop overlay | Identity-addressed streams or an IP overlay? *An IP overlay so far*, of wasmnet's |
 | Capability-aware placement | Does one portable binary hold up for accelerators? |
 | zkVM compilation proof | Proving cost per kilobyte of source for a small compiler |

@@ -1,0 +1,276 @@
+//! Starting `brambled` processes and reading what they print. The checks read only the node's
+//! lines and the host's, never the box's files, so they hold whatever the files look like.
+
+#![allow(dead_code, unreachable_pub)]
+
+use std::ffi::OsString;
+use std::io::{BufRead as _, BufReader, Write as _};
+use std::net::UdpSocket;
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
+use std::time::{Duration, Instant};
+
+/// How long a box may take to load and boot (compiling the node is the longest part).
+pub const BOOT: Duration = Duration::from_secs(120);
+/// How long one step may take.
+pub const STEP: Duration = Duration::from_secs(30);
+
+/// The components `cargo run -p xtask -- build` wrote: `$BRAMBLE_COMPONENTS`, or the tree's
+/// `target/components/`.
+pub fn components() -> PathBuf {
+    let dir = std::env::var_os("BRAMBLE_COMPONENTS").map_or_else(
+        || PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/components"),
+        PathBuf::from,
+    );
+    assert!(
+        dir.join("node-bramble-node.wasm").is_file(),
+        "{} has no node-bramble-node.wasm: run `cargo run -p xtask -- build` in the tree first, \
+         or set BRAMBLE_COMPONENTS",
+        dir.display()
+    );
+    dir
+}
+
+/// A fresh directory for one check under cargo's temporary directory for this crate's tests.
+pub fn fresh(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).expect("removing an earlier run's directory");
+    }
+    std::fs::create_dir_all(&dir).expect("making the check's directory");
+    dir
+}
+
+/// A free UDP port on the loopback address (free when asked).
+pub fn free_port() -> u16 {
+    let socket = UdpSocket::bind("127.0.0.1:0").expect("a loopback UDP socket");
+    socket.local_addr().expect("its address").port()
+}
+
+/// Copies a directory and everything in it.
+pub fn copy_dir(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("making the copy");
+    for entry in std::fs::read_dir(from).expect("reading the box's directory") {
+        let entry = entry.expect("an entry");
+        let target = to.join(entry.file_name());
+        if entry.file_type().expect("its type").is_dir() {
+            copy_dir(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), &target).expect("copying a file");
+        }
+    }
+}
+
+/// One process this check started, stopped when dropped.
+pub struct Host {
+    pub name: String,
+    child: Child,
+    stdin: Option<ChildStdin>,
+    lines: Receiver<String>,
+    /// Every line it printed so far.
+    pub seen: Vec<String>,
+}
+
+impl Host {
+    /// Starts `brambled` with `args`.
+    pub fn spawn(name: &str, args: &[OsString]) -> Host {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_brambled"))
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("starting brambled");
+        let stdout = child.stdout.take().expect("its stdout");
+        let (send, lines) = channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines() {
+                let Ok(line) = line else { break };
+                if send.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Host {
+            name: name.to_owned(),
+            stdin: child.stdin.take(),
+            child,
+            lines,
+            seen: Vec::new(),
+        }
+    }
+
+    /// Starts box `n` with its files in `dir`, listening on `listen` (0: any port), with peer
+    /// hosts at `peers`, and `extra` arguments. The hello is off unless `extra` turns it on.
+    pub fn start(n: u8, dir: &Path, listen: u16, peers: &[u16], extra: &[&str]) -> Host {
+        let mut args: Vec<OsString> = vec![
+            "--components".into(),
+            components().into(),
+            "--dir".into(),
+            dir.into(),
+            "--box".into(),
+            n.to_string().into(),
+            "--listen".into(),
+            format!("127.0.0.1:{listen}").into(),
+        ];
+        // No hello unless `extra` asks for one (`--hello <port>`, later, wins): checks that run
+        // at once must not find each other's boxes (decision 0054).
+        args.push("--hello".into());
+        args.push("off".into());
+        for p in peers {
+            args.push("--peer".into());
+            args.push(format!("127.0.0.1:{p}").into());
+        }
+        args.extend(extra.iter().map(OsString::from));
+        Host::spawn(&format!("box {n} ({})", dir.display()), &args)
+    }
+
+    /// The process id.
+    pub fn pid(&self) -> u32 {
+        self.child.id()
+    }
+
+    /// Sends one line to its stdin.
+    pub fn send(&mut self, line: &str) {
+        let stdin = self.stdin.as_mut().expect("stdin open");
+        writeln!(stdin, "{line}").expect("writing to the process");
+        stdin.flush().expect("flushing");
+    }
+
+    /// Closes its stdin.
+    pub fn close_stdin(&mut self) {
+        self.stdin = None;
+    }
+
+    /// How many lines it printed so far: a mark for [`expect_after`](Self::expect_after).
+    pub fn mark(&mut self) -> usize {
+        while let Ok(line) = self.lines.try_recv() {
+            self.seen.push(line);
+        }
+        self.seen.len()
+    }
+
+    /// Waits until a line it printed after the `from`-th matches `want`, at most `within`.
+    pub fn wait_after(
+        &mut self,
+        from: usize,
+        within: Duration,
+        want: impl Fn(&str) -> bool,
+    ) -> Option<String> {
+        if let Some(line) = self
+            .seen
+            .get(from..)
+            .unwrap_or_default()
+            .iter()
+            .find(|l| want(l))
+        {
+            return Some(line.clone());
+        }
+        let deadline = Instant::now() + within;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => {
+                    self.seen.push(line.clone());
+                    if want(&line) {
+                        return Some(line);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => return None,
+            }
+        }
+    }
+
+    /// Like [`wait_after`](Self::wait_after), but panics with the lines seen so far.
+    pub fn expect_after(
+        &mut self,
+        from: usize,
+        within: Duration,
+        what: &str,
+        want: impl Fn(&str) -> bool,
+    ) -> String {
+        match self.wait_after(from, within, want) {
+            Some(line) => line,
+            None => panic!(
+                "{}: no `{what}` within {within:?}; it printed:\n{}",
+                self.name,
+                self.tail()
+            ),
+        }
+    }
+
+    /// [`expect_after`](Self::expect_after) any line it printed so far.
+    pub fn expect(&mut self, within: Duration, what: &str, want: impl Fn(&str) -> bool) -> String {
+        self.expect_after(0, within, what, want)
+    }
+
+    /// The last lines it printed, for a failure message.
+    pub fn tail(&self) -> String {
+        let from = self.seen.len().saturating_sub(60);
+        self.seen.get(from..).unwrap_or_default().join("\n")
+    }
+
+    /// Kills it, as a pulled plug would (by its handle, so only a process this check started).
+    pub fn kill(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    /// Waits up to `within` for it to exit by itself; returns its exit code if it did.
+    pub fn exited(&mut self, within: Duration) -> Option<i32> {
+        let deadline = Instant::now() + within;
+        loop {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                while let Ok(line) = self.lines.recv_timeout(Duration::from_millis(200)) {
+                    self.seen.push(line);
+                }
+                return Some(status.code().unwrap_or(-1));
+            }
+            if Instant::now() >= deadline {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    /// Asks it to stop (`host quit`), and waits up to `within` for it to exit; kills it if it
+    /// does not. Returns whether it stopped by itself.
+    pub fn stop(&mut self, within: Duration) -> bool {
+        if self.stdin.is_some() {
+            self.send("host quit");
+        }
+        if self.exited(within).is_some() {
+            return true;
+        }
+        self.kill();
+        false
+    }
+}
+
+impl Drop for Host {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            self.kill();
+        }
+    }
+}
+
+/// The value of `key` in an event line (`... key=value ...`).
+pub fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    line.split(' ')
+        .find_map(|w| w.strip_prefix(key).and_then(|r| r.strip_prefix('=')))
+}
+
+/// The node id in a `booted` line.
+pub fn booted_id(host: &mut Host) -> String {
+    let booted = host.expect(STEP, "booted", |l| l.starts_with("booted "));
+    field(&booted, "node").expect("booted has node=").to_owned()
+}
+
+/// Whether `line` says `node` is in `state` (`up`, `suspect`, `down`).
+pub fn health(line: &str, node: &str, state: &str) -> bool {
+    line.starts_with("health ")
+        && field(line, "node") == Some(node)
+        && field(line, "state") == Some(state)
+}

@@ -13,7 +13,34 @@ The records were written in the development tree, which holds more than the publ
 - the karyon spike, `components/karyon-probe` (decision 0005);
 - the terminal spike's code, `spikes/terminal` (decision 0039), removed when the terminal was
   built (`components/bramble-terminal`); it is in this tree's history;
+- the script spike, `spikes/script` (decisions 0042 and 0046);
+- the Git spike, `spikes/git` (decision 0043), and the build-and-deploy spike, `spikes/deploy`
+  (decision 0047);
+- the laptop and Claude Code spike, `spikes/agent` (decisions 0044 and 0045);
+- the prompt-to-app spike, `spikes/prompt` (decision 0048): the laptop on the mesh, the edge and
+  the mock provider;
+- the host spike, `spikes/host` (decision 0051): the node in a native process, paced, a frame
+  tunnel between two;
+- the WebRTC spike, `spikes/webrtc` (decision 0056): str0m as a WASI component, a data channel
+  to a page and between two boxes, carrying the fabric's frames;
 - the page's mock-up, `docs/target/`, which the page in `web/` has replaced (decision 0022);
-- the working plan, `PLAN.md`, with its rungs (O1, O2, ...), milestones (M0 to M6) and design
-  defaults (D1 to D14). In the public tree, `docs/roadmap.md` says where things stand in plain
-  words.
+- the working plan, `PLAN.md`, with its ladders and their rungs (O1, O2, ...: opening up; S1 to
+  S13: the mesh building its own apps; R1 to R11: real boxes; T1 to T6: tabs as one mesh),
+  milestones (M0 to M6), design defaults (D1 to D14), its parking lot and the questions it keeps
+  for the owner. In the public tree, `docs/roadmap.md` says where things stand in plain words;
+- the development tree's own tasks and rules (`xtask/src/bin/dev.rs`, the export and its list of
+  what stays; its `AGENTS.md`, of which the public one is the part that applies here);
+- commits cited by hash from 0053 on, which are the development tree's.
+
+Some numbers are missing. 0040, 0049 and 0050 were never taken. These records are written and
+not published yet: 0045 and 0048 (Claude Code on the laptop, and from a prompt to a running app),
+which their author reads once more first; 0055 (living on it), a plan of which nothing is built;
+and 0059 (a mesh rooted in an owner key), a draft, with 0052 (who may write), which is built on a
+branch and not merged. Records and glossary rows that cite them say what is proposed or kept
+there, not what this tree does.
+
+Who speaks in the records: "the owner" is the project's author. The work is done by pairs of
+agents, a builder that designs and writes and a tester that runs builds and checks, and an
+orchestrator that verifies what a pair hands back and merges it; "the brief" is what a pair was
+asked, "the checkpoint" where it stopped for the owner's answers, and "the owner's questions" at
+a record's end are those answers, or say that they are still open.

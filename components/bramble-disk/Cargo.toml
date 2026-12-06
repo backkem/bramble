@@ -24,6 +24,11 @@ crate-type = ["cdylib", "rlib"]
 [package.metadata.component]
 package = "bramble:disk"
 
+[dependencies]
+# Each state file ends with the SHA-256 of what comes before it; a snapshot's manifest holds its
+# parts' (decision 0053). The workspace's, already in every box (the store's object hashes).
+sha2.workspace = true
+
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wit-bindgen = { workspace = true, features = ["macros", "realloc"] }
 

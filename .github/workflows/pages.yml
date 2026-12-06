@@ -40,25 +40,37 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: web/package-lock.json
+      # pnpm at the version web/package.json pins (`packageManager`), through the corepack that
+      # Node 24 ships. No cache: the lockfile names every package and its integrity.
+      - name: pnpm, through corepack
+        run: corepack enable
 
       - name: The components and wasmnet's page simulator, staged in web/
         run: cargo run -p xtask -- web
+      # The signaller's browser package (decision 0060): on no registry, so packed here from the
+      # revision web/signaller.json pins and checked against its SHA-256 there and in the lockfile.
+      # The relay and the STUN server the published page uses are set here, when it is built (the
+      # owner's choice, decision 0060): its content security policy allows that relay alone, and the
+      # STUN server tells tabs on two networks their outside addresses. Empty, the page has no
+      # signaller.
       - name: Build the page
         working-directory: web
+        env:
+          BRAMBLE_RELAY: "https://siggy.backkem.me"
+          BRAMBLE_STUN: "stun:stun.cloudflare.com:3478"
         run: |
-          npm ci
-          npm run build
+          node scripts/signaller.mjs
+          pnpm install --frozen-lockfile
+          pnpm run build
       - name: Chromium for the test
         working-directory: web
         run: |
-          npx playwright-core install --with-deps chromium
+          pnpm exec playwright-core install --with-deps chromium
           echo "CHROMIUM=$(node -p "require('playwright-core').chromium.executablePath()")" >> "$GITHUB_ENV"
       # Nothing is published that does not pass the test.
       - name: Test the page in headless Chromium
         working-directory: web
-        run: npm test
+        run: pnpm test
 
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0

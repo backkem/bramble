@@ -41,7 +41,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Lints for wasm32-wasip2
         run: |
-          for p in bramble-node bramble-client bramble-fabric bramble-front bramble-disk \
+          for p in bramble-node bramble-client bramble-fabric bramble-front bramble-mdns bramble-disk \
                    bramble-app-pages bramble-app-noticeboard bramble-terminal karyon-wasi; do
             cargo clippy --target wasm32-wasip2 -p "$p" --all-targets -- -D warnings
           done
@@ -58,7 +58,7 @@ jobs:
           CARGO_TARGET_WASM32_WASIP2_RUNNER: wasmtime
         run: |
           for p in bramble-membership bramble-gossip bramble-state bramble-store bramble-apps \
-                   bramble-facts bramble-appnet bramble-fabric bramble-front bramble-disk bramble-node \
+                   bramble-facts bramble-appnet bramble-fabric bramble-front bramble-mdns bramble-disk bramble-node \
                    bramble-client bramble-app-pages bramble-app-noticeboard bramble-terminal karyon-wasi; do
             cargo test --target wasm32-wasip2 -p "$p"
           done
@@ -77,23 +77,28 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
-          cache: npm
-          cache-dependency-path: web/package-lock.json
+      # pnpm at the version web/package.json pins (`packageManager`), through the corepack that
+      # Node 24 ships. No cache: the lockfile names every package and its integrity.
+      - name: pnpm, through corepack
+        run: corepack enable
 
       - name: The components and wasmnet's page simulator, staged in web/
         run: cargo run -p xtask -- web
+      # The signaller's browser package (decision 0060): on no registry, so packed here from the
+      # revision web/signaller.json pins and checked against its SHA-256 there and in the lockfile.
       - name: Build the page
         working-directory: web
         run: |
-          npm ci
-          npm run build
+          node scripts/signaller.mjs
+          pnpm install --frozen-lockfile
+          pnpm run build
       # Playwright's Chromium, at the version playwright-core pins, named for the test so that it
       # does not pick another Chromium the runner has.
       - name: Chromium for the test
         working-directory: web
         run: |
-          npx playwright-core install --with-deps chromium
+          pnpm exec playwright-core install --with-deps chromium
           echo "CHROMIUM=$(node -p "require('playwright-core').chromium.executablePath()")" >> "$GITHUB_ENV"
       - name: Test the page in headless Chromium
         working-directory: web
-        run: npm test
+        run: pnpm test

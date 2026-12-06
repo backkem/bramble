@@ -74,6 +74,31 @@ of the boxes' clock. A program busy 30 s of that clock, or that prints 1 MiB, is
 (Ctrl-C) by the run, and if that does not end it the laptop is started again; it has 192 MiB,
 past which it crashes alone and is started again. The screen says so above the next prompt.
 
+Two tabs can be one mesh (decision 0058), only with a switch in the page's address: `?tabs=host`
+in one tab, `?tabs=join` in another. Each is then a ground of its own (its seed drawn unless
+`&seed=` gives it, and from it its home routers' outside addresses, its boxes' system addresses
+and its places' labels), the two meet through a `BroadcastChannel` named for `&room=` (two tabs of
+one browser), or by hand with `&meet=hand` (each tab shows its envelope to copy into the other),
+and link by the browser's own `RTCPeerConnection`: each tab's Internet carries the other's frames
+over a data channel that neither orders nor sends again. The joining tab's boxes join the host's
+mesh with invites the link carries; the host applies the noticeboard with a replica at each place
+of both. `&keep=1` keeps the frames a tab puts in, so that its run can be replayed. A line at the
+top of a linked tab says the link's state, the frames each way, how its boxes see the other
+tab's, and what is not supported: "Start over" loads a linked tab again; a joining tab whose host
+is gone must be loaded again once the host is back. Without the switch none of it is fetched.
+
+Two tabs on two machines meet through a signaller (siggy, decision 0060), with
+`?tabs=host&meet=signaller`: the host tab makes a room and shows an invitation, a link with the
+other tab's credentials in its fragment; opening it in any browser is the whole of joining. The
+signaller's SDK makes and negotiates the connection through the relay and its doorbell, and the
+page adds its two channels to it. The relay, and STUN servers for two networks, are set when the
+page is built (`BRAMBLE_RELAY`, `BRAMBLE_STUN`), none by default: a page built without a relay
+says that meeting through the signaller is not configured. Its content security policy allows
+the page itself and that relay alone; the policy does not govern the link itself, so a STUN
+server, when one is set, is asked too, and the page says what each learns. The SDK is on no registry: `node scripts/signaller.mjs`
+packs it from the revision `signaller.json` pins, checks its SHA-256, and puts it in `vendor/`
+for pnpm.
+
 | Path | What |
 |---|---|
 | `src/world.ts` | the network and the app as data, and every address and config key derived from them |
@@ -85,11 +110,16 @@ past which it crashes alone and is started again. The screen says so above the n
 | `src/room.ts` | the machine room's records of the run: each box's console, the devices, what each box said of its links, tunnels, paths, replicas and way in; bounded |
 | `src/drawer.ts` | the machine room (decision 0038): Terminal, Wiring, Node console, Packets, Components and the story whole, in a drawer docked to the bottom |
 | `src/term.ts` | the Terminal's screen: a laptop's console bytes turned into lines (CR, LF, backspace, tabs, erasing a line; other escapes dropped); bounded |
+| `src/ground.ts`, `src/edge.ts`, `src/tabs.ts` | two tabs linked, only with `?tabs=host` or `?tabs=join` (decision 0058), fetched only then: a tab's ground (its seed, outside addresses, system addresses, labels), the run's edge at its Internet, and the page's link (the meeting, the `RTCPeerConnection`, the owners' lines) |
+| `src/signaller.ts`, `signaller.json`, `scripts/signaller.mjs`, `scripts/policy.mjs` | two tabs through the signaller (decision 0060), fetched only with `meet=signaller`: the room, the invitation, the SDK's driver and what the line says of it; the pinned revision; the tarball packed from it (and with `--relay` the relay for the check); the settings and the content security policy the build writes |
 | `src/main.ts`, `page/` | loading, the visitor's pane, the controls, the tail, `window.bramble` for tests |
 | `scripts/build.mjs` | `dist/`: tsc, the kit's browser modules, the simulator, each component transpiled with the kit |
 | `scripts/serve.mjs` | a static server for `dist/` under `/bramble/`; also the test's |
 | `test/run.mjs` | the check, in headless Chromium: the page used as a person would; it never opens the Terminal, and checks that nothing of it was fetched |
 | `test/terminal.mjs` | the Terminal's check: its fetch (and a failed one), lines typed and answered, a note deleted from the laptop, the cabin's laptop, the guard, memory, a replay |
+| `test/box.mjs` | the page's box (`boxConfig`) against `bramble-box`'s golden vector `site-home-host-2.txt` (decision 0057, way (a)): every key, the devices and the cables, with the few differences it names and why |
+| `test/signaller.mjs` | two tabs through the signaller (decision 0060): pages in browser contexts that share nothing, against a standalone relay on loopback; the policy, a relay that never answers, none, one; the link and one mesh by the invitation alone, the check code, notes across; an expired invitation, one opened twice and by two at once, a clock ahead, a relay unavailable, proof of work |
+| `test/tabs.mjs` | two tabs, one mesh (decision 0058): two pages of one browser linked through a `BroadcastChannel` (the link, one mesh, every box up, one map, the app in both, notes across, a box added in the joining tab, a replay of the joining tab, the joining tab closed and another in its place, a page without the switch untouched), then two browser contexts met by hand, and "Start over" in a linked tab |
 
 `network.ts` and `codec.ts` (wasmnet's TypeScript binding) and the host kit's tarball are not
 in this tree: `cargo run -p xtask -- web` copies them from the pinned wasmnet revision, with the
@@ -98,21 +128,30 @@ inputs below.
 ## Build and test
 
 Two steps: the Rust inputs wherever the workspace builds, then the page in a Linux environment
-with Node 24 and Chromium.
+with Node 24, pnpm and Chromium. The page's packages are installed with pnpm, at the version
+`package.json` names (`packageManager`; `corepack enable` provides it), from `pnpm-lock.yaml`.
 
 ```sh
 cargo run -p xtask -- web      # components, wasmnet's page simulator with disks, staged in web/
 cd web
-npm ci
-npm run build                  # dist/
-npm test                       # both checks; CHROMIUM=/path/to/chromium; SPEED (default: the page's, 4); SHOT=<png>; REST_S=1800 for the memory at rest (the simulator, the devices and the run's Worker flat after 5 minutes, each within a ceiling; with the machine room open and the Terminal used once, REST_DRAWER=0 to keep it closed)
+node scripts/signaller.mjs     # the signaller's package from its pinned revision, into vendor/ (git, pnpm)
+pnpm install --frozen-lockfile
+pnpm run build                 # dist/
+pnpm test                      # the box check, then both headless checks; CHROMIUM=/path/to/chromium; SPEED (default: the page's, 4); SHOT=<png>; REST_S=1800 for the memory at rest (the simulator, the devices and the run's Worker flat after 5 minutes, each within a ceiling; with the machine room open and the Terminal used once, REST_DRAWER=0 to keep it closed)
+node test/box.mjs              # the page's box against bramble-box's golden vector alone (no browser)
 node test/terminal.mjs         # the Terminal's alone; REST_S (default 20) for its rest with the terminal open
-npm run serve                  # http://127.0.0.1:8080/bramble/ (?speed=1, ?seed=3)
+pnpm run serve                 # http://127.0.0.1:8080/bramble/ (?speed=1, ?seed=3; two tabs of one browser: ?tabs=host in one, ?tabs=join in the other, &room=<name>, &meet=hand to pass the envelopes by hand)
+pnpm run test:tabs             # two tabs, one mesh (decision 0058), about 2 minutes; REST_S for their memory at rest, linked, as the page check measures it
+# Two tabs through the signaller (decision 0060), about 2 minutes: the relay built from the pin
+# (cargo), and the page built with a loopback relay, which the check starts there.
+node scripts/signaller.mjs --relay
+BRAMBLE_RELAY=http://127.0.0.1:47843 pnpm run build && pnpm run test:signaller
 ```
 
 `xtask web` writes `inputs/` (the simulator, the six components by the page's key, their
 import names, their interfaces as `wasm-tools component wit` prints them, the compositions the
-composed ones were made from, and each key's file name; and in `inputs/on-demand/` the
+composed ones were made from, and each key's file name; in `inputs/on-demand/` the
 terminal, stripped, with its import names, interface, composition and the wasmshim commit it
-was built from), `src/network.ts`, `src/codec.ts` and `vendor/codelib-web-*.tgz`, all ignored. If
+was built from; and in `inputs/vectors/` `bramble-box`'s golden vectors, which `test/box.mjs`
+reads), `src/network.ts`, `src/codec.ts` and `vendor/codelib-web-*.tgz`, all ignored. If
 the Node step runs on another machine, copy `web/` without `node_modules/` and `dist/`.

@@ -15,6 +15,7 @@
 //! | `system` | this box's **system address** and link port (`[fd62:7261:6d00::1]:7000`): an address in the system network's prefix (`bramble_appnet::system_prefix`) that the host gave the box, held on the node's system interface. The node takes links there too, and publishes it in its network record (decision 0019); needs `net-transit` | none: no links from other sites |
 //! | `outer` | this box's **outer address**: where its router's tunnel port is reached from other sites (a port forward of its home router, or a public address), `203.0.113.1:6081`. The box keeps an entry tunnel open for newcomers there once it is a member (decision 0019), publishes it in its reach record and may relay for members at other sites (decision 0025); needs `system` | none: the box is not reachable from other sites |
 //! | `contact` | a reachable box of the mesh, for a newcomer at another site: its node id in hex, `@`, its system address and link port, ` via ` and its outer address (`<node id>@[fd62:7261:6d00::1]:7000 via 203.0.113.1:6081`). The box adds a tunnel to that box's entry tunnel and dials it there (decision 0019), until its pair tunnel to that box is up (decision 0025); needs `system` | none |
+//! | `discovery` | `mdns`: the box says its node id, its links' port and its mesh (or that it is unclaimed) on its LAN and hears the other boxes that do, through `bramble:node/discovery`; it shows each box heard and dials those it has a reason to link to (`crate::lan`, decision 0054). `off`: it calls nothing of that interface | `off` |
 //!
 //! A key the node does not know is an error, so a typo is never silently ignored.
 //!
@@ -122,6 +123,8 @@ pub struct NodeConfig {
     /// The addresses the device config gives this box's interfaces, in the order found,
     /// without repeats. The node never dials them.
     pub own: Vec<IpAddr>,
+    /// The box says itself on its LAN and hears the others (`discovery=mdns`, decision 0054).
+    pub discovery: bool,
 }
 
 impl NodeConfig {
@@ -160,6 +163,11 @@ impl NodeConfig {
         };
         let low_power = yes_or_no("low-power")?;
         let ephemeral = yes_or_no("ephemeral")?;
+        let discovery = match keys.remove("discovery").as_deref() {
+            None | Some("off") => false,
+            Some("mdns") => true,
+            Some(v) => return Err(ConfigError::invalid("discovery", v, "mdns or off")),
+        };
         let site = match keys.remove("site") {
             None => None,
             Some(v) => Some(bramble_facts::Site::new(&v).ok_or_else(|| {
@@ -345,6 +353,7 @@ impl NodeConfig {
                 outer,
                 contact,
                 own,
+                discovery,
             }),
         }
     }
@@ -432,6 +441,7 @@ mod tests {
                 outer: None,
                 contact: None,
                 own: vec!["10.0.0.1".parse().unwrap()],
+                discovery: false,
             })
         );
         assert_eq!(
@@ -463,6 +473,7 @@ mod tests {
                 outer: None,
                 contact: None,
                 own: vec![],
+                discovery: false,
             })
         );
     }

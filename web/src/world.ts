@@ -18,6 +18,8 @@
 // What the shelf needs to draw is here as well (a box's name and its drawing), so another place,
 // another box or another app is a change to this file, not to the drawing code.
 
+import type { Ground } from './ground.js';
+
 /** A place: one LAN behind one home router, on the Internet. */
 export interface Site {
   /** The LAN switch's device name. */
@@ -95,6 +97,17 @@ export const WORLD: World = {
   visitorAt: 0,
 };
 
+/**
+ * A linked tab's ground (decision 0058, `ground.ts`): its home routers' outside addresses and MACs,
+ * its boxes' system addresses and its places' labels. Null: the page's own, the values below.
+ */
+let ground: Ground | null = null;
+/** Makes `g` this realm's ground, and the places' labels with it: the page and the run each set it once, before anything reads the world. */
+export function setGround(g: Ground): void {
+  ground = g;
+  for (const [s, site] of WORLD.sites.entries()) site.label = g.labels[s] ?? site.label;
+}
+
 // ---- addresses and config, as the harness derives them ----
 
 /** Every cable at a place, one way (ns): the harness's `LAN_LATENCY` and `LATENCY`. */
@@ -142,9 +155,9 @@ export function hostOf(world: World, i: number): number {
 /** The boxes at site `s`, by index. */
 export const atSite = (world: World, s: number) => world.boxes.flatMap((b, i) => (b.site === s ? [i] : []));
 /** The outer (public) address of site `s`'s home router. */
-export const outerIp = (s: number) => `203.0.113.${s + 1}`;
+export const outerIp = (s: number) => ground?.outer[s] ?? `203.0.113.${s + 1}`;
 /** The system address the host gives box `i` (decision 0019). */
-export const systemAddress = (i: number) => `fd62:7261:6d00::${(i + 1).toString(16)}`;
+export const systemAddress = (i: number) => ground?.system[i] ?? `fd62:7261:6d00::${(i + 1).toString(16)}`;
 /** Box `i`'s node on its LAN, and its layer 7 router as its front dials it. */
 export const ipv4 = (world: World, i: number) => `10.0.0.${hostOf(world, i)}`;
 export const ingressAddr = (world: World, i: number) => `${ipv4(world, i)}:${INGRESS_PORT}`;
@@ -182,9 +195,10 @@ export const contact = (node0: string) => `${node0}@[${systemAddress(0)}]:${LINK
 /**
  * Box `i`'s config: the harness's `box_config` for the sites scenarios with `fronts` on. Box 0
  * is reachable (`outer`); every other box has box 0 as its contact, so its config needs box 0's
- * node id.
+ * node id. A box of a linked tab that joins another tab's mesh (decision 0058), box 0 too, is
+ * given that mesh's contact instead (`reach`).
  */
-export function boxConfig(world: World, i: number, node0: string | null, ports: [node: number, router: number] = [nodePort(world, i), routerPort(world, i)]): Record<string, string> {
+export function boxConfig(world: World, i: number, node0: string | null, ports: [node: number, router: number] = [nodePort(world, i), routerPort(world, i)], reach?: string): Record<string, string> {
   const h = hostOf(world, i);
   const site = world.sites[world.boxes[i]!.site]!;
   const transit = `fd00:1a::1:${h.toString(16)}`;
@@ -218,7 +232,8 @@ export function boxConfig(world: World, i: number, node0: string | null, ports: 
     'app.bramble-fabric.front-uplink': site.lan,
     'app.bramble-fabric.image.board:1': 'bramble-app-noticeboard app.bramble-app-noticeboard.listen=[::]:{port} app.bramble-app-noticeboard.instance={replica}',
   };
-  if (i === 0) config['app.bramble-node.outer'] = `${outerIp(0)}:${TUNNEL_PORT}`;
+  if (reach !== undefined) config['app.bramble-node.contact'] = reach;
+  else if (i === 0) config['app.bramble-node.outer'] = `${outerIp(0)}:${TUNNEL_PORT}`;
   else if (node0 !== null) config['app.bramble-node.contact'] = contact(node0);
   return config;
 }
@@ -227,9 +242,9 @@ export function boxConfig(world: World, i: number, node0: string | null, ports: 
 export function homeConfig(s: number): Record<string, string> {
   const config: Record<string, string> = {
     ports: '2',
-    mac: `02:00:00:04:${hex2(s + 1)}:00`,
+    mac: ground?.gwMac[s] ?? `02:00:00:04:${hex2(s + 1)}:00`,
     'port0.ipv4': '10.0.0.254/24',
-    'port1.ipv4': `${outerIp(s)}/24`,
+    'port1.ipv4': `${outerIp(s)}/${ground?.prefix ?? 24}`,
     'port1.nat': 'masquerade',
   };
   if (s === 0) config['nat.forwards'] = `udp ${TUNNEL_PORT} to 10.0.0.201:${TUNNEL_PORT} port 1`;

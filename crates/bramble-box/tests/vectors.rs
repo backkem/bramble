@@ -1,0 +1,108 @@
+//! Golden vectors: a box's config as `key=value` lines, in key order, for the shapes the hosts
+//! make. Another host that writes a box's config itself (the page, until it reads this crate)
+//! is checked against these files. `BRAMBLE_BLESS=1` writes them anew.
+
+use bramble_box::{Apps, Parts, Place, Reach, images, wiring};
+
+/// The box `brambled --box 2` makes: every box on one LAN, its own switch `sw` with the node
+/// on port 0 and the router on port 1, discovery on (decision 0057).
+fn brambled_box_2() -> (Place, Parts) {
+    (
+        Place {
+            index: 1,
+            host: 2,
+            lan: "sw".into(),
+            node_port: 0,
+            router_port: Some(1),
+            latency: 1_000,
+        },
+        Parts {
+            store: true,
+            apps: Some(Apps {
+                images: images(),
+                replica_fuel: Some(4_000_000_000),
+            }),
+            discovery: true,
+            ..Parts::default()
+        },
+    )
+}
+
+/// The second box at the home site of the sites scenarios with fronts and labels, as the page
+/// makes its boxes too (decisions 0026 and 0030): a home router, a contact.
+fn site_home_host_2() -> (Place, Parts) {
+    (
+        Place {
+            index: 1,
+            host: 2,
+            lan: "lan0".into(),
+            node_port: 2,
+            router_port: Some(3),
+            latency: 500_000,
+        },
+        Parts {
+            store: true,
+            apps: Some(Apps {
+                images: images(),
+                replica_fuel: Some(4_000_000_000),
+            }),
+            home_router: true,
+            front: Some("lan0:13".into()),
+            site: Some("home".into()),
+            reach: Reach::Contact(
+                "0101010101010101010101010101010101010101010101010101010101010101\
+                 @[fd62:7261:6d00::1]:7000 via 203.0.113.1:6081"
+                    .into(),
+            ),
+            discovery: false,
+            peers: Vec::new(),
+        },
+    )
+}
+
+fn text(place: &Place, parts: &Parts) -> String {
+    let w = wiring(place, parts).expect("a box");
+    let mut out = format!(
+        "# devices: {} {} {} {}{}\n",
+        w.node,
+        w.segment,
+        w.system,
+        w.router,
+        w.front
+            .as_deref()
+            .map(|f| format!(" {f}"))
+            .unwrap_or_default()
+    );
+    for c in &w.cables {
+        out.push_str(&format!(
+            "# cable: {}.{} {}.{}\n",
+            c.from.0, c.from.1, c.to.0, c.to.1
+        ));
+    }
+    for (k, v) in &w.config {
+        out.push_str(&format!("{k}={v}\n"));
+    }
+    out
+}
+
+#[test]
+fn the_boxes_hosts_make() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors");
+    let bless = std::env::var_os("BRAMBLE_BLESS").is_some();
+    for (name, (place, parts)) in [
+        ("brambled-box-2", brambled_box_2()),
+        ("site-home-host-2", site_home_host_2()),
+    ] {
+        let got = text(&place, &parts);
+        let file = dir.join(format!("{name}.txt"));
+        if bless {
+            std::fs::create_dir_all(&dir).expect("the vectors' directory");
+            std::fs::write(&file, &got).expect("writing a vector");
+            continue;
+        }
+        let want = std::fs::read_to_string(&file)
+            .unwrap_or_else(|e| panic!("{}: {e} (BRAMBLE_BLESS=1 writes it)", file.display()))
+            .replace("\r\n", "\n");
+        assert_eq!(got, want, "{name}");
+    }
+}

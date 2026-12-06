@@ -1,0 +1,27 @@
+# devices: n1 a1 s1 r1
+# cable: n1.0 sw.0
+# cable: n1.1 s1.0
+app.bramble-fabric.image.board:1=bramble-app-noticeboard app.bramble-app-noticeboard.listen=[::]:{port} app.bramble-app-noticeboard.instance={replica}
+app.bramble-fabric.image.pages-nocache:1=bramble-app-pages app.bramble-app-pages.listen=[::]:{port} app.bramble-app-pages.instance={replica} app.bramble-app-pages.cache-bytes=0
+app.bramble-fabric.image.pages:1=bramble-app-pages app.bramble-app-pages.listen=[::]:{port} app.bramble-app-pages.instance={replica}
+app.bramble-fabric.latency=1000
+app.bramble-fabric.mac=02:00:00:02:02:00
+app.bramble-fabric.replica-fuel=4000000000
+app.bramble-fabric.router=r1
+app.bramble-fabric.segment=a1
+app.bramble-fabric.system=s1
+app.bramble-fabric.uplink=sw:1
+app.bramble-node.apps-store=[fd00:1a::2]:8080
+app.bramble-node.discovery=mdns
+app.bramble-node.http=[::]:8080
+app.bramble-node.ingress=0.0.0.0:80
+app.bramble-node.listen=0.0.0.0:7000
+app.bramble-node.net-transit=fd00:1a::1:2/64
+app.bramble-node.system=[fd62:7261:6d00::2]:7000
+ipv4=10.0.0.2/24
+ipv6=fd00:1a::2/64
+ipv6-gateway=fd00:1a::1:2
+mac=02:00:00:00:00:02
+port1.ipv6=fd62:7261:6d00::2/128
+port1.mac=02:00:00:00:01:02
+routes=fd00::/8 via fe80::1 port 1

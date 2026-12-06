@@ -1,5 +1,5 @@
-// node-bramble-node = wasmnet's netstack + our bramble-disk, bramble-fabric and bramble-node: one
-// simulated box.
+// node-bramble-node = wasmnet's netstack + our bramble-disk, bramble-fabric, bramble-mdns and
+// bramble-node: one box.
 //
 // The netstack is instantiated once. Its `wasi:sockets` exports satisfy the node's socket
 // imports. bramble-disk serves the node's `bramble:node/state` and `bramble:node/objects` over
@@ -8,16 +8,20 @@
 // `bramble:node/fabric` (the box's router, decision 0015) over `wasmnet:infra`, so the box must be
 // granted that interface (`DeviceOptions::infra`). Besides the sockets, the node takes the
 // netstack's `wasmnet:sockets-ext/tcp`, for `TCP_NODELAY` on its link sockets (decision 0021):
-// its one wasmnet-specific import. Every other import (clocks, random, stdin, stdout,
-// wasi:config, bramble-disk's disk interfaces, bramble-fabric's wasmnet:infra, and the
-// netstack's wasmnet:link wire and log) is forwarded to the host with `...`.
+// its one wasmnet-specific import. bramble-mdns serves the node's `bramble:node/discovery`
+// (decision 0054) on the netstack's sockets and its `wasmnet:sockets-ext/multicast`; it opens
+// nothing until the node first calls it, which the node does only with discovery on. Every
+// other import (clocks, random, stdin, stdout, wasi:config, bramble-disk's disk interfaces,
+// bramble-fabric's wasmnet:infra, and the netstack's wasmnet:link wire and log) is forwarded
+// to the host with `...`.
 //
 // The node exports the netstack's device side and our `wasi:cli/run`, renamed `app-<name>`;
 // the wasmnet host calls each `app-*` run after the netstack's `start`.
 //
 // Built by `cargo run -p xtask -- build`: `wasmnet:netstack` resolves to the netstack built
 // from the pinned wasmnet revision, `bramble:node` to components/bramble-node, `bramble:disk`
-// to components/bramble-disk and `bramble:fabric` to components/bramble-fabric.
+// to components/bramble-disk, `bramble:fabric` to components/bramble-fabric and `bramble:mdns` to
+// components/bramble-mdns.
 package bramble:node-bramble-node;
 
 let net = new wasmnet:netstack { ... };
@@ -26,12 +30,19 @@ let disk = new bramble:disk { ... };
 
 let fabric = new bramble:fabric { ... };
 
+let mdns = new bramble:mdns {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    "wasmnet:sockets-ext/multicast@0.1.0": net["wasmnet:sockets-ext/multicast@0.1.0"],
+    ...
+};
+
 let node = new bramble:node {
     "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
     "wasmnet:sockets-ext/tcp@0.1.0": net["wasmnet:sockets-ext/tcp@0.1.0"],
     "bramble:node/state@0.1.0": disk["bramble:node/state@0.1.0"],
     "bramble:node/objects@0.1.0": disk["bramble:node/objects@0.1.0"],
     "bramble:node/fabric@0.1.0": fabric["bramble:node/fabric@0.1.0"],
+    "bramble:node/discovery@0.1.0": mdns["bramble:node/discovery@0.1.0"],
     ...
 };
 

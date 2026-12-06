@@ -26,6 +26,9 @@ box's netstack, as `wasi:sockets` is (decision 0021). Likewise only
 `components/bramble-disk` imports the disk interfaces (`wasi:keyvalue/store` and
 `wasmnet:keyvalue-ext/ordered`); the node imports `bramble:node/state` and `bramble:node/objects`
 from it (decision 0020).
+Only `components/bramble-mdns` imports `wasmnet:sockets-ext/multicast`, to join the mDNS group;
+the node imports `bramble:node/discovery` from it, and calls it only with config `discovery` on
+(decision 0054).
 
 They are copied because wit-bindgen reads WIT only from paths inside the crate that invokes
 it, and wasmnet publishes its WIT nowhere else (see `docs/decisions/0001-component-on-wasmnet.md`).

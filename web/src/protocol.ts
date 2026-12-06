@@ -3,6 +3,8 @@
 // page sends what the person did. Neither side decides what a box does.
 
 import type { ComponentSource, Keep } from './network.js';
+import type { EdgeDone, Injected } from './edge.js';
+import type { TabsInit } from './tabs.js';
 
 /** Something the person does, carried out by the run as an operator event or a client's request. */
 export type Action =
@@ -50,7 +52,19 @@ export type Action =
    */
   | { kind: 'term'; site: number; line: string }
   /** Ctrl-C on the laptop at site `site`: the shell's foreground program is interrupted. */
-  | { kind: 'interrupt'; site: number };
+  | { kind: 'interrupt'; site: number }
+  /**
+   * A linked tab's host (decision 0058): the joining tab asked over the link for invites for
+   * `boxes` boxes. Box 0 is asked for that many once it is a member, and its contact and the
+   * invites go back over the link (`mesh`, run to page).
+   */
+  | { kind: 'invites'; boxes: number }
+  /**
+   * A linked tab that joins (decision 0058): the host's contact and an invite for each of its
+   * boxes of the start, in order, as the link carried them. The boxes are made with that contact
+   * and each joins with its invite.
+   */
+  | { kind: 'mesh'; contact: string; invites: string[] };
 
 /** An action and the step at whose end the run carried it out. */
 export interface Applied {
@@ -69,6 +83,10 @@ export interface Init {
   untilStep?: number;
   /** What the simulator keeps of the run's records (frames.ts, decisions 0037 and 0041); none: the page's own, `RECORDS`. */
   records?: { keep: Keep; frameLog: Keep; journal: Keep; opStates: Keep; output: Keep; laptop: Keep };
+  /** A linked tab (decision 0058): its role and its ground. None: the page's own world, alone. */
+  tabs?: TabsInit;
+  /** A replay of a linked tab: the frames its live run put in at its edge (`Done.edge.injected`). */
+  injected?: Injected[];
 }
 
 /** One line of the run: a device's stdout line read as `<kind> <key>=<value> ...`, or a journal event. */
@@ -201,7 +219,11 @@ export type FromRun =
    * What the run did about a laptop, at virtual time `at` (ms): the guard interrupted a program that
    * ran too long or printed too much (`stopped`), or the laptop crashed (`crashed`, with why).
    */
-  | { type: 'laptop'; site: number; at: number; what: 'stopped' | 'crashed' | 'restarted'; why: string };
+  | { type: 'laptop'; site: number; at: number; what: 'stopped' | 'crashed' | 'restarted'; why: string }
+  /** A linked tab (decision 0058): the frames its network sent towards the other tab in the step so far, for the link. */
+  | { type: 'edge'; frames: Uint8Array[] }
+  /** A linked tab's host: its box 0's contact and the invites the joining tab asked for, for the link. */
+  | { type: 'mesh'; contact: string; invites: string[] };
 
 /** Page to run. */
 export type ToRun =
@@ -222,6 +244,8 @@ export type ToRun =
   | { type: 'component'; key: string; source: ComponentSource }
   /** Whether the Terminal tab is on screen, the place whose laptop it shows, and the offset of its screen the page has read to. */
   | { type: 'screen'; want: boolean; site: number; from: number }
+  /** A linked tab: frames the other tab sent, put in at the end of the step they reach the run in. */
+  | { type: 'edge'; frames: Uint8Array[] }
   | { type: 'stop' };
 
 /** The run's value when it ends (stopped, or a replay at its last step). */
@@ -237,6 +261,8 @@ export interface Done {
    * all of it, read step by step, so a replay can be compared with everything it printed.
    */
   laptops: ({ kept: string; total: number; digest: string } | null)[];
+  /** A linked tab: what crossed its edge, and the frames it put in while it kept them all (decision 0058). */
+  edge?: EdgeDone | null;
 }
 
 /**

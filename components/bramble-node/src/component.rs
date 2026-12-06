@@ -40,6 +40,7 @@ use crate::clients::{ClientId, MAX_CLIENTS};
 use crate::config::MAX_PEERS;
 use crate::config::NodeConfig;
 use crate::host::Dialed;
+use crate::lan::{self, Heard};
 use crate::lines::{MAX_LINE, event_line};
 use crate::links::{self, Admission, Bramble, Dials, Event, Events, Links};
 use crate::store::{Change, Entropy, ObjectDisk, Records, StateStore, StoreError};
@@ -58,7 +59,7 @@ mod bindings {
     });
 }
 
-use bindings::bramble::node::{fabric, objects, state};
+use bindings::bramble::node::{discovery, fabric, objects, state};
 use bindings::wasi::config::store;
 
 struct Node;
@@ -144,6 +145,8 @@ enum Io {
     Tunnels(Result<Vec<TunnelState>, String>),
     /// The names the box's front said it holds, as `(LAN name, held name)`.
     FrontEvents(Result<Vec<(String, String)>, String>),
+    /// The boxes heard on the LAN changed (decision 0054), or the provider failed.
+    Lan(Result<Vec<lan::Change>, String>),
 }
 
 /// What a client's task is asked to read.
@@ -309,6 +312,7 @@ async fn serve(executor: Executor, lines: Lines) -> Result<(), String> {
 
     // Links on the LAN, and on the system network too if the host gave the box an address
     // there (decision 0019).
+    let discovery_on = config.discovery;
     let mut listen = vec![config.listen];
     listen.extend(config.system.map(SocketAddr::V6));
     let (mut host, effects) =
@@ -347,11 +351,19 @@ async fn serve(executor: Executor, lines: Lines) -> Result<(), String> {
         following_front: None,
         front_cursor: Arc::new(AtomicU64::new(0)),
     };
+    // The box's LAN (decision 0054): a follower of what the provider hears, kept for the node's
+    // life, and what the box says, announced again whenever it changes.
+    let _following_lan =
+        discovery_on.then(|| executor.spawn(follow_lan(executor.clone(), glue.io.clone())));
+    let mut advertised: Option<lan::Advert> = None;
     if let Err(reason) = glue.apply(effects) {
         glue.flush(&mut inbox).await;
         return Err(reason);
     }
     loop {
+        if discovery_on {
+            advertise(&executor, &glue.io, &host, &mut advertised);
+        }
         let event = match host.next_deadline() {
             None => inbox.recv().await,
             Some(at) => {
@@ -455,6 +467,11 @@ async fn serve(executor: Executor, lines: Lines) -> Result<(), String> {
             Some(Io::TunnelEvents(page)) => host.tunnel_events(now, page),
             Some(Io::Tunnels(list)) => host.tunnels_listed(now, list),
             Some(Io::FrontEvents(page)) => host.front_events(now, page),
+            Some(Io::Lan(Ok(changes))) => host.lan_changes(now, changes),
+            Some(Io::Lan(Err(reason))) => vec![Effect::Print(event_line(
+                "lan-failed",
+                &[("reason", reason)],
+            ))],
         };
         if let Err(reason) = glue.apply(effects) {
             glue.flush(&mut inbox).await;
@@ -1001,6 +1018,74 @@ async fn follow_front(executor: Executor, io: mpsc::UnboundedSender<Io>, cursor:
             executor.sleep(FOLLOW_BACKOFF).await;
         }
     }
+}
+
+/// Follows the boxes heard on the LAN for the node's life (decision 0054): one call of
+/// `bramble:node/discovery`'s `changes` waits at all times, which is when the provider works;
+/// what it returns goes to the main loop. After a failure it waits [`FOLLOW_BACKOFF`] and calls
+/// again.
+async fn follow_lan(executor: Executor, io: mpsc::UnboundedSender<Io>) {
+    loop {
+        let found = discovery::changes().await;
+        let failed = found.is_err();
+        let changes = found.map(|list| list.into_iter().filter_map(from_lan_change).collect());
+        if io.send(Io::Lan(changes)).is_err() {
+            return;
+        }
+        if failed {
+            executor.sleep(FOLLOW_BACKOFF).await;
+        }
+    }
+}
+
+/// A change the provider reported, if it is well formed: a node id that is a key, 32-byte ids.
+fn from_lan_change(change: discovery::Change) -> Option<lan::Change> {
+    let id = |bytes: Vec<u8>| -> Option<[u8; 32]> { bytes.try_into().ok() };
+    Some(match change {
+        discovery::Change::Found(f) => lan::Change::Found(Heard {
+            node: NodeId::from_bytes(id(f.node)?).ok()?,
+            mesh: match f.mesh {
+                Some(m) => Some(bramble_membership::MeshId::from_bytes(id(m)?)),
+                None => None,
+            },
+            address: match f.address {
+                discovery::Address::Ipv4((a, b, c, d)) => SocketAddr::from(([a, b, c, d], f.port)),
+                discovery::Address::Ipv6((a, b, c, d, e, g, h, i)) => {
+                    SocketAddr::from((std::net::Ipv6Addr::new(a, b, c, d, e, g, h, i), f.port))
+                }
+            },
+        }),
+        discovery::Change::Gone(node) => lan::Change::Gone(NodeId::from_bytes(id(node)?).ok()?),
+    })
+}
+
+/// Announces what the box says on its LAN if it changed since `advertised`: a task of its own,
+/// left to finish (the provider announces twice, a second apart). A failure is a line.
+fn advertise(
+    executor: &Executor,
+    io: &mpsc::UnboundedSender<Io>,
+    host: &Host<WasiState, WasiObjects, WasiEntropy>,
+    advertised: &mut Option<lan::Advert>,
+) {
+    let advert = host.lan_advert();
+    if *advertised == Some(advert) {
+        return;
+    }
+    *advertised = Some(advert);
+    let io = io.clone();
+    executor
+        .spawn(async move {
+            let said = discovery::advertise(Some(discovery::Advert {
+                node: advert.node.as_bytes().to_vec(),
+                port: advert.port,
+                mesh: advert.mesh.map(|m| m.as_bytes().to_vec()),
+            }))
+            .await;
+            if let Err(reason) = said {
+                let _ = io.send(Io::Lan(Err(reason)));
+            }
+        })
+        .detach();
 }
 
 /// How long the follower of the router's tunnel events waits after a failed or empty wait,

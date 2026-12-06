@@ -1,0 +1,16 @@
+[package]
+name = "bramble-box"
+version = "0.0.0"
+description = "What a Bramble box is made of on every host: its devices, their names and cables, and the config each part gets from the box's number and its place on its LAN."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

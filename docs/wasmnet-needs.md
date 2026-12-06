@@ -216,16 +216,20 @@ are.
 | 33 | **Seeded random bytes.** WASI 0.3 says a deterministic environment must omit `get-random-bytes`; wasmnet serves it from the seed, which is what makes keys replay. | Say so in the docs, as a deliberate departure. | 0008, gap 7 |
 | 34 | **A listen backlog of 8, and a reset past it.** Linux drops such a SYN, and the retransmission gets in. | Document it, or drop the SYN. | 0013, gap 16 |
 | 35 | **What a port carries, in a capture.** | A comment per link naming its ports' protocols. Minor. | 0013, gap 17 |
-| 36 | **mDNS service browsing.** Met upstream at `29a0b49`: `wasmnet-app-kit`'s `mdns::Browser`, the `service-browse` app. Not used yet. | Nothing; use it when discovery is built. | `PLAN.md`; 0023 |
+| 36 | **mDNS service browsing.** Met upstream at `29a0b49`: `wasmnet-app-kit`'s `mdns::Browser`, the `service-browse` app. Used by `bramble-mdns` (decision 0054), unchanged. | Nothing. A responder for DNS-SD services whose records change while it runs would be the next thing to share: `bramble-mdns` writes its own (four records, answers, announcements), as `mdns-responder` fixes its services at composition. | `PLAN.md`; 0023 |
 
 ## Later: real hosts
 
 Not needed until the simulation work is done, and listed so it is not forgotten (`PLAN.md`,
 "What Bramble will need from the libraries"):
 
-- a run paced by the wall clock;
-- an edge that carries frames or packets between the fabric and a real network;
-- a carrier for links between two fabrics on real machines;
+- a run paced by the wall clock (done around `run_until` by a native host, decision 0051; ask 55
+  below);
+- an edge that carries frames or packets between the fabric and a real network (a frame tunnel
+  over UDP, decision 0051; asks 56 and 60);
+- a carrier for links between two fabrics on real machines (the same frame tunnel);
+- randomness from the operating system for a box that is not replayed (decision 0051, ask 54:
+  met at `cdca59e`, `HostBuilder::system_random`, which `brambled` turns on; decision 0053);
 - for a site's front (0023): a frame-level edge on which a box sends and receives with a second
   MAC (macvlan or promiscuous mode, on wired Ethernet), and multicast for mDNS across the edge.
 
@@ -325,6 +329,103 @@ and adds the terminal's component with `Network.addComponent(key, source)`, whic
 whole capture, which a ring bounds (the page copies at most a ring per cable per read while the
 tail or the packets are on screen). Not wasmnet's: the host kit, `codelib-web`, freed nothing
 jco's runtime kept for each stream, future and copy (its 0.1.3 does, decision 0041).
+
+**2026-12-05, decision 0051 (the fabric on a real box, against `5f75b11`).** A native host ran the
+composed node in one process per box, paced by the wall clock, its edge a tunnel of frames over
+UDP; two processes linked and converged with no change to wasmnet. Pacing is `run_until(now)`,
+`next_event_time` and inputs as operator events; the edge is the transmit hook out and
+`Op::inject` in. Eight asks, numbered 54 to 61 there, the first needed before a box runs anywhere
+but a test:
+
+- **54. Randomness for a box that is not replayed.** A device's `wasi:random/random` is
+  xoshiro256** expanded by SplitMix64 from a 64-bit FNV hash of the network's 64-bit seed and the
+  device's name (`DeviceEntropy`, `SimRng`). A node draws its key and karyon its nonces from it,
+  so on a real box the key has at most 64 bits of entropy and an observer of a few nonces can
+  compute the generator's state. A host extension may not shadow the interface. Ask: for a run
+  that is not replayed, `wasi:random/random` from the operating system's generator (or from an
+  embedder-supplied source of at least 256 bits through a cryptographic generator), the seeded
+  streams kept for the simulator. **Met at `cdca59e`** (2026-12-05, decision 0053):
+  `HostBuilder::system_random(true)` leaves a store's `wasi:random` (all three interfaces, p2
+  and p3) to wasmtime-wasi's own context, seeded from the operating system; off by default, so a
+  replayed run is unchanged (the tree's `--test node` journals and captures are byte-identical at
+  `5f75b11` and `cdca59e`). `brambled` turns it on for every box.
+- **55. A paced run.** Every native host and the page (gap 45) writes the same loop: run to the
+  clock's now, place inputs at the current instant (`StartOf(max(now, network.now() + 1))`, since
+  a placement at the instant just run is not documented), sleep until `next_event_time` or an
+  input. Ask: a driver in the library that holds virtual time to a clock the embedder supplies,
+  says when it next needs to wake, and takes inputs "now"; and the docs saying a paced run is a
+  supported use.
+- **56. An edge port.** A link end the embedder owns: frames sent to it handed to the embedder,
+  frames put in by a call. Today a host makes an inert device (a one-port switch) for each edge
+  port because a link needs two ends, takes frames with the transmit hook (whose docs ask it to
+  be deterministic), and puts each received frame in as an operator event, which keeps an op state
+  per frame (bounded with `set_op_states`).
+- **57. Records for a long run.** A box running for days must turn off or bound five records
+  one by one (journal, frame log, captures, device output, op states), and a record kind added
+  later grows by default. Ask: one setting for a run that keeps only what it is told to.
+- **58. Extensions with real input and output.** A gateway onto the host's sockets is a device
+  (the netstack and a relay app) whose relay needs real sockets from the host. The rules for host
+  extensions forbid it (deterministic, "No networking"). Ask: a named class of import a native
+  host may grant to a device it chooses, as `wasmnet:wan` describes for a carrier, and documented
+  behaviour for an import that waits on real input and output (the executor's waker is an atomic
+  flag and works from another thread; `woken_outside` is described for a page only).
+- **59. The netstack's delayed ACK.** smoltcp's default, 10 ms, with Nagle on: a 64 KiB answer
+  from the node's store waits for it, 10.03 ms of the device's clock in one process. Free in
+  virtual time, real once paced. Ask: a config key for the ACK delay (`0`: acknowledge at once).
+- **60. A datagram carrier.** `wasmnet:wan` 0.1 is the reliable channel lockstep needs, and says
+  an unreliable datagram channel for realtime mode will be an addition. That is the frame
+  tunnel's carrier: with it the tunnel is a component over real `wasi:sockets` (the same bytes on
+  every host), and a page's carrier is a WebRTC data channel.
+- **61. A disk the host keeps in files without reading its format.** `wasmnet-disk` serves the
+  keyed store from the host's memory; persisting it means reading it whole (`Disks::read`,
+  `image::of`) in the host. Ask, for R2: each disk's changes as they apply (`Change` records), so
+  a host appends them to a file it never parses; or the disk engine as a component over a host
+  interface of plain files. **Met on Bramble's side** (decision 0053): `bramble-disk` owns the
+  format and uses a disk as files only (get, set of one change, delete, the names in order, a
+  range), so `brambled` keeps a disk as a directory and reads no byte of it. What is left for
+  wasmnet: **a disk backend a host gives six file operations**, with `wasmnet-disk`'s adapter
+  serving the interfaces in their value shapes. `brambled`'s file server is 287 lines, of which
+  the file operations are 64 and the rest is serving `wasi:keyvalue` and
+  `wasmnet:keyvalue-ext` value by value, which every host would write again.
+
+**2026-12-05, decision 0056 (WebRTC as a component, against `5f75b11`).** A WebRTC stack (str0m)
+runs as a WASI 0.2 component on real UDP and carries a box's frames over a data channel, to a
+second such component or to a Chrome page; two `brambled` boxes joined one mesh through it with
+no change to wasmnet. Two asks, the first in the way of a page joining a box's mesh:
+
+- **62. An edge port in the browser binding.** A page's fabric takes a frame in by an operator
+  event (`inject`) but gives none out: a device's `wasmnet:link/wire` transmit goes only into
+  the simulator, and the page binding has no transmit hook. Ask 56 for the page: a link end the
+  page owns, each frame sent to it handed to a callback, frames put in by a call; the page's
+  data channel is then the other end. **Met at `bbb5f7f`** (2026-12-05, decision 0058):
+  `Network.setEdge(port)` makes a port an edge, `RunOptions.onEdge` (or `edgeFrames()`) hands out
+  every frame transmitted towards it with its instant, in transmit order, before virtual time
+  moves on, and `inject` at the same port puts one in; a run with edges records what it records
+  without them, and replays from the list of frames put in. The page's link between two tabs
+  stands on it; the tree's scenario outputs are byte-identical at `cdca59e` and `bbb5f7f`. The
+  page still makes a one-port switch for the far side, as ask 56 says a native host does.
+- **63. A carrier of frames, opened by a meeting.** Ask 60's datagram channel, with two things
+  `wasmnet:wan` 0.1's `open(local, peer)` lacks for a carrier like WebRTC: an opening that is
+  not an address (the carrier meets its peer through an imported interface that posts and takes
+  opaque envelopes, or its embedder opens it and hands it over), and its terms readable (the
+  largest frame it carries whole, its overhead per frame), so a box can set its links' MTU. The
+  sketch is in 0056, section 7.
+
+**2026-12-06, decision 0054, found after merging.** `brambled`'s `lan` check failed about one run
+in five: a box that claimed was heard by another as still unclaimed for a minute and a half. One
+ask of `wasmnet-app-kit`'s `mdns::Browser`, worked around in `bramble-mdns`:
+
+- **64. A changed record that replaces the old one, whatever the timing.** When a responder
+  changes a unique record (a TXT record whose data changes), the browser keeps both copies if the
+  old one was received less than a second before the cache-flush copy (RFC 6762 §10.2's rule),
+  and `resolved()` then reports the first in byte order, not the newest: the old data stays until
+  a refresh at 80 % of the TTL. On a paced host an answer with the old record can cross the first
+  announcement of the new one and be received less than a second before the second, with a few
+  milliseconds of jitter. Asked: of two copies of a unique record, report the one received last
+  (a cache-flush copy received after the other supersedes it at once for reporting, even inside
+  the second); and say in the docs which copy `resolved()` reports. `bramble-mdns` now says
+  goodbye (TTL 0) to the records it no longer says in each announcement of the new ones, which
+  any browser honours a second later.
 
 ## What worked without change
 

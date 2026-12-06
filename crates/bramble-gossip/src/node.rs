@@ -280,6 +280,12 @@ impl Node {
         self.mesh.as_ref().map(|m| &m.grants)
     }
 
+    /// The mesh this node is joining with an invite: `None` unless it is unclaimed and has a
+    /// pending join.
+    pub fn joining(&self) -> Option<MeshId> {
+        self.joining.as_ref().map(|j| j.invite.mesh())
+    }
+
     /// What this node believes about `node`'s health, as of the last call. `None` unless both
     /// this node and `node` are members; this node itself is always `up`.
     pub fn health(&self, node: &NodeId) -> Option<Health> {

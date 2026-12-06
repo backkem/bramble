@@ -192,6 +192,7 @@ impl Net {
             outer: None,
             contact: None,
             own: Vec::new(),
+            discovery: false,
         };
         let entropy = Counter(1000 * (i as u64 + 1) + self.now);
         let (host, effects) = Host::boot(

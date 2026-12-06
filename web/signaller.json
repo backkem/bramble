@@ -1,0 +1,8 @@
+{
+  "about": "The signaller's browser package (decision 0060): built from this revision of its public repository by scripts/signaller.mjs into vendor/, and checked against this SHA-256 before pnpm installs it (pnpm-lock.yaml holds its integrity too).",
+  "repository": "https://github.com/backkem/siggy.git",
+  "revision": "412424c85135e91cb138fe4e00b25b4529f29980",
+  "package": "ts/packages/client",
+  "tarball": "siggy-client-0.1.0.tgz",
+  "sha256": "dce8ad6407e0cba943d1e4193f7105906d29215457f6e0df14d9d91f90153c37"
+}

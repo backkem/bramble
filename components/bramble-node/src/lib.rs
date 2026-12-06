@@ -18,7 +18,8 @@
 //!  │ app host    replicas as devices on the box's segment   [`apphost`]     │
 //!  │ host loop   carries out requests in order, feeds inputs     [`Host`]   │
 //!  │ links       karyon_p2p sessions; a queue per channel  [`link`]       │
-//!  │ discovery   config peers, the contact, the map's system addresses   │
+//!  │ discovery   config peers, the contact, the map's system addresses,  │
+//!  │             the boxes heard on the LAN                      [`lan`]    │
 //!  │ store       a keyed store; an object disk                   [`store`]  │
 //!  └───────┬──────────────┬────────────────┬────────────────┬───────────────┘
 //!    wasi:sockets     wasi:clocks      bramble:node/      stdin / stdout
@@ -119,7 +120,8 @@
 //! box's site label; none by default), `http` (the store interface's address; none by default),
 //! `ingress` (the layer 7 router's; none by default), `front` (where this box's front relays to, if
 //! the box may hold its site's front; decision 0030) and `net-transit` (this box's router's
-//! address on the link between boxes; none: no app network); see [`config`].
+//! address on the link between boxes; none: no app network) and `discovery` (`mdns` to say the
+//! box on its LAN and hear the others, decision 0054; `off` by default); see [`config`].
 //!
 //! # Commands (lines on stdin) and events (lines on stdout)
 //!
@@ -179,6 +181,8 @@
 //! | `router-failed` | `reason`: the fabric refused |
 //! | `endpoint-live` | `app`, `replica`, `owner`, `address`, `live` (`yes`, `no` with a `reason`) |
 //! | `front-holder` | `site`, `node` (or `none`): who holds this box's site's front, in its view, when that changes (decision 0030) |
+//! | `lan-found` | `node`, `mesh` (its id, or `unclaimed`), `address`: a box heard on the LAN, or saying something new, with config `discovery` on (decision 0054) |
+//! | `lan-gone` | `node`: a box no longer heard on the LAN |
 //! | `front-take`, `front-change`, `front-release` | `site`, and `address` `mac` `names`, or `holder`: this box asks for its site's front, changes it, or lets it go |
 //! | `front-named` | `app`, `name`: the name this box's front holds for an app on its LAN |
 //! | `front-failed`, `front-events-failed` | `reason`: the fabric refused or could not say |
@@ -197,7 +201,9 @@
 //! Standard WASI 0.3 (`wasi:sockets` TCP for links and the store interface, `wasi:clocks`, `wasi:random`, `wasi:cli` stdin and
 //! stdout), `wasi:config/store` for the config, `bramble:node/state` for the keyed store,
 //! `bramble:node/objects` for the object disk and `bramble:node/fabric` for the box's router and
-//! app replicas (served by `bramble-fabric` in the same box), and `wasmnet:sockets-ext/tcp` for
+//! app replicas (served by `bramble-fabric` in the same box), `bramble:node/discovery` for the
+//! box's LAN (served by `bramble-mdns` in the same box, called only with config `discovery`
+//! on), and `wasmnet:sockets-ext/tcp` for
 //! `TCP_NODELAY` on link sockets (served by the box's netstack; its one wasmnet-specific import,
 //! decision 0021). Exports
 //! `wasi:cli/run@0.3.0`.
@@ -217,6 +223,7 @@ pub mod http;
 mod inbound;
 pub mod ingress;
 pub mod invite_text;
+pub mod lan;
 pub mod lines;
 pub mod link;
 pub mod net;
