@@ -703,3 +703,32 @@ the plug was pulled; the stand-in itself comes once the box has been `down` for 
 stand-in interval (about 14 s and 30 s), and in the run that waited for it, it came 44.5 s after
 the pull. The check now waits for it (up to a minute more): 148 pass. Seen once and not again in
 the same runs: "every request at home answered across the cable pull" (one request timed out).
+
+### A passkey from a password manager's extension (2026-12-06, after publishing)
+
+The owner's first try of the published page, logging in with a passkey kept in a password
+manager's browser extension (not Chrome's own, not the virtual authenticator), said "The passkey
+could not be used: TypeError. This tab stays as it is."
+
+- **What was wrong**: the page read the PRF result with `first instanceof ArrayBuffer`, and took
+  anything else for a view (`first.buffer.slice(…)`). An `ArrayBuffer` made in another realm (an
+  extension's world, a frame) is not `instanceof` this realm's `ArrayBuffer`, so the page read
+  `.buffer` of a buffer: `undefined`, and a TypeError. `authenticatorData` was read the same way,
+  where a form it could not read would have said "did not verify you", the wrong sentence. The
+  page also showed the error's name alone. (The signaller's SDK has the same line in its
+  `bytesOf`; noted for its own repository, not changed here.)
+- **Now**: `resultBytes` (`owner.ts`) reads an `ArrayBuffer` of any realm (by its tag,
+  `Object.prototype.toString`, not `instanceof`) or any view (`ArrayBuffer.isView`) into a fresh
+  `Uint8Array`, and refuses anything else as `UnreadableResult` (`unreadable_result`), naming its
+  type only. Both the PRF result and `authenticatorData` go through it, and a credential with no
+  `getClientExtensionResults` is refused as no passkey given. The words: "The passkey's manager
+  returned its secret in a form this page cannot read. Chrome's own passkeys, or a security key,
+  work here. This tab stays as it is." Anything still unknown says "The passkey could not be used:"
+  with the error's own name and message cut to a line, and writes the whole error to the console
+  (`console.warn`) for a person to copy; no path prints a result's bytes or the key.
+- **Checked**: `test/owner.mjs` reads a same-realm `ArrayBuffer`, an `ArrayBuffer` and a
+  `Uint8Array` of another realm (`node:vm`) and a `DataView` to the same 32 bytes, and refuses a
+  plain array, a string, `null`, `undefined` and an array-like by reason. `test:passkey` logs a
+  tab in with its PRF result an `ArrayBuffer` of a frame's realm (the same mesh mark as the tab
+  logged in without the wrapper, and linked with it), and refuses one whose result is a string
+  with the words above, the tab unchanged.

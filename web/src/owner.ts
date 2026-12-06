@@ -163,6 +163,32 @@ const NONCE = utf8('bramble-owner mesh nonce\0');
 const SALT = utf8('bramble-owner-v1');
 
 /** An owner secret, as a tab holds it. Its bytes are reachable only through `exportText`. */
+/**
+ * A credential's result its bytes are in a form this page cannot read: neither an `ArrayBuffer`
+ * nor a view of one, of any realm (decision 0064, "As built": met with a password manager's
+ * browser extension). Says what it was given by its type only, never its contents.
+ */
+export class UnreadableResult extends Error {
+  readonly reason = 'unreadable_result';
+  constructor(what: string, given: unknown) {
+    super(`the passkey's ${what} came as ${given === null ? 'null' : Array.isArray(given) ? 'an array' : typeof given}, not as bytes`);
+    this.name = 'UnreadableResult';
+  }
+}
+
+/**
+ * The bytes a credential handed back (a PRF result, authenticator data) as a fresh `Uint8Array`
+ * the caller may wipe: an `ArrayBuffer` or any view of one, from this realm or another (an
+ * extension's world, a frame), where `instanceof` would fail. Anything else is refused
+ * (`UnreadableResult`).
+ */
+export function resultBytes(x: unknown, what: string): Uint8Array {
+  if (ArrayBuffer.isView(x)) return new Uint8Array(x.buffer, x.byteOffset, x.byteLength).slice();
+  const tag = Object.prototype.toString.call(x);
+  if (tag === '[object ArrayBuffer]' || tag === '[object SharedArrayBuffer]') return new Uint8Array(x as ArrayBuffer).slice();
+  throw new UnreadableResult(what, x);
+}
+
 export class Owner {
   private constructor(
     readonly source: KeySource,

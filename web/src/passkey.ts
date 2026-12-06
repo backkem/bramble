@@ -17,7 +17,7 @@
 import { PasskeyError, PasskeyRoot, registerPasskey } from '@siggy/client';
 
 import { Door, type DoorHooks, type DoorState } from './door.js';
-import { Owner, PRF_INPUT } from './owner.js';
+import { Owner, PRF_INPUT, UnreadableResult, resultBytes } from './owner.js';
 import { signallerSettings } from './signaller.js';
 
 /** The owner secret of a passkey: made first if `make`, then evaluated under Bramble's own PRF input. */
@@ -36,13 +36,15 @@ export async function passkeyOwner(make: boolean): Promise<Owner> {
       extensions: { prf: { eval: { first: new TextEncoder().encode(PRF_INPUT) } } },
     } as PublicKeyCredentialRequestOptions,
   })) as PublicKeyCredential | null;
-  if (!got) throw new PasskeyError('no_credential', 'the browser returned no passkey');
-  const ad = (got.response as AuthenticatorAssertionResponse).authenticatorData;
-  const flags = ad && ad.byteLength >= 33 ? new Uint8Array(ad)[32]! : 0;
+  // A credential may come from a password manager's extension, built in another realm and not by
+  // the browser: nothing here takes its shape for granted (decision 0064, "As built").
+  if (!got || typeof (got as Partial<PublicKeyCredential>).getClientExtensionResults !== 'function') throw new PasskeyError('no_credential', 'the browser returned no passkey');
+  const data = resultBytes((got.response as Partial<AuthenticatorAssertionResponse> | undefined)?.authenticatorData, 'authenticator data');
+  const flags = data.length >= 33 ? data[32]! : 0;
   if ((flags & 0x04) === 0) throw new PasskeyError('user_not_verified', 'the authenticator did not verify the user');
-  const first = (got.getClientExtensionResults() as { prf?: { results?: { first?: ArrayBuffer | ArrayBufferView } } }).prf?.results?.first;
+  const first = (got.getClientExtensionResults() as { prf?: { results?: { first?: unknown } } } | undefined)?.prf?.results?.first;
   if (first === undefined) throw new PasskeyError('no_result', 'the passkey returned no PRF result');
-  const bytes = first instanceof ArrayBuffer ? new Uint8Array(first.slice(0)) : new Uint8Array(first.buffer.slice(first.byteOffset, first.byteOffset + first.byteLength));
+  const bytes = resultBytes(first, 'secret');
   try {
     if (bytes.length !== 32) throw new PasskeyError('no_result', 'the PRF result is not 32 bytes');
     return await Owner.fromPasskey(bytes);
@@ -52,7 +54,7 @@ export async function passkeyOwner(make: boolean): Promise<Owner> {
 }
 
 /** Why a passkey gave no key, in words; whether to offer to make one. Each says the tab stays as it is. */
-export function refusal(err: unknown, made: boolean): { text: string; why: 'prf' | 'uv' | 'none' | 'other'; offerMake: boolean } {
+export function refusal(err: unknown, made: boolean): { text: string; why: 'prf' | 'uv' | 'none' | 'unreadable' | 'other'; offerMake: boolean } {
   const host = location.hostname;
   const stays = ' This tab stays as it is.';
   if (err instanceof PasskeyError && (err.reason === 'prf_unsupported' || err.reason === 'no_result'))
@@ -62,7 +64,13 @@ export function refusal(err: unknown, made: boolean): { text: string; why: 'prf'
   if (err instanceof PasskeyError && err.reason === 'unavailable') return { text: `This browser offers no passkeys here.${stays}`, why: 'other', offerMake: false };
   if (err instanceof DOMException && err.name === 'NotAllowedError')
     return { text: `${made ? 'No passkey was made: the prompt was closed, or the browser refused.' : `No passkey was given: none has been made for ${host} yet, or the prompt was closed. Make one, or log in again.`}${stays}`, why: 'none', offerMake: true };
-  return { text: `The passkey could not be used: ${err instanceof Error ? err.name : 'an error'}.${stays}`, why: 'other', offerMake: true };
+  if (err instanceof UnreadableResult)
+    return { text: `The passkey’s manager returned its secret in a form this page cannot read. Chrome’s own passkeys, or a security key, work here.${stays}`, why: 'unreadable', offerMake: false };
+  // Anything else: its own message, cut to a line (a message never holds a result's bytes: every
+  // result is read by `resultBytes`, which names types only), and the whole error in the console.
+  console.warn('The passkey could not be used:', err);
+  const message = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
+  return { text: `The passkey could not be used: ${message.replace(/\s+/g, ' ').slice(0, 160)}.${stays}`, why: 'other', offerMake: true };
 }
 
 /** The door of a tab that expanded, as the page and the checks read it. */

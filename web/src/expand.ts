@@ -30,7 +30,7 @@ export interface ExpandState {
   /** The passkey's ceremony, as T4's login had it: asking, making, refused, or done (`in`). */
   phase: 'idle' | 'asking' | 'making' | 'refused' | 'in';
   refused: string | null;
-  why: 'prf' | 'uv' | 'none' | 'other' | null;
+  why: 'prf' | 'uv' | 'none' | 'unreadable' | 'other' | null;
   /** What the last Copy, Download or Import said. */
   said: string | null;
   /** The last import refused, by reason (`owner.ts`'s), or null. */

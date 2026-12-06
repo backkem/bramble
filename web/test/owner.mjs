@@ -83,4 +83,32 @@ const aBack = await Owner.fromText(aText);
 check(a.meshHex !== b.meshHex && typeof aBack !== 'string' && aBack.meshHex === a.meshHex, 'two random keys are two meshes, and a random key’s text imports to its own mesh');
 check(!JSON.stringify(a).includes(aText.slice(30, 40)) && String(a) === `Owner(${a.mark})`, 'an owner prints as its mesh mark only');
 
+// What a credential hands back, in every form a browser or a password manager's extension may give
+// it (decision 0064, "As built"): bytes of any realm are read, anything else is refused by reason,
+// with words that name its type only.
+{
+  const { resultBytes, UnreadableResult } = await import(pathToFileURL(ownerFile).href);
+  const vm = await import('node:vm');
+  const want = Uint8Array.from({ length: 32 }, (_, i) => (i * 7 + 1) & 255);
+  const other = vm.createContext({});
+  const foreignBuffer = vm.runInContext(`(() => { const b = new ArrayBuffer(32); new Uint8Array(b).set([${[...want]}]); return b; })()`, other);
+  const foreignView = vm.runInContext(`Uint8Array.from([${[...want]}])`, other);
+  const sameBuffer = want.slice().buffer;
+  const view = new DataView(new Uint8Array([9, ...want, 9]).buffer, 1, 32);
+  const read = [sameBuffer, foreignBuffer, foreignView, view].map((x) => resultBytes(x, 'secret'));
+  check(
+    !(foreignBuffer instanceof ArrayBuffer) && read.every((r) => r.length === 32 && hex(r) === hex(want)),
+    'a credential’s bytes are read whatever their form: an ArrayBuffer of this realm or another, a Uint8Array of another realm, a DataView over part of a buffer',
+  );
+  const refused = [[1, 2, 3], 'AAEC', null, undefined, { 0: 1, length: 1 }].map((x) => {
+    try {
+      resultBytes(x, 'secret');
+      return 'read';
+    } catch (e) {
+      return e instanceof UnreadableResult && e.reason === 'unreadable_result' && !/AAEC|1,2,3/.test(e.message) ? 'refused' : String(e);
+    }
+  });
+  check(refused.every((r) => r === 'refused'), 'a plain array, a string, null, undefined and an array-like are refused as unreadable, in words that name their type only', JSON.stringify(refused));
+}
+
 process.exit(failed ? 1 : 0);

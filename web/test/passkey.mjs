@@ -290,6 +290,33 @@ async function downloadKey(p, f) {
   const file = await dl.path();
   return { text: fs.readFileSync(file, 'utf8'), file, name: dl.suggestedFilename() };
 }
+/**
+ * Wraps a tab's `navigator.credentials.get` as a password manager's extension may answer: the
+ * credential rebuilt as a plain object, its PRF result an ArrayBuffer made in another realm (a
+ * frame's: `foreign`) or a string (`string`). Sets `window.__foreign` once a foreign result went out.
+ */
+async function wrapResult(f, kind) {
+  await f.evaluate((kind) => {
+    const real = navigator.credentials.get.bind(navigator.credentials);
+    navigator.credentials.get = async (options) => {
+      const got = await real(options);
+      if (!got) return got;
+      let first = got.getClientExtensionResults().prf?.results?.first;
+      if (kind === 'string') first = 'AAEC';
+      else if (first !== undefined) {
+        const src = ArrayBuffer.isView(first) ? new Uint8Array(first.buffer, first.byteOffset, first.byteLength) : new Uint8Array(first);
+        const frame = document.createElement('iframe');
+        document.body.append(frame);
+        const buffer = new frame.contentWindow.ArrayBuffer(src.byteLength);
+        new frame.contentWindow.Uint8Array(buffer).set(src);
+        frame.hidden = true;
+        window.__foreign = !(buffer instanceof ArrayBuffer);
+        first = buffer;
+      }
+      return { id: got.id, rawId: got.rawId, type: got.type, response: got.response, getClientExtensionResults: () => ({ prf: { results: { first } } }) };
+    };
+  }, kind);
+}
 /** Imports a key typed into the masked field. */
 async function importKey(f, text) {
   await openDialog(f);
@@ -624,6 +651,9 @@ await until(async () => {
 }, 30_000);
 const y = await two.tab('y');
 const yOffers = await controlOf(y);
+// As a password manager's extension may: the second tab's passkey answers with its PRF result as an
+// ArrayBuffer of another realm (decision 0064, "As built"). The login must read it as any other.
+await wrapResult(y, 'foreign');
 const yStart = wall();
 await y.click('#expand');
 const xy = await until(async () => {
@@ -631,7 +661,8 @@ const xy = await until(async () => {
   return openLinks(dx).length === 1 && openLinks(dy).length === 1 && dy.phase === 'in' ? { dx, dy } : null;
 }, 120_000);
 times.passkeyLink = xy ? wall() - yStart : null;
-check(yOffers === 'Log in' && xy !== null && xy.dy.fingerprint === xy.dx.fingerprint, 'a second tab offers “Log in” from what storage remembers; one tap logs it in with the passkey, and it links with the first: the same mesh mark', xy ? `(${times.passkeyLink} ms from the tap to the link)` : JSON.stringify({ offered: yOffers, y: await loginOf(y), events: (await door(y))?.events?.slice(-6) }));
+const yForeign = await y.evaluate(() => window.__foreign === true);
+check(yOffers === 'Log in' && yForeign && xy !== null && xy.dy.fingerprint === xy.dx.fingerprint, 'a second tab offers “Log in” from what storage remembers; one tap logs it in with the passkey (its PRF result an ArrayBuffer of another realm, as an extension may hand it), and it links with the first: the same mesh mark', xy ? `(${times.passkeyLink} ms from the tap to the link)` : JSON.stringify({ offered: yOffers, y: await loginOf(y), events: (await door(y))?.events?.slice(-6) }));
 const mp = xy ? await oneMesh([x, y], 6, 240_000) : null;
 const pNote = mp ? await addNote(x, 'The gate code is 1234') : null;
 const onY = pNote ? await boardShows(y, pNote, 0, 120_000) : null;
@@ -686,6 +717,20 @@ const noResult = await until(async () => {
 }, 60_000);
 const fStays = await f.evaluate(() => ({ seed: window.bramble.seed(), init: window.bramble.tabsInit(), door: window.bramble.door(), state: document.body.dataset.state, source: window.bramble.login()?.source }));
 check(noPrf !== null && noResult !== null && fStays.seed === fSeed && fStays.init === null && fStays.door === null && fStays.state === 'running' && fStays.source === 'random', 'an authenticator without PRF: making a passkey and logging in each say it gives no key, and the tab stays as it is', `(“${noResult?.refused}”)`);
+// A manager that hands its secret back as text (decision 0064, "As built"): refused in words, the
+// tab unchanged.
+await wrapResult(f, 'string');
+await f.click('#key-passkey');
+const unreadable = await until(async () => {
+  const l = await loginOf(f);
+  return l?.phase === 'refused' && l.why === 'unreadable' ? l : null;
+}, 60_000);
+const fStill = await f.evaluate(() => ({ seed: window.bramble.seed(), door: window.bramble.door(), source: window.bramble.login()?.source, said: document.getElementById('key-passkey-said')?.textContent ?? '' }));
+check(
+  unreadable !== null && fStill.seed === fSeed && fStill.door === null && fStill.source === 'random' && /cannot read/.test(fStill.said) && /This tab stays as it is/.test(fStill.said) && !/TypeError|AAEC/.test(fStill.said),
+  'a passkey whose secret comes back as text is refused in words that say so and name no error, and the tab stays as it is',
+  `(“${fStill.said}”)`,
+);
 await four.ctx.close();
 
 await finish();
