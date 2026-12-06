@@ -1,10 +1,12 @@
 //! A copy taken while the box runs (decision 0053, "Moving a box"): the directory is copied
 //! file by file while the node keeps writing, as a plain copy tool would, and the copy is
 //! started elsewhere with the original stopped. It is the same node, a member, and its state is
-//! one the box had at some point: by the rule, the writes up to the first one the copy lacks.
-//! That point can lie before the copy began (logs merged into a run after the copy listed the
-//! directory are in neither), and nothing says what it lacks: only a stopped box's copy is
-//! promised whole (decision 0053).
+//! one the box had at some point: by the rule, the writes up to the first one the copy lacks,
+//! never older than the newest snapshot when the copy listed the directory, as long as the box
+//! commits fewer than 1,024 writes while it is copied (`bramble-disk`'s linger). That point can
+//! lie before the copy began (logs merged into a run after the copy listed the directory are in
+//! neither), and nothing says what it lacks: only a stopped box's copy is promised whole
+//! (decision 0053).
 
 mod common;
 
@@ -15,6 +17,13 @@ use common::{BOOT, Host, STEP, booted_id, field, fresh};
 
 /// Copies `from` into `to` one file at a time, `between` running after each file: a copy that
 /// a running box keeps writing under. A file gone by the time it is copied is skipped.
+///
+/// A copy tool takes the names in the order the directory lists them, which is the file
+/// system's own: on ext4 a hash of the name with a seed of that file system's, so each machine
+/// has its own. This copy takes, on every machine, the worst order known: every snapshot's
+/// manifest (`snap-<seq>`) after everything else, so that the snapshot a copy needs is read
+/// last, as a GitHub runner's ext4 listed the one that mattered (decision 0053, "Found after
+/// publishing").
 fn copy_while(from: &Path, to: &Path, between: &mut dyn FnMut()) -> usize {
     let mut copied = 0;
     for disk in ["state", "objects"] {
@@ -23,10 +32,14 @@ fn copy_while(from: &Path, to: &Path, between: &mut dyn FnMut()) -> usize {
         let Ok(entries) = std::fs::read_dir(&src) else {
             continue;
         };
-        let names: Vec<_> = entries
+        let mut names: Vec<_> = entries
             .filter_map(Result::ok)
             .map(|e| e.file_name())
             .collect();
+        names.sort_by_key(|n| {
+            let n = n.to_string_lossy();
+            (n.starts_with("snap-") && !n.contains('.'), n.into_owned())
+        });
         for name in names {
             if std::fs::copy(src.join(&name), dst.join(&name)).is_ok() {
                 copied += 1;
@@ -65,14 +78,20 @@ fn a_copy_taken_while_the_box_writes_recovers_a_state_it_had() {
     }
     while count(&mut b).0 < 100 {}
 
-    // The copy, file by file, while 200 more writes go on: five between every two files.
+    // The copy, file by file, while more writes go on: five between every two files, each five
+    // in the map before the next file is copied, so that a slow machine and a fast one copy
+    // under the same writes.
     let mut next = 0;
     let copied = copy_while(&dir, &copy, &mut || {
+        let before = count(&mut b).0;
         for _ in 0..5 {
             b.send(&format!("put during/{next:03} value-{next}"));
             next += 1;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        let deadline = Instant::now() + STEP;
+        while count(&mut b).0 < before + 5 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
     });
     let deadline = Instant::now() + STEP;
     let (written, _) = loop {

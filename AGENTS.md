@@ -113,6 +113,9 @@ pnpm run test:tabs
 # relay, which the check starts there. Nothing beyond loopback. Build again without BRAMBLE_RELAY
 # afterwards.
 node scripts/signaller.mjs --relay && BRAMBLE_RELAY=http://127.0.0.1:47843 pnpm run build && pnpm run test:signaller
+# A passkey finds the tabs (decision 0061), its own command, on the same build: Chrome's virtual
+# authenticator stands for the passkeys. Nothing beyond loopback.
+pnpm run test:passkey
 ```
 
 The `ci` workflow runs all of these but `test:tabs` and `test:signaller`, which are run by hand

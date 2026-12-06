@@ -15,11 +15,24 @@
 //! 3. **Snapshots.** When the runs and logs since the last snapshot hold as many bytes as that
 //!    snapshot, every entry is written as `snap-<seq>.<part>` files of at most
 //!    [`Policy::part_bytes`] and then their manifest `snap-<seq>`; the snapshot before it and the
-//!    runs and logs after that one are kept (two generations), and everything older is removed.
+//!    runs and logs after that one are kept (two generations), and everything older is removed,
+//!    some of it only after a while (below).
 //!
 //! So a write of `w` bytes costs its log (`w` plus about 50 bytes), its run, its merges and its
 //! share of the snapshots, a few times `w` in all, whatever the state's size; and the disk holds
 //! the state about two to three times over at most (decision 0053, "The cost of copy on write").
+//!
+//! **A copy of the running store.** A copy tool lists the names, then reads the files one by
+//! one, in the order the directory gave, while the store goes on writing. What the state opened
+//! from at any write (its newest snapshot then; before the first snapshot, every log and run
+//! from the first write) is removed only [`Policy::linger`] writes (1,024) after it stopped being
+//! that. So a copy during which the store commits fewer writes than that opens, never refused,
+//! to the state of a write no older than the newest snapshot when the names were listed (the
+//! last write then, if there was none) and no newer than the listing. Where snapshots are more
+//! than `linger` writes apart, this keeps nothing longer; where they come closer (a young state,
+//! large writes), the disk holds besides the older snapshots of the last `linger` writes, and
+//! until `linger` writes after the first snapshot the logs and runs before it (decision 0053,
+//! "Found after publishing").
 //!
 //! **The rule a person can follow** ([`Store::open`]): *the newest snapshot whose manifest and
 //! parts are all there and whose hashes hold; then, from the write after it, the longest run or
@@ -29,7 +42,7 @@
 //! no snapshot holds and the writes do not start at the first, the store refuses to open: an
 //! empty state would be a new node.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::format;
 use alloc::string::{String, ToString as _};
 use alloc::vec::Vec;
@@ -70,6 +83,10 @@ pub struct Policy {
     pub run_bytes: u64,
     /// The largest snapshot part, in bytes (a disk's value is at most 16 MiB).
     pub part_bytes: u64,
+    /// The writes a copy of the running store may span: what the state needed to open from at
+    /// any write (its newest snapshot then, or before the first snapshot every log and run from
+    /// the first write) stays on the disk until this many writes after it stopped being that.
+    pub linger: u64,
 }
 
 impl Default for Policy {
@@ -78,6 +95,7 @@ impl Default for Policy {
             run_logs: 64,
             run_bytes: 1 << 20,
             part_bytes: 4 << 20,
+            linger: 1024,
         }
     }
 }
@@ -162,6 +180,11 @@ pub struct Store {
     logs: Vec<(u64, Vec<Change>, u64)>,
     /// The runs since the last snapshot, oldest first.
     runs: Vec<RunRef>,
+    /// Files the store no longer needs, each with the write after which it is removed.
+    retired: BTreeSet<(u64, String)>,
+    /// Whether the runs and logs up to the newest snapshot start at the first write, with no
+    /// snapshot before them: what the state opened from until that snapshot was written.
+    first_chain: bool,
     policy: Policy,
 }
 
@@ -313,6 +336,8 @@ impl Store {
                 base,
                 logs,
                 runs,
+                retired: BTreeSet::new(),
+                first_chain: base.0 == 0,
                 policy,
             },
             report,
@@ -379,7 +404,35 @@ impl Store {
         self.seq = seq;
         self.logs.push((seq, changes, bytes.len() as u64));
         let _ = self.tidy(files);
+        let _ = self.remove_due(files);
         Ok(())
+    }
+
+    /// Removes `name` once `due` writes are committed: at the end of this write if they are.
+    fn retire(&mut self, name: String, due: u64) {
+        self.retired.insert((due, name));
+    }
+
+    /// Removes the retired files that are due; one that fails stays, to be tried again.
+    fn remove_due(&mut self, files: &mut impl Files) -> Result<(), Failure> {
+        while let Some((due, name)) = self.retired.first() {
+            if *due > self.seq {
+                break;
+            }
+            files.remove(name)?;
+            self.retired.pop_first();
+        }
+        Ok(())
+    }
+
+    /// When a file merged into a run goes: at once once a snapshot holds; before the first,
+    /// the logs and runs from the first write are what the state opens from, and they linger.
+    fn merged_due(&self) -> u64 {
+        if self.base.0 == 0 {
+            self.seq.saturating_add(self.policy.linger)
+        } else {
+            self.seq
+        }
     }
 
     /// The merges and the snapshot the policy asks for now.
@@ -424,8 +477,9 @@ impl Store {
             changes: merged.into_values().collect(),
         });
         files.write(&Name::Run(first, last).text(), &bytes)?;
-        for (s, _, _) in self.logs.drain(..) {
-            files.remove(&Name::Log(s).text())?;
+        let due = self.merged_due();
+        for (s, _, _) in core::mem::take(&mut self.logs) {
+            self.retire(Name::Log(s).text(), due);
         }
         self.runs.push(RunRef {
             first,
@@ -449,8 +503,9 @@ impl Store {
             changes: merged.into_values().collect(),
         });
         files.write(&Name::Run(a.first, b.last).text(), &bytes)?;
-        files.remove(&Name::Run(a.first, a.last).text())?;
-        files.remove(&Name::Run(b.first, b.last).text())?;
+        let due = self.merged_due();
+        self.retire(Name::Run(a.first, a.last).text(), due);
+        self.retire(Name::Run(b.first, b.last).text(), due);
         self.runs.truncate(self.runs.len() - 2);
         self.runs.push(RunRef {
             first: a.first,
@@ -483,18 +538,25 @@ impl Store {
         files.write(&Name::Snap(seq).text(), &encode(&File::Snap { seq, parts }))?;
 
         // Two generations: the snapshot before this one stays, with the runs and logs after it.
+        // What is older goes. What of it the state opened from (the older snapshots, and the
+        // runs and logs from the first write if no snapshot came before them) stopped being
+        // that when the snapshot before this one was written, and lingers until `linger` writes
+        // after that.
         let keep_from = self.base.0;
+        let lingers = keep_from.saturating_add(self.policy.linger);
+        let chain = if self.first_chain { lingers } else { seq };
         for name in files.names()? {
-            let old = match Name::parse(&name) {
-                Some(Name::Snap(s) | Name::Part(s, _)) => s < keep_from,
-                Some(Name::Run(_, b)) => b <= keep_from,
-                Some(Name::Log(s)) => s <= keep_from,
-                None => false,
+            let due = match Name::parse(&name) {
+                Some(Name::Snap(s) | Name::Part(s, _)) if s < keep_from => lingers,
+                Some(Name::Run(_, b)) if b <= keep_from => chain,
+                Some(Name::Log(s)) if s <= keep_from => chain,
+                _ => continue,
             };
-            if old {
-                files.remove(&name)?;
+            if !self.retired.iter().any(|(_, n)| *n == name) {
+                self.retire(name, due);
             }
         }
+        self.first_chain = keep_from == 0;
         self.base = (seq, total);
         self.runs.clear();
         self.logs.clear();
@@ -701,6 +763,7 @@ mod tests {
         run_logs: 3,
         run_bytes: 600,
         part_bytes: 120,
+        linger: 8,
     };
 
     /// Every write and removal a store made, in order.
@@ -761,6 +824,42 @@ mod tests {
         };
         let (store, report) = Store::open(&mut copy, SMALL)?;
         Ok((store, report, copy))
+    }
+
+    /// The files after the first `calls` of the recorded writes and removals.
+    fn files_after(rec: &Recording, calls: usize) -> BTreeMap<String, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        for (name, op) in rec.ops.iter().take(calls) {
+            match op {
+                Some(bytes) => files.insert(name.clone(), bytes.clone()),
+                None => files.remove(name),
+            };
+        }
+        files
+    }
+
+    /// The writes committed after each number of calls: `commits(rec)[n]` after the first `n`.
+    fn commits(rec: &Recording) -> Vec<u64> {
+        let mut out = vec![0u64];
+        let mut n = 0u64;
+        for (name, op) in &rec.ops {
+            if op.is_some() && name.starts_with("log-") {
+                n += 1;
+            }
+            out.push(n);
+        }
+        out
+    }
+
+    /// The newest snapshot whose manifest `files` hold.
+    fn newest_snapshot(files: &BTreeMap<String, Vec<u8>>) -> Option<u64> {
+        files
+            .keys()
+            .filter_map(|n| match Name::parse(n) {
+                Some(Name::Snap(s)) => Some(s),
+                _ => None,
+            })
+            .max()
     }
 
     proptest! {
@@ -856,21 +955,156 @@ mod tests {
             }
         }
 
-        /// The files a store keeps stay few: the logs before a run, the runs whose sizes
-        /// halve, and two snapshots.
+        /// The files a store keeps stay few: two generations (the newest snapshot and the one
+        /// before it, the runs and logs after that one), and what an older generation held only
+        /// until `linger` writes after the snapshot that ended it.
         #[test]
         fn the_files_stay_few(writes in prop::collection::vec(write_strategy(), 1..120)) {
             let (_, rec) = run(&writes);
+            let now = writes.len() as u64;
             let names: Vec<&String> = rec.files.files.keys().collect();
-            let count = |p: &str| names.iter().filter(|n| n.starts_with(p)).count();
-            let snaps = names
+            let mut snaps: Vec<u64> = names
                 .iter()
-                .filter(|n| matches!(Name::parse(n), Some(Name::Snap(_))))
-                .count();
-            prop_assert!(count("log-") <= SMALL.run_logs * 2, "{names:?}");
-            prop_assert!(count("run-") <= 24, "{names:?}");
-            prop_assert!(snaps <= 2, "{names:?}");
+                .filter_map(|n| match Name::parse(n) {
+                    Some(Name::Snap(s)) => Some(s),
+                    _ => None,
+                })
+                .collect();
+            snaps.sort_unstable();
+            for name in &names {
+                // The snapshot that ended the file's generation: the next one after a
+                // snapshot, the first at or after the last write of a run or a log.
+                let end = match Name::parse(name) {
+                    Some(Name::Snap(s) | Name::Part(s, _)) => snaps.iter().find(|e| **e > s),
+                    Some(Name::Run(_, w) | Name::Log(w)) => snaps.iter().find(|e| **e >= w),
+                    None => continue,
+                };
+                let kept = match end {
+                    None => true,
+                    Some(e) => Some(e) == snaps.last() || e + SMALL.linger > now,
+                };
+                prop_assert!(kept, "{name} after {now} writes: {names:?}");
+            }
+            let count = |p: &str| names.iter().filter(|n| n.starts_with(p)).count() as u64;
+            prop_assert!(count("log-") <= 2 * SMALL.run_logs as u64 + SMALL.linger, "{names:?}");
+            prop_assert!(count("run-") <= 24 + SMALL.linger, "{names:?}");
+            prop_assert!(snaps.len() as u64 <= 2 + SMALL.linger, "{names:?}");
         }
+
+        /// A copy of a running store, taken as a copy tool takes one: the names listed at one
+        /// moment, then each one read at a later moment, in any order, while the store goes on
+        /// writing; a name gone by then is not copied. While the store commits fewer than
+        /// [`Policy::linger`] writes between the listing and the last read, the copy opens,
+        /// never refused, to the state of a write no older than the newest snapshot the listing
+        /// held (the last write before the listing, if it held none) and no newer than the
+        /// listing. Damage it reports is only in snapshots older than that one.
+        #[test]
+        fn a_copy_taken_while_the_store_writes_opens(
+            writes in prop::collection::vec(write_strategy(), 1..80),
+            at in any::<prop::sample::Index>(),
+            span in 0..SMALL.linger,
+            order in prop::collection::vec(any::<prop::sample::Index>(), 1..64),
+        ) {
+            let (states, rec) = run(&writes);
+            let commits = commits(&rec);
+            let listed = at.index(commits.len());
+            let before = commits[listed];
+            let last = commits
+                .iter()
+                .rposition(|c| *c <= before + span)
+                .unwrap_or(listed);
+            let listing = files_after(&rec, listed);
+            let mut copy = BTreeMap::new();
+            for (i, name) in listing.keys().enumerate() {
+                let when = listed + order[i % order.len()].index(last - listed + 1);
+                if let Some(bytes) = files_after(&rec, when).get(name) {
+                    copy.insert(name.clone(), bytes.clone());
+                }
+            }
+            let floor = newest_snapshot(&listing).unwrap_or(before);
+            match reopen(&copy) {
+                Ok((store, report, _)) => {
+                    prop_assert!(
+                        floor <= report.applied && report.applied <= before,
+                        "applied {} not in {floor}..={before}: {report:?}", report.applied
+                    );
+                    let applied = usize::try_from(report.applied).expect("a count");
+                    prop_assert_eq!(&store.map, &states[applied]);
+                    for (name, _) in &report.damaged {
+                        let old = matches!(
+                            Name::parse(name),
+                            Some(Name::Snap(s) | Name::Part(s, _)) if s < floor
+                        );
+                        prop_assert!(old, "{name} damaged: {report:?}");
+                    }
+                }
+                Err(e) => prop_assert!(
+                    false,
+                    "refused: {e:?}; listed after write {before}: {:?}; copied: {:?}",
+                    listing.keys().collect::<Vec<_>>(),
+                    copy.keys().collect::<Vec<_>>()
+                ),
+            }
+        }
+    }
+
+    /// The copy that a check of `brambled` took on a slow machine (decision 0053, "Found after
+    /// publishing"): listed after write 0x5e, its first reads were the newest snapshot's part
+    /// and five logs; by its next read the store had written two more snapshots and so removed
+    /// that snapshot's manifest and everything older. The copy held a part without its
+    /// manifest and logs that do not start at the first write, and was refused.
+    #[test]
+    fn a_copy_that_spans_two_snapshots_opens() {
+        let mut rec = Recording::default();
+        let policy = Policy::default();
+        let (mut store, _) = Store::open(&mut rec, policy).expect("opens");
+        let put = |store: &mut Store, rec: &mut Recording, key: String| {
+            let value = format!("value-of-{key}").into_bytes();
+            store
+                .write(rec, vec![Change::Set(key.into_bytes(), value)])
+                .expect("a write");
+        };
+        for i in 0..0x5e {
+            put(&mut store, &mut rec, format!("early/{i:03}"));
+        }
+        assert_eq!(store.base.0, 0x40, "one snapshot, at write 0x40");
+        let listing = rec.files.files.clone();
+        let mut copy = BTreeMap::new();
+        let first = [
+            "snap-0000000000000040.0000",
+            "log-0000000000000043",
+            "log-000000000000004a",
+            "log-000000000000004d",
+            "log-0000000000000056",
+            "log-000000000000005e",
+        ];
+        for name in first {
+            let bytes = rec.files.files.get(name).expect("listed").clone();
+            copy.insert(name.to_string(), bytes);
+        }
+        // The store goes on until it has written two more snapshots.
+        let mut during = 0u64;
+        let mut bases = 0;
+        while bases < 2 {
+            let base = store.base.0;
+            put(&mut store, &mut rec, format!("during/{during:04}"));
+            during += 1;
+            bases += u32::from(store.base.0 != base);
+        }
+        assert!(during < policy.linger, "{during} writes");
+        for name in listing.keys() {
+            if let Some(bytes) = rec.files.files.get(name) {
+                copy.entry(name.clone()).or_insert_with(|| bytes.clone());
+            }
+        }
+        let mut files = MemoryFiles {
+            files: copy,
+            written: 0,
+        };
+        let (opened, report) = Store::open(&mut files, policy).expect("the copy opens");
+        assert_eq!(report.snapshot, Some(0x40), "{report:?}");
+        assert!(report.applied >= 0x40, "{report:?}");
+        assert!(opened.len() >= 0x40);
     }
 
     #[test]
@@ -954,10 +1188,12 @@ mod tests {
         );
     }
 
-    /// A measure, not a check (decision 0053, "The cost of copy on write"): a state of `n`
-    /// index entries (a 40-byte key, a 120-byte value), then many writes of one entry each at
-    /// random keys; the bytes the disk was given per write, the files, the bytes on the disk
-    /// against the state's, and the time to open. Run with
+    /// A measure, not a check (decision 0053, "The cost of copy on write" and "Found after
+    /// publishing"): a state of `n` index entries (a 40-byte key, a 120-byte value), then many
+    /// writes of one entry each at random keys; and a young state growing from nothing by one
+    /// new entry per write. Each without a linger and with the default one: the bytes the disk
+    /// was given per write, the files, the bytes on the disk against the state's (at the end and
+    /// at the most), and the time to open. Run with
     /// `cargo test --release -p bramble-disk --lib -- --ignored --nocapture measure`.
     #[test]
     #[ignore = "a measure; run with --ignored --nocapture"]
@@ -968,66 +1204,89 @@ mod tests {
             let key = format!("idx/photos/{:029x}", i.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             (key.into_bytes(), vec![(i % 251) as u8; 120])
         };
-        for n in [1_000u64, 100_000, 1_000_000] {
-            let mut files = MemoryFiles::default();
-            let (mut store, _) = Store::open(&mut files, Policy::default()).expect("opens");
-            let mut i = 0u64;
-            while i < n {
-                let batch: Vec<Change> = (i..n.min(i + 4096))
-                    .map(|j| {
-                        let (k, v) = entry(j);
-                        Change::Set(k, v)
-                    })
-                    .collect();
-                i += batch.len() as u64;
-                store.write(&mut files, batch).expect("write");
-            }
-            let state_bytes: u64 = store
+        let state_bytes = |store: &Store| -> u64 {
+            store
                 .map
                 .iter()
                 .map(|(k, v)| (k.len() + v.len()) as u64)
-                .sum();
-            let before = files.written;
-            let mut most_files = 0usize;
-            // Enough writes for a snapshot or more where that takes seconds; at a million
-            // entries a snapshot comes after about a million writes: reckoned, not measured.
-            let writes = if n < 1_000_000 {
-                (20 * n).min(100_000)
-            } else {
-                2_000
-            };
-            let mut x = 1u64;
-            let mut snapshots = 0u32;
-            for _ in 0..writes {
-                x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
-                let (k, v) = entry(x % n);
-                let base = store.base.0;
-                store
-                    .write(&mut files, vec![Change::Set(k, v)])
-                    .expect("write");
-                snapshots += u32::from(store.base.0 != base);
-                most_files = most_files.max(files.files.len());
+                .sum()
+        };
+        let on_disk =
+            |files: &MemoryFiles| -> u64 { files.files.values().map(|b| b.len() as u64).sum() };
+        // n = 0: a young state, growing from nothing by one new entry per write.
+        for n in [0u64, 1_000, 100_000, 1_000_000] {
+            for linger in [0, Policy::default().linger] {
+                let policy = Policy {
+                    linger,
+                    ..Policy::default()
+                };
+                let mut files = MemoryFiles::default();
+                let (mut store, _) = Store::open(&mut files, policy).expect("opens");
+                let mut i = 0u64;
+                while i < n {
+                    let batch: Vec<Change> = (i..n.min(i + 4096))
+                        .map(|j| {
+                            let (k, v) = entry(j);
+                            Change::Set(k, v)
+                        })
+                        .collect();
+                    i += batch.len() as u64;
+                    store.write(&mut files, batch).expect("write");
+                }
+                let before = files.written;
+                let (mut most_files, mut most_bytes, mut most_ratio) = (0usize, 0u64, 0f64);
+                // Enough writes for a snapshot or more where that takes seconds; at a million
+                // entries a snapshot comes after about a million writes: reckoned, not measured.
+                let writes = match n {
+                    0 => 5_000,
+                    1_000_000 => 2_000,
+                    _ => (20 * n).min(100_000),
+                };
+                let mut x = 1u64;
+                let mut snapshots = 0u32;
+                // Every write sets a key of the same size: the state grows only from nothing.
+                let mut state = state_bytes(&store);
+                for w in 0..writes {
+                    x = x.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    let (k, v) = entry(if n == 0 { w } else { x % n });
+                    if n == 0 {
+                        state += (k.len() + v.len()) as u64;
+                    }
+                    let base = store.base.0;
+                    store
+                        .write(&mut files, vec![Change::Set(k, v)])
+                        .expect("write");
+                    snapshots += u32::from(store.base.0 != base);
+                    most_files = most_files.max(files.files.len());
+                    let bytes = on_disk(&files);
+                    most_bytes = most_bytes.max(bytes);
+                    if n > 0 || w >= 1_000 {
+                        most_ratio = most_ratio.max(bytes as f64 / state as f64);
+                    }
+                }
+                assert_eq!(state, state_bytes(&store));
+                let per_write = (files.written - before) / writes;
+                let started = Instant::now();
+                let (opened, _) = Store::open(&mut files.clone(), policy).expect("opens");
+                let load = started.elapsed();
+                assert_eq!(opened.len(), store.len());
+                std::eprintln!(
+                    "n={n} linger={linger}: {writes} writes, {snapshots} snapshots; state \
+                     {state} B; per one-entry write {per_write} B written (the log alone {} B); \
+                     files now {}, at most {most_files}; on disk {} B = {:.2} x the state; at \
+                     most {most_bytes} B, {most_ratio:.2} x the state{}; open {} ms",
+                    encode(&File::Log {
+                        seq: 1,
+                        changes: vec![Change::Set(entry(0).0, entry(0).1)]
+                    })
+                    .len(),
+                    files.files.len(),
+                    on_disk(&files),
+                    on_disk(&files) as f64 / state as f64,
+                    if n == 0 { " after 1,000 writes" } else { "" },
+                    load.as_millis(),
+                );
             }
-            let per_write = (files.written - before) / writes;
-            std::eprintln!("n={n}: {writes} writes, {snapshots} snapshots among them");
-            let on_disk: u64 = files.files.values().map(|b| b.len() as u64).sum();
-            let started = Instant::now();
-            let (opened, _) = Store::open(&mut files.clone(), Policy::default()).expect("opens");
-            let load = started.elapsed();
-            assert_eq!(opened.len(), store.len());
-            std::eprintln!(
-                "n={n}: state {state_bytes} B; per one-entry write {per_write} B written \
-                 (the log alone {} B); files now {}, at most {most_files}; on disk {on_disk} B \
-                 = {:.2} x the state; open {} ms",
-                encode(&File::Log {
-                    seq: 1,
-                    changes: vec![Change::Set(entry(0).0, entry(0).1)]
-                })
-                .len(),
-                files.files.len(),
-                on_disk as f64 / state_bytes as f64,
-                load.as_millis(),
-            );
         }
     }
 }

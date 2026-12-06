@@ -125,11 +125,22 @@ export class SignallerMeeting {
   private problemSince = 0;
 
   constructor(
-    private readonly bundle: CredentialBundle,
+    /**
+     * This tab's credentials for the room: an invitation's, fixed; or, for a room derived from a
+     * passkey (decision 0061), minted afresh for each driver, so that no capability expires under
+     * a tab that keeps waiting.
+     */
+    private readonly bundle: CredentialBundle | (() => CredentialBundle),
     private readonly settings: SignallerSettings,
     /** Adds the page's channels to a connection the SDK makes. */
     private readonly adopt: (pc: RTCPeerConnection) => void,
     private readonly changed: () => void,
+    /**
+     * Rings per attempt (the doorbell's `ringsPerAttempt`, at most 2, the default): fewer where
+     * a tab rings often in one room (decision 0061), since the relay counts rings per room and
+     * role (six a minute by default) and refuses the rest.
+     */
+    private readonly rings = 2,
   ) {
     this.state = { relay: settings.relay ?? '', phase: 'greeting', relayState: 'idle', doorbell: 'off', rang: 0, rung: false, problem: null, sas: null, started: null, subscribed: null, contact: null, connected: null, steps: [] };
   }
@@ -161,14 +172,14 @@ export class SignallerMeeting {
     // Events of a driver stopped since (the guard's restart) are not this one's.
     const gen = ++this.gen;
     this.timers = workerTimers();
-    this.driver = SignalingDriver.fromBundle(this.bundle, {
+    this.driver = SignalingDriver.fromBundle(typeof this.bundle === 'function' ? this.bundle() : this.bundle, {
       peerConnections: rtcPeerConnectionFactory({
         configuration: { iceServers: this.settings.stun.length ? [{ urls: this.settings.stun }] : [] },
         onCreate: (pc) => gen === this.gen && this.adopt(pc),
       }),
       presence: { mode: 'schedule' },
       // Both tabs run this page, so each knows the other rings (specs/doorbell.md §8).
-      doorbell: { config: { peerRings: true } },
+      doorbell: { config: { peerRings: true, ringsPerAttempt: this.rings } },
       admission: new PowProvider({ mode: 'worker' }),
       timers: this.timers,
       relaySelection: { bindings: [Binding.HttpsWs], webSocket: { allowPlain: loopbackHttp(this.settings.relay ?? '') } },
@@ -253,6 +264,15 @@ export class SignallerMeeting {
         );
         break;
       case 'expired':
+        // A bundle minted from a passkey is minted again; an invitation's cannot be.
+        if (typeof this.bundle === 'function') {
+          this.step('the capability expired: minting a new one');
+          const g = this.gen;
+          queueMicrotask(() => {
+            if (g === this.gen && this.driver) this.start();
+          });
+          return;
+        }
         this.problem('The invitation has expired: make a new one in a new host tab.');
         break;
       case 'error':

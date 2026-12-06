@@ -99,6 +99,20 @@ server, when one is set, is asked too, and the page says what each learns. The S
 packs it from the revision `signaller.json` pins, checks its SHA-256, and puts it in `vendor/`
 for pnpm.
 
+A page built with a relay offers a login (decision 0061), optional, by a passkey only: the
+passkey's PRF extension gives a secret, the root, from which the signaller's own derivation makes
+every room the tabs meet in, so tabs logged in with one passkey find each other with nothing
+passed between them. One tab keeps the door (a room every tab of the passkey derives alike) and
+the others call in; each two tabs then meet in their pair room, so every two are linked
+directly; when the tab keeping the door closes, the next tab in keeps it. The first tab in runs
+the mesh and the others' boxes join it with invites, as with `?tabs=`; once that tab has closed,
+a tab that comes in is linked with the others but its boxes cannot join (its first box was the
+one another place could reach), and its line says so. The passkey belongs to the
+host name the page is served under (on GitHub Pages, the account's, which all its project pages
+share; the page says so where it offers the login). Nothing of it is stored: a reload logs the
+tab out. A passkey without PRF is refused, and the tab stays as it is. A page not logged in is
+the page as before, and fetches nothing of the login.
+
 | Path | What |
 |---|---|
 | `src/world.ts` | the network and the app as data, and every address and config key derived from them |
@@ -112,6 +126,7 @@ for pnpm.
 | `src/term.ts` | the Terminal's screen: a laptop's console bytes turned into lines (CR, LF, backspace, tabs, erasing a line; other escapes dropped); bounded |
 | `src/ground.ts`, `src/edge.ts`, `src/tabs.ts` | two tabs linked, only with `?tabs=host` or `?tabs=join` (decision 0058), fetched only then: a tab's ground (its seed, outside addresses, system addresses, labels), the run's edge at its Internet, and the page's link (the meeting, the `RTCPeerConnection`, the owners' lines) |
 | `src/signaller.ts`, `signaller.json`, `scripts/signaller.mjs`, `scripts/policy.mjs` | two tabs through the signaller (decision 0060), fetched only with `meet=signaller`: the room, the invitation, the SDK's driver and what the line says of it; the pinned revision; the tarball packed from it (and with `--relay` the relay for the check); the settings and the content security policy the build writes |
+| `src/passkey.ts`, `src/door.ts` | tabs found by a passkey (decision 0061), fetched only when the person logs in: the ceremony (the signaller's) and what the login line says; the door, the roster, the pair rooms, the links and which frame goes over which, and where a tab's boxes get into the mesh |
 | `src/main.ts`, `page/` | loading, the visitor's pane, the controls, the tail, `window.bramble` for tests |
 | `scripts/build.mjs` | `dist/`: tsc, the kit's browser modules, the simulator, each component transpiled with the kit |
 | `scripts/serve.mjs` | a static server for `dist/` under `/bramble/`; also the test's |
@@ -119,6 +134,7 @@ for pnpm.
 | `test/terminal.mjs` | the Terminal's check: its fetch (and a failed one), lines typed and answered, a note deleted from the laptop, the cabin's laptop, the guard, memory, a replay |
 | `test/box.mjs` | the page's box (`boxConfig`) against `bramble-box`'s golden vector `site-home-host-2.txt` (decision 0057, way (a)): every key, the devices and the cables, with the few differences it names and why |
 | `test/signaller.mjs` | two tabs through the signaller (decision 0060): pages in browser contexts that share nothing, against a standalone relay on loopback; the policy, a relay that never answers, none, one; the link and one mesh by the invitation alone, the check code, notes across; an expired invitation, one opened twice and by two at once, a clock ahead, a relay unavailable, proof of work |
+| `test/passkey.mjs` | tabs found by a passkey (decision 0061), with Chrome's virtual authenticator, against a standalone relay on loopback: the login refused without a passkey and made; the door kept; a second tab linked with nothing passed, a third by the door and its pair room; the keeper closed and the door moved, a fourth tab linked with the new keeper; a different passkey apart; two tabs at once; an authenticator without PRF; a page not logged in fetching nothing of it |
 | `test/tabs.mjs` | two tabs, one mesh (decision 0058): two pages of one browser linked through a `BroadcastChannel` (the link, one mesh, every box up, one map, the app in both, notes across, a box added in the joining tab, a replay of the joining tab, the joining tab closed and another in its place, a page without the switch untouched), then two browser contexts met by hand, and "Start over" in a linked tab |
 
 `network.ts` and `codec.ts` (wasmnet's TypeScript binding) and the host kit's tarball are not
@@ -146,6 +162,8 @@ pnpm run test:tabs             # two tabs, one mesh (decision 0058), about 2 min
 # (cargo), and the page built with a loopback relay, which the check starts there.
 node scripts/signaller.mjs --relay
 BRAMBLE_RELAY=http://127.0.0.1:47843 pnpm run build && pnpm run test:signaller
+# Tabs found by a passkey (decision 0061), on the same build, about 6 minutes.
+pnpm run test:passkey
 ```
 
 `xtask web` writes `inputs/` (the simulator, the six components by the page's key, their

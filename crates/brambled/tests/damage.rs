@@ -205,11 +205,12 @@ fn damaged_files_come_back_by_the_rule_or_are_refused() {
     }
     assert!(b.stop(STEP));
 
-    // Nothing holds: every snapshot and the first logs gone. The node does not start as a new
-    // node; it says why.
+    // Nothing holds: every snapshot, every run and the first write's log gone (the logs a run
+    // merged stay a while after it: decision 0053, "Found after publishing"). The node does not
+    // start as a new node; it says why.
     let (said, mut b) = case("nothing-holds", &|d| {
         for (n, _) in listing(d, "state") {
-            if n.starts_with("snap-") || n.starts_with("run-") {
+            if n.starts_with("snap-") || n.starts_with("run-") || n == "log-0000000000000001" {
                 std::fs::remove_file(d.join("state").join(n)).expect("dropping");
             }
         }

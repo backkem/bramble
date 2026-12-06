@@ -143,6 +143,20 @@ export function unseal(b: Uint8Array): { kind: number; session: string; sdp: str
 
 // ---- the link ----
 
+/**
+ * The page's two channels on a connection, the same for every meeting (decisions 0058 and 0060)
+ * and for the tabs a passkey finds (0061): `owner` (id 1), ordered and reliable, lines of JSON;
+ * `frames` (id 2), unordered and never retransmitted, one Ethernet frame a message. Negotiated, so
+ * neither side announces them in-band, and a carrier at the other end (a box's, decision 0056)
+ * needs no more than these two ids; id 0 is the signaller's.
+ */
+export function linkChannels(pc: RTCPeerConnection): { frames: RTCDataChannel; owner: RTCDataChannel } {
+  const frames = pc.createDataChannel('frames', { negotiated: true, id: 2, ordered: false, maxRetransmits: 0 });
+  const owner = pc.createDataChannel('owner', { negotiated: true, id: 1 });
+  frames.binaryType = 'arraybuffer';
+  return { frames, owner };
+}
+
 /** How often the joining tab posts its offer until it is answered (0056: the meeting keeps nothing). */
 const RESEND_MS = 1_000;
 /** Frames waiting in the channel's buffer past which more are dropped, as a full queue drops them. */
@@ -329,10 +343,7 @@ export class TabsLink {
    * signaller's SDK (decision 0060), which then holds id 0 for its `siggy-signaling` channel.
    */
   private adopt(pc: RTCPeerConnection): void {
-    // Negotiated, so neither side announces them in-band, and a carrier at the other end (a box's,
-    // decision 0056) needs no more than these two ids.
-    const frames = pc.createDataChannel('frames', { negotiated: true, id: 2, ordered: false, maxRetransmits: 0 });
-    const owner = pc.createDataChannel('owner', { negotiated: true, id: 1 });
+    const { frames, owner } = linkChannels(pc);
     // A new connection through the signaller after the last link closed: meeting again.
     if (this.signaller && this.state.state === 'closed') this.state.state = 'meeting';
     frames.binaryType = 'arraybuffer';

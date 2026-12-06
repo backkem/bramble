@@ -15,7 +15,10 @@
 //! - **State** ([`STATE`]): the records in memory, and on the disk as files each written once:
 //!   one per write, merged into runs, and snapshots ([`store`], with the bytes of every file in
 //!   [`format`](mod@format)). Opening it applies a rule a person can follow, sets aside what does not hold as
-//!   `lost-<name>`, and refuses when nothing holds ([`store::Store::open`]).
+//!   `lost-<name>`, and refuses when nothing holds ([`store::Store::open`]). A copy of the files
+//!   taken file by file while the state is written opens, never refused, if the state commits
+//!   fewer than [`store::Policy::linger`] writes (1,024) while it is taken: what such a copy
+//!   opens from stays on the disk that long after the store itself is done with it ([`store`]).
 //!
 //! **Limits.** The node's contracts state their limits per call ([`MAX_KEY`], [`MAX_VALUE`],
 //! [`MAX_WRITE_CHANGES`], [`MAX_CALL_BYTES`], [`MAX_SCAN`], [`MAX_OBJECT`], [`MAX_HELD`]); this

@@ -67,9 +67,12 @@ disk when the write returns. A power loss on a real disk has not been tried. Tem
   never changed after it is written.
 
 **Moving a box**: stop it, copy its directory, start the copy (with the same `--box`). A copy
-taken while the box runs holds a state the box had, which may be older than the copy, and nothing
-says what it lacks: stop the box first. Do not start the original again after a move: the mesh
-keeps one of the two and nothing tells you which.
+taken while the box runs starts with a state the box had, no older than the box's newest snapshot
+when the copy listed the directory, as long as the box commits fewer than 1,024 writes to its
+state while it is copied (the store keeps what a copy needs that long; decision 0053, "Found after
+publishing"). That state may be older than the copy, and nothing says what it lacks; a copy that
+takes longer may not start at all (`disk-refused`). Stop the box first. Do not start the original
+again after a move: the mesh keeps one of the two and nothing tells you which.
 
 **When something has gone wrong** (a write cut off, a file damaged or half copied), the box starts
 from the newest snapshot that holds, then each run or log after it in order, up to the first one

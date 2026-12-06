@@ -19,6 +19,7 @@ import { Shelf, drawBranding } from './shelf.js';
 import { NOTE_MAX, TERMINAL, WORLD, lanName, laptop, setGround } from './world.js';
 import type { Injected } from './edge.js';
 import type { TabsInit, TabsLink } from './tabs.js';
+import type { Login } from './passkey.js';
 
 type AssetComponent = { module: string; moduleBytes: number; componentBytes: number; coreModules: { file: string; path: string; bytes: number }[]; imports: string[]; digest: string };
 interface Assets {
@@ -55,6 +56,12 @@ let SEED = params.get('seed') ?? '1';
 const TABS = params.get('tabs') === 'host' || params.get('tabs') === 'join';
 let tabsInit: TabsInit | null = null;
 let tabsLink: TabsLink | null = null;
+/**
+ * The login (decision 0061): offered only on a page built with a relay and without `?tabs=`; its
+ * code is fetched when the person asks to log in, and a page not logged in is the page as before.
+ */
+const RELAY = document.querySelector<HTMLMetaElement>('meta[name="bramble-relay"]')?.content.trim() || null;
+let login: Login | null = null;
 /** A step's wall time past which the page takes the simulator to have stopped keeping time. */
 const STALL_MS = 6_000;
 /** What the page keeps of the run for tests and the curious: the last lines, the memory reports, the slow steps. */
@@ -304,7 +311,7 @@ class Live implements Source {
       }
     } else if (m.type === 'started') {
       this.mark('devices', 0);
-    } else if (m.type === 'edge' || m.type === 'mesh') tabsLink?.fromRun(m);
+    } else if (m.type === 'edge' || m.type === 'mesh') (tabsLink ?? login?.door)?.fromRun(m);
   }
 
   send(m: ToRun): void {
@@ -622,6 +629,31 @@ function draw(l: Live): void {
   $('runline').textContent = `the boxes’ clock ${sec(v.now)}${l.paused ? ', paused' : ` · ${l.speed}× real time`}${mem}${l.errors.length ? ` · stopped: ${l.errors[0]}` : ''}`;
 }
 
+/**
+ * The login, offered (decision 0061): what it does, whose name the passkey belongs to, and that it
+ * is not to be lost, said where it is offered; nothing of it is fetched until it is asked for.
+ */
+function offerLogin(): HTMLElement {
+  const host = location.hostname;
+  const el = document.createElement('section');
+  el.id = 'passkey';
+  el.setAttribute('aria-label', 'Log in with a passkey');
+  el.style.cssText = 'font: 13px/1.4 system-ui, sans-serif; padding: 6px 16px;';
+  const p = document.createElement('p');
+  p.id = 'passkey-offer';
+  p.style.margin = '0';
+  // A GitHub Pages site is served under its account's name, which all its project pages share.
+  const shared = host.endsWith('.github.io') ? ' Every project page of that GitHub account is served under the same name, and any of them can ask this passkey for the same secret.' : '';
+  p.textContent = `Optional: log in with a passkey, and every tab you log in with it, in this browser or on another device, finds the others and joins one mesh with them. A tab not logged in stays on its own, as now. The passkey belongs to ${host}, the name this page is served under.${shared} Nothing of it is kept here: a reload logs the tab out. One should not lose the passkey: the tabs find each other only through it.`;
+  const b = document.createElement('button');
+  b.type = 'button';
+  b.id = 'passkey-login';
+  b.textContent = 'Log in with a passkey';
+  el.append(p, b);
+  document.body.prepend(el);
+  return el;
+}
+
 async function main(): Promise<void> {
   drawBranding();
   if (!hasJspi()) {
@@ -676,27 +708,59 @@ async function main(): Promise<void> {
     draw(live);
   };
   start();
+  /** The other tabs' boxes, as the first member of this tab sees them (its `health` lines). */
+  const othersSeen = (which: string) => {
+    const v = live?.reader.view;
+    const me = v?.boxes.find((b) => b.member && b.power === 'on');
+    if (!v || !me) return '';
+    const own = new Set(v.boxes.map((b) => b.node));
+    const theirs = [...me.members].filter((n) => !own.has(n));
+    if (theirs.length === 0) return '';
+    // A box holds a member down, silently, until it first hears its heartbeat: no line yet is "not heard from".
+    const count = (s: string) => theirs.filter((n) => (me.health.get(n) ?? 'unheard') === s).length;
+    return `${which} ${theirs.length} boxes as ${me.name} sees them: ${count('up')} up, ${count('suspect')} suspected, ${count('down')} down, ${count('unheard')} not heard from yet`;
+  };
+  const boxesAtStart = WORLD.boxes.filter((b) => !b.added).length;
   // The link, once (decision 0058): it sends to whichever run is live.
   if (tabsModule && asked) {
     tabsLink = new tabsModule.TabsLink(
       asked,
       SEED,
-      WORLD.boxes.filter((b) => !b.added).length,
+      boxesAtStart,
       (m) => live?.send(m),
       (a) => live?.act(a),
-      () => {
-        // The other tab's boxes, as the first member of this tab sees them (its `health` lines).
-        const v = live?.reader.view;
-        const me = v?.boxes.find((b) => b.member && b.power === 'on');
-        if (!v || !me) return '';
-        const own = new Set(v.boxes.map((b) => b.node));
-        const theirs = [...me.members].filter((n) => !own.has(n));
-        if (theirs.length === 0) return '';
-        // A box holds a member down, silently, until it first hears its heartbeat: no line yet is "not heard from".
-        const count = (s: string) => theirs.filter((n) => (me.health.get(n) ?? 'unheard') === s).length;
-        return `the other tab’s ${theirs.length} boxes as ${me.name} sees them: ${count('up')} up, ${count('suspect')} suspected, ${count('down')} down, ${count('unheard')} not heard from yet`;
-      },
+      () => othersSeen('the other tab’s'),
     );
+  }
+  // The login (decision 0061): on a page built with a relay, not linked by the switch.
+  if (!asked && RELAY) {
+    const el = offerLogin();
+    let loading = false;
+    el.querySelector('#passkey-login')!.addEventListener('click', async () => {
+      if (login) return void login.begin();
+      if (loading) return;
+      loading = true;
+      const [mod, { drawGround, drawSeed }] = await Promise.all([import('./passkey.js'), import('./ground.js')]);
+      // The tab's ground is drawn once, at its first linked run; a demotion keeps it (door.ts).
+      let ground: TabsInit['ground'] | null = null;
+      login = new mod.Login(el, {
+        boxes: boxesAtStart,
+        run: (role) => {
+          if (!ground) {
+            SEED = drawSeed();
+            ground = drawGround(SEED, WORLD.sites.length, WORLD.boxes.length, WORLD.sites.map((s) => s.label));
+            setGround(ground);
+          }
+          tabsInit = { role, ground, keep: false };
+          start();
+        },
+        toRun: (m) => live?.send(m),
+        act: (a) => live?.act(a),
+        changed: () => {},
+        others: () => othersSeen('the other tabs’'),
+      });
+      void login.begin();
+    });
   }
   new IntersectionObserver((seen) => {
     tailSeen = seen.some((e) => e.isIntersecting);
@@ -740,7 +804,8 @@ async function main(): Promise<void> {
   $('pause').addEventListener('click', () => live?.pause(!live.paused));
   $('speed').addEventListener('change', (e) => live?.send({ type: 'speed', speed: Number((e.target as HTMLSelectElement).value) }));
   // A linked tab starts over by loading again: a new run would be a new mesh, or new boxes, under a link made for the old (decision 0058).
-  $('reset').addEventListener('click', () => (asked ? (tabsLink ? tabsLink.again() : location.reload()) : start()));
+  // A logged-in tab starts over by loading again, which logs it out (decision 0061).
+  $('reset').addEventListener('click', () => (asked ? (tabsLink ? tabsLink.again() : location.reload()) : login?.door ? location.reload() : start()));
 
   (window as unknown as { bramble: unknown }).bramble = {
     loadMs,
@@ -787,6 +852,9 @@ async function main(): Promise<void> {
     tabsInit: () => tabsInit,
     /** A linked tab's link as the browser counted it: the `frames` channel's messages, the chosen pair's datagrams. */
     tabsStats: () => tabsLink?.stats() ?? null,
+    /** The login and the door (decision 0061): null on a page where no login was asked for. */
+    login: () => (login ? plain(login.state) : null),
+    door: () => (login?.door ? plain(login.door.state) : null),
     memoryLog: () => live?.memoryLog ?? [],
     lines: () => live?.lines ?? [],
     slow: () => ({ lag: live?.lag, slow: live?.slow ?? [] }),

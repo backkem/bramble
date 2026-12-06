@@ -125,6 +125,10 @@ objects/3eabca4f16a73df661aed0711b68ac4fb9e7c5ec9dc18b0bdfb7957740e0fe25  2000
 objects/f8ca381bd1f0e213497d1aeb8ad5ec0365d3ea8163dec18919af8bec44d74e6b  70000
 ```
 
+Since "Found after publishing" (below), the logs of writes 1 to 0x40, which the run merged, stay
+as well until write 0x440 (in `damage`'s run of 2026-12-06: 74 logs beside the run and the
+snapshot, after 74 entries).
+
 ### 1.3 The rule
 
 **The newest snapshot whose manifest and parts are all there and whose hashes hold; then, from
@@ -203,7 +207,11 @@ copy is promised whole.
 
 **A copy taken while the box runs** (`running_copy`): the directory copied file by file while 200
 writes go on, then started elsewhere with the original stopped, is the same node, a member, with a
-state the box had: by the rule, the writes up to the first one the copy lacks. That point can lie
+state the box had: by the rule, the writes up to the first one the copy lacks. As published this
+did not hold for every order a copy tool lists the files in: a copy could be refused. Since
+"Found after publishing" (below) it holds while the box commits fewer than 1,024 writes during the
+copy, and the state is no older than the box's newest snapshot when the copy listed the
+directory. That point can lie
 **before the copy began**: logs merged into a run after the copy listed the directory are in
 neither (three runs: the box had 311 entries, the copy started with 89 to 91, of the 100 there
 before the copy began), and nothing says what is missing, because the rule cannot know of writes
@@ -218,6 +226,9 @@ after it (so a damaged newest snapshot falls back; up to about twice the state);
 since the newest snapshot (up to as many bytes as the snapshot); objects no index entry names any
 more, for their grace period (30 s, 0011); and `lost-*` files, which nothing removes: the owner
 removes them by hand once read. The measured totals are in 1.4 (1.6 to 3.5 times the state).
+Since "Found after publishing", older snapshots (and the first write's logs and runs) stay 1,024
+writes after they stop being what the state opens from, for a copy of a running box; that costs
+nothing where snapshots are further apart, and is measured there where they are not.
 A temporary file (`~<name>`) that a stop left between its write and its rename is no file of the
 disk (not a valid name, never listed) and is removed by the host when the disk's directory is
 next opened (`opening_a_disk_removes_what_a_stop_left`).
@@ -360,10 +371,10 @@ format's laws.
 | `restart` | one box founds a mesh, is stopped, and starts again from its directory as the same node (`booted ... stored=yes`), still a member | 2 s |
 | `mesh` | four boxes, each tunnelled to the other three; three claim and join; the fourth, with a token already used, is refused (`join-refused reason=token-used`) and is no member; one killed is seen `down` by the others 14.0 s after (gossip's 15 s; the check allows 20 s); the others serve meanwhile; it comes back from its files and reads what was written while it was down | 20 s |
 | `moved` | a stopped box's directory copied elsewhere and started at the box's address is the same node and a member; the original started too (below) | 25 s |
-| `running_copy` | the directory copied file by file while 200 writes go on; the copy is the same node, a member, with a state the box had (1.6) | 4 s |
+| `running_copy` | the directory copied file by file while 200 writes go on; the copy is the same node, a member, with a state the box had (1.6); since "Found after publishing", in the worst listing order known (manifests last) and while more writes go on | 4 s |
 | `damage` | on copies of a stopped box's directory: the newest log cut in half (set aside, said, the writes before it stand); the snapshot's part cut to nothing and a byte flipped in it (set aside, the run and logs carry the state, nothing lost); a byte flipped in a run the snapshot holds (nothing said, nothing lost); a half copy and nothing that holds (refused: `disk-refused`, the node's `error`, no new node) | 7 s |
 | `ctl` | a `--daemon` box spoken to through `brambled ctl`, a wrong token refused, `host quit` through `ctl` | 1 s |
-| `bramble-disk` laws | the files hold what was written; any prefix of the calls to the disk recovers the last committed write; one file removed, cut short, flipped or emptied recovers the state of the write the store says it applied, or refuses; the files stay few | under 1 s |
+| `bramble-disk` laws | the files hold what was written; any prefix of the calls to the disk recovers the last committed write; one file removed, cut short, flipped or emptied recovers the state of the write the store says it applied, or refuses; the files stay few; since "Found after publishing", a copy taken while the store writes opens | under 1 s |
 
 ### The same node twice
 
@@ -389,3 +400,91 @@ its peer already has one, many times) would say so. Not built: a finding for the
 4. **The address plan** given by the owner (`--box N`) until a controller component owns it, in
    a rung of its own after R3. *Confirmed* by the owner (2026-12-05); built.
 5. **wasmnet's `HostBuilder::system_random`**: *landed* at `cdca59e`.
+
+## Found after publishing (2026-12-06)
+
+**A copy of a running box could be refused.** On the day the tree was published, the public
+repository's CI (GitHub's `ubuntu-24.04` runner, 4 cores) failed `running_copy`: the copy would
+not start, `disk-refused disk=state reason=the state cannot be recovered: no snapshot holds and no
+write from the first is whole (6 state files, 0 damaged, among them log-…43 log-…4a log-…4d
+log-…56 log-…5e snap-…40.0000)`. 1.6's promise, a state the box had, was false for that copy.
+
+**The cause: the order of the listing, not the machine's speed.** A copy tool lists the names and
+then reads the files one by one in the order the directory gave. On ext4 that order is a hash of
+each name with a seed of that file system's, so each machine lists the same names in its own
+order. The runner's listed snapshot 0x40's part early and its manifest late. In between, the box
+wrote two more snapshots, and the store, keeping two generations, removed snapshot 0x40 (manifest
+and part), the run of writes 1 to 0x40 and the logs the next run merged. The copy held a part
+without its manifest, no older snapshot, and logs that do not start at the first write: nothing
+holds, and the rule refuses, as it should. Two generations guard against damage, not against a copy
+that outlasts two snapshots, which in a young box is about 130 writes. In the sandbox guest the
+published check passed 31 of 31 runs (20 on 4 cores, 10 on 2, 1 on 24), every one identical (43
+files copied while 215 writes went on, the copy starting with 102 entries): that guest's ext4
+lists the manifest 30th and the part 48th of such a directory's 66 names, a harmless order.
+
+**Reproduced without a clock** in `bramble-disk`'s tests, which model a copy as the names listed
+after some call of the store's and each file read after a later one, in any order:
+
+- the law `a_copy_taken_while_the_store_writes_opens`: on the published store it fails at once
+  (minimal case: listed after write 3, `log-1` to `log-3`; only `log-2` still there when read,
+  the others merged into the first run; refused);
+- the regression `a_copy_that_spans_two_snapshots_opens`: the runner's case, writes 1 to 0x5e
+  then reads of the part and the five logs, the store writing on to two more snapshots, then the
+  rest; on the published store it is refused with the runner's line, file for file.
+
+**The fix: what the state opens from lingers** (`Policy::linger`, 1,024 writes). What the state
+would open from at a write (its newest snapshot then; before the first snapshot, every log and run
+from the first write) is removed only 1,024 writes after it stopped being that, instead of at once:
+an older snapshot 1,024 writes after the snapshot that followed it was written (and not before the
+two-generation rule would remove it), and the logs and runs merged before the first snapshot
+1,024 writes after their merge. Nothing else changes: runs and logs merged once a snapshot exists
+go at once, as before. The removals wait in a list in memory; a store opened again starts with
+none, and the next snapshot finds what is left by name, as before. The law, now true: **a copy
+during which the store commits fewer than 1,024 writes opens, never refused, to the state of a
+write no older than the newest snapshot when it listed the names (the last write then, if there
+was none) and no newer than the listing.** The files' bytes and names do not change: a directory
+written by either store opens in the other.
+
+**The cost**, from the measure (`cargo test --release -p bramble-disk --lib -- --ignored
+--nocapture measure`, now each case without a linger and with it, about 20 s; peak bytes on the
+disk are new to it):
+
+| State | Without the linger | With it |
+|---|---|---|
+| 1,000 entries, 20,000 one-entry writes (16 snapshots) | at most 136 files, 4.20 x the state | the same |
+| 100,000 entries, 100,000 writes (1 snapshot) | at most 130 files, 2.94 x | the same |
+| 1,000,000 entries filled by 245 writes of 4,096, then 2,000 writes | at most 107 files, 1.61 x (257 MB) | at most 127 files, 1.89 x (302 MB) |
+| young: from nothing, one new entry per write, 5,000 writes (7 snapshots) | at most 119 files, 2.11 x (after its first 1,000 writes) | at most 186 files, 2.66 x |
+
+Where snapshots are more than 1,024 writes apart (a state of small writes past about a thousand
+entries) it costs nothing. Where they come closer, the disk holds besides the older snapshots of the
+last 1,024 writes, and until 1,024 writes after the first snapshot the logs before it (64 files
+of a young box). Bytes written per write and times to open are unchanged. A copy has more files to
+read in a box's first thousand writes: `running_copy`'s copy went from 43 to 67 files.
+
+**The check.** `running_copy` copies in the worst order known on every machine (every snapshot's
+manifest after everything else) and waits until each five writes are in the map before the next
+file, so that a slow machine and a fast one copy under the same writes. With the published
+component it fails every time (in the sandbox guest, 10 of 10 on 4 cores, each `disk-refused`
+with 5 state files, `log-…41` to `log-…45`); with the fixed one it passed 30 of 30 on 4 cores
+(`taskset -c 0-3`) and 10 of 10 on 2, every run identical: 67 files copied while 535 writes went
+on, the box ending with 637 entries. It starts
+with the snapshot's 62 entries where the published store in the guest's order started with 102:
+the order now puts the logs after that snapshot last of the files that remain, past the run that
+merged them. `damage`'s "nothing holds" now also removes the first write's log, which the linger
+keeps.
+
+**Not chosen.**
+
+- **A third generation** (keep the snapshot before the previous one): bounds a copy by snapshot
+  intervals, which in a young box are 64 writes (the runner's copy spanned about 200), and before
+  the first snapshot there is none to keep.
+- **Every removal lagged**, merged logs and runs too: the copy would also hold the state at its
+  listing, but up to 1,024 logs stay as files, and a copy of more files takes more writes.
+- **Narrowing the promise** (a running box's copy may not start; stop it first): the law holds at
+  a bounded cost, so the promise stays, with its bound said.
+- **A lag in seconds**: a copy's length is time, but the store has no clock (its laws are
+  sans-IO, and in the simulator time is wasmnet's); counted in writes, the bound is what the
+  store can keep, and a box at rest writes little (inferred, not measured).
+- **The first snapshot at the first write**, which would make the first logs linger as one small
+  snapshot instead of 64 logs: a change to when snapshots are taken, not only to when files go.
