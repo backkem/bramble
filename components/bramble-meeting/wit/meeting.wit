@@ -1,0 +1,66 @@
+package bramble:meeting@0.1.0;
+
+/// Peer connections at `RTCPeerConnection`'s level, each with the three negotiated channels of a
+/// link (`bramble_door`'s signalling 0, owner 1 and frames 2; decision 0067). Served in
+/// `brambled` by `bramble-peers` (str0m, its UDP through the box router's uplink), linked into
+/// the meeting's image; in a tab by the page's binding, from the browser's own peer connections
+/// on the main thread.
+interface peers {
+    /// What happened to a peer connection.
+    variant event {
+        /// Its offer (`true`) or answer, made and set as the local description, as asked.
+        description(tuple<bool, string>),
+        /// A candidate it gathered; the empty text ends its candidates.
+        candidate(string),
+        /// A channel opened, by its negotiated id.
+        channel-open(u16),
+        /// A message on a channel: its id, whether it is text, its bytes.
+        message(tuple<u16, bool, list<u8>>),
+    }
+
+    /// One peer connection.
+    resource peer {
+        /// A new peer connection, its three channels negotiated.
+        constructor();
+        /// Makes an offer (`true`) or an answer and sets it as the local description; it comes
+        /// back as a `description` event.
+        describe: func(offer: bool);
+        /// Sets the other end's offer (`true`) or answer.
+        set-remote: func(offer: bool, sdp: string);
+        /// Adds the other end's candidate; the empty text ends them.
+        add-candidate: func(candidate: string);
+        /// Sends on a channel: text or binary. A message the channel cannot take now is dropped,
+        /// as a frame on a cable is.
+        send: func(channel: u16, text: bool, data: list<u8>);
+        /// The next event; none once the connection failed or closed and every event was taken.
+        next: async func() -> option<event>;
+    }
+}
+
+/// The meeting device (decision 0067, sections 12 and 13): the door, the owner lines and every
+/// link of the place, started through the fabric's hooks by the node that meets.
+///
+/// Port 0 is its netstack's, on the node's system segment: its requests to the relay go there
+/// through `bramble-http-out` (`wasi:http` and `bramble:http/websocket`), and so do its two lines
+/// with its node (the node's contact in, `contact <text>` out). Port 1 carries every link's
+/// frames: it exports the device interface, passing port 0 to the netstack it imports and taking
+/// port 1 itself, through the core's learning bridge. Its signaller root is in its own disk
+/// (`wasi:keyvalue`, the disk `meeting`, key `signaller-root`, the root's text), written there by
+/// the owner's tool or the page; the node never holds it. Its config: `app.bramble-meeting.relay`,
+/// the relay's base URL, and `app.bramble-meeting.node`, its node's out side
+/// (`http://169.254.1.1:3128`), whose two endpoints give the node's contact (`GET /contact`) and
+/// take one (`POST /contact`; `docs/protocol.md`). Its loop is its `wasi:cli/run` (exported beside this world by the
+/// standard bindings); what it does it journals as `meeting-*` events on `wasmnet:link/log`.
+world meeting {
+    import wasi:http/types@0.3.0;
+    import wasi:http/client@0.3.0;
+    import bramble:http/websocket@0.1.0;
+    import peers;
+    import wasi:keyvalue/store@0.2.0-draft2;
+    import wasi:config/store@0.2.0-rc.1;
+    import wasmnet:link/wire@0.1.0;
+    import wasmnet:link/log@0.1.0;
+    import wasmnet:link/device@0.1.0;
+
+    export wasmnet:link/device@0.1.0;
+}

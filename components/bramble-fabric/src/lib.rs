@@ -37,7 +37,8 @@
 //! | `latency` | each cable's one-way latency, in ns | `500000` |
 //! | `component` | the router's name in the fabric's catalog | `router` |
 //! | `ipv4` | port 0's IPv4 address and length (`10.0.0.201/24`), from which its tunnels' outer packets leave | none |
-//! | `ipv4-gateway` | the IPv4 router on the uplink (the home router): the router's IPv4 default route; needs `ipv4` | none |
+//! | `ipv4-gateway` | the IPv4 router on the uplink (the home router): the router's IPv4 default route, or its route to `ipv4-gateway-to`; needs `ipv4` | none |
+//! | `ipv4-gateway-to` | the destinations reached through `ipv4-gateway`, a prefix (`198.18.0.0/15`, the key's shared Internet): with a way out, the home router carries only these and the uplink the rest (decision 0067, section 11.9) | every destination: the default route |
 //! | `system` | the device the router's port 2, its **system port**, is cabled to: the node's interface on the system network (decision 0019). The port has the link-local address `fe80::1`, and the node's system address is routed on it | none: no system port |
 //! | `image.<image>` | an image: `<catalog name> <key>=<value> ...`, its component and settings, separated by spaces | none: a box runs no image its config does not name |
 //! | `replica-fuel` | the fuel each replica may spend in one virtual instant (wasmnet's `fuel_per_instant`) | wasmnet's default |
@@ -45,6 +46,13 @@
 //! | `front` | the name of the box's front device, which it creates while the node holds its site's front (decision 0030) | none: `set-front` fails |
 //! | `front-uplink` | the device the front's port 0 is cabled to (`device` or `device:port`; without a port, the first free one): the site's LAN | **required** with `front` |
 //! | `front-component` | the front's name in the fabric's catalog | `bramble-front` |
+//! | `device.<role>` | a device of the box's own that the node starts by role (`start-device`; decision 0067: `edge`, the HTTP edge device; `meeting` and `home`, the place's meeting device and home router): `<device name> <catalog name> <key>=<value> ...`, its whole config, its address and MAC among them. A value's `%XX` is the byte `XX` (a space is `%20`). Two kinds of word are the fabric's, not config: `@<port>=<device>[:<port>]`, a cable from that port (port 0's goes to the system segment unless one is given), and `@disk=<name>`, a disk of the device's own (wasmnet's `disk.specs`), which its host fills (decision 0067, section 11.6); needs `system` | none: `start-device` fails |
+//!
+//! | `way-out.address` | the router's IPv4 address on the system segment: the box's way out to the host's sockets (decision 0067, section 12.2a; [`WayOut`]); the router is then `router-uplink` (`component`) with its uplink behind port 3; needs `system`; beside `ipv4-gateway` only with `ipv4-gateway-to` | none: no way out |
+//! | `way-out.devices` | the addresses on the system segment routed to and from the way out, comma-separated | none |
+//! | `way-out.allow` | the uplink's egress rules, comma-separated (`<any\|tcp\|udp\|dns> [from <prefix>] [to <prefix>] [dport <p>]`), added by its commands when the router is made | none: nothing goes out |
+//! | `way-out.loopback` | the inside address that stands for the host's own loopback (`uplink.host-loopback`) | none |
+//! | `way-out.stun-address` | the address the uplink's STUN answers name (`uplink.stun-address`): the loopback's inside address, for a box whose grant reaches its own machine alone | the uplink's choice |
 //!
 //! The router it makes carries the label `bramble=box-router`.
 //!
@@ -177,8 +185,12 @@ pub struct Wiring {
     pub component: String,
     /// Port 0's IPv4 address and length, if it has one.
     pub ipv4: Option<(Ipv4Addr, u8)>,
-    /// Its IPv4 default route's next hop, if it has one.
+    /// Its IPv4 gateway on port 0, if it has one: the next hop of its default route, or of its
+    /// route to [`Wiring::ipv4_gateway_to`].
     pub ipv4_gateway: Option<Ipv4Addr>,
+    /// The destinations reached through [`Wiring::ipv4_gateway`], if not every one: an address
+    /// and a length, canonical.
+    pub ipv4_gateway_to: Option<(Ipv4Addr, u8)>,
     /// The far end of its port 2, the system port, if it has one: the node's system interface.
     pub system: Option<String>,
     /// The images replicas may run, by name.
@@ -187,7 +199,67 @@ pub struct Wiring {
     pub replica_fuel: Option<u64>,
     /// Where the box's front goes, if its embedder gave it a place for one.
     pub front: Option<FrontWiring>,
+    /// The box's own devices on its system segment, by role, as its embedder declared them.
+    pub devices: BTreeMap<String, SystemDevice>,
+    /// The router's way out to the host's sockets, if its host gives the box one.
+    pub way_out: Option<WayOut>,
 }
+
+/// The router's way out (decision 0067, section 12.2a): its uplink behind port 3, and the
+/// devices of the box's own on its system segment that may reach it.
+///
+/// The router is then wasmnet's `router-uplink` image: port 3 is the uplink's
+/// ([`UPLINK_PORT_ADDRESS`], the uplink at [`UPLINK_ADDRESS`], the IPv4 default route), and the
+/// system port takes [`WayOut::address`] as a `/32` with a route to each of
+/// [`WayOut::devices`] alone, so the node's own address on the segment is never routed. Ports 0
+/// and 1 forward IPv6 only (`any to ::/0`): nothing from the LAN or the app segment reaches the
+/// system segment's IPv4 range through the router. The egress rules start empty in the spec and
+/// are added by the uplink's commands (`uplink-allow-add`) when the router is made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WayOut {
+    /// The router's address on the system segment: the devices' IPv4 gateway.
+    pub address: Ipv4Addr,
+    /// The devices on the system segment routed to and from the way out.
+    pub devices: Vec<Ipv4Addr>,
+    /// The uplink's egress rules (wasmnet's syntax), each added by a command.
+    pub allow: Vec<String>,
+    /// The inside address that stands for the host's own loopback (`uplink.host-loopback`), if
+    /// the host lets the box reach services on its machine.
+    pub loopback: Option<Ipv4Addr>,
+    /// The address the uplink's STUN answers name (`uplink.stun-address`), if not the uplink's own
+    /// choice: the loopback's inside address, for a box whose grant reaches its machine alone.
+    pub stun_address: Option<Ipv4Addr>,
+}
+
+/// The router's address on its uplink's port, port 3, and the port's length.
+pub const UPLINK_PORT_ADDRESS: &str = "10.255.255.1/30";
+
+/// The uplink's address: the next hop of the IPv4 default route, and the name service.
+pub const UPLINK_ADDRESS: &str = "10.255.255.2";
+
+/// The rule that lets a port with it forward IPv6 only (wasmnet's router: a rule with a prefix
+/// matches only that prefix's family).
+const IPV6_ONLY: &str = "any to ::/0";
+
+/// A device of the box's own on its system segment (decision 0067: `edge`, the HTTP edge
+/// device), as the embedder declared it: everything about it is the embedder's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SystemDevice {
+    /// Its device name.
+    pub device: String,
+    /// Its catalog name.
+    pub component: String,
+    /// Its whole config, in order: its address and MAC among them.
+    pub config: Vec<(String, String)>,
+    /// Its cables, `port` to `device` or `device:port`; port 0's is the system segment's
+    /// unless one is named here.
+    pub cables: BTreeMap<u32, String>,
+    /// The names of its own disks.
+    pub disks: Vec<String>,
+}
+
+/// The label every system device this component makes carries.
+pub const DEVICE_LABEL: (&str, &str) = ("bramble", "system-device");
 
 /// Where the box's front goes on the fabric (decision 0030).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -319,6 +391,20 @@ impl Wiring {
             }
             images.insert(name.to_owned(), image(&key, &value)?);
         }
+        let mut devices = BTreeMap::new();
+        let declared: Vec<String> = keys
+            .keys()
+            .filter(|k| k.starts_with("device."))
+            .cloned()
+            .collect();
+        for key in declared {
+            let value = keys.remove(&key).unwrap_or_default();
+            let role = key.strip_prefix("device.").unwrap_or_default();
+            if role.is_empty() || !role.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') {
+                return Err(format!("config {PREFIX}{key}: not a role"));
+            }
+            devices.insert(role.to_owned(), system_device(&key, &value)?);
+        }
         let Some(router) = keys.remove("router") else {
             return match keys.into_keys().next() {
                 Some(key) => Err(format!("config {PREFIX}{key}: set without `router`")),
@@ -379,7 +465,34 @@ impl Wiring {
                 Some(gw)
             }
         };
+        let ipv4_gateway_to = match keys.remove("ipv4-gateway-to") {
+            None => None,
+            Some(v) => {
+                let to = v
+                    .split_once('/')
+                    .and_then(|(a, l)| {
+                        let a: Ipv4Addr = a.parse().ok()?;
+                        let l: u8 = l.parse().ok().filter(|l| (1..=32).contains(l))?;
+                        let mask = u32::MAX.checked_shl(32 - u32::from(l)).unwrap_or(0);
+                        (u32::from(a) & !mask == 0).then_some((a, l))
+                    })
+                    .ok_or_else(|| {
+                        format!("config {PREFIX}ipv4-gateway-to={v:?}: expected a prefix, like 198.18.0.0/15")
+                    })?;
+                if ipv4_gateway.is_none() {
+                    return Err(format!(
+                        "config {PREFIX}ipv4-gateway-to={v:?}: set `ipv4-gateway` too"
+                    ));
+                }
+                Some(to)
+            }
+        };
         let system = keys.remove("system");
+        if system.is_none() && !devices.is_empty() {
+            return Err(format!(
+                "config {PREFIX}device.*: a device of the box's own needs `system`, its segment"
+            ));
+        }
         let replica_fuel = match keys.remove("replica-fuel") {
             None => None,
             Some(v) => Some(v.parse::<u64>().ok().filter(|f| *f > 0).ok_or_else(|| {
@@ -411,6 +524,15 @@ impl Wiring {
                 })
             }
         };
+        let way_out = way_out(&mut keys)?;
+        if way_out.is_some() && system.is_none() {
+            return Err(format!("config {PREFIX}way-out.*: needs `system`"));
+        }
+        if way_out.is_some() && ipv4_gateway.is_some() && ipv4_gateway_to.is_none() {
+            return Err(format!(
+                "config {PREFIX}way-out.*: the uplink is the IPv4 default route; beside `ipv4-gateway` only with `ipv4-gateway-to`"
+            ));
+        }
         if let Some(key) = keys.into_keys().next() {
             return Err(format!("config {PREFIX}{key}: not a key of bramble-fabric"));
         }
@@ -440,11 +562,75 @@ impl Wiring {
             component,
             ipv4,
             ipv4_gateway,
+            ipv4_gateway_to,
             system,
             images,
             replica_fuel,
             front,
+            devices,
+            way_out,
         }))
+    }
+
+    /// The uplink's commands that add its egress rules: `(command, argument)` for
+    /// `devices.control`, each answered `added` or `unchanged`. Empty without a way out.
+    pub fn uplink_commands(&self) -> Vec<(&'static str, String)> {
+        self.way_out
+            .iter()
+            .flat_map(|w| w.allow.iter())
+            .map(|rule| ("uplink-allow-add", rule.clone()))
+            .collect()
+    }
+
+    /// The device name and the spec for `wasmnet:infra`'s `apply` of the box's device of `role`:
+    /// its component and config as declared, its port 0 cabled to the system segment. Fails if
+    /// the embedder declared no device of that role.
+    pub fn device_spec(&self, role: &str) -> Result<(String, Vec<u8>), String> {
+        let d = self.devices.get(role).ok_or_else(|| {
+            format!("this box has no device {role:?} (config {PREFIX}device.{role})")
+        })?;
+        let system = self
+            .system
+            .as_ref()
+            .ok_or_else(|| format!("this box has no system segment (config {PREFIX}system)"))?;
+        let system = system.split(':').next().unwrap_or_default();
+        let config: Vec<(&str, Vec<u8>)> = d
+            .config
+            .iter()
+            .map(|(k, v)| (k.as_str(), build::text(v)))
+            .collect();
+        let cable = |port: u32, to: &str| {
+            build::map(&[
+                ("port", build::uint(u64::from(port))),
+                ("to", build::text(to)),
+                ("latency", build::uint(self.latency)),
+            ])
+        };
+        let mut wire = Vec::new();
+        if !d.cables.contains_key(&0) {
+            wire.push(cable(0, system));
+        }
+        wire.extend(d.cables.iter().map(|(port, to)| cable(*port, to)));
+        let mut spec = vec![
+            ("component", build::text(&d.component)),
+            ("config", build::map(&config)),
+        ];
+        if !d.disks.is_empty() {
+            // wasmnet's disk extension's own key: the disks the device has, empty until its
+            // host fills them.
+            let disks: Vec<Vec<u8>> = d
+                .disks
+                .iter()
+                .map(|name| build::map(&[("name", build::text(name))]))
+                .collect();
+            spec.push(("disk.specs", build::array(&disks)));
+        }
+        if let Some(fuel) = self.replica_fuel {
+            spec.push(("fuel_per_instant", build::uint(fuel)));
+        }
+        spec.push(("stdio", build::text("journal")));
+        spec.push(("wire", build::array(&wire)));
+        Ok((d.device.clone(), build::map(&spec)))
     }
 
     /// The segment's device name (without a port).
@@ -540,11 +726,13 @@ impl Wiring {
     /// and their addresses, and no routes, so the same ports always give the same bytes and a
     /// new table is no change of the spec (the routes change by [`Wiring::routes_command`]).
     pub fn spec(&self, router: &Router) -> Vec<u8> {
+        let ports = match (&self.system, &self.way_out) {
+            (Some(_), Some(_)) => "4",
+            (Some(_), None) => "3",
+            _ => "2",
+        };
         let mut config: Vec<(&str, Vec<u8>)> = vec![
-            (
-                "ports",
-                build::text(if self.system.is_some() { "3" } else { "2" }),
-            ),
+            ("ports", build::text(ports)),
             ("mac", build::text(&self.mac)),
             ("port0.ipv6", build::text(&router.transit.to_string())),
             ("trace.route-lookup", build::text("none")),
@@ -558,6 +746,19 @@ impl Wiring {
         }
         if self.system.is_some() {
             config.push(("port2.ipv6-link-local", build::text(SYSTEM_LINK_LOCAL)));
+        }
+        if let Some(w) = &self.way_out {
+            config.push(("port0.allow", build::text(IPV6_ONLY)));
+            config.push(("port1.allow", build::text(IPV6_ONLY)));
+            config.push(("port2.ipv4", build::text(&format!("{}/32", w.address))));
+            config.push(("port3.ipv4", build::text(UPLINK_PORT_ADDRESS)));
+            config.push(("port3.uplink", build::text("component")));
+            if let Some(inside) = w.loopback {
+                config.push(("uplink.host-loopback", build::text(&inside.to_string())));
+            }
+            if let Some(named) = w.stun_address {
+                config.push(("uplink.stun-address", build::text(&named.to_string())));
+            }
         }
         let cable = |port: u64, to: &str| {
             build::map(&[
@@ -579,18 +780,29 @@ impl Wiring {
 
     /// The router command that makes its static routes `router`'s: `routes-replace` and the
     /// whole table, as `(command, argument)` for `devices.control`. In order: the IPv4 default
-    /// route of the wiring if it has one; the node's routes; the node's system address on the
-    /// system port, if both are there; `tunnels`, each `(destination, tunnel)` over a tunnel
-    /// of the router (the routes the tunnels were added with); and the router's own routes over
-    /// tunnels. An empty table removes every static route.
+    /// route of the wiring if it has one (with [`Wiring::ipv4_gateway_to`], its route there
+    /// instead); the way out's default route and its devices; the node's routes; the node's
+    /// system address on the system port, if both are there; `tunnels`, each `(destination,
+    /// tunnel)` over a tunnel of the router (the routes the tunnels were added with); and the
+    /// router's own routes over tunnels. An empty table removes every static route.
     pub fn routes_command(
         &self,
         router: &Router,
         tunnels: &[(Prefix, String)],
     ) -> (&'static str, String) {
         let mut items: Vec<String> = Vec::new();
-        if let Some(gateway) = self.ipv4_gateway {
-            items.push(format!("default via {gateway}"));
+        match (self.ipv4_gateway, self.ipv4_gateway_to) {
+            (Some(gateway), None) => items.push(format!("default via {gateway}")),
+            (Some(gateway), Some((to, length))) => {
+                items.push(format!("{to}/{length} via {gateway}"));
+            }
+            (None, _) => {}
+        }
+        if let Some(w) = &self.way_out {
+            items.push(format!("default via {UPLINK_ADDRESS}"));
+            for device in &w.devices {
+                items.push(format!("{device}/32 port 2"));
+            }
         }
         for (destination, via) in &router.routes {
             items.push(format!("{destination} via {via}"));
@@ -603,6 +815,68 @@ impl Wiring {
         }
         ("routes-replace", items.join(","))
     }
+}
+
+/// The most egress rules a way out declares: the uplink's own bound.
+const MAX_RULES: usize = 256;
+
+/// The way out from the keys `way-out.*`, taken out of `keys`; `None` without `way-out.address`.
+fn way_out(keys: &mut BTreeMap<String, String>) -> Result<Option<WayOut>, String> {
+    let v4 = |key: &str, text: &str| -> Result<Ipv4Addr, String> {
+        text.trim()
+            .parse::<Ipv4Addr>()
+            .ok()
+            .filter(|a| !a.is_unspecified() && !a.is_multicast() && !a.is_broadcast())
+            .ok_or_else(|| format!("config {PREFIX}{key}={text:?}: expected an IPv4 address"))
+    };
+    let address = keys.remove("way-out.address");
+    let devices = keys.remove("way-out.devices");
+    let allow = keys.remove("way-out.allow");
+    let loopback = keys.remove("way-out.loopback");
+    let stun_address = keys.remove("way-out.stun-address");
+    let Some(address) = address else {
+        return match (devices, allow, loopback, stun_address) {
+            (None, None, None, None) => Ok(None),
+            _ => Err(format!(
+                "config {PREFIX}way-out.*: set without `way-out.address`"
+            )),
+        };
+    };
+    let address = v4("way-out.address", &address)?;
+    let devices = devices
+        .iter()
+        .flat_map(|d| d.split(','))
+        .filter(|d| !d.trim().is_empty())
+        .map(|d| v4("way-out.devices", d))
+        .collect::<Result<Vec<_>, _>>()?;
+    let allow: Vec<String> = allow
+        .iter()
+        .flat_map(|a| a.split(','))
+        .map(|r| r.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|r| !r.is_empty())
+        .collect();
+    if allow.len() > MAX_RULES {
+        return Err(format!(
+            "config {PREFIX}way-out.allow: at most {MAX_RULES} rules"
+        ));
+    }
+    if let Some(r) = allow
+        .iter()
+        .find(|r| !r.bytes().all(|b| b.is_ascii_graphic() || b == b' '))
+    {
+        return Err(format!("config {PREFIX}way-out.allow: {r:?} is not a rule"));
+    }
+    let loopback = loopback.map(|l| v4("way-out.loopback", &l)).transpose()?;
+    let stun_address = stun_address
+        .map(|s| v4("way-out.stun-address", &s))
+        .transpose()?;
+    Ok(Some(WayOut {
+        address,
+        devices,
+        allow,
+        loopback,
+        stun_address,
+    }))
 }
 
 /// An image from its config value: `<catalog name> <key>=<value> ...`.
@@ -626,6 +900,81 @@ fn image(key: &str, value: &str) -> Result<Image, String> {
         config.push((k.to_owned(), v.to_owned()));
     }
     Ok(Image { component, config })
+}
+
+/// A device of the box's own from its declaration: `<device name> <catalog name> <key>=<value>
+/// ...`. Unlike an image's, its settings may set any key: they are the embedder's.
+fn system_device(key: &str, value: &str) -> Result<SystemDevice, String> {
+    let mut words = value.split(' ').filter(|w| !w.is_empty());
+    let shape =
+        || format!("config {PREFIX}{key}: expected `<device> <catalog name> <key>=<value> ...`");
+    let device = words.next().ok_or_else(shape)?.to_owned();
+    let component = words.next().ok_or_else(shape)?.to_owned();
+    if device.contains(':') || component.contains('=') {
+        return Err(shape());
+    }
+    let mut config = Vec::new();
+    let mut cables = BTreeMap::new();
+    let mut disks: Vec<String> = Vec::new();
+    for word in words {
+        let (k, v) = word
+            .split_once('=')
+            .filter(|(k, _)| !k.is_empty())
+            .ok_or_else(|| format!("config {PREFIX}{key}: {word:?} is not <key>=<value>"))?;
+        let v = unescape(v).ok_or_else(|| format!("config {PREFIX}{key}: {word:?}: a bad %XX"))?;
+        let Some(fabric) = k.strip_prefix('@') else {
+            config.push((k.to_owned(), v));
+            continue;
+        };
+        if fabric == "disk" {
+            if v.is_empty() || disks.contains(&v) {
+                return Err(format!(
+                    "config {PREFIX}{key}: {word:?}: a disk's name, once"
+                ));
+            }
+            disks.push(v);
+            continue;
+        }
+        let port: u32 = fabric
+            .parse()
+            .ok()
+            .filter(|p: &u32| p.to_string() == fabric)
+            .ok_or_else(|| format!("config {PREFIX}{key}: {word:?}: `@<port>` or `@disk`"))?;
+        if v.is_empty() || v.starts_with(':') || cables.insert(port, v).is_some() {
+            return Err(format!(
+                "config {PREFIX}{key}: {word:?}: one cable a port, to a device"
+            ));
+        }
+    }
+    Ok(SystemDevice {
+        device,
+        component,
+        config,
+        cables,
+        disks,
+    })
+}
+
+/// `text` with each `%XX` made the byte `XX`; `None` if one is not two hex digits or the bytes
+/// are not UTF-8.
+fn unescape(text: &str) -> Option<String> {
+    if !text.contains('%') {
+        return Some(text.to_owned());
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%' {
+            let hex = text.get(i.checked_add(1)?..i.checked_add(3)?)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i = i.checked_add(3)?;
+        } else {
+            out.push(b);
+            i = i.checked_add(1)?;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 fn is_mac(text: &str) -> bool {
@@ -802,6 +1151,157 @@ mod tests {
         assert_eq!(w.routes_command(&r, &[]).1, "default via 10.0.0.254");
         // The subnet arriving is a new spec: the router is recreated once.
         assert_ne!(w.spec(&r), w.spec(&router(0)));
+    }
+
+    #[test]
+    fn a_way_out_is_an_uplink_port_its_routes_and_rules_by_command() {
+        let config = |extra: &[(&str, &str)]| {
+            let mut p = pairs(&[
+                ("app.bramble-fabric.router", "r0"),
+                ("app.bramble-fabric.uplink", "lan"),
+                ("app.bramble-fabric.segment", "a0"),
+                ("app.bramble-fabric.system", "s0"),
+                ("app.bramble-fabric.component", "router-uplink"),
+            ]);
+            p.extend(pairs(extra));
+            Wiring::from_config(p)
+        };
+        let w = config(&[
+            ("app.bramble-fabric.way-out.address", "169.254.1.254"),
+            (
+                "app.bramble-fabric.way-out.devices",
+                "169.254.1.2,169.254.1.3",
+            ),
+            (
+                "app.bramble-fabric.way-out.allow",
+                "dns from 169.254.1.3/32, tcp  from 169.254.1.3/32",
+            ),
+        ])
+        .unwrap()
+        .unwrap();
+        let v = decode(&w.spec(&router(0))).unwrap();
+        assert_eq!(
+            v.get("component").and_then(Value::as_text),
+            Some("router-uplink")
+        );
+        let c = v.get("config").unwrap();
+        let get = |k: &str| c.get(k).and_then(Value::as_text);
+        assert_eq!(get("ports"), Some("4"));
+        assert_eq!(get("port2.ipv4"), Some("169.254.1.254/32"));
+        assert_eq!(get("port3.ipv4"), Some(UPLINK_PORT_ADDRESS));
+        assert_eq!(get("port3.uplink"), Some("component"));
+        assert_eq!(get("port0.allow"), Some(IPV6_ONLY));
+        assert_eq!(get("port1.allow"), Some(IPV6_ONLY));
+        assert_eq!(get("uplink.allow"), None, "rules go by command");
+        assert_eq!(get("uplink.host-loopback"), None);
+        // Three cables still: the uplink's port is cabled to nothing.
+        let Some(Value::Array(cables)) = v.get("wire") else {
+            panic!("no cables")
+        };
+        assert_eq!(cables.len(), 3);
+        assert_eq!(
+            w.routes_command(&router(0), &[]).1,
+            "default via 10.255.255.2,169.254.1.2/32 port 2,169.254.1.3/32 port 2"
+        );
+        assert_eq!(
+            w.uplink_commands(),
+            [
+                ("uplink-allow-add", "dns from 169.254.1.3/32".to_owned()),
+                ("uplink-allow-add", "tcp from 169.254.1.3/32".to_owned()),
+            ]
+        );
+        let lo = config(&[
+            ("app.bramble-fabric.way-out.address", "169.254.1.254"),
+            ("app.bramble-fabric.way-out.loopback", "198.51.100.1"),
+        ])
+        .unwrap()
+        .unwrap();
+        let v = decode(&lo.spec(&router(0))).unwrap();
+        let c = v.get("config").unwrap();
+        assert_eq!(
+            c.get("uplink.host-loopback").and_then(Value::as_text),
+            Some("198.51.100.1")
+        );
+        assert!(lo.uplink_commands().is_empty(), "no rule: nothing goes out");
+        // Refused: rules without an address, a way out beside a home router's default route.
+        assert!(config(&[("app.bramble-fabric.way-out.allow", "tcp")]).is_err());
+        assert!(
+            config(&[
+                ("app.bramble-fabric.way-out.address", "169.254.1.254"),
+                ("app.bramble-fabric.ipv4", "10.0.0.201/24"),
+                ("app.bramble-fabric.ipv4-gateway", "10.0.0.254"),
+            ])
+            .is_err()
+        );
+        assert!(config(&[("app.bramble-fabric.way-out.address", "nowhere")]).is_err());
+        // No way out: the spec is the plain router's, as before.
+        assert_eq!(wiring().uplink_commands(), Vec::new());
+    }
+
+    #[test]
+    fn beside_a_way_out_a_home_router_carries_only_its_prefix() {
+        let config = |extra: &[(&str, &str)]| {
+            let mut p = pairs(&[
+                ("app.bramble-fabric.router", "r0"),
+                ("app.bramble-fabric.uplink", "lan"),
+                ("app.bramble-fabric.segment", "a0"),
+                ("app.bramble-fabric.system", "s0"),
+                ("app.bramble-fabric.ipv4", "10.0.0.201/24"),
+                ("app.bramble-fabric.ipv4-gateway", "10.0.0.254"),
+            ]);
+            p.extend(pairs(extra));
+            Wiring::from_config(p)
+        };
+        let both = config(&[
+            ("app.bramble-fabric.ipv4-gateway-to", "198.18.0.0/15"),
+            ("app.bramble-fabric.way-out.address", "169.254.1.254"),
+            ("app.bramble-fabric.way-out.devices", "169.254.1.2"),
+            ("app.bramble-fabric.way-out.stun-address", "198.51.100.1"),
+            ("app.bramble-fabric.way-out.loopback", "198.51.100.1"),
+        ])
+        .unwrap()
+        .unwrap();
+        // The host's loopback is outside the prefix: the default route, the uplink's, takes it.
+        assert_eq!(
+            both.routes_command(&router(0), &[]).1,
+            "198.18.0.0/15 via 10.0.0.254,default via 10.255.255.2,169.254.1.2/32 port 2"
+        );
+        let c = decode(&both.spec(&router(0))).unwrap();
+        let c = c.get("config").unwrap();
+        assert_eq!(
+            c.get("port0.ipv4").and_then(Value::as_text),
+            Some("10.0.0.201/24")
+        );
+        assert_eq!(
+            c.get("uplink.stun-address").and_then(Value::as_text),
+            Some("198.51.100.1")
+        );
+        // Without devices, the two routes alone.
+        let plain = config(&[
+            ("app.bramble-fabric.ipv4-gateway-to", "198.18.0.0/15"),
+            ("app.bramble-fabric.way-out.address", "169.254.1.254"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            plain.routes_command(&router(0), &[]).1,
+            "198.18.0.0/15 via 10.0.0.254,default via 10.255.255.2"
+        );
+        // Without a way out the prefix alone is the gateway's.
+        let alone = config(&[("app.bramble-fabric.ipv4-gateway-to", "198.18.0.0/15")])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            alone.routes_command(&router(0), &[]).1,
+            "198.18.0.0/15 via 10.0.0.254"
+        );
+        // Refused: host bits set, no length, not a prefix.
+        for bad in ["198.18.0.1/15", "198.18.0.0", "nowhere/8", "10.0.0.0/33"] {
+            assert!(
+                config(&[("app.bramble-fabric.ipv4-gateway-to", bad)]).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
@@ -1019,6 +1519,144 @@ mod tests {
             front_named(&named),
             Some(("board".to_owned(), "board-2.local".to_owned()))
         );
+    }
+
+    #[test]
+    fn a_device_of_the_box_is_the_embedders_on_the_system_segment() {
+        let base = [
+            ("app.bramble-fabric.router", "r0"),
+            ("app.bramble-fabric.uplink", "lan0"),
+            ("app.bramble-fabric.segment", "a0"),
+        ];
+        let mut with = base.to_vec();
+        with.push(("app.bramble-fabric.system", "s0"));
+        with.push((
+            "app.bramble-fabric.device.edge",
+            "x0 bramble-http-edge mac=02:00:00:03:01:03 ipv4=169.254.1.3/24 app.bramble-http-edge.listen=0.0.0.0:3128",
+        ));
+        let w = Wiring::from_config(pairs(&with)).unwrap().unwrap();
+        let (device, spec) = w.device_spec("edge").unwrap();
+        assert_eq!(device, "x0");
+        let v = decode(&spec).expect("deterministic CBOR");
+        assert_eq!(
+            v.get("component").and_then(Value::as_text),
+            Some("bramble-http-edge")
+        );
+        let config = v.get("config").unwrap();
+        let get = |k: &str| config.get(k).and_then(Value::as_text);
+        assert_eq!(get("ipv4"), Some("169.254.1.3/24"));
+        assert_eq!(get("mac"), Some("02:00:00:03:01:03"));
+        assert_eq!(get("app.bramble-http-edge.listen"), Some("0.0.0.0:3128"));
+        let Some(Value::Array(cables)) = v.get("wire") else {
+            panic!("a cable");
+        };
+        assert_eq!(cables[0].get("to").and_then(Value::as_text), Some("s0"));
+        assert!(w.device_spec("meeting").unwrap_err().contains("no device"));
+        // A device needs the system segment, and a declaration of its shape.
+        let mut without = base.to_vec();
+        without.push(("app.bramble-fabric.device.edge", "x0 bramble-http-edge"));
+        assert!(Wiring::from_config(pairs(&without)).is_err());
+        let mut bad = with.clone();
+        bad.push(("app.bramble-fabric.device.Edge", "x0 c"));
+        assert!(Wiring::from_config(pairs(&bad)).is_err());
+        let mut short = base.to_vec();
+        short.push(("app.bramble-fabric.system", "s0"));
+        short.push(("app.bramble-fabric.device.edge", "x0"));
+        assert!(Wiring::from_config(pairs(&short)).is_err());
+    }
+
+    #[test]
+    fn a_device_declares_its_cables_and_disks_and_escapes_its_spaces() {
+        let config = [
+            ("app.bramble-fabric.router", "r0"),
+            ("app.bramble-fabric.uplink", "lan0"),
+            ("app.bramble-fabric.segment", "a0"),
+            ("app.bramble-fabric.system", "s0"),
+            (
+                "app.bramble-fabric.device.meeting",
+                "m0 bramble-meeting mac=02:00:00:03:01:02 @disk=meeting",
+            ),
+            (
+                "app.bramble-fabric.device.home",
+                "h0 router ports=2 nat.forwards=udp%206081%20to%2010.0.0.201:6081%20port%201 \
+                 @1=m0:1 @0=lan0",
+            ),
+        ];
+        let w = Wiring::from_config(pairs(&config)).unwrap().unwrap();
+        let (device, spec) = w.device_spec("meeting").unwrap();
+        assert_eq!(device, "m0");
+        let v = decode(&spec).unwrap();
+        let Some(Value::Array(disks)) = v.get("disk.specs") else {
+            panic!("its disk");
+        };
+        assert_eq!(
+            disks[0].get("name").and_then(Value::as_text),
+            Some("meeting")
+        );
+        let Some(Value::Array(cables)) = v.get("wire") else {
+            panic!("its cable");
+        };
+        assert_eq!(cables.len(), 1);
+        assert_eq!(cables[0].get("to").and_then(Value::as_text), Some("s0"));
+        assert!(v.get("config").unwrap().get("@disk").is_none());
+
+        let (device, spec) = w.device_spec("home").unwrap();
+        assert_eq!(device, "h0");
+        let v = decode(&spec).unwrap();
+        assert!(v.get("disk.specs").is_none());
+        assert_eq!(
+            v.get("config")
+                .and_then(|c| c.get("nat.forwards"))
+                .and_then(Value::as_text),
+            Some("udp 6081 to 10.0.0.201:6081 port 1")
+        );
+        let Some(Value::Array(cables)) = v.get("wire") else {
+            panic!("its cables");
+        };
+        let ends: Vec<(u64, &str)> = cables
+            .iter()
+            .map(|c| {
+                (
+                    c.get("port").and_then(Value::as_uint).unwrap(),
+                    c.get("to").and_then(Value::as_text).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(ends, [(0, "lan0"), (1, "m0:1")]);
+
+        // What is refused: a port twice, a port that is not a number, a cable to nothing, a
+        // disk twice, a bad escape.
+        for bad in [
+            "h0 router @1=a @1=b",
+            "h0 router @01=a",
+            "h0 router @x=a",
+            "h0 router @1=",
+            "h0 router @1=:2",
+            "m0 c @disk=d @disk=d",
+            "m0 c @disk=",
+            "m0 c a=%2",
+            "m0 c a=%zz",
+            "m0 c a=%ff",
+        ] {
+            let mut with = config[..4].to_vec();
+            with.push(("app.bramble-fabric.device.home", bad));
+            assert!(Wiring::from_config(pairs(&with)).is_err(), "{bad}");
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn an_escaped_value_comes_back_whole(text in "\\PC{0,40}") {
+            let mut escaped = String::new();
+            for b in text.bytes() {
+                if b == b' ' || b == b'%' || !b.is_ascii() {
+                    escaped.push_str(&format!("%{b:02X}"));
+                } else {
+                    escaped.push(char::from(b));
+                }
+            }
+            proptest::prop_assert_eq!(unescape(&escaped), Some(text));
+        }
     }
 
     #[test]

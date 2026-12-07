@@ -295,7 +295,8 @@ export class Expand {
     }
   }
 
-  private draw(): void {
+  /** Draws the control and the dialog from the state now (each second, and when the page has news). */
+  draw(): void {
     const s = this.state;
     const linked = this.hooks.linked();
     const rememberedPasskey = remembered() === 'passkey';

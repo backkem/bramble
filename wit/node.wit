@@ -394,6 +394,13 @@ interface fabric {
     /// returns what it said. It does not poll. Fails, with a reason for people, if the box has
     /// no front.
     front-events: async func(since: u64) -> result<front-page, string>;
+
+    /// Starts the box's device of `role` (`edge`: its HTTP edge device, decision 0067) on its
+    /// system segment, as the box's embedder declared it: its name, its component and its
+    /// settings are the embedder's, not the node's. The same role again changes nothing. Fails,
+    /// with a reason for people, if the embedder declared no device of that role, or the fabric
+    /// refuses.
+    start-device: func(role: string) -> result<_, string>;
 }
 
 /// The box's LAN as the node asks things of it (decision 0054): what the box says of itself

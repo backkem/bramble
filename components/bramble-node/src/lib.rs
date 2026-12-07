@@ -104,6 +104,12 @@
 //! set, the node also runs the layer 7 router ([`ingress`]): a request for the app its `Host`
 //! names goes to the next live replica in turn, on any box.
 //!
+//! The layer 7 router's **out side** ([`forward`], decision 0067): with `http-out` set, a forward
+//! proxy for the box's own devices on the node's system segment, held to an allow-list, which
+//! sends what it allows to the box's HTTP edge device (`http-edge`, started through the fabric at
+//! the node's boot) and answers `502` on a box with none. It also answers the meeting device's
+//! two endpoints: the node's contact, and a `contact` given to it.
+//!
 //! It also decides whether this box holds its site's **front** ([`front`], decision 0030): the
 //! device on the site's LAN at which visitors reach the apps by their LAN names. The first box of
 //! the site's ranking that is `up` holds it, and asks its fabric for it.
@@ -125,7 +131,10 @@
 //! `ingress` (the layer 7 router's; none by default), `front` (where this box's front relays to, if
 //! the box may hold its site's front; decision 0030) and `net-transit` (this box's router's
 //! address on the link between boxes; none: no app network) and `discovery` (`mdns` to say the
-//! box on its LAN and hear the others, decision 0054; `off` by default); see [`config`].
+//! box on its LAN and hear the others, decision 0054; `off` by default), and for the layer 7 way
+//! out `http-out` (the out side's address on the system segment), `http-edge` (the box's HTTP edge
+//! device) and `meeting` (the meeting device and its relay: the one rule; decision 0067); see
+//! [`config`].
 //!
 //! # Commands (lines on stdin) and events (lines on stdout)
 //!
@@ -195,6 +204,9 @@
 //! | `appnet-conflict` | `owner`, `subnet`: two members' subnets overlap; neither is routed to |
 //! | `ingress` | `client`, `app`, `method`, `status`, `replica`, `owner`, `tries`, `elapsed-ms`, `reason`: one line per request the layer 7 router answered |
 //! | `ingress-retry` | `app`, `replica`, `owner`, `reason`: a replica failed a request, which goes to the next |
+//! | `http-out`, `ws-out` | `device`, `method`, `target` (`<scheme>://<host>:<port>`, never a path), and `status` `bytes` `ms`, `refused`, `reason`, or `closed` `messages`: one line per request out through the out side, and per WebSocket opened and ended ([`forward`], decision 0067) |
+//! | `node-contact` | `device`, `asked` (`read`, `write`), `status`: the meeting device read the node's contact or gave it one ([`forward`]) |
+//! | `device-failed` | `role`, `reason`: the fabric did not start a device of the box's own (the HTTP edge device) |
 //! | `app-ready`, `app-failed`, `app-cannot-run` | `app`, `template` (and `failures`): the reconciler's events of this box's replicas |
 //! | `app-stand-in`, `app-step-back` | `app`: this box stands in for a box it does not count on, or steps back |
 //! | `app-refused` | `app`, `why`: desired state in the map that is not run |
@@ -222,6 +234,7 @@ mod apps;
 pub mod clients;
 pub mod config;
 mod consumer;
+pub mod forward;
 pub mod front;
 mod gossip;
 pub mod host;

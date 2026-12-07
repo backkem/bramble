@@ -6,6 +6,8 @@
 //! brambled --components <dir> --dir <box dir> --box <N> [--listen <ip:port>]
 //!          [--peer <ip:port>]... [--dial <10.0.0.M:7000>]... [--hello <port>|off] [--lan <ip>]
 //!          [--discovery mdns|off] [--image <image>=<value>]... [--ctl <ip:port>] [--daemon]
+//!          [--way-out any|loopback|none|<address>/<length>,...] [--relay <URL>]
+//!          [--roots <PEM file>] [--meet <relay URL> [--stun <host>:<port>]]
 //! brambled ctl <box dir>
 //! brambled ctl <box dir> enter <key file>
 //! brambled key new <key file>
@@ -40,12 +42,39 @@
 //! running, and is `up` again after the quiet time; `host quit` through `ctl` is the orderly
 //! stop.
 //!
+//! **The way out** (decision 0067), off by default. `--way-out <destinations>` makes the box's
+//! router wasmnet's `router-uplink` and grants the host's own sockets to it and to no other device,
+//! deny by default but for what the value names (`way_out`: `any` public address, the machine's
+//! own `loopback`, a prefix, or `none`); the uplink's egress rules are the node's
+//! (`bramble_box::UPLINK_RULES`). The box's HTTP edge device then makes real requests
+//! (`bramble-http-client`, TLS with Mozilla's roots, and those of `--roots <PEM file>` for a
+//! private relay or a check). `--relay <URL>` writes the node's one layer 7 rule (the meeting
+//! device to that relay); without a way out such a request is answered `502` by the node.
+//! Built with the cargo feature `probe` (never a release), `host probe <key>=<value> ...` on the
+//! console makes a device that tries the way out from the meeting device's address, for checks
+//! (`bramble-way-out-probe`, not in a release).
+//!
+//! **Meeting** (decision 0067, section 11.9), off by default. `--meet <relay URL>` is `--relay`
+//! with that URL and, unless `--way-out` is given, `--way-out any` (every public address and
+//! names; a relay on a private address needs `--way-out <address>/<length>`, one on this machine
+//! `--way-out loopback` and the URL at `198.51.100.1`, the inside address of the machine's
+//! loopback, with `--roots` for its authority). The node starts its place's meeting device and
+//! home router through its fabric; the host keeps the place's ground (`<dir>/ground`, drawn once)
+//! and serves the meeting device its own disk, `<dir>/meeting/`, where `ctl enter` writes the
+//! signaller root (`meet`). The box is then reachable at its home router's outer address on the
+//! key's shared Internet; another box on the same LAN must not meet too (one home router per LAN).
+//! Its peers are offered the address its router's uplink sees (on a home network, the machine's
+//! LAN address) and, with `--stun <host>:<port>`, the address that STUN server sees, asked through
+//! the uplink (section 11.10): what a box or a tab at another home reaches. The meeting device's
+//! own lines (`peers-gathered`, `peers-unlinked`, ...) come out as `host m<i> <line>`.
+//!
 //! What the host provides, item by item, is decision 0053's table.
 //!
 //! `brambled ctl <box dir> enter <key file>` is the owner's tool, not the host: it reads an owner
 //! secret text from the file, asks the box its node id, makes the box's admission off the box
 //! and types `enter` with it (decision 0064). The secret never reaches the box's process; the tool
-//! reads it on the box's machine.
+//! reads it on the box's machine. Once the box entered it writes the key's signaller root, never the
+//! secret, to `<dir>/meeting/signaller-root` (decision 0067, section 1).
 
 mod components;
 mod ctl;
@@ -53,8 +82,12 @@ mod edge;
 mod fabric;
 mod files;
 mod key;
+mod meet;
 mod pace;
+#[cfg(feature = "probe")]
+mod probe;
 mod signals;
+mod way_out;
 
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher as _;
@@ -114,6 +147,16 @@ struct Args {
     discovery: bool,
     /// Images beyond the tree's: `(image, value)`.
     images: Vec<(String, String)>,
+    /// `--way-out`: what the host's grant to the box's router allows.
+    way_out: Option<way_out::Grant>,
+    /// `--relay`: the out side's one rule.
+    relay: Option<String>,
+    /// `--roots`: a PEM file of certificate authorities for the box's HTTP client.
+    roots: Option<PathBuf>,
+    /// `--meet`: the box meets its key's other places at this relay.
+    meet: Option<String>,
+    /// `--stun`: the STUN server its peers ask besides the uplink.
+    stun: Option<bramble_box::Stun>,
 }
 
 fn args() -> Result<Args, String> {
@@ -131,6 +174,11 @@ fn args() -> Result<Args, String> {
         daemon: false,
         discovery: true,
         images: Vec::new(),
+        way_out: None,
+        relay: None,
+        roots: None,
+        meet: None,
+        stun: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -160,6 +208,11 @@ fn args() -> Result<Args, String> {
                     .ok_or("--image: <image>=<component> <key>=<value> ...")?;
                 args.images.push((image.to_owned(), spec.to_owned()));
             }
+            "--way-out" => args.way_out = Some(way_out::grant(&value()?)?),
+            "--relay" => args.relay = Some(value()?),
+            "--roots" => args.roots = Some(PathBuf::from(value()?)),
+            "--meet" => args.meet = Some(value()?),
+            "--stun" => args.stun = Some(way_out::stun(&value()?)?),
             "--discovery" => {
                 args.discovery = match value()?.as_str() {
                     "mdns" => true,
@@ -182,6 +235,23 @@ fn args() -> Result<Args, String> {
     // Nor is the hello: any host that can send to the group becomes a peer (decision 0054).
     if !args.lan.is_loopback() {
         return Err("--lan: the loopback address only".to_owned());
+    }
+    // `--meet <relay>` is `--relay <relay>` and a way out: `any` public address unless
+    // `--way-out` says otherwise (a relay on a private address or on this machine needs it said).
+    if let Some(relay) = &args.meet {
+        if args.relay.as_ref().is_some_and(|r| r != relay) {
+            return Err("--meet names the relay: --relay is not needed with it".to_owned());
+        }
+        args.relay = Some(relay.clone());
+        if args.way_out.is_none() {
+            args.way_out = Some(way_out::grant("any")?);
+        }
+        // The STUN server is granted with the rest (an address: that address and port alone).
+        if let Some(g) = args.way_out.as_mut() {
+            g.stun = args.stun.clone();
+        }
+    } else if args.stun.is_some() {
+        return Err("--stun is for a box that meets: give --meet <relay URL> too".to_owned());
     }
     Ok(args)
 }
@@ -216,7 +286,22 @@ fn run() -> Result<(), String> {
     let edge = edge::Edge::open(args.listen, args.peers.clone(), hello, inputs.clone())
         .map_err(|e| format!("binding {}: {e}", args.listen))?;
 
-    let host = fabric::host()?;
+    let roots = args.roots.as_deref().map(way_out::roots).transpose()?;
+    // A box that meets: its ground, and the words a person reads before anything leaves.
+    let ground = match &args.meet {
+        Some(relay) => {
+            let ground = meet::ground(&dir)?;
+            for line in meet::said(relay, args.stun.as_ref()) {
+                println!("{line}");
+            }
+            if let Some(waiting) = meet::waiting(&dir) {
+                println!("{waiting}");
+            }
+            Some(ground)
+        }
+        None => None,
+    };
+    let host = fabric::host(args.way_out.is_some())?;
     let parts = fabric::load(&host, &components)?;
     let loaded = started.elapsed();
     let spec = fabric::Spec {
@@ -227,6 +312,10 @@ fn run() -> Result<(), String> {
         seed: os_seed(),
         discovery: args.discovery,
         images: args.images,
+        way_out: args.way_out,
+        relay: args.relay,
+        roots,
+        meet: ground,
     };
     let mut box_ = fabric::build(&host, &parts, &spec)?;
 

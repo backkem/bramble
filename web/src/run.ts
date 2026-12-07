@@ -48,6 +48,8 @@ import {
   STATE_QUOTA,
   SYSTEM_PORTS,
   VISITOR_PORT,
+  EDGE_IMAGE,
+  MEETING_IMAGE,
   WAN,
   WORLD,
   boxConfig,
@@ -58,6 +60,7 @@ import {
   lanName,
   linkEnds,
   nodePort,
+  outerIp,
   routerPort,
   router,
   segment,
@@ -119,10 +122,21 @@ serveRun<Init, Done>(async (init, ctx) => {
   let handle: ((m: ToRun) => void) | null = null;
   ctx.onMessage((p) => (handle ? handle(p as ToRun) : inbox.push(p as ToRun)));
 
-  const net = await Network.create(init.simulator, { seed: BigInt(init.seed), components: init.components });
+  // A tab that meets through its own node (decision 0067, section 13.4): the page serves its edge
+  // device's and its meeting device's imports (`meet.ts`), and its Internet is the meeting
+  // device's links: no Internet switch, no home router of the page's, no edge.
+  const meeting = tabs?.meet ?? null;
+  const meetMod = meeting ? await import('./meet.js') : null;
+  // The page's clock, not the Worker's own: one clock per tab, as the visitor sees it.
+  meetMod?.setWall((init.wall ?? Date.now()) - Date.now());
+  const net = await Network.create(init.simulator, {
+    seed: BigInt(init.seed),
+    components: init.components,
+    ...(meetMod ? { deviceImports: meetMod.meetingImports({ post: (id, op) => post({ type: 'peer', id, op }) }) } : {}),
+  });
   // What the boxes' fabric may create devices from: their routers, the noticeboard's replicas
   // and each place's front.
-  net.setCatalog(['router', 'bramble-app-noticeboard', 'bramble-front']);
+  net.setCatalog(['router', 'bramble-app-noticeboard', 'bramble-front', ...(meeting ? [MEETING_IMAGE, EDGE_IMAGE] : [])]);
   // What the simulator keeps of the run's records, set before any device or link is made
   // (decisions 0037 and 0041): every link a ring of its newest packets' first bytes, for the tail
   // (frames.ts), the links the boxes' fabric wires (a router's uplink, a front's cable) by the
@@ -133,11 +147,13 @@ serveRun<Init, Done>(async (init, ctx) => {
   bound(net, records);
   const frames = new FrameReader(net, world, records.keep);
   const drawn = frames.linkOptions;
-  const wan = await net.device(WAN, 'switch', { ports: String(Math.max(4, world.sites.length)) });
+  const wan = meeting ? null : await net.device(WAN, 'switch', { ports: String(Math.max(4, world.sites.length)) });
   const lans: Awaited<ReturnType<Network['device']>>[] = [];
   for (const [s, site] of world.sites.entries()) {
     const lan = await net.device(site.lan, 'switch', { ports: String(LAN_PORTS) });
     lans.push(lan);
+    // A tab that meets: its box 0's node starts the place's home router itself, on this port.
+    if (!wan) continue;
     const gw = await net.device(site.gw, 'router', homeConfig(s));
     net.link(gw.port(0), lan.port(GW_PORT), LATENCY, drawn);
     net.link(gw.port(1), wan.port(s), INTERNET_LATENCY, drawn);
@@ -149,7 +165,45 @@ serveRun<Init, Done>(async (init, ctx) => {
   // A linked tab's edge: the other tab's Internet attaches at this one's (edge.ts). Its code is
   // fetched only here, in a linked tab.
   const replaying = init.script !== undefined;
-  const edge = tabs ? await (await import('./edge.js')).Edge.make(net, wan, world.sites.length, INTERNET_LATENCY, drawn, replaying ? (init.injected ?? []) : null, tabs.keep) : null;
+  const edge = tabs && wan ? await (await import('./edge.js')).Edge.make(net, wan, world.sites.length, INTERNET_LATENCY, drawn, replaying ? (init.injected ?? []) : null, tabs.keep) : null;
+  // The signaller root goes on the meeting device's own disk once its node has made it (decision
+  // 0067, 11.6): tried at each step's end until the device is there; the device reads its disk
+  // again each second. The root is in this Worker's memory only, and in that disk.
+  let rootImage = meeting && meetMod ? meetMod.diskImage(new Map([['signaller-root', new TextEncoder().encode(meeting.root)]])) : null;
+  let rootRefused = '';
+  const loadRoot = () => {
+    if (!rootImage) return;
+    // `wn_disk_load`: `device` NUL `disk` NUL, then the image (wasmnet-disk-page).
+    const names = new TextEncoder().encode('m0\0meeting\0');
+    const input = new Uint8Array(names.length + rootImage.length);
+    input.set(names);
+    input.set(rootImage, names.length);
+    try {
+      net.callExport('wn_disk_load', input);
+      rootImage = null;
+      console.info('the meeting device m0: its root is on its disk');
+    } catch (err) {
+      // Until the node has made its meeting device: said once for each new reason.
+      const why = err instanceof Error ? err.message : String(err);
+      if (why !== rootRefused) console.warn(`the meeting device m0: its root not on its disk yet: ${why}`);
+      rootRefused = why;
+    }
+  };
+  // What this tab's boxes hold, for the meeting device's disk (decision 0067, section 11.11, a
+  // stopgap): written between steps once the root is there, beside it, when the page sent anew.
+  let heldText: string | null = null;
+  const loadHeld = () => {
+    if (!meetMod || rootImage || heldText === null) return;
+    const names = new TextEncoder().encode('m0\0meeting');
+    const entries = meetMod.diskEntries(net.callExport('wn_disk_export', names));
+    entries.set('held', new TextEncoder().encode(heldText));
+    const image = meetMod.diskImage(entries);
+    const input = new Uint8Array(names.length + 1 + image.length);
+    input.set(names);
+    input.set(image, names.length + 1);
+    net.callExport('wn_disk_load', input);
+    heldText = null;
+  };
   /** Makes box `i`: its app and system segments, the composed node with its two disks, its cables; `reach`: another tab's mesh's contact (decision 0058). */
   const made: boolean[] = Array(boxes).fill(false);
   const make = async (i: number, node0: string | null, reach?: string) => {
@@ -166,7 +220,7 @@ serveRun<Init, Done>(async (init, ctx) => {
     }
     await net.device(segment(i), 'switch', { ports: String(SEGMENT_PORTS) });
     const sys = await net.device(systemSegment(i), 'switch', { ports: String(SYSTEM_PORTS) });
-    const box = await net.device(b.device, 'bramble-node', boxConfig(world, i, node0, ports, reach), {
+    const box = await net.device(b.device, 'bramble-node', boxConfig(world, i, node0, ports, reach, meeting && i === 0 ? { relay: meeting.relay, outer: outerIp(0), mac: tabs!.ground.gwMac[0]! } : undefined), {
       journalStdio: true,
       infra: true,
       'disk.specs': [
@@ -379,6 +433,8 @@ serveRun<Init, Done>(async (init, ctx) => {
     }
     else if (m.type === 'screen') screen = { want: m.want, site: m.site, from: m.from };
     else if (m.type === 'edge' && !replay) edge?.take(m.frames);
+    else if (m.type === 'peer') meetMod?.peerHeard(m.id, m.event);
+    else if (m.type === 'held') heldText = m.text;
   };
   /** What the page asked of the captures, answered between steps: never while the simulator runs. */
   const asks: Extract<ToRun, { type: 'frame' | 'pcap' }>[] = [];
@@ -586,6 +642,8 @@ serveRun<Init, Done>(async (init, ctx) => {
     // What the other tab sent during the step goes in now, one nanosecond after its deadline, before
     // anything else this step's end does (a replay: what the live run put in at this step).
     if (edge) await edge.putIn(step, deadline + 1n);
+    loadRoot();
+    loadHeld();
 
     // A box started again that said `booted` in this step is typed what waited for it.
     for (const [i, held] of booting.entries()) {

@@ -3,20 +3,31 @@ resolver = "3"
 members = [
     "crates/*",
     "components/bramble-appnet",
+    "components/bramble-meeting",
+    "components/bramble-meeting-probe",
+    "components/bramble-meeting-relay",
+    "components/bramble-peers",
     "components/bramble-client",
     "components/bramble-disk",
     "components/bramble-fabric",
     "components/bramble-front",
+    "components/bramble-http-client",
+    "components/bramble-http-edge",
+    "components/bramble-http-fetch",
+    "components/bramble-http-out",
     "components/bramble-mdns",
     "components/bramble-facts",
     "components/bramble-node",
     "components/bramble-terminal",
+    "components/bramble-way-out-probe",
     "components/karyon-wasi",
     # Apps: `bramble-app-<name>` in `apps/<name>/`.
     "apps/pages",
     "apps/noticeboard",
     "xtask",
 ]
+# Crates carried here with a change of ours, applied below (`[patch.crates-io]`): not members.
+exclude = ["patches"]
 # Plain `cargo build` and `cargo test` stay native and fast: the protocol crates. Components
 # are wasm32-wasip2 artifacts built by `cargo run -p xtask -- build`; `--workspace` checks and
 # tests every member natively. `crates/brambled`, the native host, is left out of the default:
@@ -48,6 +59,13 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 opt-level = 3
 
+# str0m's pure-Rust crypto backend, changed so that it builds no C: its DTLS certificate written
+# in DER by hand and signed with RustCrypto's p256, where upstream builds aws-lc-rs through rcgen
+# for it (decisions 0056 and 0067). The owner's change, carried in this tree and not offered
+# upstream; str0m-rust-crypto 0.7.0 from crates.io with three changes, kept in step by hand.
+[patch.crates-io]
+str0m-rust-crypto = { path = "patches/str0m-rust-crypto" }
+
 # Protocol crates. Pure Rust, no ambient I/O. Keep this list short: a little copying is
 # better than a small dependency.
 [workspace.dependencies]
@@ -59,7 +77,11 @@ bramble-store = { path = "crates/bramble-store" }
 bramble-apps = { path = "crates/bramble-apps" }
 bramble-access = { path = "crates/bramble-access" }
 bramble-box = { path = "crates/bramble-box" }
+bramble-http-wire = { path = "crates/bramble-http-wire" }
+bramble-http-exports = { path = "crates/bramble-http-exports" }
 bramble-owner = { path = "crates/bramble-owner" }
+bramble-door = { path = "crates/bramble-door" }
+bramble-webrtc = { path = "crates/bramble-webrtc" }
 # Ed25519 for node keys and grant signatures. `zeroize` wipes secret keys on drop. No
 # randomness features: keys are made from bytes the caller supplies.
 ed25519-dalek = { version = "3.0", default-features = false, features = ["zeroize"] }
@@ -76,6 +98,23 @@ proptest = { version = "1.11", default-features = false, features = ["std"] }
 # wasip3 0.8.0 run unchanged on wasmtime 50.
 wit-bindgen = { version = "=0.61.1", default-features = false }
 wasip3 = { version = "=0.8.0", default-features = false }
+# The signaller's Rust client, at the revision `web/signaller.json` pins (decision 0067): its
+# sans-IO session and request signing (`siggy-client` without its tokio driver), its doorbell,
+# its rooms derived from a root, and the codecs of its wire. Public, unchanged.
+siggy-client = { git = "https://github.com/backkem/siggy", rev = "412424c85135e91cb138fe4e00b25b4529f29980", default-features = false }
+siggy-doorbell = { git = "https://github.com/backkem/siggy", rev = "412424c85135e91cb138fe4e00b25b4529f29980" }
+siggy-passkey = { git = "https://github.com/backkem/siggy", rev = "412424c85135e91cb138fe4e00b25b4529f29980" }
+siggy-proto = { git = "https://github.com/backkem/siggy", rev = "412424c85135e91cb138fe4e00b25b4529f29980" }
+siggy-binding = { git = "https://github.com/backkem/siggy", rev = "412424c85135e91cb138fe4e00b25b4529f29980" }
+siggy-e2e = { git = "https://github.com/backkem/siggy", rev = "412424c85135e91cb138fe4e00b25b4529f29980" }
+siggy-room = { git = "https://github.com/backkem/siggy", rev = "412424c85135e91cb138fe4e00b25b4529f29980" }
+siggy-room-client = { git = "https://github.com/backkem/siggy", rev = "412424c85135e91cb138fe4e00b25b4529f29980" }
+# For tests only: the signaller's relay core, its `pk` rooms and its admission policies, so that
+# places meet through a real relay in memory, with no network.
+siggy-relay-core = { git = "https://github.com/backkem/siggy", rev = "412424c85135e91cb138fe4e00b25b4529f29980" }
+siggy-room-pk = { git = "https://github.com/backkem/siggy", rev = "412424c85135e91cb138fe4e00b25b4529f29980" }
+siggy-admission = { git = "https://github.com/backkem/siggy", rev = "412424c85135e91cb138fe4e00b25b4529f29980" }
+siggy-admission-pow = { git = "https://github.com/backkem/siggy", rev = "412424c85135e91cb138fe4e00b25b4529f29980" }
 #
 # karyon, for node-to-node links (decisions 0005 and 0021). From crates.io, exact versions,
 # without a rustls provider: both providers need a C compiler that targets wasm, and a node's
@@ -89,6 +128,13 @@ karyon_net = { version = "=2.5.1", default-features = false, features = ["tokio"
 # keep-alive, peer events, `AccessControl` and `Discovery`. On wasm it has no transports of its
 # own: it dials and listens only through the node's.
 karyon_p2p = { version = "=2.1.1", default-features = false, features = ["tokio"] }
+# TLS for the box's HTTP client, `bramble-http-client` (decision 0067, section 10.3): rustls
+# without a provider of its own (its default, aws-lc-rs, and ring both build C for wasm),
+# RustCrypto's pure-Rust provider for it (at the generation of RustCrypto crates the lockfile
+# already has: p256 0.14, aes-gcm 0.11, x25519-dalek 3), and Mozilla's roots.
+rustls = { version = "=0.23.46", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = { version = "=0.1.0-pre.0", default-features = false, features = ["std", "tls12", "zeroize"] }
+webpki-roots = { version = "=1.0.12", default-features = false }
 # The certificate type of `ByteStream::peer_certificates`, at the version karyon's tree has.
 rustls-pki-types = { version = "=1.16.0", default-features = false, features = ["alloc"] }
 # The I/O traits of karyon's `ByteStream` on its `tokio` feature, and the in-memory pipe a
@@ -108,15 +154,15 @@ bramble-appnet = { path = "components/bramble-appnet" }
 # The deterministic CBOR of wasmnet:infra's device specs, for the component that programs a
 # box's router (decision 0015). From the same wasmnet revision as the others; no_std, no
 # dependencies of its own.
-wasmnet-det-cbor = { git = "https://github.com/backkem/wasmnet", rev = "bbb5f7f24e3baf317fccb008cb01918ab77e38ef" }
+wasmnet-det-cbor = { git = "https://github.com/backkem/wasmnet", rev = "ac5ac23fccb421e4f2a7cfbe3fe03dbffabaf031" }
 # HTTP/1.x request and response heads, for the node's store interface and the client device
 # (decision 0013). The parser wasmnet's HTTP apps use, at the version wasmnet's lockfile has;
 # no_std, no dependencies of its own.
 httparse = { version = "=1.10.1", default-features = false }
 # What a front device (decision 0030) is built with, from the same wasmnet revision as the
 # others: the bindings of wasmnet's app world, and its DNS codec for mDNS.
-wasmnet-app-kit = { git = "https://github.com/backkem/wasmnet", rev = "bbb5f7f24e3baf317fccb008cb01918ab77e38ef" }
-wasmnet-wire = { git = "https://github.com/backkem/wasmnet", rev = "bbb5f7f24e3baf317fccb008cb01918ab77e38ef" }
+wasmnet-app-kit = { git = "https://github.com/backkem/wasmnet", rev = "ac5ac23fccb421e4f2a7cfbe3fe03dbffabaf031" }
+wasmnet-wire = { git = "https://github.com/backkem/wasmnet", rev = "ac5ac23fccb421e4f2a7cfbe3fe03dbffabaf031" }
 #
 # wasmshim, for the playground's terminal (decision 0039): unmodified AArch64 Linux programs in a
 # WASI 0.3 component. Every wasmshim dependency names one revision of the public repository;
@@ -134,11 +180,11 @@ wasmshim-image-pack = { git = "https://github.com/backkem/wasmshim", rev = "a3a8
 # The fabric's host, from the same wasmnet revision as the others: the scenarios' simulator and
 # `brambled`'s paced run. The host runtime is wasmnet-host's own (`wasmnet_host::wasmtime`,
 # wasmtime 50.0.1), so this tree pins no wasmtime of its own.
-wasmnet-host = { git = "https://github.com/backkem/wasmnet", rev = "bbb5f7f24e3baf317fccb008cb01918ab77e38ef" }
+wasmnet-host = { git = "https://github.com/backkem/wasmnet", rev = "ac5ac23fccb421e4f2a7cfbe3fe03dbffabaf031" }
 # A box's disks (decision 0020): wasmnet's disks for devices, served as `wasi:keyvalue` and
 # `wasmnet:keyvalue-ext`, with their faults, quotas and images. `wasmtime` gives the host its
 # typed adapter (`DiskAdapter`), which `brambled` also links to its files (decision 0053).
-wasmnet-disk = { git = "https://github.com/backkem/wasmnet", rev = "bbb5f7f24e3baf317fccb008cb01918ab77e38ef", features = ["wasmtime"] }
+wasmnet-disk = { git = "https://github.com/backkem/wasmnet", rev = "ac5ac23fccb421e4f2a7cfbe3fe03dbffabaf031", features = ["wasmtime"] }
 # `brambled`'s hello to other hosts on its LAN (decision 0054): a multicast socket that several
 # hosts on one machine share (`SO_REUSEADDR`) and the multicast interface of the tunnel's socket,
 # which the standard library lacks. Already in the lockfile at this version, as a dependency of others.

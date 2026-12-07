@@ -336,6 +336,11 @@ impl<D: ObjectDisk> Objects<D> {
             .collect()
     }
 
+    /// The first `max` objects this box holds, ascending by hash (the out side's `GET /held`).
+    pub(crate) fn held_hashes(&self, max: usize) -> Vec<ObjectHash> {
+        self.store.held().take(max).copied().collect()
+    }
+
     /// A client's request of the store interface, under the interface's `token`. Answered by
     /// one [`Request::Answer`] with that token, in this call or a later one.
     pub(crate) fn client(&mut self, now: Time, token: u64, op: ClientOp) -> Vec<Request> {

@@ -427,6 +427,101 @@ ask of `wasmnet-app-kit`'s `mdns::Browser`, worked around in `bramble-mdns`:
   goodbye (TTL 0) to the records it no longer says in each announcement of the new ones, which
   any browser honours a second later.
 
+**2026-12-07, decision 0067 (a tab and a box meet; trials against `bbb5f7f`, section 12.1
+there).** A node that meets starts a meeting device through the fabric's hooks; its requests to
+the relay (through its node's layer 7 way out) and its peer connections need real input and
+output. In the page the binding already serves them (`deviceImports`, an import answered by the
+Worker or the main thread: no change needed, ask 69 names it). Natively, the asks below; the
+owner directed the first two's shape. R11 patches nothing in wasmnet: 65 is built there by
+another pair, 66 is in a pull request.
+
+- **65. The router's uplink to the host's sockets** (the owner: "host socket - fabric - router -
+  anything in the fabric, host or app"; "if this means the router needs NAT, then it needs NAT").
+  A new image, `router-uplink`: the unchanged router composed with a new `uplink` component behind
+  a port of a new kind (`port<N>.uplink = component`). The uplink (smoltcp, as the netstack uses
+  it, with a driver task) translates transparently: TCP flows routed to it for any destination
+  are accepted and opened again on host TCP sockets to the original destination, bytes both ways
+  with back-pressure; UDP flows mapped one host socket each, endpoint-independent mapping and
+  filtering, an idle timeout; STUN Binding requests to its inside address answered with the host
+  socket's address; DNS on the router's address answered with the host's lookup (A and AAAA, a
+  short cache); no ICMP out; nothing unsolicited in but to a mapped flow; an egress allow-list
+  the node writes by the router's commands, empty by default. The native host grants p3
+  `wasi:sockets` to devices of that image alone, with an allow-list, and the deterministic linker
+  keeps refusing them to every other device (wasmtime-wasi's sockets want tokio's context inside
+  that actor's poll). The plain `router` image is not changed: a network without an uplink is byte
+  for byte and step for step what it is today. No tab mode (decided 2026-12-07, replacing a
+  proxying uplink in the page): a browser gives no TCP or UDP, so a tab has no layer 4 way out
+  and says so; HTTP and WebSocket out are layer 7's, ask 69. The transparent accept (once ask 68)
+  is the uplink's own and not a feature asked of the netstack. **Met at `ac5ac23`** (2026-12-07;
+  this tree's pin since): `router-uplink` with TCP, UDP, DNS and STUN, `HostBuilder::host_sockets`
+  and a deny-by-default `HostSockets` grant. `brambled --way-out` runs it: the grant reaches the
+  router the node makes in-world through a `NetworkExtension` of `brambled`'s that inserts it into
+  that device's context by its name (`device_setup`), which wasmnet's public surface allows; see
+  71. Kept for the record, the ask as it stood: smallest failing trial
+  today: an app whose `wasi:sockets/types@0.3.0` is left to the host does not instantiate ("a
+  matching implementation was not found in the linker"); the trial to pass, `uplink_reaches_loopback`:
+  a component in the fabric opens TCP to a loopback responder outside the fabric through the
+  router, exchanges UDP with a loopback echo, and gets the STUN answer. Until it lands, `brambled`
+  may serve the router's sockets from a host extension of its own (host code for now).
+- **66. A wake hook.** A device's actor woken from outside a run (an import's future completed
+  on another thread) sets its flag, but nothing tells the embedder, whose paced loop sleeps
+  until the network's next event: the answer is served at that event, or never if none is due.
+  Ask: the embedder gives the network a `Waker` (`Network::set_outside_waker`) that every
+  actor's wake from outside a run also wakes, so a paced host sleeps until the next event or that
+  wake, then runs (`woken_outside` is already there for the page). Smallest failing trial: an
+  import completed by a thread with the loop not told: each answer waited up to the loop's 1 s
+  cap (4.00 s for the trial, against 2.30 s when the extension wakes the loop itself). **Patch
+  written** (`Network::set_outside_waker`, every actor's wake flag also waking the embedder's
+  waker, a unit test): with it the loop woken only by that waker ended the trial in 1.30 s.
+  **Met at `ac5ac23`** (2026-12-07): `brambled`'s paced loop wakes on it when the box has a way
+  out (`way_out::Woken`, one wake queued at a time).
+- **67. Recorded imports** (narrowed: with 65, real input enters a box only through the router's
+  uplink, and in a tab through the node's layer 7 imports and the meeting's peer connections;
+  those are what to record). Later: not needed for R11, whose linked runs say they do not replay. An import class whose answers the network keeps as inputs (the
+  function, the call's index, the instant the answer is served at, its value) and serves from that
+  list in a replay, on both backends, as a run with injected frames replays from what was put in.
+  Without it a run whose device takes a real answer is not replayable past the first one; the
+  page could keep the list itself (answering through the device descriptor's timer at the next
+  instant), which every embedder would write again.
+- **68. A transparent accept** (folded into 65). A smoltcp interface that accepts a TCP flow to
+  any destination address and port, as a transparent proxy does. Needed only inside the uplink,
+  which owns it; not asked of the netstack.
+- **69. A page's layer 7 edge** (decision 0067, section 13; the owner: layer 4 and layer 7 both
+  first class). In a tab a box's only way out is HTTP and WebSocket, which the page serves today
+  as per-device glue (`deviceImports`). Ask: the browser binding names it, as `setEdge` names a
+  frame edge: `Network.create`'s option naming the devices whose imports of `wasi:http/client`
+  (0.3) and a WebSocket client interface the binding serves with the Worker's `fetch` and
+  `WebSocket`, a hook by which the embedder refuses a request, and the answers kept as inputs
+  once 67 lands. In Bramble one device per box would use it (the HTTP edge device, behind the
+  node's layer 7 router, which is the box's one HTTP edge), so it is small; it also lets the binding serve `wasi:http` 0.3's
+  resources with stream bodies once, for every embedder. Natively nothing is asked for layer 7:
+  the client is a component over the uplink (65).
+- **70. A disk staged for a device that does not exist yet** (decision 0067, section 11.6; not
+  blocking). A device a node starts through `wasmnet:infra` declares its own disks in its spec
+  (`disk.specs`, served today), and its host fills them with `Disks::load` once it exists: the
+  meeting device `m<i>` keeps its signaller root so, out of the node's config and off every
+  segment. Today `Disks::load(device, disk, image)` is refused for a device not yet set up ("a
+  disk the device does not have"), so a host that restarts a box must watch for the node to
+  re-create `m<i>` before it can put its root back. Ask, the smallest change: `load` for a device
+  name the network does not have yet keeps the image, and the first `device_setup` of that name
+  that declares that disk takes it as the disk's contents (its own `initial` ignored), journalled
+  as `disk-loaded` then; a staged image no device declares is never journalled and goes with the
+  network. The trial that fails today: a network with `Disks`, `load("m0", "meeting", image)`
+  before an `apply` of `m0` whose spec says `disk.specs: [{name: meeting}]`; then `read` of
+  `m0`'s `meeting` should give the image, and today the `load` is refused. Until then the
+  scenarios load the root once `m0` is there (`scenarios/src/meet.rs`), and the meeting re-reads
+  its disk each second until it holds a root.
+- **71. A device's component in its setup** (small; 2026-12-07, from `brambled --way-out`). A
+  grant of the host's sockets lives in a device's `DeviceOptions::ext`, which only the embedder
+  writes; a device an in-world controller makes (the box's router, made by the node through
+  `wasmnet:infra`) is given one by an embedder's `NetworkExtension` that inserts the grant in
+  `device_setup`, and `DeviceSetup` names the device but not its component. So the grant goes by
+  name: a node that made another device under the router's name, of another image, would be
+  granted the sockets too (the node is the box's own, and its fabric names the router, so this is
+  not a hole today). Ask: `DeviceSetup` says which component (its catalog name, or the resolved
+  component's identity) the device is made from, so that an embedder grants "the device named
+  `r0` of `router-uplink`" and nothing else.
+
 ## What worked without change
 
 Worth saying, since this list is all asks. The embedder surface carried everything Bramble

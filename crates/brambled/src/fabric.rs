@@ -6,6 +6,7 @@
 //!     │ port 0                              │ port 1, its system interface
 //!   ┌─┴─────────────── sw (switch.wasm) ──┐ s<i>, the system segment ── r<i> port 2
 //!   │ port 0   port 1: r<i>   ports 2 .. │ a<i>, the app segment ───── r<i> port 1, replicas
+//!   │          (the edges), and with `--meet` the last: h<i>, the home router
 //!   └──────────────────────────┬─────────┘
 //!                              │ one link per peer host
 //!             edge<k> (switch.wasm with one port: a link end only)
@@ -37,12 +38,13 @@ use wasmnet_host::{DeviceConfig, DeviceOptions, Error, Guard, Host, Network, Por
 
 use crate::components::Components;
 use crate::files::Files;
+use crate::way_out::{Grant, ToRouter};
 
 /// What the node and each replica may spend in one virtual instant: the scenarios' budget.
-const FUEL_PER_INSTANT: u64 = 4_000_000_000;
+pub(crate) const FUEL_PER_INSTANT: u64 = 4_000_000_000;
 
 /// The latency of every cable inside the box, in ns.
-const LINK_NS: u64 = 1_000;
+pub(crate) const LINK_NS: u64 = 1_000;
 
 /// How many journal entries the box keeps: enough for the lines of one paced step.
 const JOURNAL_KEEP: u64 = 65_536;
@@ -69,14 +71,30 @@ pub(crate) struct Spec {
     pub(crate) discovery: bool,
     /// Images beyond the tree's (`bramble_box::images`), `(image, value)`: `--image`.
     pub(crate) images: Vec<(String, String)>,
+    /// The box's way out and what the host grants it (`--way-out`).
+    pub(crate) way_out: Option<Grant>,
+    /// The out side's one rule: the meeting device to this relay (`--relay`).
+    pub(crate) relay: Option<String>,
+    /// Certificate authorities the box's HTTP client trusts besides Mozilla's (`--roots`), as
+    /// `app.bramble-http-client.roots` takes them.
+    pub(crate) roots: Option<String>,
+    /// The box meets its key's other places on this ground (`--meet`, decision 0067): its node
+    /// starts the meeting device and the home router; `relay` is the meeting's.
+    pub(crate) meet: Option<bramble_box::Ground>,
 }
 
 /// The switch and the node, compiled; the directory the rest is read from.
 pub(crate) struct Parts {
     switch: Component,
     node: Component,
+    /// The device that tries the way out, if the directory has it (not a release's).
+    #[cfg(feature = "probe")]
+    probe: Option<Component>,
     components: Components,
 }
+
+/// The image of the box's HTTP edge device on a box with a way out.
+const EDGE_IMAGE: &str = "bramble-http-edge-client";
 
 /// Frames the switch sent towards an edge port, taken by the transmit hook: (edge port, bytes).
 pub(crate) type Outbox = Arc<Mutex<Vec<(usize, Vec<u8>)>>>;
@@ -84,11 +102,21 @@ pub(crate) type Outbox = Arc<Mutex<Vec<(usize, Vec<u8>)>>>;
 /// Lines of the host's own for the console, from inside a step (the resolver's).
 pub(crate) type Notes = Rc<RefCell<Vec<String>>>;
 
+/// The devices of the box's own that its node makes through the fabric: its router, and its
+/// edge device, meeting device and home router when it has them. Not its replicas.
+pub(crate) struct OwnDevices {
+    /// The node device's name: the fabric's refusals of its requests are journalled on it.
+    node: String,
+    devices: Vec<String>,
+}
+
 /// The box, built.
 pub(crate) struct Fabric<'h> {
     pub(crate) network: Network<'h>,
     /// The node device's name: the console's lines go to it, its lines come from it.
     pub(crate) node: String,
+    /// The devices of the box's own ([`OwnDevices`]).
+    pub(crate) own: OwnDevices,
     /// Each edge device's port, by peer.
     pub(crate) edges: Vec<PortRef>,
     pub(crate) outbox: Outbox,
@@ -96,15 +124,22 @@ pub(crate) struct Fabric<'h> {
     pub(crate) notes: Notes,
     /// What the resolver read: `name=<bytes>`, or `name=none` for a file that is not there.
     pub(crate) catalog: Vec<String>,
+    /// The host's sockets are granted to the router: the loop wakes when one answers.
+    pub(crate) sockets: bool,
+    /// The device `host probe` makes, if the components directory has it.
+    #[cfg(feature = "probe")]
+    pub(crate) probe: Option<crate::probe::Probe>,
 }
 
 /// The wasmtime host, with the adapter that links the node's disk imports, and the devices'
 /// `wasi:random` from the operating system's generator: the node's key and karyon's nonces are
-/// not drawn from the seeded stream (decision 0053; wasmnet ask 54).
-pub(crate) fn host() -> Result<Host, String> {
+/// not drawn from the seeded stream (decision 0053; wasmnet ask 54). With `sockets`, the host may
+/// grant its own sockets, which it does to the box's router alone (`way_out`).
+pub(crate) fn host(sockets: bool) -> Result<Host, String> {
     Host::builder()
         .extension(DiskAdapter)
         .system_random(true)
+        .host_sockets(sockets)
         .build()
         .map_err(|e| format!("wasmtime host: {e}"))
 }
@@ -120,6 +155,8 @@ pub(crate) fn load(host: &Host, components: &Components) -> Result<Parts, String
     Ok(Parts {
         switch: one("switch.wasm")?,
         node: one("node-bramble-node.wasm")?,
+        #[cfg(feature = "probe")]
+        probe: crate::probe::load(host, components)?,
         components: components.clone(),
     })
 }
@@ -132,6 +169,8 @@ fn wiring(spec: &Spec) -> Result<bramble_box::Wiring, String> {
         lan: LAN.to_owned(),
         node_port: 0,
         router_port: Some(ROUTER_PORT),
+        // With `--meet`, the switch's last port, after the edges (see `build`).
+        home_port: u32::try_from(FIRST_EDGE + spec.edges).ok(),
         latency: LINK_NS,
     };
     let mut images = bramble_box::images();
@@ -146,6 +185,34 @@ fn wiring(spec: &Spec) -> Result<bramble_box::Wiring, String> {
             }),
             discovery: spec.discovery,
             peers: spec.dial.clone(),
+            // The layer 7 way out (decision 0067): the out side with its rule, and on a box with a
+            // way out the edge device, its client the real one; the layer 4 way out under it.
+            out: (spec.way_out.is_some() || spec.relay.is_some()).then(|| bramble_box::WayOut {
+                edge: spec.way_out.as_ref().map(|_| {
+                    let roots = spec
+                        .roots
+                        .iter()
+                        .map(|r| ("app.bramble-http-client.roots".to_owned(), r.clone()));
+                    (EDGE_IMAGE.to_owned(), roots.collect())
+                }),
+                relay: spec.relay.clone(),
+            }),
+            uplink: spec.way_out.as_ref().map(|g| bramble_box::Uplink {
+                host_loopback: g.host_loopback(),
+                peers_at_loopback: g.peers_at_loopback(),
+                stun: g.stun.clone(),
+            }),
+            // The place's two outsides (decision 0067): its node starts the meeting device and the
+            // home router, on the switch's last port.
+            home_router: spec.meet.is_some(),
+            // A box that meets is a place of one box: what it holds is its node's, which the
+            // meeting asks its node for (a stopgap, decision 0067, section 11.12).
+            meet: spec.meet.map(|g| {
+                g.meet(vec![(
+                    "app.bramble-meeting.held".to_owned(),
+                    "node".to_owned(),
+                )])
+            }),
             ..bramble_box::Parts::default()
         },
     )
@@ -182,6 +249,14 @@ pub(crate) fn build<'h>(host: &'h Host, parts: &Parts, spec: &Spec) -> Result<Fa
     network.set_capture_defaults(CaptureOptions::default().record(false).log(false));
     network.set_output_defaults(Keep::Newest(64 << 10));
     network.add_extension(Files::new(spec.dir.clone(), wiring.node.clone()));
+    // The host's sockets, as `--way-out` grants them, to the router the node makes, and to no
+    // other device (decision 0067, section 12.2a).
+    if let Some(grant) = &spec.way_out {
+        network.add_extension(ToRouter {
+            router: wiring.router.clone(),
+            sockets: grant.sockets(),
+        });
+    }
     let notes = Notes::default();
     let catalog = resolver(
         &mut network,
@@ -192,12 +267,13 @@ pub(crate) fn build<'h>(host: &'h Host, parts: &Parts, spec: &Spec) -> Result<Fa
     )?;
 
     // The LAN switch, and the box's two segments.
-    let switch_ports = FIRST_EDGE + spec.edges;
+    // With `--meet` one port more, after the edges: the home router's, which the node cables to it.
+    let switch_ports = FIRST_EDGE + spec.edges + usize::from(spec.meet.is_some());
     let mut switch_config = DeviceConfig::from([("ports".to_owned(), switch_ports.to_string())]);
     if spec.edges > 1 {
         let mut pairs = Vec::new();
-        for a in FIRST_EDGE..switch_ports {
-            for b in a + 1..switch_ports {
+        for a in FIRST_EDGE..FIRST_EDGE + spec.edges {
+            for b in a + 1..FIRST_EDGE + spec.edges {
                 pairs.push(format!("{a} {b}"));
             }
         }
@@ -266,14 +342,86 @@ pub(crate) fn build<'h>(host: &'h Host, parts: &Parts, spec: &Spec) -> Result<Fa
         Some(FrameAction::Drop)
     })));
 
+    #[cfg(feature = "probe")]
+    let probe = {
+        let system = *made
+            .get(&wiring.system)
+            .ok_or("no system segment for the probe")?;
+        parts.probe.clone().map(|component| crate::probe::Probe {
+            component,
+            system,
+            index: spec.n.saturating_sub(1),
+            uplink: spec.way_out.is_some(),
+            made: false,
+        })
+    };
+    let mut devices = vec![wiring.router];
+    devices.extend(wiring.edge);
+    if let Some((meeting, home)) = wiring.meet {
+        devices.extend([meeting, home]);
+    }
+    let own = OwnDevices {
+        node: wiring.node.clone(),
+        devices,
+    };
     Ok(Fabric {
         network,
         node: wiring.node,
+        own,
         edges,
         outbox,
         notes,
         catalog,
+        sockets: spec.way_out.is_some(),
+        #[cfg(feature = "probe")]
+        probe,
     })
+}
+
+impl OwnDevices {
+    /// Whether `device` is the node or one of the box's own devices.
+    pub(crate) fn holds(&self, device: &str) -> bool {
+        device == self.node || self.devices.iter().any(|d| d == device)
+    }
+
+    /// What to say when wasmnet's event `kind` with `fields`, journalled on `device`, is the
+    /// fabric failing a request of the node for one of the box's own devices (`infra-failed`,
+    /// naming it), or one of them crashing (`device-crashed`, journalled on it): a box whose
+    /// router, edge device, meeting device or home router could not be made or programmed, or
+    /// trapped, does not work, and stops (decision 0067, sections 11.9 and 11.13). A replica's
+    /// failure is its app's, not the box's: the node's app host sees it and answers for it.
+    pub(crate) fn failed(
+        &self,
+        device: &str,
+        kind: &str,
+        fields: &[(String, String)],
+    ) -> Option<String> {
+        let get = |key: &str| {
+            fields
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.as_str())
+        };
+        // One of them crashed (a trap): the box does not work without it either (section 11.13).
+        if kind == "device-crashed" && self.devices.iter().any(|o| o == device) {
+            return Some(format!(
+                "device={device} crashed message={}: the box cannot work without it. This is \
+                 brambled's fault, and worth a report with these lines",
+                get("message").unwrap_or("?"),
+            ));
+        }
+        if kind != "infra-failed" || device != self.node {
+            return None;
+        }
+        let name = get("name").filter(|n| self.devices.iter().any(|o| o == n))?;
+        Some(format!(
+            "device={name} verb={} message={}: the box cannot work without it. If the \
+             components directory was changed by hand, install it again; otherwise this is \
+             brambled's fault, and worth a report with these lines",
+            get("verb").unwrap_or("?"),
+            get("message").unwrap_or("?"),
+        ))
+    }
 }
 
 /// A catalog name's component: its file's bytes as read when the box was built, then compiled.
@@ -349,11 +497,58 @@ mod tests {
 
     use super::*;
 
+    /// The box stops for a refusal journalled on its node that names one of its own devices,
+    /// and for nothing else: not a replica's, not another kind of event, not on another device.
+    #[test]
+    fn only_a_refusal_of_an_own_device_stops_the_box() {
+        let own = OwnDevices {
+            node: "n0".into(),
+            devices: vec!["r0".into(), "x0".into(), "m0".into(), "h0".into()],
+        };
+        let fields = |name: &str| {
+            vec![
+                ("verb".to_owned(), "apply".to_owned()),
+                ("name".to_owned(), name.to_owned()),
+                (
+                    "message".to_owned(),
+                    "port sw:1 is already wired".to_owned(),
+                ),
+            ]
+        };
+        for device in ["r0", "x0", "m0", "h0"] {
+            let said = own.failed("n0", "infra-failed", &fields(device)).unwrap();
+            assert!(
+                said.starts_with(&format!(
+                    "device={device} verb=apply message=port sw:1 is already wired: "
+                )),
+                "{said}"
+            );
+        }
+        assert_eq!(
+            own.failed("n0", "infra-failed", &fields("a0-pages-1")),
+            None
+        );
+        assert_eq!(own.failed("n0", "infra-apply", &fields("r0")), None);
+        assert_eq!(own.failed("r0", "infra-failed", &fields("r0")), None);
+        assert_eq!(own.failed("n0", "infra-failed", &[]), None);
+        // A crash of one of them stops the box too; a replica's is its app's.
+        let trap = vec![("message".to_owned(), "wasm trap: unreachable".to_owned())];
+        let said = own.failed("m0", "device-crashed", &trap).unwrap();
+        assert!(
+            said.starts_with("device=m0 crashed message=wasm trap: unreachable: "),
+            "{said}"
+        );
+        assert_eq!(own.failed("a0-pages-1", "device-crashed", &trap), None);
+        assert!(own.holds("n0") && own.holds("h0") && !own.holds("a0-pages-1"));
+    }
+
     /// A release carries every component a box reads, and nothing else (decision 0066): the
-    /// switch and the node, and each catalog name the box's config asks for.
+    /// switch and the node, and each catalog name the box's config asks for, with a way out
+    /// (`--way-out`: the router with its uplink, the edge device's image) and without, and
+    /// meeting (`--meet`: the meeting image, the home router's).
     #[test]
     fn a_release_carries_the_components_a_box_reads() {
-        let spec = Spec {
+        let spec = |way_out: Option<Grant>, meet: bool| Spec {
             n: 1,
             dial: Vec::new(),
             edges: 0,
@@ -361,21 +556,88 @@ mod tests {
             seed: 0,
             discovery: true,
             images: Vec::new(),
+            way_out,
+            relay: Some("https://relay.example".to_owned()),
+            roots: None,
+            meet: meet.then(|| bramble_box::Ground::draw([7; 8])),
         };
-        let wiring = wiring(&spec).expect("box 1's wiring");
         let mut read: BTreeSet<String> = ["switch.wasm", "node-bramble-node.wasm"]
             .map(String::from)
             .into();
-        read.extend(
-            bramble_box::catalog(&wiring.config)
-                .iter()
-                .filter_map(|name| bramble_box::component_file(name)),
-        );
+        for (way_out, meet) in [
+            (None, false),
+            (Some(Grant::default()), false),
+            (Some(Grant::default()), true),
+        ] {
+            let wiring = wiring(&spec(way_out, meet)).expect("box 1's wiring");
+            read.extend(
+                bramble_box::catalog(&wiring.config)
+                    .iter()
+                    .filter_map(|name| bramble_box::component_file(name)),
+            );
+        }
         let listed: BTreeSet<String> = include_str!("../release/components.txt")
             .lines()
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
             .map(String::from)
             .collect();
         assert_eq!(listed, read);
+    }
+
+    /// The line a visitor types for a browser on the same machine (decision 0067, section
+    /// 11.13), `--meet <relay> --way-out any,loopback`, as the box's wiring says it: the relay the
+    /// node's one rule, the loopback reached at its alias and named by the uplink's STUN answers,
+    /// and the meeting's peers offering it as `127.0.0.1`.
+    #[test]
+    fn any_and_loopback_meets_a_browser_on_this_machine() {
+        let get = |value: &str| {
+            let w = wiring(&Spec {
+                n: 1,
+                dial: Vec::new(),
+                edges: 0,
+                dir: PathBuf::new(),
+                seed: 0,
+                discovery: true,
+                images: Vec::new(),
+                way_out: Some(crate::way_out::grant(value).unwrap()),
+                relay: Some("https://relay.example".to_owned()),
+                roots: None,
+                meet: Some(bramble_box::Ground::draw([7; 8])),
+            })
+            .expect("box 1's wiring");
+            w.config
+        };
+        let config = get("any,loopback");
+        let key = |k: &str| config.get(&format!("app.bramble-fabric.{k}")).cloned();
+        assert_eq!(
+            key("way-out.loopback").as_deref(),
+            Some(bramble_box::HOST_LOOPBACK)
+        );
+        assert_eq!(
+            key("way-out.stun-address").as_deref(),
+            Some(bramble_box::HOST_LOOPBACK)
+        );
+        let meeting = key("device.meeting").unwrap();
+        assert!(
+            meeting.contains(" app.bramble-meeting.relay=https://relay.example "),
+            "{meeting}"
+        );
+        assert!(
+            meeting.contains(" app.bramble-peers.loopback=198.51.100.1"),
+            "{meeting}"
+        );
+        assert!(
+            meeting.contains(" app.bramble-meeting.held=node"),
+            "{meeting}"
+        );
+        assert!(
+            config.values().any(|v| v.contains("https://relay.example")),
+            "the relay's rule"
+        );
+        // A LAN named too: the uplink names the machine's LAN address, which a browser on this
+        // machine reaches as well; the alias stays for the relay on the loopback.
+        let config = get("any,loopback,192.168.1.0/24");
+        assert!(!config.contains_key("app.bramble-fabric.way-out.stun-address"));
+        assert!(config.contains_key("app.bramble-fabric.way-out.loopback"));
     }
 }

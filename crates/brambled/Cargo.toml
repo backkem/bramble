@@ -26,6 +26,27 @@ sha2.workspace = true
 # `key new`: an owner key from the operating system's generator (decision 0066).
 getrandom.workspace = true
 
+[dev-dependencies]
+# The way out's check (decision 0067): a TLS responder on the loopback address with a made-up
+# certificate (rustls with ring, both already in the lockfile), and a WebSocket served with the
+# way out's own codec.
+rustls = { workspace = true, features = ["ring"] }
+bramble-http-wire.workspace = true
+# The meeting's check (decision 0067, section 11.9): the signaller's own relay core behind its
+# binding, as the relay device serves it (its `Hall`), on a native listener; the binding's
+# header and subprotocol names.
+bramble-meeting-relay = { path = "../../components/bramble-meeting-relay" }
+siggy-binding.workspace = true
+
+[features]
+# `host probe` (decision 0067, section 11.7): a device that tries the way out, for the way out's
+# check. A release does not build it (`release/pack.sh`).
+probe = []
+
+[[test]]
+name = "way_out"
+required-features = ["probe"]
+
 # The workspace's lints, written out, but for `unsafe_code`: `deny` here, not `forbid`, so that
 # `src/signals.rs`, and only it, may allow it (the system's own calls to catch a stop signal;
 # decision 0063). Keep in step with `[workspace.lints]` in the root manifest.

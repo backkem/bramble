@@ -35,6 +35,7 @@
 
 import { Binding, Role, homeLabel, pairRoom, type CredentialBundle, type PasskeyRoot } from '@siggy/client';
 
+import { MAX_HELD, MAX_INVITES, MAX_ROSTER, decodeLine, encodeLine, type Line } from './lines.js';
 import type { Action, FromRun, ToRun } from './protocol.js';
 import { SignallerMeeting, type SignallerSettings, type SignallerState } from './signaller.js';
 import { linkChannels } from './tabs.js';
@@ -58,9 +59,8 @@ const CAPABILITY_S = 3_600;
 /** Bytes waiting in a channel past which a frame is dropped (as tabs.ts). */
 const BUFFERED_MAX = 1 << 20;
 const KEEP_EVENTS = 100;
-/** How often a tab tells the tabs it is linked to which objects its boxes hold (decision 0062), in ms; and the most hashes it tells. */
+/** How often a tab tells the tabs it is linked to which objects its boxes hold (decision 0062), in ms (it tells at most `MAX_HELD` hashes, ascending). */
 const HELD_EVERY_MS = 2_000;
-const HELD_MAX = 1_000;
 /** How old the last word of a linked tab on what it holds may be and still count: two of its tellings and a second. */
 const HELD_FRESH_MS = 2 * HELD_EVERY_MS + 1_000;
 /**
@@ -131,7 +131,6 @@ export interface DoorState {
   events: string[];
 }
 
-type Line = { tab: { id: string; keeper: boolean } } | { roster: string[] } | { want: 'invites'; boxes: number } | { mesh: { contact: string; invites: string[] } } | { held: string[] };
 
 class Link {
   readonly s: LinkState = { other: null, via: 'pair', state: 'meeting', opened: null, sent: 0, received: 0, dropped: 0 };
@@ -180,7 +179,9 @@ class Link {
   }
 
   say(line: Line): void {
-    if (this.owner.readyState === 'open') this.owner.send(JSON.stringify(line));
+    // Its one text (decision 0067); a value out of bounds has none and is not sent.
+    const text = encodeLine(line);
+    if (text !== null && this.owner.readyState === 'open') this.owner.send(text);
   }
 
   send(f: Uint8Array): void {
@@ -375,7 +376,7 @@ export class Door {
     const keeping = this.state.phase === 'keeping';
     link.say({ tab: { id: this.state.tab, keeper: keeping } });
     // The roster to every new link, whose first line may have come before both its channels opened.
-    if (keeping) link.say({ roster: this.state.roster });
+    if (keeping) link.say({ roster: this.state.roster.slice(0, MAX_ROSTER) });
     if (link.s.via === 'kept') {
       // A tab came in: the door is kept for the next one, with a new driver (the SDK's session ended at the handover).
       this.doorMeeting?.start();
@@ -435,13 +436,10 @@ export class Door {
   }
 
   line(link: Link, text: string): void {
-    let l: Line;
-    try {
-      l = JSON.parse(text) as Line;
-    } catch {
-      return;
-    }
-    if ('tab' in l && typeof l.tab?.id === 'string' && /^[0-9a-f]{8}$/.test(l.tab.id)) {
+    // Only an owner line in its one text (decision 0067); anything else is ignored.
+    const l = decodeLine(text);
+    if (l === null) return;
+    if ('tab' in l) {
       link.s.other = l.tab.id;
       const p = this.pairs.get(l.tab.id);
       if (p) {
@@ -455,20 +453,20 @@ export class Door {
         this.tellRoster();
       }
       if (link.s.via === 'called') this.enter(link);
-    } else if ('roster' in l && Array.isArray(l.roster) && this.state.phase !== 'keeping') {
-      this.heardRoster(l.roster.filter((t): t is string => typeof t === 'string' && /^[0-9a-f]{8}$/.test(t)).slice(0, 16));
-    } else if ('want' in l && l.want === 'invites' && this.state.phase === 'keeping') {
+    } else if ('roster' in l && this.state.phase !== 'keeping') {
+      this.heardRoster(l.roster);
+    } else if ('want' in l && this.state.phase === 'keeping') {
       // Every tab's box 0 is its place's reachable box (decision 0062): the keeper's run answers, the
       // founding tab's or one that joined, once its box 0 is a member.
       this.asks.push(link);
       this.pump();
-    } else if ('held' in l && Array.isArray(l.held)) {
-      this.heldBy.set(link, { held: new Set(l.held.filter((h): h is string => typeof h === 'string' && /^[0-9a-f]{64}$/.test(h)).slice(0, HELD_MAX)), at: now() });
+    } else if ('held' in l) {
+      this.heldBy.set(link, { held: new Set(l.held), at: now() });
       this.weighReplication();
-    } else if ('mesh' in l && typeof l.mesh?.contact === 'string' && Array.isArray(l.mesh.invites) && this.state.mesh === 'joined' && !this.given) {
+    } else if ('mesh' in l && this.state.mesh === 'joined' && !this.given) {
       this.given = true;
       this.state.entry = 'given';
-      this.hooks.act({ kind: 'mesh', contact: l.mesh.contact, invites: l.mesh.invites.filter((x): x is string => typeof x === 'string').slice(0, 8) });
+      this.hooks.act({ kind: 'mesh', contact: l.mesh.contact, invites: l.mesh.invites });
       this.event('given the keeper’s contact and invites');
     }
     this.changed();
@@ -477,7 +475,7 @@ export class Door {
   /** Tells every linked tab which objects this tab's boxes hold, and weighs its replication. */
   private tellHeld(): void {
     if (this.state.mesh === null) return;
-    const held = this.hooks.held().slice(0, HELD_MAX);
+    const held = this.hooks.held().slice(0, MAX_HELD);
     for (const l of this.openLinks()) l.say({ held });
     this.weighReplication();
     this.changed();
@@ -513,7 +511,7 @@ export class Door {
   }
 
   private tellRoster(): void {
-    for (const l of this.openLinks()) l.say({ roster: this.state.roster });
+    for (const l of this.openLinks()) l.say({ roster: this.state.roster.slice(0, MAX_ROSTER) });
   }
 
   /** The keeper's roster: every tab in it that this one is not linked to is met in their pair room. */
@@ -547,7 +545,7 @@ export class Door {
   private enter(link: Link): void {
     if (this.state.mesh !== 'joined' || this.given || this.asked) return;
     this.asked = true;
-    link.say({ want: 'invites', boxes: this.hooks.boxes });
+    link.say({ want: 'invites', boxes: Math.min(this.hooks.boxes, MAX_INVITES) });
   }
 
   /** The keeper: the next tab's ask goes to its run when the last one was answered. */

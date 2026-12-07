@@ -197,6 +197,10 @@ impl Net {
             contact: None,
             own: Vec::new(),
             discovery: false,
+            http_out: None,
+            http_edge: None,
+            meeting: None,
+            meet: false,
         };
         let entropy = Counter(1000 * (i as u64 + 1) + self.now);
         let (host, effects) = Host::boot(
@@ -433,7 +437,10 @@ impl Net {
                     }
                 }
                 Effect::ProgramRouter(plan) => self.routers[i] = Some(plan),
-                Effect::Tunnel(_) | Effect::ListTunnels | Effect::Front(_) => {}
+                Effect::Tunnel(_)
+                | Effect::ListTunnels
+                | Effect::Front(_)
+                | Effect::StartDevice(_) => {}
                 Effect::ReplicaStart(spec) => {
                     // An image called `broken` does not resolve; every other one runs, and
                     // answers at its address once started.

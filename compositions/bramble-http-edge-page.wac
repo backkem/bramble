@@ -1,0 +1,33 @@
+// node-bramble-http-edge-page = wasmnet's netstack + bramble-http-fetch + bramble-http-edge: the
+// HTTP edge device of a tab (decision 0067, section 13.4), which the node that meets starts
+// through the fabric (`start-device edge`), as `brambled`'s node starts its
+// `bramble-http-edge-client`.
+//
+// The edge's `wasi:http/client` (with `wasi:http/types`) and `bramble:http/websocket` are
+// `bramble-http-fetch`'s, which hands each request whole to the host and each WebSocket's
+// messages: its two imports, `bramble:http-fetch/fetch` and `bramble:http-fetch/socket`, are left
+// to the host with `...`, and the page's binding serves them with the Worker's `fetch` and
+// `WebSocket`. No type of `wasi:http` crosses into JavaScript. Every other import is forwarded to
+// the host. The device exports the netstack's device side and the edge's `wasi:cli/run`, renamed
+// `app-bramble-http-edge`.
+package bramble:node-bramble-http-edge-page;
+
+let net = new wasmnet:netstack { ... };
+
+let fetch = new bramble:http-fetch {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    ...
+};
+
+let edge = new bramble:http-edge {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    "wasi:http/types@0.3.0": fetch["wasi:http/types@0.3.0"],
+    "wasi:http/client@0.3.0": fetch["wasi:http/client@0.3.0"],
+    "bramble:http/websocket@0.1.0": fetch["bramble:http/websocket@0.1.0"],
+    ...
+};
+
+export net["wasmnet:link/device@0.1.0"];
+export net["wasmnet:link/lifecycle@0.1.0"];
+export net["wasmnet:link/counters@0.1.0"];
+export edge["wasi:cli/run@0.3.0"] as "app-bramble-http-edge";

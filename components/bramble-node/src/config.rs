@@ -16,6 +16,10 @@
 //! | `outer` | this box's **outer address**: where its router's tunnel port is reached from other sites (a port forward of its home router, or a public address), `203.0.113.1:6081`. The box keeps an entry tunnel open for newcomers there once it is a member (decision 0019), publishes it in its reach record and may relay for members at other sites (decision 0025); needs `system` | none: the box is not reachable from other sites |
 //! | `contact` | a reachable box of the mesh, for a newcomer at another site: its node id in hex, `@`, its system address and link port, ` via ` and its outer address (`<node id>@[fd62:7261:6d00::1]:7000 via 203.0.113.1:6081`). The box adds a tunnel to that box's entry tunnel and dials it there (decision 0019), until its pair tunnel to that box is up (decision 0025); needs `system` | none |
 //! | `discovery` | `mdns`: the box says its node id, its links' port and its mesh (or that it is unclaimed) on its LAN and hears the other boxes that do, through `bramble:node/discovery`; it shows each box heard and dials those it has a reason to link to (`crate::lan`, decision 0054). `off`: it calls nothing of that interface | `off` |
+//! | `http-out` | where the layer 7 router's **out side** listens for the box's own devices (`crate::forward`, decision 0067): the node's address on its system segment, in the IPv4 link-local range that no router forwards, and a port (`169.254.1.1:3128`) | none: no out side |
+//! | `http-edge` | the box's **HTTP edge device** on its system segment (`169.254.1.3:3128`), which the node asks its fabric to start at its boot (`start-device edge`): the box's way out, to which allowed requests go; needs `http-out` | none: every allowed request is answered `502` |
+//! | `meeting` | the meeting device's address on the system segment and its relay's base URL (`169.254.1.2 https://relay.example`; plain `http:` only at a loopback host, a check's relay reached by a tab's `fetch`): the out side's one rule, that device to that scheme, host and port, every path; needs `http-out` | none: the out side refuses every request |
+//! | `meet` | `on`: this node meets for its place (decision 0067, section 12.2): at its boot it asks its fabric to start the place's meeting device and then its home router (`start-device meeting`, `start-device home`), as its embedder declared them; needs `meeting` and `outer` (the home router's outer address) | `off` |
 //!
 //! A key the node does not know is an error, so a typo is never silently ignored.
 //!
@@ -125,6 +129,16 @@ pub struct NodeConfig {
     pub own: Vec<IpAddr>,
     /// The box says itself on its LAN and hears the others (`discovery=mdns`, decision 0054).
     pub discovery: bool,
+    /// Where the layer 7 router's out side listens for the box's own devices: the node's address
+    /// on its system segment (decision 0067, section 13.4).
+    pub http_out: Option<std::net::SocketAddrV4>,
+    /// The box's HTTP edge device, which the node asks its fabric to start: the box's way out.
+    pub http_edge: Option<SocketAddr>,
+    /// The meeting device and its relay: the out side's one rule (decision 0067, section 13.5).
+    pub meeting: Option<crate::forward::Rule>,
+    /// This node meets for its place (decision 0067, section 12.2): it starts the place's
+    /// meeting device and home router through its fabric at its boot.
+    pub meet: bool,
 }
 
 impl NodeConfig {
@@ -336,9 +350,94 @@ impl NodeConfig {
                 Some(c)
             }
         };
+        let http_out = match keys.remove("http-out") {
+            None => None,
+            Some(v) => {
+                let at: std::net::SocketAddrV4 = v
+                    .parse()
+                    .ok()
+                    .filter(|a: &std::net::SocketAddrV4| a.ip().is_link_local() && a.port() != 0)
+                    .ok_or_else(|| {
+                        ConfigError::invalid(
+                            "http-out",
+                            &v,
+                            "the node's address on its system segment, in 169.254.0.0/16, and a port, like 169.254.1.1:3128",
+                        )
+                    })?;
+                Some(at)
+            }
+        };
+        let http_edge = match keys.remove("http-edge") {
+            None => None,
+            Some(v) => {
+                let at: SocketAddr = v
+                    .parse()
+                    .ok()
+                    .filter(|a: &SocketAddr| crate::forward::on_system_segment(a.ip()))
+                    .ok_or_else(|| {
+                        ConfigError::invalid(
+                            "http-edge",
+                            &v,
+                            "the HTTP edge device on the system segment, like 169.254.1.3:3128",
+                        )
+                    })?;
+                if http_out.is_none() {
+                    return Err(ConfigError::invalid(
+                        "http-edge",
+                        &v,
+                        "an out side: set `http-out`",
+                    ));
+                }
+                Some(at)
+            }
+        };
+        let meeting = match keys.remove("meeting") {
+            None => None,
+            Some(v) => {
+                let rule = crate::forward::Rule::parse(&v)
+                    .filter(|r| {
+                        crate::forward::on_system_segment(r.device)
+                            && r.prefix == "/"
+                            && crate::forward::relay_scheme_allowed(r.scheme, &r.host)
+                    })
+                    .ok_or_else(|| {
+                        ConfigError::invalid(
+                            "meeting",
+                            &v,
+                            "the meeting device's address and its relay's https URL (plain http only at a loopback host), like 169.254.1.2 https://relay.example",
+                        )
+                    })?;
+                if http_out.is_none() {
+                    return Err(ConfigError::invalid(
+                        "meeting",
+                        &v,
+                        "an out side: set `http-out`",
+                    ));
+                }
+                Some(rule)
+            }
+        };
+        let meet = match keys.remove("meet").as_deref() {
+            None | Some("off") => false,
+            Some("on") => {
+                if meeting.is_none() || outer.is_none() {
+                    return Err(ConfigError::invalid(
+                        "meet",
+                        "on",
+                        "the meeting's rule and the place's outer address: set `meeting` and `outer`",
+                    ));
+                }
+                true
+            }
+            Some(v) => return Err(ConfigError::invalid("meet", v, "`on` or `off`")),
+        };
         match keys.into_keys().next() {
             Some(key) => Err(ConfigError(format!("{key}: not a key of the node"))),
             None => Ok(NodeConfig {
+                http_out,
+                http_edge,
+                meeting,
+                meet,
                 listen,
                 peers,
                 low_power,
@@ -442,6 +541,10 @@ mod tests {
                 contact: None,
                 own: vec!["10.0.0.1".parse().unwrap()],
                 discovery: false,
+                http_out: None,
+                http_edge: None,
+                meeting: None,
+                meet: false,
             })
         );
         assert_eq!(
@@ -474,6 +577,10 @@ mod tests {
                 contact: None,
                 own: vec![],
                 discovery: false,
+                http_out: None,
+                http_edge: None,
+                meeting: None,
+                meet: false,
             })
         );
     }
@@ -502,6 +609,44 @@ mod tests {
         bramble_membership::SecretKey::from_bytes(&[3; 32])
             .node_id()
             .to_string()
+    }
+
+    #[test]
+    fn a_node_meets_with_its_rule_and_its_outer_address() {
+        let base = [
+            ("ipv4", "10.0.0.1/24"),
+            ("port1.ipv4", "169.254.1.1/24"),
+            ("app.bramble-node.net-transit", "fd00:1a::1:1/64"),
+            ("app.bramble-node.system", "[fd62:7261:6d00::1]:7000"),
+            ("app.bramble-node.http-out", "169.254.1.1:3128"),
+            (
+                "app.bramble-node.meeting",
+                "169.254.1.2 https://relay.example",
+            ),
+        ];
+        let with = |extra: &[(&'static str, &'static str)]| {
+            let mut all = base.to_vec();
+            all.extend_from_slice(extra);
+            NodeConfig::from_config(pairs(&all))
+        };
+        let on = [
+            ("app.bramble-node.outer", "198.18.0.1:6081"),
+            ("app.bramble-node.meet", "on"),
+        ];
+        assert!(with(&on).unwrap().meet);
+        assert!(!with(&on[..1]).unwrap().meet);
+        // Without its outer address, or without the rule, or a word that is not `on`: refused.
+        assert!(with(&[("app.bramble-node.meet", "on")]).is_err());
+        let mut no_rule = base[..5].to_vec();
+        no_rule.extend_from_slice(&on);
+        assert!(NodeConfig::from_config(pairs(&no_rule)).is_err());
+        assert!(
+            with(&[
+                ("app.bramble-node.outer", "198.18.0.1:6081"),
+                ("app.bramble-node.meet", "yes")
+            ])
+            .is_err()
+        );
     }
 
     #[test]

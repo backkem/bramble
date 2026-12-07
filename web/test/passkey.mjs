@@ -40,6 +40,7 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 
 import { serve } from '../scripts/serve.mjs';
+import { keep } from './children.mjs';
 
 const web = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const site = path.join(web, 'dist');
@@ -60,7 +61,7 @@ fs.mkdirSync(SHOTS, { recursive: true });
 
 // ---- the relay ----
 const relayLog = [];
-const relay = spawn(RELAY_BIN, ['--trust-proxy', 'loopback', '--ws-listen', relayUrl.replace('http://', ''), '--no-wt', '--doorbell'], { stdio: ['ignore', 'pipe', 'pipe'] });
+const relay = keep(spawn(RELAY_BIN, ['--trust-proxy', 'loopback', '--ws-listen', relayUrl.replace('http://', ''), '--no-wt', '--doorbell'], { stdio: ['ignore', 'pipe', 'pipe'] }));
 for (const s of [relay.stdout, relay.stderr]) s.on('data', (d) => relayLog.push(...String(d).split('\n').filter(Boolean)));
 {
   const end = performance.now() + 20_000;
@@ -492,7 +493,7 @@ const aWords = await a.evaluate(() => ({ control: document.getElementById('expan
 check(
   aWords.control === 'Mesh · 1 tab' && /three boxes in this tab, one place of the mesh/.test(aWords.sub) && ![aWords.sub, aWords.more, aWords.where, aWords.bar].some((t) => /cabin|cut the places/i.test(t)),
   'its control reads “Mesh · 1 tab”, and its words say the boxes are in this tab, one place of the mesh, with nothing of the cabin',
-  `(“${aWords.control}”; “${aWords.where.replace(/\s+/g, ' ')}”; “${aWords.bar}”)`,
+  `(“${aWords.control}”; “${aWords.where.replace(/\s+/g, ' ')}”; “${aWords.bar}”)${aWords.control === 'Mesh · 1 tab' ? '' : ` door ${JSON.stringify(await door(a))}`}`,
 );
 await a.evaluate(() => document.getElementById('mesh-dialog')?.close());
 await one.page.evaluate((id) => {

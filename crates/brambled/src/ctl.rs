@@ -257,16 +257,29 @@ pub(crate) fn enter(dir: &Path, key: &Path) -> Result<(), String> {
         .ok_or_else(|| format!("the box's id is not a node id: {id}"))?;
     let admission =
         bramble_owner::admission_text(&secret, node).map_err(|e| format!("the admission: {e}"))?;
+    let mut root = bramble_owner::signaller_root(&secret);
     drop(secret);
+    let root_text = bramble_owner::encode_root(&root);
+    root.fill(0);
+    std::hint::black_box(&root);
     writeln!(writer, "enter {admission}").map_err(|e| format!("typing enter: {e}"))?;
     let entered = answer("enter")?;
     println!("{entered}");
     let _ = writer.shutdown(std::net::Shutdown::Write);
-    if field(&entered, "mesh").is_some() {
-        Ok(())
-    } else {
-        Err("the box did not enter".to_owned())
+    if field(&entered, "mesh").is_none() {
+        return Err("the box did not enter".to_owned());
     }
+    // The signaller root, for the box's meeting device (decision 0067, section 1): only once
+    // the box entered, so that a refused key leaves nothing behind.
+    let file = crate::meet::root_file(dir);
+    crate::meet::write_root(&file, &root_text)
+        .map_err(|e| format!("writing {}: {e}", file.display()))?;
+    println!(
+        "signaller root written to {}: started with --meet, the box meets its key's other \
+         boxes and tabs at the relay",
+        file.display()
+    );
+    Ok(())
 }
 
 /// The owner secret in a key file, checked as [`enter`] says.

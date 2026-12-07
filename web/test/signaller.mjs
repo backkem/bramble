@@ -37,6 +37,7 @@ import { chromium } from 'playwright-core';
 
 import { linkSettings, policy } from '../scripts/policy.mjs';
 import { serve } from '../scripts/serve.mjs';
+import { keep } from './children.mjs';
 
 const web = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const site = path.join(web, 'dist');
@@ -60,7 +61,7 @@ const relayLog = [];
 /** Starts the relay with these flags besides the address and the doorbell; answers its `GET /v1/info`'s status and bytes. */
 async function startRelay(flags = []) {
   const args = ['--trust-proxy', 'loopback', '--ws-listen', listen, '--no-wt', '--doorbell', ...flags];
-  relay = spawn(RELAY_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+  relay = keep(spawn(RELAY_BIN, args, { stdio: ['ignore', 'pipe', 'pipe'] }));
   for (const s of [relay.stdout, relay.stderr]) s.on('data', (d) => relayLog.push(...String(d).split('\n').filter(Boolean)));
   const end = performance.now() + 20_000;
   while (performance.now() < end) {
@@ -89,12 +90,17 @@ const browser = await chromium.launch({ headless: true, ...(executablePath ? { e
 const viewport = { width: 1360, height: 1600 };
 
 let failed = 0;
+/** The last check made: where the check was when a page said an error. */
+let after = 'the start';
 const check = (ok, what, detail = '') => {
   console.log(`[${ok ? 'pass' : 'FAIL'}] ${what}${detail ? ` ${detail}` : ''}`);
   if (!ok) failed += 1;
+  after = what;
 };
 const t0 = performance.now();
 const wall = () => Math.round(performance.now() - t0);
+/** A page's error as kept: its text, the resource it names (a refused request's URL), when, and after which check. */
+const kept = (text, url = '') => `${text} [${url ? `${url}; ` : ''}${wall()} ms, after “${after}”]`;
 /** Each page's errors, by its name; `expected` drops the console lines a page is meant to cause (a relay down, a refusal). */
 const errors = {};
 const expected = {};
@@ -122,9 +128,9 @@ async function open(name, url, { clockAhead = 0, withoutRelay = false } = {}) {
   }, clockAhead);
   const page = await ctx.newPage();
   errors[name] = [];
-  page.on('pageerror', (e) => errors[name].push(e.message));
+  page.on('pageerror', (e) => errors[name].push(kept(e.message)));
   page.on('console', (m) => {
-    if (m.type() === 'error' && !(expected[name] ?? []).some((re) => re.test(m.text()))) errors[name].push(m.text());
+    if (m.type() === 'error' && !(expected[name] ?? []).some((re) => re.test(m.text()))) errors[name].push(kept(m.text(), m.location()?.url));
   });
   const loadAt = wall();
   const u = new URL(url);
@@ -391,7 +397,7 @@ await powPair.join.close();
 const plainCtx = await browser.newContext({ viewport });
 const plain = await plainCtx.newPage();
 errors.plain = [];
-plain.on('pageerror', (e) => errors.plain.push(e.message));
+plain.on('pageerror', (e) => errors.plain.push(kept(e.message)));
 const asked = [];
 plain.on('request', (r) => asked.push(new URL(r.url()).pathname));
 await plain.goto(base);

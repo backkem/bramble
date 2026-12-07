@@ -46,15 +46,9 @@ const CHECK: &[u8] = b"bramble-owner secret text\0";
 
 /// The text of `secret`.
 pub fn encode(secret: &OwnerSecret) -> String {
-    let mut body = [0u8; BODY];
-    body[0] = VERSION;
-    body[1..33].copy_from_slice(&secret.to_bytes());
-    let check = check(VERSION, &body[1..33]);
-    body[33..].copy_from_slice(&check);
-    let mut text = String::with_capacity(TEXT_LEN);
-    text.push_str(PREFIX);
-    text.push_str(&base32::encode(&body));
-    body.fill(0);
+    let mut raw = secret.to_bytes();
+    let text = encode_body(PREFIX, CHECK, &raw);
+    raw.fill(0);
     text
 }
 
@@ -67,24 +61,60 @@ pub fn decode(text: &str) -> Result<OwnerSecret, TextError> {
     if text.starts_with(LOCKED_PREFIX) {
         return Err(TextError::Locked);
     }
-    let encoded = text.strip_prefix(PREFIX).ok_or(TextError::NotASecret)?;
-    let mut bytes = base32::decode(encoded).ok_or(TextError::BadCharacters)?;
+    let mut raw = decode_body(text, PREFIX, CHECK).map_err(|e| match e {
+        BodyError::NotPrefixed => TextError::NotASecret,
+        BodyError::BadCharacters => TextError::BadCharacters,
+        BodyError::UnknownVersion => TextError::UnknownVersion,
+        BodyError::Length => TextError::Length,
+        BodyError::BadCheck => TextError::BadCheck,
+    })?;
+    let secret = OwnerSecret::from_bytes(&raw);
+    raw.fill(0);
+    Ok(secret)
+}
+
+/// Why a text is not of its kind: the reasons every text of this shape shares, in the order they
+/// are found.
+pub(crate) enum BodyError {
+    NotPrefixed,
+    BadCharacters,
+    UnknownVersion,
+    Length,
+    BadCheck,
+}
+
+/// `prefix`, then base32 over the version, `bytes` and their check under `domain`.
+pub(crate) fn encode_body(prefix: &str, domain: &[u8], bytes: &[u8; 32]) -> String {
+    let mut body = [0u8; BODY];
+    body[0] = VERSION;
+    body[1..33].copy_from_slice(bytes);
+    let check = check(domain, VERSION, bytes);
+    body[33..].copy_from_slice(&check);
+    let mut text = String::with_capacity(prefix.len() + 60);
+    text.push_str(prefix);
+    text.push_str(&base32::encode(&body));
+    body.fill(0);
+    text
+}
+
+/// The 32 bytes of a text that [`encode_body`] wrote with `prefix` and `domain`, or why not.
+pub(crate) fn decode_body(text: &str, prefix: &str, domain: &[u8]) -> Result<[u8; 32], BodyError> {
+    let encoded = text.strip_prefix(prefix).ok_or(BodyError::NotPrefixed)?;
+    let mut bytes = base32::decode(encoded).ok_or(BodyError::BadCharacters)?;
     let result = match bytes.as_slice() {
-        [] => Err(TextError::Length),
-        [version, ..] if *version != VERSION => Err(TextError::UnknownVersion),
+        [] => Err(BodyError::Length),
+        [version, ..] if *version != VERSION => Err(BodyError::UnknownVersion),
         body => match <&[u8; BODY]>::try_from(body) {
-            Err(_) => Err(TextError::Length),
+            Err(_) => Err(BodyError::Length),
             Ok(body) => {
                 let (head, given) = body.split_at(33);
-                let secret = &head[1..];
-                if check(VERSION, secret) == given {
-                    let mut raw = [0u8; 32];
-                    raw.copy_from_slice(secret);
-                    let secret = OwnerSecret::from_bytes(&raw);
-                    raw.fill(0);
-                    Ok(secret)
+                let mut raw = [0u8; 32];
+                raw.copy_from_slice(&head[1..]);
+                if check(domain, VERSION, &raw) == given {
+                    Ok(raw)
                 } else {
-                    Err(TextError::BadCheck)
+                    raw.fill(0);
+                    Err(BodyError::BadCheck)
                 }
             }
         },
@@ -93,11 +123,11 @@ pub fn decode(text: &str) -> Result<OwnerSecret, TextError> {
     result
 }
 
-fn check(version: u8, secret: &[u8]) -> [u8; 4] {
+fn check(domain: &[u8], version: u8, bytes: &[u8]) -> [u8; 4] {
     let digest = Sha256::new()
-        .chain_update(CHECK)
+        .chain_update(domain)
         .chain_update([version])
-        .chain_update(secret)
+        .chain_update(bytes)
         .finalize();
     let mut out = [0u8; 4];
     out.copy_from_slice(&digest[..4]);

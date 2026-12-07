@@ -19,6 +19,7 @@ import { PasskeyError, PasskeyRoot, registerPasskey } from '@siggy/client';
 import { Door, type DoorHooks, type DoorState } from './door.js';
 import { Owner, PRF_INPUT, UnreadableResult, resultBytes } from './owner.js';
 import { signallerSettings } from './signaller.js';
+import { replicationWords, starvedWords } from './mark.js';
 
 /** The owner secret of a passkey: made first if `make`, then evaluated under Bramble's own PRF input. */
 export async function passkeyOwner(make: boolean): Promise<Owner> {
@@ -203,26 +204,6 @@ export class Login {
     this.view.line.textContent = `This tab is ${d.tab} and ${doing(d)}; ${open.length} other ${open.length === 1 ? 'tab' : 'tabs'} linked${d.pairs.length ? `, meeting ${d.pairs.length} more` : ''}${d.mesh ? `; its boxes ${d.mesh === 'founder' ? 'were the first here' : 'joined the tabs here'}${d.demoted ? ' (another tab was found keeping the door: this one joined it)' : ''}` : ''}; frames out ${sent}, in ${received}${others ? `; ${others}` : ''}.${closing(d)}${d.door?.problem ? ` ${d.door.problem}` : ''}`;
     this.view.note.textContent = `The tabs meet through the relay at ${this.door.relay}, sealed end to end, and leave it once linked. Its operator sees the same door each time a tab of this key expands, from whichever address and on whichever day, so it can tell that those tabs belong together; each pair of tabs meets in a room new each time. It never learns the key or anything the tabs say.`;
   }
-}
-
-/** The replication indicator's words (decision 0062): its mark, and what it means in full. */
-export function replicationWords(d: DoorState): { mark: string; detail: string } | null {
-  const r = d.replication;
-  if (!r) return null;
-  const objects = (n: number) => `${n} ${n === 1 ? 'object' : 'objects'}`;
-  if (r.state === 'replicated') return { mark: 'replicated', detail: `Every object this tab holds (${objects(r.mine)}) has a copy in another open tab: closing it takes nothing with it.` };
-  const why =
-    r.why === 'alone'
-      ? 'no other tab of this key is open; once one is, copies usually follow within seconds of its link'
-      : r.why === 'closed'
-        ? 'a tab that held copies closed; its share moves to another tab within seconds if it said it was leaving, or about 15 s after it went silent'
-        : 'the copies are on their way, usually within seconds';
-  return { mark: `replication starved: ${objects(r.only)} only in this tab`, detail: `${starvedWords(r.only)} (${r.mine} held in all): ${why}.` };
-}
-
-/** What closing a starved tab loses, in the page's words (decision 0064). */
-export function starvedWords(only: number): string {
-  return `${only} ${only === 1 ? 'object is' : 'objects are'} only in this tab; closing now loses ${only === 1 ? 'it' : 'them'}`;
 }
 
 /** The indicator's detail, as a sentence of the line. */

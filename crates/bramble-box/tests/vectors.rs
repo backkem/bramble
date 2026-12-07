@@ -2,7 +2,7 @@
 //! make. Another host that writes a box's config itself (the page, until it reads this crate)
 //! is checked against these files. `BRAMBLE_BLESS=1` writes them anew.
 
-use bramble_box::{Apps, Parts, Place, Reach, images, wiring};
+use bramble_box::{Apps, Ground, Meet, Parts, Place, Reach, Uplink, WayOut, images, wiring};
 
 /// The box `brambled --box 2` makes: every box on one LAN, its own switch `sw` with the node
 /// on port 0 and the router on port 1, discovery on (decision 0057).
@@ -14,6 +14,7 @@ fn brambled_box_2() -> (Place, Parts) {
             lan: "sw".into(),
             node_port: 0,
             router_port: Some(1),
+            home_port: None,
             latency: 1_000,
         },
         Parts {
@@ -38,6 +39,7 @@ fn site_home_host_2() -> (Place, Parts) {
             lan: "lan0".into(),
             node_port: 2,
             router_port: Some(3),
+            home_port: None,
             latency: 500_000,
         },
         Parts {
@@ -56,6 +58,9 @@ fn site_home_host_2() -> (Place, Parts) {
             ),
             discovery: false,
             peers: Vec::new(),
+            out: None,
+            uplink: None,
+            meet: None,
         },
     )
 }
@@ -76,6 +81,52 @@ fn joined_place_reachable() -> (Place, Parts) {
                   @[fd62:7261:6d00::4]:7000 via 203.0.113.3:6081"
             .into(),
     };
+    (place, parts)
+}
+
+/// The box `brambled --box 1 --meet https://relay.example` makes (decision 0067, section 11.9):
+/// a way out to every public address, its router's uplink the default route beside the place's
+/// home router, which carries the key's shared Internet; its meeting device and home router on
+/// a ground drawn from fixed bytes.
+fn brambled_box_1_meets() -> (Place, Parts) {
+    let (mut place, mut parts) = brambled_box_2();
+    place.index = 0;
+    place.host = 1;
+    place.home_port = Some(2);
+    parts.home_router = true;
+    parts.out = Some(WayOut {
+        edge: Some(("bramble-http-edge-client".into(), Vec::new())),
+        relay: Some("https://relay.example".into()),
+    });
+    parts.uplink = Some(Uplink::default());
+    parts.meet = Some(Ground::draw([1, 2, 3, 4, 0xa5, 6, 7, 8]).meet(Vec::new()));
+    (place, parts)
+}
+
+/// The first box of a tab that expanded, as the page makes it (decision 0067, section 13.4): one
+/// place, its node meeting for it through the devices the page serves (the meeting image without
+/// peers, `bramble-meeting`, and the HTTP edge device whose requests the page makes,
+/// `bramble-http-edge-page`), no layer 4 way out, its home router on the LAN switch's port the
+/// page's home router had, on a ground drawn from fixed bytes.
+fn tab_box_0_meets() -> (Place, Parts) {
+    let (mut place, mut parts) = site_home_host_2();
+    place.index = 0;
+    place.host = 1;
+    place.node_port = 0;
+    place.router_port = Some(1);
+    place.home_port = Some(6);
+    parts.front = Some("lan0:12".into());
+    parts.reach = Reach::Lan;
+    parts.out = Some(WayOut {
+        edge: Some(("bramble-http-edge-page".into(), Vec::new())),
+        relay: Some("https://relay.example".into()),
+    });
+    let ground = Ground::draw([1, 2, 3, 4, 0xa5, 6, 7, 8]);
+    parts.meet = Some(Meet {
+        image: ("bramble-meeting".into(), Vec::new()),
+        outer: ground.outer.to_string(),
+        mac: ground.mac_text(),
+    });
     (place, parts)
 }
 
@@ -112,6 +163,8 @@ fn the_boxes_hosts_make() {
         ("brambled-box-2", brambled_box_2()),
         ("site-home-host-2", site_home_host_2()),
         ("joined-place-reachable", joined_place_reachable()),
+        ("brambled-box-1-meets", brambled_box_1_meets()),
+        ("tab-box-0-meets", tab_box_0_meets()),
     ] {
         let got = text(&place, &parts);
         let file = dir.join(format!("{name}.txt"));

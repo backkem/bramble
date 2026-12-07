@@ -37,15 +37,19 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use wasmnet_disk::{BATCH, DURABLE, ORDERED, STORE};
-use wasmnet_host::sim::ext::{DeviceExt, DeviceSetup, NetworkExtension};
+use wasmnet_host::sim::ext::{DeviceExt, DeviceSetup, ExtOption, NetworkExtension};
 use wasmnet_host::sim::value::Value;
 use wasmnet_host::sim::{ImportServer, Interface, Served};
 
 /// The prefix of a file being written: never a valid name, so never listed.
 const TEMPORARY: &str = "~";
 
-/// Serves the node's disk imports from directories under one directory. No other device of
-/// the box (its router, a replica) is served: a replica that imported a disk would not start.
+/// Serves the node's disk imports from directories under one directory, and a device of the
+/// box's own that declares disks of its own (`disk.specs`, the fabric's `@disk`; decision 0067:
+/// the meeting device's `meeting`) those disks alone, from the same directory. The node may open
+/// any disk but those ([`bramble_box::MEETING_DISK`]): the signaller root never reaches it. No
+/// other device of the box (its router, a replica) is served: a replica that imported a disk
+/// would not start.
 pub(crate) struct Files {
     dir: PathBuf,
     /// The node device's name.
@@ -59,18 +63,55 @@ impl Files {
     }
 }
 
+/// The disks a device declared (`disk.specs`): their names. Quotas and durability are wasmnet's
+/// disks', not the files'; an initial image is refused (a box's disks start as its directory).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Declared(Vec<String>);
+
+fn declared(v: &Value) -> Result<Declared, String> {
+    let Value::List(items) = v else {
+        return Err("disk.specs: a list of disks".to_owned());
+    };
+    let mut names = Vec::new();
+    for item in items {
+        let Value::Record(fields) = item else {
+            return Err("disk.specs: a disk is {name}".to_owned());
+        };
+        let mut name = None;
+        for (k, v) in fields {
+            match (k.as_str(), v) {
+                ("name", Value::Str(n)) if valid(n) => name = Some(n.clone()),
+                ("quota" | "durability", _) | (_, Value::None) => {}
+                (k, _) => return Err(format!("disk.specs: `{k}` is not taken here")),
+            }
+        }
+        names.push(name.ok_or("disk.specs: a disk needs a name a file may have")?);
+    }
+    Ok(Declared(names))
+}
+
 impl NetworkExtension for Files {
     fn device_setup(&mut self, setup: &DeviceSetup<'_>, ext: &mut DeviceExt) {
-        if setup.name != self.node {
-            return;
-        }
+        let only = if setup.name == self.node {
+            Only::AllBut(bramble_box::MEETING_DISK)
+        } else {
+            match setup.options.ext.get::<Declared>() {
+                Some(Declared(names)) if !names.is_empty() => Only::These(names.clone()),
+                _ => return,
+            }
+        };
         let server: Arc<dyn ImportServer> = Arc::new(Server {
             dir: self.dir.clone(),
+            only,
             buckets: Mutex::default(),
         });
         for interface in [STORE, BATCH, ORDERED, DURABLE] {
             ext.serve(interface, Arc::clone(&server));
         }
+    }
+
+    fn options(&self) -> Vec<ExtOption> {
+        vec![ExtOption::new("disk.specs", declared)]
     }
 
     fn interfaces(&self) -> Vec<Interface> {
@@ -96,9 +137,27 @@ impl NetworkExtension for Files {
     }
 }
 
+/// The disks a device may open.
+enum Only {
+    /// Every one but this (the node).
+    AllBut(&'static str),
+    /// These (a device of the box's own, what it declared).
+    These(Vec<String>),
+}
+
+impl Only {
+    fn allows(&self, name: &str) -> bool {
+        match self {
+            Only::AllBut(not) => name != *not,
+            Only::These(names) => names.iter().any(|n| n == name),
+        }
+    }
+}
+
 /// One device's disks.
 struct Server {
     dir: PathBuf,
+    only: Only,
     /// Open buckets by handle: their directories (`None` once dropped).
     buckets: Mutex<Vec<Option<PathBuf>>>,
 }
@@ -152,6 +211,11 @@ impl Server {
                 let name = text(&a, 0)?;
                 if !valid(&name) {
                     return Err(Failure::Io(format!("no disk may be called {name:?}")));
+                }
+                if !self.only.allows(&name) {
+                    return Err(Failure::Io(format!(
+                        "the disk {name:?} is not this device's"
+                    )));
                 }
                 let dir = self.dir.join(&name);
                 if !dir.is_dir() {
@@ -468,6 +532,7 @@ mod tests {
         fs::write(disk.join("log-0000000000000001"), b"whole").expect("a file");
         let server = Server {
             dir: dir.clone(),
+            only: Only::AllBut(bramble_box::MEETING_DISK),
             buckets: Mutex::default(),
         };
         let opened = server.serve("open", vec![Value::Str("state".to_owned())]);
@@ -477,6 +542,46 @@ mod tests {
             .filter_map(|e| e.ok()?.file_name().into_string().ok())
             .collect();
         assert_eq!(left, ["log-0000000000000001"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The node opens no disk of the meeting device's, and the meeting device none but its own:
+    /// the signaller root is the meeting device's file alone.
+    #[test]
+    fn a_device_opens_only_its_own_disks() {
+        let dir = std::env::temp_dir().join(format!("brambled-only-{}", std::process::id()));
+        fs::create_dir_all(&dir).expect("a directory");
+        let open = |only: Only, name: &str| {
+            let server = Server {
+                dir: dir.clone(),
+                only,
+                buckets: Mutex::default(),
+            };
+            server
+                .serve("open", vec![Value::Str(name.to_owned())])
+                .is_ok()
+        };
+        let node = || Only::AllBut(bramble_box::MEETING_DISK);
+        let meeting = || Only::These(vec![bramble_box::MEETING_DISK.to_owned()]);
+        assert!(open(node(), "state"));
+        assert!(!open(node(), "meeting"));
+        assert!(open(meeting(), "meeting"));
+        assert!(!open(meeting(), "state"));
+        // What a device declares: names a file may have, no image.
+        let disk = |fields: Vec<(&str, Value)>| Value::List(vec![Value::record(fields)]);
+        assert_eq!(
+            declared(&disk(vec![("name", Value::Str("meeting".into()))])),
+            Ok(Declared(vec!["meeting".into()]))
+        );
+        assert!(declared(&disk(vec![("name", Value::Str("../x".into()))])).is_err());
+        assert!(
+            declared(&disk(vec![
+                ("name", Value::Str("meeting".into())),
+                ("initial", Value::Bytes(vec![1]))
+            ]))
+            .is_err()
+        );
+        assert!(declared(&Value::Str("meeting".into())).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

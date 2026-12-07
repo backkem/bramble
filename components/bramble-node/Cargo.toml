@@ -48,6 +48,9 @@ karyon-wasi.workspace = true
 async-trait.workspace = true
 # Channels between the node's tasks.
 tokio.workspace = true
+# Requests, answers and WebSocket frames of the layer 7 router's out side (`src/forward.rs`):
+# the codec the requesting device's adapter and the HTTP edge device share (decision 0067).
+bramble-http-wire.workspace = true
 # Request heads of the store interface (`src/http.rs`).
 httparse.workspace = true
 # Who signed a request to the store interface, and what they may do (decision 0052).

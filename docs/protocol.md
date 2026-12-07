@@ -1582,6 +1582,124 @@ On the node's `ingress` address, HTTP/1.1, one request per connection.
 - Limits: 64 client connections (`503` past it), heads of 8 KiB and 32 fields, 10 s for a head,
   30 s for a body, 30 s without progress while an answer is relayed.
 
+### Layer 7 out: the router's out side (decision 0067, stage b1.5)
+
+The node's forward proxy for the box's own devices (`bramble-node`'s `forward`, config
+`http-out`). Requests and answers are HTTP/1.1 as `bramble-http-wire` reads and writes them, the
+one codec of the requesting device's adapter (`bramble-http-out`), the out side and the HTTP edge
+device.
+
+**Who may ask.** The out side listens on the node's address on its **system segment**,
+`169.254.1.1:3128`, and nowhere else. The segment's IPv4 range, `169.254.1.0/24`, is link-local
+(RFC 3927): no router forwards it, and the box's router has no IPv4 address on its system port,
+so a packet from the box's LAN or from another place cannot reach it: in the scenario a LAN
+host routed through the box's router gets `RemoteUnreachable` from the router. On the node's
+system address (`fd62:7261:6d00::<i+1>`), which the box's router does route, nothing listens on
+3128: in the scenario a LAN host's connection there is never answered (it times out), and from
+another place the box's router drops it at its tunnel's filter before it reaches the node. A connection whose source is
+not in `169.254.0.0/16` is answered `403` with `bramble-refused: not on the system segment`. Its
+requests are unsigned: R6's rule, callable by the box's own devices only. `scenarios --test
+meeting` shows a request from the LAN and one from another place not answered, and the drop at
+the box's router.
+
+**A request out.** One per connection, in absolute form (`GET https://relay.example/v1/info
+HTTP/1.1`, also for an `https:` URL), or a WebSocket's handshake in absolute form (`Upgrade:
+websocket`, version 13, a key of 16 bytes). The rules are an allow-list of entries, each a
+requesting device (its address on the segment), a scheme, a host and port, and a path prefix;
+empty by default. Config `meeting` (`169.254.1.2 https://relay.example`) gives the one rule of
+R11: the meeting device to its relay, every path. A request no rule names is answered `403` with
+`bramble-refused: not allowed`. An allowed one goes to the box's HTTP edge device (config
+`http-edge`, `169.254.1.3:3128`), still in absolute form, with `Host`, `Content-Length`,
+`Transfer-Encoding`, `Connection` and what it names, `Keep-Alive`, `Proxy-Connection`,
+`Proxy-Authorization`, `TE`, `Trailer`, `Upgrade` and `Expect` left out; a box with no edge device
+answers `502`. The answer is read whole and written back with its own `Content-Length` and
+`Connection: close`, without its framing fields, the fields of its connection, and **every
+`bramble-refused`**: a device hears that field only from its own box.
+
+**A WebSocket** is opened hop by hop: the handshake goes on with a key of the node's and the
+device's subprotocols, the edge's `101` is checked against that key, and the device gets a `101`
+for its own key with the subprotocol chosen. A handshake the edge does not accept is answered as
+a request's. Then messages go both ways one at a time, each read only once the last is written;
+the device's frames are masked, the node's to the edge masked anew; a ping is answered on its
+hop; a close from either end is sent to both, with its code, and ends the WebSocket.
+
+| what | bound | past it |
+|---|---|---|
+| exchanges at once, WebSockets included | 16 | `503`, closed |
+| a request head | 8 KiB, 64 fields | `400`, closed |
+| a request body (`Content-Length`; a transfer coding or `CONNECT` is `501`) | 64 KiB | `413` before it is read |
+| an answer's head; its body, read whole | 8 KiB, 64 fields; 1 MiB | `502` |
+| a WebSocket message, either way | 64 KiB | closed both ways with `1009` |
+| a request from its first byte; an answer from the request's end | 10 s; 30 s | `408`; `504` |
+| a WebSocket with nothing either way | 120 s | closed both ways with `1001` |
+
+**Lines.** On the node's journal, one per request out, never a path, a query, a field or a body:
+`http-out device=<a> method=<m> target=<scheme>://<host>:<port> status=<n> bytes=<in>/<out>
+ms=<n>`, or `refused=<words>`, or `status=<n> reason=<words>` for an answer of the out side's own;
+`ws-out device=<a> target=... status=<n>` when a handshake is answered, and `ws-out device=<a>
+target=... closed=<code> messages=<in>/<out>` when it ends.
+
+**The meeting device's endpoints** (decision 0067, sections 12.2 and 11.12). A request for the
+out side itself, in origin form or with `169.254.1.1:3128` as its authority, under the same
+conditions as a request out (from the system segment only; from anywhere else the connection is
+refused `403` before a byte is read):
+
+- `GET /contact`: `200`, `text/plain`, the node's contact as config `contact` writes one
+  (`<node id>@[<system address>]:<port> via <outer address>`), or `404` if the box has no system
+  and outer address.
+- `POST /contact` with a contact's text as its body (at most 512 bytes): the node's `contact
+  <text>` command, as typed by the owner (decision 0059), answered `202`; `400` for a body that
+  is not a contact's canonical text.
+- `GET /held` (**a stopgap**, section 11.12): `200`, `text/plain`, the objects this box holds on
+  its disk, one hash of 64 lower-case hex digits per line, ascending, at most 1,000 (the first of
+  them: a box that holds more says fewer, an undercount); empty when it holds none. Not
+  journalled: the meeting asks every 2 s. It lets a box that is a place of one box (`brambled`,
+  whose meeting device is given `app.bramble-meeting.held=node`) say in its `held` line what its
+  place holds, as a tab's page writes it to the meeting's disk. It ends when the store's holders
+  confirm each other and the node says itself whether a copy is held at another place (section
+  11.11).
+- Anything else: `404`. These are all the power the endpoints give: the node's contact line, the
+  one command, and the list of what the box holds. The first two are journalled `node-contact
+  device=<a> asked=<read|write> status=<n>`, never the text.
+
+**The HTTP edge device** (`bramble-http-edge`, `x<i>`) is started by the node at its boot through
+`bramble:node/fabric`'s `start-device edge`, as the box's embedder declared it (fabric config
+`device.edge`, written by `bramble-box`), only on a box with `http-edge`. It listens on
+`app.bramble-http-edge.listen`, reads each request with the same codec, makes it through its two
+imports (`wasi:http/client`, `bramble:http/websocket`), and writes the answer back whole; an
+import's `forbidden` (a refusal by whoever serves it) is `403` with `bramble-refused`, which the
+node strips; a failure is `502`. It holds no rules, lines or bounds of its own.
+
+**The place's two devices** (stage b1.5, second slice): a node with `meet=on` starts, at its boot,
+`start-device meeting` and then `start-device home`, as its embedder declared them (`bramble-box`'s
+`Meet`): the meeting device `m<i>` at `169.254.1.2` with its own disk `meeting` (key
+`signaller-root`, the root's text, put there by its host; the node never sees it), and the home
+router `h<i>` (port 0 `10.0.0.254/24` on the LAN, port 1 cabled to `m<i>`'s port 1 at the place's
+outer address in `198.18.0.0/15`, translating, UDP 6081 forwarded to the box's router). A
+declaration's words: `<key>=<value>` (the value `%XX`-escaped), `@<port>=<device>[:<port>]` (a
+cable), `@disk=<name>` (a disk). The meeting device reads its disk again each second until it
+holds a root. Nothing of this crosses a wire of its own: what the place says to other places is
+the link's, below.
+
+**On `brambled`** (`--meet`, stage b1.5, fifth slice): the box's router has the uplink and the
+home router both. Its IPv4 routes are then `198.18.0.0/15 via 10.0.0.254` (the fabric's
+`ipv4-gateway-to`), `default via 10.255.255.2` (the uplink, which also takes the host's loopback
+at its inside address `198.51.100.1` when the grant names it), and the system segment's `/32`s;
+the meeting device's gateway is the router (`169.254.1.254`). The box's switch takes the node on
+port 0, the router on port 1, the peer hosts' edges after, and the home router on its last port
+(`bramble_box::Place::home_port`). The place's outer address and the home router's MAC are
+the box's **ground**, a file `<dir>/ground` of three lines, each ended by a line feed:
+
+```text
+bramble-ground 1
+outer=<a.b.c.d>          in 198.18.0.0/15, not 198.18.0.0, not 198.19.255.255
+mac=02:xx:xx:xx:xx:00    lower-case hex
+```
+
+one text per ground (`bramble_box::Ground::from_text` refuses any other), drawn once from eight
+random bytes (`Ground::draw`: the outer address from the first four, the MAC's middle four from
+the rest) and kept.
+
 ## Visitors: the front
 
 How a device on a site's LAN that is not a member reaches the apps (decisions 0023 and 0030).
@@ -1681,3 +1799,110 @@ The node follows `front-named` through `front-events` and prints `front-named ap
 `mac`, `names`), `front-release` (`site`, `holder`), `front-failed`, `front-claim` and
 `front-unclaim` (`written=yes|no`: the map took this box's claim, or its deletion; decision
 0035).
+
+## Places of one key: the door and the owner channel
+
+Nothing here travels on links between nodes. These are the words between **places** of one
+owner key, each a linked tab of the page or a `brambled` box started with `--meet`, which find
+each other through the signaller and link over WebRTC (decisions 0061, 0064 and 0067). A page
+and a box speak them alike: the page in `web/src/door.ts` and `web/src/lines.ts`, the box in
+`bramble-door` and `bramble-carrier`.
+
+### Rooms
+
+Every room is the signaller's `pk` room derived from the key's **signaller root** (above, "Owner
+secret text"; siggy's `specs/passkey-keys.md`), under the application `bramble-tabs`, generation
+0:
+
+| Room | Label | Roles |
+|---|---|---|
+| the **door** | `bramble-tabs/home/door` (siggy's `homeLabel`) | the **keeper** waits there as responder, on the relay's doorbell; every other place calls in as initiator |
+| a **pair room** | `bramble-tabs/pair/<a>/<b>` (siggy's `pairRoom` of the two names) | the name first in byte order is the initiator |
+
+A place's **name** is 4 random bytes drawn when it starts (a tab at each load, a box at each
+start), written as 8 lower-case hex digits. A box holds the root as a **signaller root text**
+(`BRAMBLE-SIGNALLER-ROOT:`, the owner secret text's shape under its own prefix and check domain
+`"bramble-owner signaller root text"`; vectors in `crates/bramble-owner/tests/vectors/root.txt`),
+written by the owner's tool (`brambled ctl <dir> enter`) to `<dir>/meeting/signaller-root`, one line
+and a line feed, readable by its owner only, once the box entered; never typed to a node. That
+file is the key `signaller-root` of the meeting device's disk `meeting`, which `brambled` serves
+from `<dir>/meeting/` to that device alone.
+
+### The door's rules
+
+- A place that starts **calls in** at the door for 5 s, ringing up to twice. Answered, it waits for
+  the link (and calls again if none came within 75 s); heard by nobody, it **keeps the door**.
+- The keeper never rings. After each link through the door it waits at the door again at once.
+- A keeper with no link **checks** the door twice, at random moments 2 to 16 s after it took it:
+  it leaves the door for a call of 4 s. Answered by another keeper, it becomes that keeper's
+  caller (it joins the other's mesh: a tab starts its run again, a box types `contact`).
+- The keeper keeps the **roster**: its own name, then each place in the order it came in, at most
+  16; it sends the roster over every link whenever it changes.
+- A place that hears a roster meets every place of it it is not linked to in their pair room; a
+  meeting that gives no link within 90 s is given up until the next roster.
+- When the keeper's link closes, the first place of the roster still there (the place itself, or
+  one it is linked to) keeps the door at once; the others do nothing.
+- Capabilities are minted for each meeting from the room's key, valid an hour.
+
+### The link
+
+One connection per meeting, made by the signaller's session, with three negotiated channels:
+
+| Channel | Id | Label | Kind |
+|---|---|---|---|
+| the signaller's | 0 | `siggy-signaling` | ordered, reliable (siggy's spec, §14) |
+| the **owner channel** | 1 | `owner` | ordered, reliable: the owner lines, one a message |
+| frames | 2 | `frames` | unordered, never retransmitted: one Ethernet frame a message, as on a cable |
+
+Each place's network has one edge at its Internet (0058): a frame handed out there goes over the
+link that leads to its destination MAC (learnt from the source MACs of the frames each link
+brought), and a broadcast or an unknown destination over every link. A frame that came in over a
+link goes to the place's own network only, never to another link. Both ends take messages of up
+to 256 KiB.
+
+**A box's end** (`bramble-peers`, decision 0067, section 11.8) is standard WebRTC over UDP: one
+socket per link at the meeting device's address, ICE, DTLS, SCTP. Its description carries no
+candidates; each is trickled after it, and an empty one ends them, as a browser does. Its
+candidates are the socket's own address when ICE takes it (never the link-local address of a
+box's system segment) and its server-reflexive addresses: to each server `app.bramble-peers.stun`
+names (comma-separated, `<address>:<port>` or `<name>:<port>`, a name looked up through the
+device's netstack), all at once, one STUN Binding request (RFC 8489, a bare header with a random
+transaction id, no attributes, the same id for every server of the link) sent at 0, 0.5, 1.5 and
+3.5 s until a success from that server's address answers it with an XOR-MAPPED-ADDRESS (or a
+MAPPED-ADDRESS); after the fourth unanswered try the link does without that server. Each distinct
+address answered is one candidate, trickled as it comes; the candidates end once every server
+answered or was given up. On `brambled` the servers are the one `--stun` names, if any, and the
+box router's uplink, which answers Binding requests itself (12.2a; decision 0067, section
+11.10).
+
+**The machine's loopback** (section 11.12). A box whose host grants the machine's loopback reaches
+it at the inside address `198.51.100.1`, and its meeting device is given
+`app.bramble-peers.loopback=198.51.100.1`. Then a candidate it offers at that address is written
+`127.0.0.1` (where a browser or another box on the machine sends), and a candidate it hears at
+`127.0.0.1` is taken as `198.51.100.1`; nothing else is rewritten, and without the setting nothing
+is. A browser's own host candidate is an mDNS name, which a box drops: the box learns the
+browser's address from its first check (peer-reflexive).
+
+### Owner lines
+
+One JSON object per message, in exactly the text the page's `JSON.stringify` writes for it: keys
+in the order below, no white space, no escapes. Strings hold printable ASCII only (`0x20` to
+`0x7e`), without `"` and `\`. A text that is not exactly the text of some line is refused, and a
+place ignores a line it refuses; a line never ends a link. The channel is the version: these are
+version 1 of channel id 1.
+
+| Line | Text | Bounds | Sent |
+|---|---|---|---|
+| tab | `{"tab":{"id":"<name>","keeper":<true\|false>}}` | | first, by both ends of every link |
+| roster | `{"roster":["<name>",…]}` | 1 to 16 names, none twice | by the keeper |
+| want | `{"want":"invites","boxes":<n>}` | `n` 0 to 8, decimal, no leading zero | by a place that joined, once, to the keeper it called |
+| mesh | `{"mesh":{"contact":"<contact>","invites":["<invite>",…]}}` | a contact of 1 to 256 characters (config `contact`'s text), 0 to 8 invites of 1 to 4,096, none twice | by the keeper, in answer to `want`: its reachable box's contact |
+| held | `{"held":["<hash>",…]}` | 0 to 1,000 hashes of 64 lower-case hex digits, strictly ascending | by every place every 2 s: the objects its boxes that are on and members hold (decision 0062) |
+
+The longest line is a full `held`, 67,010 bytes. A place that gets `mesh` gives its reachable box
+the contact (a tab as config when its run starts, a box by `contact <text>` at run time); since
+decision 0064 every place's boxes are entered by the key and ask for no invites (`boxes` 0).
+
+Vectors: `crates/bramble-door/tests/vectors/` (`lines.txt`, each line after a name; `refused.txt`,
+each refused text after its reason), which the page's lines are checked against
+(`web/test/door.mjs`).

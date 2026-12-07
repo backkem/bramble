@@ -25,6 +25,9 @@ const CASES = [
   { file: 'site-home-host-2.txt', i: 1, node0: '01'.repeat(32), reach: undefined },
   // Index 0, host 1 at home, given the contact of another tab's box 0 (32 bytes of 0x02).
   { file: 'joined-place-reachable.txt', i: 0, node0: null, reach: `${'02'.repeat(32)}@[fd62:7261:6d00::4]:7000 via 203.0.113.3:6081` },
+  // Index 0, host 1 at home, a tab that expanded: its node meets (decision 0067, section 13.4), on
+  // the ground the vector draws from fixed bytes, at the vector's relay.
+  { file: 'tab-box-0-meets.txt', i: 0, node0: null, reach: undefined, meet: { relay: 'https://relay.example', outer: '198.18.4.7', mac: '02:a5:06:07:08:00' } },
 ];
 const worldFile = path.join(web, 'dist', 'world.js');
 for (const [f, how] of [
@@ -54,7 +57,7 @@ const PAGE_ONLY = {
 };
 
 let failed = 0;
-for (const { file, i, node0, reach } of CASES) {
+for (const { file, i, node0, reach, meet } of CASES) {
   const text = fs.readFileSync(path.join(vectors, file), 'utf8');
   const vector = {};
   const devices = [];
@@ -69,7 +72,7 @@ for (const { file, i, node0, reach } of CASES) {
       vector[line.slice(0, k)] = line.slice(k + 1);
     }
   }
-  const page = boxConfig(WORLD, i, node0, [nodePort(WORLD, i), routerPort(WORLD, i)], reach);
+  const page = boxConfig(WORLD, i, node0, [nodePort(WORLD, i), routerPort(WORLD, i)], reach, meet);
   const failures = [];
   let same = 0;
   for (const key of [...new Set([...Object.keys(vector), ...Object.keys(page)])].sort()) {

@@ -18,8 +18,10 @@
 //! compositions that need it; every other file is the same bytes. A release of `brambled` is
 //! built so (decision 0066), so that it hangs on no host but crates.io and GitHub.
 //!
-//! Everything lands in `<target>/components/`: `netstack.wasm`, `switch.wasm`, `router.wasm`;
-//! for each of our components, `<package>.wasm`; and for each composition, `node-<name>.wasm`.
+//! Everything lands in `<target>/components/`: `netstack.wasm`, `switch.wasm`, `router.wasm`,
+//! and `router-uplink.wasm` (wasmnet's router composed with its uplink, from wasmnet's own
+//! composition and its two parts, `uplink` and `uplink-port`, which are not published); for each
+//! of our components, `<package>.wasm`; and for each composition, `node-<name>.wasm`.
 //!
 //! **Which components are ours** is said by their manifests, not here: a workspace member with
 //! `[package.metadata.component]` is built as a component, and compositions name it by its
@@ -87,17 +89,28 @@ struct Theirs {
     package: String,
     artifact: String,
     name: String,
-    app: bool,
+    kind: Kind,
+}
+
+/// What one of wasmnet's components is to this build.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A device: published as `<name>.wasm`, and a part of compositions as `wasmnet:<name>`.
+    Device,
+    /// A part of wasmnet's own images only (`wasmnet:<name>`), not published.
+    Part,
+    /// An app, for compositions as `app:<name>`.
+    App,
 }
 
 impl Theirs {
-    /// One of wasmnet's devices, always built.
-    fn device(package: &str, artifact: &str, name: &str) -> Self {
+    /// One of wasmnet's devices or parts, always built.
+    fn device(kind: Kind, package: &str, artifact: &str, name: &str) -> Self {
         Theirs {
             package: package.to_owned(),
             artifact: artifact.to_owned(),
             name: name.to_owned(),
-            app: false,
+            kind,
         }
     }
 
@@ -108,23 +121,33 @@ impl Theirs {
             package: format!("wasmnet-{name}"),
             artifact: name.replace('-', "_"),
             name: name.to_owned(),
-            app: true,
+            kind: Kind::App,
         }
     }
 }
 
 /// wasmnet's devices every box and the tab need: the netstack (in every composition), the LAN
-/// switch, and a box's router on the app network (decision 0015).
-fn wasmnet_devices() -> [Theirs; 3] {
+/// switch, and a box's router on the app network (decision 0015); and the two parts of the
+/// router with a way out to the host's sockets (decision 0067, section 12.2a).
+fn wasmnet_devices() -> [Theirs; 5] {
     [
-        Theirs::device("wasmnet-netstack", "netstack", "netstack"),
-        Theirs::device("wasmnet-switch", "switch", "switch"),
-        Theirs::device("wasmnet-router", "router", "router"),
+        Theirs::device(Kind::Device, "wasmnet-netstack", "netstack", "netstack"),
+        Theirs::device(Kind::Device, "wasmnet-switch", "switch", "switch"),
+        Theirs::device(Kind::Device, "wasmnet-router", "router", "router"),
+        Theirs::device(Kind::Part, "wasmnet-uplink", "uplink", "uplink"),
+        Theirs::device(
+            Kind::Part,
+            "wasmnet-uplink-port",
+            "uplink_port",
+            "uplink-port",
+        ),
     ]
 }
 
-/// The wasmnet component the compositions instantiate, as `wasmnet:<name>`.
-const WASMNET_COMPOSED: &str = "netstack";
+/// wasmnet's own images composed from its parts, read from its checkout
+/// (`compositions/<name>.wac`) and published as `<name>.wasm`: the router with its uplink, the
+/// box's router on a host that gives the box a way out (`brambled --way-out`).
+const WASMNET_IMAGES: [&str; 1] = ["router-uplink"];
 
 /// One of our components, from its manifest: its package, the stem of the cdylib cargo writes,
 /// and its package name in a composition (`<namespace>:<name>`). Published in
@@ -503,24 +526,36 @@ fn build(image: Image) -> Result<Workspace> {
     let mut built = Vec::new();
     for theirs in &theirs {
         let from = wasmnet_out.join(format!("{}.wasm", theirs.artifact));
-        if theirs.app {
-            // Apps go into compositions only.
-            fs::create_dir_all(deps.join("app"))?;
-            copy(
-                &from,
-                &deps.join("app").join(format!("{}.wasm", theirs.name)),
-            )?;
-            continue;
+        // Apps go into compositions only; devices and parts are `wasmnet:<name>` in them.
+        let namespace = if theirs.kind == Kind::App {
+            "app"
+        } else {
+            "wasmnet"
+        };
+        fs::create_dir_all(deps.join(namespace))?;
+        copy(
+            &from,
+            &deps.join(namespace).join(format!("{}.wasm", theirs.name)),
+        )?;
+        if theirs.kind == Kind::Device {
+            let to = components.join(format!("{}.wasm", theirs.name));
+            copy(&from, &to)?;
+            built.push(to);
         }
-        let to = components.join(format!("{}.wasm", theirs.name));
-        copy(&from, &to)?;
-        if theirs.name == WASMNET_COMPOSED {
-            fs::create_dir_all(deps.join("wasmnet"))?;
-            copy(
-                &from,
-                &deps.join("wasmnet").join(format!("{}.wasm", theirs.name)),
-            )?;
-        }
+    }
+    // wasmnet's own images, from its compositions as they are in its checkout.
+    for image in WASMNET_IMAGES {
+        let to = components.join(format!("{image}.wasm"));
+        run(
+            Command::new("wac")
+                .arg("compose")
+                .arg(ws.wasmnet.join("compositions").join(format!("{image}.wac")))
+                .arg("--deps-dir")
+                .arg(&deps)
+                .arg("-o")
+                .arg(&to),
+            &format!("composing wasmnet's compositions/{image}.wac"),
+        )?;
         built.push(to);
     }
     for ours in &ws.ours {
@@ -623,8 +658,15 @@ fn build(image: Image) -> Result<Workspace> {
 }
 
 /// The components the tab fetches only when a visitor asks for them, by the page's key, and
-/// their file in `<target>/components/`: the terminal (decision 0039).
-const WEB_ON_DEMAND: [(&str, &str); 1] = [("bramble-terminal", "node-bramble-terminal.wasm")];
+/// their file in `<target>/components/`: the terminal (decision 0039), and the two devices a tab's
+/// node that meets starts through its fabric once the tab expands (decision 0067, section 13.4):
+/// its meeting device, whose peers the page serves, and its HTTP edge device, whose `fetch` and
+/// WebSocket the page serves.
+const WEB_ON_DEMAND: [(&str, &str); 3] = [
+    ("bramble-terminal", "node-bramble-terminal.wasm"),
+    ("bramble-meeting", "node-bramble-meeting.wasm"),
+    ("bramble-http-edge-page", "node-bramble-http-edge-page.wasm"),
+];
 
 /// Stages [`WEB_ON_DEMAND`] in `<inputs>/on-demand/`, stripped, with their import names.
 fn web_on_demand(ws: &Workspace, inputs: &Path) -> Result<()> {
@@ -826,6 +868,22 @@ fn web() -> Result<()> {
         let path = entry?.path();
         if path.extension() == Some(OsStr::new("txt")) {
             copy(&path, &owner.join(path.file_name().unwrap_or_default()))?;
+        }
+    }
+    // `bramble-door`'s, which the page's owner lines are checked against (`web/test/door.mjs`,
+    // decision 0067): a tab and a box say the same lines over the owner channel.
+    let door = vectors.join("door");
+    fs::create_dir_all(&door)?;
+    let from = ws
+        .root
+        .join("crates")
+        .join("bramble-door")
+        .join("tests")
+        .join("vectors");
+    for entry in fs::read_dir(&from)? {
+        let path = entry?.path();
+        if path.extension() == Some(OsStr::new("txt")) {
+            copy(&path, &door.join(path.file_name().unwrap_or_default()))?;
         }
     }
     // The public README and its two installers, whose install lines the page's "Take it home"

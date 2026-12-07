@@ -1,0 +1,52 @@
+package bramble:http@0.1.0;
+
+/// WebSocket client connections (RFC 6455), for a component that needs a long connection over
+/// HTTP and imports no socket (decision 0067, section 13.2): WASI has no WebSocket interface, and
+/// a `wasi:http` response cannot carry a switch of protocols.
+///
+/// Served inside a device by `bramble-http-out`, which carries each connection to the node's
+/// layer 7 router as an absolute-form upgrade; the node serves the same interface to itself
+/// from `bramble-http-client` on `brambled` and from the browser's `WebSocket` in a tab. So a
+/// component that imports it is the same bytes on every host.
+interface websocket {
+    use wasi:http/types@0.3.0.{error-code};
+
+    /// One message, whole.
+    variant message {
+        text(string),
+        binary(list<u8>),
+    }
+
+    /// Why a connection did not open.
+    variant open-error {
+        /// The server answered the upgrade with this status and did not switch.
+        refused(u16),
+        /// The box's rules do not let this device open it; the words say which rule.
+        forbidden(string),
+        /// It did not reach a server, or broke on the way: as `wasi:http`'s.
+        failed(error-code),
+    }
+
+    /// An open WebSocket.
+    resource connection {
+        /// The subprotocol the server chose, if any.
+        protocol: func() -> option<string>;
+        /// Sends one message. Fails once the connection is closed.
+        send: async func(message: message) -> result<_, error-code>;
+        /// The next message, whole; none once the connection has closed. Messages are read one
+        /// at a time: the next is taken from the server only once this one was asked for.
+        receive: async func() -> option<message>;
+        /// The close code and reason, once either end closed it.
+        closed: func() -> option<tuple<u16, string>>;
+        /// Closes it with `code` (1000: done) and `reason`; the next `receive` gives none.
+        close: async func(code: u16, reason: string);
+    }
+
+    /// Opens a WebSocket to `url` (`ws:` or `wss:`), with these headers and subprotocols in the
+    /// opening handshake.
+    open: async func(
+        url: string,
+        headers: list<tuple<string, list<u8>>>,
+        subprotocols: list<string>,
+    ) -> result<connection, open-error>;
+}

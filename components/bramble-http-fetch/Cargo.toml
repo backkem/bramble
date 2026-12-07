@@ -1,0 +1,49 @@
+[package]
+name = "bramble-http-fetch"
+version = "0.0.0"
+description = "A wasi:http client in a component whose host makes each request whole: the page's fetch, behind the HTTP edge device of a tab."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A WASI 0.3 component plugged into the HTTP edge device's image in a tab
+# (`compositions/bramble-http-edge-page.wac`; decision 0067, section 13.4): it exports
+# `wasi:http/types` and `wasi:http/client` 0.3.0 (the code of `bramble-http-exports`, as
+# `bramble-http-out` and `bramble-http-client` export them) and imports one call,
+# `bramble:http-fetch/fetch`, which takes a request whole and gives its answer whole: what the
+# page's binding serves with the Worker's `fetch`. Serving `wasi:http` 0.3's resources (fields,
+# requests and responses, their streams and futures) from JavaScript would be a second
+# implementation of them, so they stay here, in Rust, and the page serves a whole-body call.
+# It opens no connection of its own: its `bramble:http/websocket` export hands each WebSocket to
+# the host by its second import, `bramble:http-fetch/socket`, a message at a time (the page serves
+# it with the browser's `WebSocket`).
+# Built by `cargo run -p xtask -- build`.
+
+[lib]
+# The artifact is `bramble_http_fetch.wasm`.
+name = "bramble_http_fetch"
+crate-type = ["cdylib"]
+
+# Built as a component by `cargo run -p xtask -- build`; compositions name it `bramble:http-fetch`.
+[package.metadata.component]
+package = "bramble:http-fetch"
+
+[dependencies]
+bramble-http-wire.workspace = true
+bramble-http-exports.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async", "async-spawn"] }
+wasip3 = { workspace = true, features = ["std"] }
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
+# wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module
+# (`component.rs`). Our own code stays free of it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

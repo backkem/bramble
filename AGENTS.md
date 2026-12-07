@@ -22,10 +22,27 @@ GitHub.
 ## Hard rules
 
 1. **The node is components.** Core node software is WebAssembly components on WASI 0.3. No
-   emulated Linux, no native-only core logic.
+   emulated Linux, no native-only core logic. One exception, the owner's (decision 0067):
+   `bramble-carrier` is a WASI 0.2 component, because the TLS it needs to reach a relay exists
+   for components only as 0.2's `wasi:tls`; it moves to 0.3 when TLS reaches 0.3.
 2. **Node-to-node networking is karyon**, with rust-libp2p as the fallback.
 3. **Dependencies on other repositories** are git dependencies at a fixed revision of a public
    repository. Local overrides go in `.cargo/config.toml`, which is ignored.
+
+## The goal function
+
+The owner's aim for every design, against which a choice is judged. Practice may be messier;
+this is where it should go. Hard rule 1 is its first line made strict.
+
+- Wire as little as possible outside the node: how parts connect is said once, in the
+  composition.
+- Keep a host's own code as small as possible: code of its own only where the platform leaves
+  no choice.
+- A host's functions are WebAssembly components, protocols included wherever that is possible.
+- What belongs to an app is in app components.
+- No component instantiates WebAssembly: what a node holds is linked into a composition (its
+  fixed core only) or started through the fabric's hooks on the host's one engine, as a replica
+  is.
 
 ## Package quality
 
@@ -74,6 +91,8 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 # Each component, for its own target:
 for p in bramble-node bramble-client bramble-fabric bramble-front bramble-mdns bramble-disk \
+         bramble-meeting bramble-http-out bramble-http-edge bramble-meeting-probe bramble-meeting-relay \
+         bramble-http-exports bramble-http-client bramble-http-fetch bramble-way-out-probe bramble-peers \
          bramble-app-pages bramble-app-noticeboard bramble-terminal karyon-wasi; do
   cargo clippy --target wasm32-wasip2 -p $p --all-targets -- -D warnings
 done
@@ -94,13 +113,28 @@ cargo run -p xtask -- build
 # its app space (decision 0057): Pages applied through one box's console runs on two, one is
 # killed and the third stands in (about 2.5 min); what a release relies on (decision 0066:
 # `key new`, `--version`, components checked against their manifest, a changed one refused);
+# boxes that meet (decision 0067: `--meet` at a relay on the loopback address over TLS with a
+# made-up authority: two boxes of one key entered by `ctl enter` link over the host's UDP and
+# read across a value put on one; with `--stun` one offers the address a STUN responder on the
+# loopback address saw, one whose server never answers links all the same and says so; a box of
+# another key never meets them; a box that cannot make
+# one of its own devices stops, saying which; every check fails at a box's first `infra-failed`);
+# a box's way out (decision 0067: `--way-out loopback`, a TLS responder on the loopback address
+# with a made-up authority added by `--roots`, a request and a WebSocket through the node's one
+# rule, one no rule names refused, a UDP echo and the uplink's STUN answer from one socket; an
+# empty grant that lets nothing leave; `502` without a way out; with the cargo feature `probe`,
+# which a release does not build: the two commands after this);
 # `bramble-box`'s laws and vectors; and `bramble-disk`'s laws.
 cargo test --workspace
+cargo clippy -p brambled --features probe --all-targets -- -D warnings
+cargo test -p brambled --features probe --test way_out
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 # The protocol crates and the components also run their tests as wasm, inside wasmtime:
-for p in bramble-membership bramble-owner bramble-access bramble-gossip bramble-state bramble-store bramble-apps \
+for p in bramble-membership bramble-owner bramble-door bramble-access bramble-gossip bramble-state bramble-store bramble-apps \
          bramble-facts bramble-appnet bramble-fabric bramble-front bramble-mdns bramble-disk \
-         bramble-node bramble-client bramble-app-pages bramble-app-noticeboard \
+         bramble-http-wire bramble-meeting bramble-http-out bramble-http-edge \
+         bramble-meeting-probe bramble-meeting-relay bramble-http-client bramble-way-out-probe \
+         bramble-peers bramble-webrtc bramble-node bramble-client bramble-app-pages bramble-app-noticeboard \
          bramble-terminal karyon-wasi; do
   CARGO_TARGET_WASM32_WASIP2_RUNNER=wasmtime cargo test --target wasm32-wasip2 -p $p
 done
@@ -128,6 +162,23 @@ node scripts/signaller.mjs --relay && BRAMBLE_RELAY=http://127.0.0.1:47843 pnpm 
 # kept as tabs close (decision 0062); the key never shown on the page; the confirmation while a
 # tab holds objects nowhere else. Nothing beyond loopback. Screenshots at a phone's width in shots/.
 pnpm run test:passkey
+# A tab that meets through its own node (decision 0067, section 13.4), its own command and its
+# own build, behind the switch: its meeting device and HTTP edge device started by its node, the
+# page serving their fetch, WebSocket and peers; two tabs of one key through the loopback relay:
+# one mesh, notes both ways, the replication mark and the close rules, a wrong clock said in words.
+# The published page is this build (pages.yml): on it run as well pnpm test, test:tabs and
+# test:passkey. Build again without the two variables afterwards.
+BRAMBLE_MEETING=device BRAMBLE_RELAY=http://127.0.0.1:47843 pnpm run build \
+  && pnpm run test:meeting && pnpm test && pnpm run test:tabs && pnpm run test:passkey
+# A tab and a brambled box of one key, one mesh (decision 0067), on the same build, after
+# `cargo build -p brambled` and `cargo run -p xtask -- build`: the box started beside the
+# loopback relay (a TLS front for it), entered by `ctl enter`, a tab importing the key; one mesh,
+# a note and a value across, the replication mark, the box keeping both for a second tab, the box
+# stopped and the tab starved; a box of another key never linked; the other order (a tab makes
+# and downloads its key and keeps the door, a box started with `--way-out any,loopback` and
+# entered with that file calls); a box granted a LAN that is not this machine's says why it
+# cannot link and runs on.
+pnpm run test:meeting-box
 ```
 
 The `ci` workflow runs all of these but `test:tabs`, `test:signaller` and `test:passkey`, which

@@ -1,0 +1,47 @@
+[package]
+name = "bramble-meeting-probe"
+version = "0.0.0"
+description = "Stand-ins for the meeting device's scenarios: the world beyond a box's HTTP edge device, answering absolute-form requests and WebSocket upgrades by fixed rules with a forged refusal, and peers that connect nothing."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A WASI 0.3 component in wasmnet's app shape (world `wasmnet:app/app`), composed with wasmnet's
+# netstack into a device (`compositions/bramble-meeting-probe.wac`) that the scenarios place on a
+# box's system segment as the world beyond its HTTP edge device (decision 0067, stage b1.5); it
+# also exports `bramble:meeting/peers`
+# connecting nothing, which the trial's meeting image plugs in where a host serves peers
+# (`compositions/bramble-meeting-trial.wac`). Not part of any box or release.
+# `src/lib.rs` is the logic, `src/component.rs` the glue, compiled for wasm only.
+
+[lib]
+# The artifact is `bramble_meeting_probe.wasm`.
+name = "bramble_meeting_probe"
+crate-type = ["cdylib"]
+
+# Built as a component by `cargo run -p xtask -- build`; compositions name it
+# `bramble:meeting-probe`.
+[package.metadata.component]
+package = "bramble:meeting-probe"
+
+[dependencies]
+# The `Sec-WebSocket-Accept` of a switch: the codec of the box's way out (decision 0067).
+bramble-http-wire.workspace = true
+# The bindings of world `wasmnet:app/app` (wasi:config, wasmnet:link/log), from the same wasmnet
+# revision as the host.
+wasmnet-app-kit.workspace = true
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async"] }
+# The standard WASI 0.3 bindings: sockets, `wasi:cli/run`.
+wasip3 = { workspace = true, features = ["std"] }
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
+# wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module
+# (`component.rs`). Our own code stays free of it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

@@ -32,3 +32,15 @@ the node imports `bramble:node/discovery` from it, and calls it only with config
 
 They are copied because wit-bindgen reads WIT only from paths inside the crate that invokes
 it, and wasmnet publishes its WIT nowhere else (see `docs/decisions/0001-component-on-wasmnet.md`).
+
+## `http/`: `bramble:http@0.1.0`
+
+`http/websocket.wit` is Bramble's WebSocket client interface (decision 0067, section 13.2), for a
+component that needs a long connection over HTTP and imports no socket. It uses `wasi:http`
+0.3.0's `error-code`, which is not copied here: each component that binds it keeps its own
+`wit/deps/` with an exact copy of this file (`websocket.wit`), of `wasi:http` 0.3.0 and its
+WASI 0.3 packages as the `wasip3` 0.8.0 crate ships them (`cli`, `clocks`, `filesystem`, `http`,
+`random`, `sockets`), and of what its world needs from `deps/` here: `components/bramble-http-out`
+(which serves it) and `components/bramble-meeting` (which imports it, with `keyvalue` and
+wasmnet's `link`). Change this file and those copies together. It sits in a directory of its own
+so that the node's package above does not take it in.

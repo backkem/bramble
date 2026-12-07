@@ -1,0 +1,34 @@
+# str0m-rust-crypto 0.7.0 from crates.io (https://github.com/algesten/str0m, crypto/rust-crypto),
+# MIT OR Apache-2.0, patched for spike R10 (decision 0056): dimpl without its `rcgen` feature,
+# which turns on aws-lc-rs (C and assembly), and a self-signed certificate made with RustCrypto
+# instead (src/cert.rs). Everything else is the published crate's, unchanged.
+[package]
+edition = "2024"
+rust-version = "1.89.0"
+name = "str0m-rust-crypto"
+version = "0.7.0"
+authors = ["Martin Algesten <martin@algesten.se>"]
+description = "Pure Rust crypto backend for str0m WebRTC"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/algesten/str0m"
+
+[lib]
+name = "str0m_rust_crypto"
+path = "src/lib.rs"
+
+[dependencies]
+aes = "0.9"
+aes-gcm = "0.11"
+ctr = "0.10"
+# Patched: "rcgen" dropped (it implies "aws-lc-rs").
+dimpl = { version = "0.9.0", default-features = false, features = ["rust-crypto"] }
+hmac = "0.13"
+# Patched: "ecdsa" added, to sign the certificate.
+p256 = { version = "0.14", features = ["ecdh", "ecdsa"] }
+sha1 = "0.11"
+sha2 = "0.11"
+str0m-proto = { version = "0.8.0", default-features = false, features = ["dtls"] }
+time = "0.3.47"
+# Patched: the certificate's key and serial number.
+getrandom = "0.3"

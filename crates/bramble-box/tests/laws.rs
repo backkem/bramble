@@ -4,7 +4,7 @@
 
 use std::collections::BTreeSet;
 
-use bramble_box::{Apps, Parts, Place, Reach, Wiring, component_file, images, wiring};
+use bramble_box::{Apps, Ground, Parts, Place, Reach, Wiring, component_file, images, wiring};
 use proptest::prelude::*;
 
 fn place(index: u8, host: u8) -> Place {
@@ -14,6 +14,7 @@ fn place(index: u8, host: u8) -> Place {
         lan: "lan0".into(),
         node_port: 0,
         router_port: None,
+        home_port: None,
         latency: 500_000,
     }
 }
@@ -31,6 +32,9 @@ fn parts(apps: bool, home_router: bool, front: bool, discovery: bool) -> Parts {
         reach: Reach::Lan,
         discovery,
         peers: vec!["10.0.0.9:7000".to_owned()],
+        out: None,
+        uplink: None,
+        meet: None,
     }
 }
 
@@ -144,6 +148,61 @@ proptest! {
         if let Some(file) = component_file(&name) {
             prop_assert!(!file.contains(['/', '\\', ':']) && !file.starts_with('.'), "{}", file);
             prop_assert!(file.ends_with(".wasm"));
+        }
+    }
+}
+
+proptest! {
+    /// A ground drawn from any bytes is one a ground may hold, its outer address in the key's
+    /// shared Internet, and its text reads back as it.
+    #[test]
+    fn a_ground_reads_back_from_its_text(random in any::<[u8; 8]>()) {
+        let g = Ground::draw(random);
+        let o = g.outer.octets();
+        prop_assert!(o[0] == 198 && (o[1] == 18 || o[1] == 19), "{}", g.outer);
+        prop_assert_eq!(Ground::from_text(&g.text()), Ok(g));
+    }
+
+    /// Any text that is not a ground's own is refused, and one that is reads back to itself.
+    #[test]
+    fn a_ground_has_one_text(text in "\\PC{0,80}") {
+        if let Ok(g) = Ground::from_text(&text) {
+            prop_assert_eq!(g.text(), text);
+        }
+    }
+
+    /// With an uplink, beside a home router or not, the router's default route is the uplink's:
+    /// a home router is given only the key's shared Internet.
+    #[test]
+    fn with_an_uplink_the_home_router_carries_only_the_shared_internet(
+        index in 0u8..=253,
+        host in 1u8..=54,
+        home in any::<bool>(),
+        uplink in any::<bool>(),
+    ) {
+        let mut p = parts(false, home, false, false);
+        p.uplink = uplink.then(bramble_box::Uplink::default);
+        let w = wiring(&place(index, host), &p).unwrap();
+        let get = |k: &str| w.config.get(k).map(String::as_str);
+        prop_assert_eq!(get("app.bramble-fabric.ipv4-gateway").is_some(), home);
+        prop_assert_eq!(
+            get("app.bramble-fabric.ipv4-gateway-to"),
+            (home && uplink).then_some(bramble_box::SHARED_INTERNET)
+        );
+        prop_assert_eq!(get("app.bramble-fabric.way-out.address").is_some(), uplink);
+    }
+}
+
+proptest! {
+    /// A STUN server (decision 0067, section 11.10) is read from any text without a panic; what
+    /// is read says itself as text that reads back to it, and never holds a space, a comma or an
+    /// `=`, which would reach past its setting.
+    #[test]
+    fn a_stun_server_reads_back_from_what_it_says(text in "(stun:)?[a-z0-9.:=, -]{0,40}") {
+        if let Some(s) = bramble_box::Stun::parse(&text) {
+            let said = s.to_string();
+            prop_assert!(!said.contains([' ', ',', '=']), "{}", said);
+            prop_assert_eq!(bramble_box::Stun::parse(&said), Some(s));
         }
     }
 }

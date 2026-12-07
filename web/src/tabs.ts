@@ -22,6 +22,7 @@
 //   the signaller's SDK holds id 0 for its own channel, and one layout serves every meeting.
 
 import type { Ground } from './ground.js';
+import { decodeLine, encodeLine, type Line } from './lines.js';
 import type { Action, FromRun, ToRun } from './protocol.js';
 import type { SignallerMeeting, SignallerState } from './signaller.js';
 
@@ -53,6 +54,13 @@ export interface TabsInit {
    * waits so that the app's first placement spreads over both tabs).
    */
   alone?: boolean;
+  /**
+   * The tab meets through its own node (decision 0067, section 13.4; the build's `BRAMBLE_MEETING`):
+   * its box 0 starts its meeting device, HTTP edge device and home router through its fabric, as a
+   * `brambled` box that meets does, with no page link and no edge at its Internet. `relay`: the
+   * relay's base URL; `root`: the signaller root's text, put on the meeting device's own disk.
+   */
+  meet?: { relay: string; root: string };
 }
 
 /** The switch, from the page's query; null for every page without `tabs=`. */
@@ -174,8 +182,8 @@ const BUFFERED_MAX = 1 << 20;
  */
 const CHUNK = 1_150;
 
-/** What the owners say over `owner`: the joining tab's ask, and the host's answer. */
-type OwnerLine = { want: 'invites'; boxes: number } | { mesh: { contact: string; invites: string[] } };
+/** What the owners say over `owner`: the joining tab's ask, and the host's answer (two of the owner lines, decision 0067). */
+type OwnerLine = Extract<Line, { want: 'invites' } | { mesh: unknown }>;
 
 /** The link's state, for the page and the checks. */
 export interface TabsState {
@@ -371,7 +379,7 @@ export class TabsLink {
       this.state.state = 'open';
       this.state.opened = Math.round(performance.now());
       if (this.resend) clearInterval(this.resend);
-      if (this.state.role === 'join') this.say({ want: 'invites', boxes: this.boxes });
+      if (this.state.role === 'join') this.say({ want: 'invites', boxes: Math.min(this.boxes, 8) });
       void this.readPair();
       this.changed();
     };
@@ -452,8 +460,8 @@ export class TabsLink {
   }
 
   private say(line: OwnerLine): void {
-    const text = JSON.stringify(line);
-    if (this.owner?.readyState !== 'open') return;
+    const text = encodeLine(line);
+    if (text === null || this.owner?.readyState !== 'open') return;
     this.owner.send(text);
     this.state.owner.sent.push(text);
     this.changed();
@@ -462,16 +470,11 @@ export class TabsLink {
   /** The other owner's line: the host is asked for invites; the joining tab is given them. Each becomes an action of the run. */
   private heardOwner(text: string): void {
     this.state.owner.received.push(text);
-    let line: OwnerLine;
-    try {
-      line = JSON.parse(text) as OwnerLine;
-    } catch {
-      return;
-    }
-    if (this.state.role === 'host' && 'want' in line && line.want === 'invites') this.act({ kind: 'invites', boxes: Math.max(0, Math.min(8, Math.floor(Number(line.boxes)))) });
-    else if (this.state.role === 'join' && 'mesh' in line && typeof line.mesh?.contact === 'string' && Array.isArray(line.mesh.invites)) {
-      this.act({ kind: 'mesh', contact: line.mesh.contact, invites: line.mesh.invites.filter((x): x is string => typeof x === 'string').slice(0, 8) });
-    }
+    // Only an owner line in its one text (decision 0067); anything else is ignored.
+    const line = decodeLine(text);
+    if (line === null) return;
+    if (this.state.role === 'host' && 'want' in line) this.act({ kind: 'invites', boxes: line.boxes });
+    else if (this.state.role === 'join' && 'mesh' in line) this.act({ kind: 'mesh', contact: line.mesh.contact, invites: line.mesh.invites });
     this.changed();
   }
 

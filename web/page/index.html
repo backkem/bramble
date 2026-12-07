@@ -112,19 +112,21 @@
       docs/target/playground.html): the install line for the visitor's system, chosen by
       src/home.ts from what the browser says of its platform. The page fetches nothing for it.
       The lines are the public README's, which test/home.mjs compares them with; what follows
-      each is the installer's own last lines, shortened where it says "…".
+      each install line is the installer's own last lines, shortened where it says "…". On a page
+      built with a relay (decision 0067, section 11.13) two more: a box that meets at this page's
+      relay, and the key this tab downloads, both filled in by src/home.ts.
     -->
     <div class="two home" id="home" data-os="both">
       <div>
         <p class="cap">Run it yourself</p>
         <h2 class="hometitle">Take it home</h2>
-        <p class="homep">One command installs <code>brambled</code>: the same boxes as on this page, as a program on your machine. A preview: for now its boxes talk over the loopback address only, so all of them are on that one machine, and the links between them are not encrypted.</p>
+        <p class="homep" id="homeSay">Run a box on your machine and join it to this tab’s mesh.</p>
         <p class="homelinks"><a href="https://github.com/backkem/bramble#brambled-on-your-machine">What this does, and the cautious way</a><a href="https://github.com/backkem/bramble/releases">Releases</a><a href="https://github.com/backkem/bramble#try-it:~:text=The%20first%20five%20minutes">The first five minutes</a></p>
-        <p class="homenote">A box takes the key file this page’s Expand mesh downloads, and is then of the same mesh by its key; but a box and a tab cannot reach each other yet.</p>
       </div>
       <div>
         <div class="term install" id="install">
           <div class="termbar"><span class="dots"><i></i><i></i><i></i></span><span class="tlab">your terminal</span><span class="ostabs" role="group" aria-label="Your system"><button type="button" data-os="unix" aria-pressed="false">macOS and Linux</button><button type="button" data-os="win" aria-pressed="false">Windows</button></span></div>
+          <p class="stepcap meetonly">1 · Install</p>
           <div class="oscmd" data-os="unix">
             <p class="oscap">macOS and Linux</p>
             <pre class="iline"><span class="ln">curl -fsSL https://raw.githubusercontent.com/<wbr>backkem/bramble/main/<wbr>install.sh | sh</span></pre>
@@ -140,6 +142,22 @@ bramble: to use it in this shell, run:
             <pre class="termout">bramble: installed: brambled v… commit=… components=…
 bramble: to use it in this PowerShell window, run:
     $env:Path = "…\.bramble\bin;$env:Path"</pre>
+          </div>
+          <div class="step meetonly" data-line="meet">
+            <p class="stepcap">2 · Start a box that meets this page</p>
+            <pre class="iline"><span class="ln">brambled --dir box --box 1 --meet https://relay.example --way-out 'any,loopback'</span></pre>
+            <button type="button" class="copy" aria-label="Copy the line that starts a box">Copy</button>
+          </div>
+          <div class="step meetonly" data-line="enter" data-os="unix">
+            <p class="stepcap">3 · In a second terminal, where Download key (Expand mesh) saved the file</p>
+            <pre class="iline"><span class="ln">chmod 600 bramble-owner-&lt;mark&gt;.key &amp;&amp; brambled ctl box enter bramble-owner-&lt;mark&gt;.key</span></pre>
+            <button type="button" class="copy" aria-label="Copy the macOS and Linux line that joins the box to this tab’s mesh">Copy</button>
+          </div>
+          <div class="step meetonly" data-line="enter" data-os="win">
+            <p class="stepcap">3 · In a second terminal, where Download key (Expand mesh) saved the file</p>
+            <p class="oscap">Windows, in PowerShell</p>
+            <pre class="iline"><span class="ln ps">brambled ctl box enter bramble-owner-&lt;mark&gt;.key</span></pre>
+            <button type="button" class="copy" aria-label="Copy the Windows line that joins the box to this tab’s mesh">Copy</button>
           </div>
         </div>
         <p class="homeos" id="installWhere">It runs on a computer: Linux, macOS or Windows.</p>

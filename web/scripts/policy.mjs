@@ -9,6 +9,9 @@
  *   loopback, for the checks). None by default: a page built without it has no signaller.
  * - `BRAMBLE_STUN`: STUN servers for the link's `RTCPeerConnection` (`stun:host[:port]`, comma
  *   separated), for two tabs on two networks. None by default.
+ * - `BRAMBLE_MEETING`: `device` makes a tab that expands meet through its own node (decision 0067,
+ *   section 13.4: its meeting device and HTTP edge device, the page serving their imports) instead
+ *   of the page's own door. Off by default.
  *
  * Answers `{ relay, sources, stun }`, where `sources` are what `connect-src` allows besides the
  * page itself: the relay's origin and its WebSocket origin (`https:` and `wss:`, or on loopback
@@ -34,7 +37,9 @@ export function linkSettings(env) {
   for (const s of stun) {
     if (!/^stuns?:[A-Za-z0-9.-]+(:\d{1,5})?$/.test(s) && !/^stuns?:\[[0-9a-fA-F:]+\](:\d{1,5})?$/.test(s)) throw new Error(`BRAMBLE_STUN takes stun:host[:port], comma separated: ${s}`);
   }
-  return { relay: relay || null, sources, stun };
+  const meeting = (env.BRAMBLE_MEETING ?? '').trim();
+  if (meeting && meeting !== 'device') throw new Error(`BRAMBLE_MEETING takes device, or nothing: ${meeting}`);
+  return { relay: relay || null, sources, stun, meeting: meeting === 'device' };
 }
 
 const attr = (s) => s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
@@ -48,6 +53,7 @@ export function pageHead(settings, imports) {
     `<meta http-equiv="Content-Security-Policy" content="${attr(policy(settings))}">`,
     ...(settings.relay ? [`<meta name="bramble-relay" content="${attr(settings.relay)}">`] : []),
     ...(settings.stun.length ? [`<meta name="bramble-stun" content="${attr(settings.stun.join(','))}">`] : []),
+    ...(settings.meeting ? ['<meta name="bramble-meeting" content="device">'] : []),
     `<script type="importmap">${JSON.stringify({ imports })}</script>`,
   ].join('\n');
 }

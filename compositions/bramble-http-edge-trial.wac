@@ -1,0 +1,27 @@
+// node-bramble-http-edge-trial = node-bramble-http-edge with its two imports served by
+// `bramble-http-out` over the same netstack: the HTTP edge device as the scenarios run it, where
+// no host makes real requests (decision 0067, stage b1.5). Each request and WebSocket the edge
+// makes goes on, in absolute form, to the forward proxy `app.bramble-http-out.proxy` names: in the
+// scenarios `bramble-meeting-probe`, a deterministic stand-in for the world beyond the box. The
+// rest is `compositions/bramble-http-edge.wac`, line for line.
+package bramble:node-bramble-http-edge-trial;
+
+let net = new wasmnet:netstack { ... };
+
+let out = new bramble:http-out {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    ...
+};
+
+let edge = new bramble:http-edge {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    "wasi:http/types@0.3.0": out["wasi:http/types@0.3.0"],
+    "wasi:http/client@0.3.0": out["wasi:http/client@0.3.0"],
+    "bramble:http/websocket@0.1.0": out["bramble:http/websocket@0.1.0"],
+    ...
+};
+
+export net["wasmnet:link/device@0.1.0"];
+export net["wasmnet:link/lifecycle@0.1.0"];
+export net["wasmnet:link/counters@0.1.0"];
+export edge["wasi:cli/run@0.3.0"] as "app-bramble-http-edge";

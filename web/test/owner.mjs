@@ -22,7 +22,7 @@ for (const [f, how] of [
     process.exit(2);
   }
 }
-const { Owner, decodeText, TEXT_ERRORS, TEXT_LEN } = await import(pathToFileURL(ownerFile).href);
+const { Owner, decodeText, rootText, TEXT_ERRORS, TEXT_LEN } = await import(pathToFileURL(ownerFile).href);
 
 /** A vector file's `name value` lines. */
 const read = (file) =>
@@ -52,6 +52,9 @@ check(text === secret.text && text.length === TEXT_LEN, 'the page writes the sec
 check(hex(owner.ownerKey) === derived['owner-key'], 'its owner key');
 check(owner.meshHex === derived.mesh && owner.mark === derived.mark, 'its mesh and mesh mark (so its nonce)', `${owner.meshHex} against ${derived.mesh}`);
 check(hex(await owner.signallerRoot()) === derived['signaller-root'], 'its signaller root');
+// The root's text, which the meeting device reads from its disk (decision 0067).
+const root = read('root.txt');
+check((await rootText(unhex(root.root))) === root.text, 'the text of its signaller root, as bramble-owner writes it');
 const admission = await owner.admission(derived.node);
 check(admission === derived['admission-text'], 'the admission of the node of 02×32, byte for byte (Ed25519 is deterministic)');
 const back = await Owner.fromText(secret.text);

@@ -1,0 +1,28 @@
+// node-bramble-http-edge-client = node-bramble-http-edge with its two imports served by
+// `bramble-http-client` over the same netstack: the HTTP edge device of a box whose router has a
+// way out (`brambled --way-out`; decision 0067, sections 10.3 and 13.4). Each request and
+// WebSocket the edge makes goes to the server itself, its name looked up through the netstack
+// (whose `dns` is the router's uplink), over TCP through the uplink, with TLS for `https:` and
+// `wss:`. The rest is `compositions/bramble-http-edge.wac`, line for line.
+package bramble:node-bramble-http-edge-client;
+
+let net = new wasmnet:netstack { ... };
+
+let client = new bramble:http-client {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    "wasi:sockets/ip-name-lookup@0.3.0": net["wasi:sockets/ip-name-lookup@0.3.0"],
+    ...
+};
+
+let edge = new bramble:http-edge {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    "wasi:http/types@0.3.0": client["wasi:http/types@0.3.0"],
+    "wasi:http/client@0.3.0": client["wasi:http/client@0.3.0"],
+    "bramble:http/websocket@0.1.0": client["bramble:http/websocket@0.1.0"],
+    ...
+};
+
+export net["wasmnet:link/device@0.1.0"];
+export net["wasmnet:link/lifecycle@0.1.0"];
+export net["wasmnet:link/counters@0.1.0"];
+export edge["wasi:cli/run@0.3.0"] as "app-bramble-http-edge";

@@ -332,6 +332,14 @@ impl Store {
         self.objects.get(hash).is_some_and(|o| o.disk.is_some())
     }
 
+    /// The objects this box holds, as far as the machine knows, ascending by hash.
+    pub fn held(&self) -> impl Iterator<Item = &ObjectHash> + '_ {
+        self.objects
+            .iter()
+            .filter(|(_, o)| o.disk.is_some())
+            .map(|(h, _)| h)
+    }
+
     /// What the index names under `key` now.
     pub fn current(&self, key: &[u8]) -> Option<&Named> {
         self.index.get(key)

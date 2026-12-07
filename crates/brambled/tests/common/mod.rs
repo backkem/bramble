@@ -5,11 +5,12 @@
 
 use std::ffi::OsString;
 use std::io::{BufRead as _, BufReader, Write as _};
-use std::net::UdpSocket;
+use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-use std::time::{Duration, Instant};
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// How long a box may take to load and boot (compiling the node is the longest part).
 pub const BOOT: Duration = Duration::from_secs(120);
@@ -42,10 +43,43 @@ pub fn fresh(name: &str) -> PathBuf {
     dir
 }
 
-/// A free UDP port on the loopback address (free when asked).
+/// Where the checks' ports come from: below every system's ephemeral range (Linux's starts at
+/// 32768, Windows' and macOS's at 49152), so the operating system never hands one of them to a
+/// socket bound to port 0, and above the ports services are usually configured on.
+const PORTS: std::ops::Range<u16> = 20_000..32_768;
+
+/// The reservations this test process holds: a TCP listener on the loopback address at the
+/// number of each UDP port it handed out, kept until the process ends.
+static HELD: Mutex<Vec<TcpListener>> = Mutex::new(Vec::new());
+
+/// A UDP port on the loopback address for a box's tunnel or a hello, never handed out twice.
+///
+/// A port asked of the operating system (port 0) and let go is free when asked, not when the box
+/// binds it: another check, or another process, could take it in between (seen in a run beside
+/// a build: `Address already in use`). Boxes are given each other's ports before they start (the
+/// tunnel's peers are fixed at start), so a box cannot bind port 0 and say its own. Instead the
+/// port comes from [`PORTS`], which the operating system does not hand out by itself, and is
+/// reserved by a TCP listener on the same number (TCP's ports are apart from UDP's, so the box's
+/// bind is untouched) for as long as this process runs: every check, in this process or in
+/// another that uses this helper, passes over a port whose TCP side is held.
 pub fn free_port() -> u16 {
-    let socket = UdpSocket::bind("127.0.0.1:0").expect("a loopback UDP socket");
-    socket.local_addr().expect("its address").port()
+    let mut held = HELD.lock().unwrap_or_else(PoisonError::into_inner);
+    let span = u32::from(PORTS.end - PORTS.start);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let start = (std::process::id() ^ nanos) % span;
+    for i in 0..span {
+        let port = PORTS.start + u16::try_from((start + i) % span).expect("within the range");
+        let Ok(reservation) = TcpListener::bind(("127.0.0.1", port)) else {
+            continue;
+        };
+        if UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+            held.push(reservation);
+            return port;
+        }
+    }
+    panic!("no free port in {PORTS:?}");
 }
 
 /// Copies a directory and everything in it.
@@ -70,6 +104,16 @@ pub struct Host {
     lines: Receiver<String>,
     /// Every line it printed so far.
     pub seen: Vec<String>,
+    /// The check expects the fabric to fail a request of the node (`infra-failed`).
+    pub infra_failure_expected: bool,
+}
+
+/// Whether `line` is wasmnet's `infra-failed` on a device of the box (`host <device>
+/// infra-failed ...`): the fabric refused a request of the node, as when the box's router could
+/// not be cabled (decision 0067, section 11.9).
+pub fn infra_failed(line: &str) -> bool {
+    let mut words = line.split(' ');
+    words.next() == Some("host") && words.nth(1) == Some("infra-failed")
 }
 
 impl Host {
@@ -127,6 +171,22 @@ impl Host {
             child,
             lines,
             seen: Vec::new(),
+            infra_failure_expected: false,
+        }
+    }
+
+    /// Keeps a line it printed. Every box of every check is held to this: a request of its node
+    /// that the fabric refused fails the check at once, with what the box printed, unless the
+    /// check expects one; a box that runs on after one only looks well.
+    fn keep(&mut self, line: String) {
+        let failed = !self.infra_failure_expected && infra_failed(&line);
+        self.seen.push(line);
+        if failed {
+            panic!(
+                "{}: the fabric refused a request of the node:\n{}",
+                self.name,
+                self.tail()
+            );
         }
     }
 
@@ -187,7 +247,7 @@ impl Host {
     /// How many lines it printed so far: a mark for [`expect_after`](Self::expect_after).
     pub fn mark(&mut self) -> usize {
         while let Ok(line) = self.lines.try_recv() {
-            self.seen.push(line);
+            self.keep(line);
         }
         self.seen.len()
     }
@@ -213,7 +273,7 @@ impl Host {
             let left = deadline.saturating_duration_since(Instant::now());
             match self.lines.recv_timeout(left) {
                 Ok(line) => {
-                    self.seen.push(line.clone());
+                    self.keep(line.clone());
                     if want(&line) {
                         return Some(line);
                     }
@@ -264,7 +324,7 @@ impl Host {
         loop {
             if let Ok(Some(status)) = self.child.try_wait() {
                 while let Ok(line) = self.lines.recv_timeout(Duration::from_millis(200)) {
-                    self.seen.push(line);
+                    self.keep(line);
                 }
                 return Some(status.code().unwrap_or(-1));
             }
@@ -293,6 +353,12 @@ impl Drop for Host {
     fn drop(&mut self) {
         if let Ok(None) = self.child.try_wait() {
             self.kill();
+        }
+        // The lines no wait read: held to the same rule, unless the check already failed.
+        if !std::thread::panicking() {
+            while let Ok(line) = self.lines.recv_timeout(Duration::from_millis(200)) {
+                self.keep(line);
+            }
         }
     }
 }

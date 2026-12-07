@@ -52,12 +52,15 @@ jobs:
       # The relay and the STUN server the published page uses are set here, when it is built (the
       # owner's choice, decision 0060): its content security policy allows that relay alone, and the
       # STUN server tells tabs on two networks their outside addresses. Empty, the page has no
-      # signaller.
+      # signaller. `BRAMBLE_MEETING=device`: a tab that expands meets through its own node, the same
+      # Rust code a `brambled` box runs (decision 0067, section 11.13), so that a tab and a box of
+      # one key are one mesh; the public CI's `page` job builds and tests this same page.
       - name: Build the page
         working-directory: web
         env:
           BRAMBLE_RELAY: "https://siggy.backkem.me"
           BRAMBLE_STUN: "stun:stun.cloudflare.com:3478"
+          BRAMBLE_MEETING: "device"
         run: |
           node scripts/signaller.mjs
           pnpm install --frozen-lockfile

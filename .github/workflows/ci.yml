@@ -42,6 +42,8 @@ jobs:
       - name: Lints for wasm32-wasip2
         run: |
           for p in bramble-node bramble-client bramble-fabric bramble-front bramble-mdns bramble-disk \
+                   bramble-meeting bramble-http-out bramble-http-edge bramble-meeting-probe bramble-meeting-relay \
+                   bramble-http-exports bramble-http-client bramble-http-fetch bramble-way-out-probe bramble-peers \
                    bramble-app-pages bramble-app-noticeboard bramble-terminal karyon-wasi; do
             cargo clippy --target wasm32-wasip2 -p "$p" --all-targets -- -D warnings
           done
@@ -49,6 +51,11 @@ jobs:
         run: cargo run -p xtask -- build
       - name: Tests
         run: cargo test --workspace
+      # A box's way out (decision 0067), with the cargo feature `probe`, which a release does not build.
+      - name: The way out, with the probe
+        run: |
+          cargo clippy -p brambled --features probe --all-targets -- -D warnings
+          cargo test -p brambled --features probe --test way_out
       - name: Docs
         run: cargo doc --workspace --no-deps
         env:
@@ -57,9 +64,12 @@ jobs:
         env:
           CARGO_TARGET_WASM32_WASIP2_RUNNER: wasmtime
         run: |
-          for p in bramble-membership bramble-owner bramble-access bramble-gossip bramble-state bramble-store bramble-apps \
-                   bramble-facts bramble-appnet bramble-fabric bramble-front bramble-mdns bramble-disk bramble-node \
-                   bramble-client bramble-app-pages bramble-app-noticeboard bramble-terminal karyon-wasi; do
+          for p in bramble-membership bramble-owner bramble-door bramble-access bramble-gossip bramble-state bramble-store bramble-apps \
+                   bramble-facts bramble-appnet bramble-fabric bramble-front bramble-mdns bramble-disk \
+                   bramble-http-wire bramble-meeting bramble-http-out bramble-http-edge \
+                   bramble-meeting-probe bramble-meeting-relay bramble-http-client bramble-way-out-probe \
+                   bramble-peers bramble-webrtc bramble-node bramble-client bramble-app-pages bramble-app-noticeboard \
+                   bramble-terminal karyon-wasi; do
             cargo test --target wasm32-wasip2 -p "$p"
           done
 
@@ -86,8 +96,15 @@ jobs:
         run: cargo run -p xtask -- web
       # The signaller's browser package (decision 0060): on no registry, so packed here from the
       # revision web/signaller.json pins and checked against its SHA-256 there and in the lockfile.
+      # Built as the published page is (`pages.yml`: its relay, its STUN server, and
+      # `BRAMBLE_MEETING=device`), so that this job checks what is published. Nothing here contacts
+      # the relay or the STUN server: `pnpm test` never expands a tab.
       - name: Build the page
         working-directory: web
+        env:
+          BRAMBLE_RELAY: "https://siggy.backkem.me"
+          BRAMBLE_STUN: "stun:stun.cloudflare.com:3478"
+          BRAMBLE_MEETING: "device"
         run: |
           node scripts/signaller.mjs
           pnpm install --frozen-lockfile

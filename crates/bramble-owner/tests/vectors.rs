@@ -9,6 +9,9 @@
 //!   grant set's bytes as hex, and as the `enter` line's text).
 //! - `passkey.txt`: the PRF output `50`×32, the owner secret it gives, and that secret's text.
 //! - `refused.txt`: one text per line that [`decode`] refuses, after the reason it gives.
+//! - `root.txt`: the signaller root of the secret `0e`×32 and its text (decision 0067), which
+//!   the owner's tool writes into a box's directory.
+//! - `root-refused.txt`: one text per line that [`decode_root`] refuses, after the reason.
 //!
 //! To change them on purpose, regenerate and review the diff:
 //!
@@ -20,15 +23,18 @@ use std::fmt::Write as _;
 
 use bramble_membership::{Members, SecretKey};
 use bramble_owner::{
-    LOCKED_PREFIX, OwnerSecret, PREFIX, TextError, admission, admission_text, decode, encode,
-    from_passkey, mesh, mesh_mark, mesh_nonce, signaller_root,
+    LOCKED_PREFIX, OwnerSecret, PREFIX, ROOT_PREFIX, RootTextError, TextError, admission,
+    admission_text, decode, decode_root, encode, encode_root, from_passkey, mesh, mesh_mark,
+    mesh_nonce, signaller_root,
 };
 
-const FILES: [(&str, &str); 4] = [
+const FILES: [(&str, &str); 6] = [
     ("secret.txt", include_str!("vectors/secret.txt")),
     ("derived.txt", include_str!("vectors/derived.txt")),
     ("passkey.txt", include_str!("vectors/passkey.txt")),
     ("refused.txt", include_str!("vectors/refused.txt")),
+    ("root.txt", include_str!("vectors/root.txt")),
+    ("root-refused.txt", include_str!("vectors/root-refused.txt")),
 ];
 
 fn hex(bytes: &[u8]) -> String {
@@ -117,7 +123,7 @@ fn reason(e: TextError) -> &'static str {
     }
 }
 
-fn build() -> [String; 4] {
+fn build() -> [String; 6] {
     let secret = OwnerSecret::from_bytes(&[0x0e; 32]);
     let owner = secret.owner_key();
     let node = SecretKey::from_bytes(&[0x02; 32]).node_id();
@@ -150,7 +156,82 @@ fn build() -> [String; 4] {
         let _ = writeln!(s, "{} {text}", reason(*e));
         s
     });
-    [secret_txt, derived_txt, passkey_txt, refused_txt]
+    let root = signaller_root(&secret);
+    let root_txt = format!("root {}\ntext {}\n", hex(&root), encode_root(&root));
+    let root_refused_txt = root_refused()
+        .iter()
+        .fold(String::new(), |mut s, (e, text)| {
+            let _ = writeln!(s, "{} {text}", root_reason(*e));
+            s
+        });
+    [
+        secret_txt,
+        derived_txt,
+        passkey_txt,
+        refused_txt,
+        root_txt,
+        root_refused_txt,
+    ]
+}
+
+/// The refused signaller root texts, each with the reason `decode_root` must give.
+pub fn root_refused() -> Vec<(RootTextError, String)> {
+    let root = signaller_root(&OwnerSecret::from_bytes(&[0x0e; 32]));
+    let good = encode_root(&root);
+    let body = good.strip_prefix(ROOT_PREFIX).unwrap().to_owned();
+    let mut changed = body.clone().into_bytes();
+    changed[10] = if changed[10] == b'A' { b'B' } else { b'A' };
+    let changed = String::from_utf8(changed).unwrap();
+    let secret = encode(&OwnerSecret::from_bytes(&[0x0e; 32]));
+    let mut later = vec![2u8];
+    later.extend_from_slice(&[0x0e; 36]);
+    vec![
+        (RootTextError::NotARoot, secret.clone()),
+        (RootTextError::NotARoot, format!(" {good}")),
+        (
+            RootTextError::BadCharacters,
+            format!("{ROOT_PREFIX}{}", body.to_lowercase()),
+        ),
+        (RootTextError::BadCharacters, format!("{good}=")),
+        (RootTextError::BadCheck, format!("{ROOT_PREFIX}{changed}")),
+        (
+            RootTextError::BadCheck,
+            format!("{ROOT_PREFIX}{}", &secret[PREFIX.len()..]),
+        ),
+        (RootTextError::Length, ROOT_PREFIX.to_owned()),
+        (
+            RootTextError::UnknownVersion,
+            format!("{ROOT_PREFIX}{}", base32(&later)),
+        ),
+        (
+            RootTextError::TooLong,
+            format!("{ROOT_PREFIX}{}", "A".repeat(1024)),
+        ),
+    ]
+}
+
+fn root_reason(e: RootTextError) -> &'static str {
+    match e {
+        RootTextError::TooLong => "too-long",
+        RootTextError::NotARoot => "not-a-root",
+        RootTextError::BadCharacters => "bad-characters",
+        RootTextError::UnknownVersion => "unknown-version",
+        RootTextError::Length => "length",
+        RootTextError::BadCheck => "bad-check",
+        _ => "other",
+    }
+}
+
+/// Every refused root text is refused for the reason recorded; the good one decodes back.
+#[test]
+fn the_root_texts_decode_as_recorded() {
+    for (why, text) in root_refused() {
+        assert_eq!(decode_root(&text).err(), Some(why), "{text:?}");
+    }
+    let root = signaller_root(&OwnerSecret::from_bytes(&[0x0e; 32]));
+    let text = encode_root(&root);
+    assert_eq!(text.len(), bramble_owner::ROOT_TEXT_LEN);
+    assert_eq!(decode_root(&text), Ok(root));
 }
 
 #[test]

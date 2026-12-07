@@ -1,0 +1,11 @@
+tab-keeper {"tab":{"id":"0a1b2c3d","keeper":true}}
+tab-caller {"tab":{"id":"ffffffff","keeper":false}}
+roster-one {"roster":["0a1b2c00"]}
+roster-three {"roster":["ffffffff","00000000","0a1b2c3d"]}
+roster-full {"roster":["0a1b2c00","0a1b2c01","0a1b2c02","0a1b2c03","0a1b2c04","0a1b2c05","0a1b2c06","0a1b2c07","0a1b2c08","0a1b2c09","0a1b2c0a","0a1b2c0b","0a1b2c0c","0a1b2c0d","0a1b2c0e","0a1b2c0f"]}
+want-none {"want":"invites","boxes":0}
+want-three {"want":"invites","boxes":3}
+mesh-contact {"mesh":{"contact":"0909090909090909090909090909090909090909090909090909090909090909@[fd62:7261:6d00::1]:7000 via 198.18.0.3:6081","invites":[]}}
+mesh-invites {"mesh":{"contact":"0909090909090909090909090909090909090909090909090909090909090909@[fd62:7261:6d00::1]:7000 via 198.18.0.3:6081","invites":["BRAMBLE-INVITE:AAAA","BRAMBLE-INVITE:AAAB"]}}
+held-none {"held":[]}
+held-two {"held":["0000000000000000000000000000000000000000000000000000000000000000","abababababababababababababababababababababababababababababababab"]}

@@ -1,0 +1,48 @@
+[package]
+name = "bramble-peers"
+version = "0.0.0"
+description = "The real peer connections of a box: `bramble:meeting/peers` served by str0m over the fabric's UDP, its candidates the ones a STUN server reflects (and the socket's own address when ICE can take it)."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A WASI 0.3 component that exports `bramble:meeting/peers` and imports only the fabric's
+# sockets (UDP, from the netstack it is composed with), the clocks, random bytes and
+# `wasi:config` (decision 0067, sections 12.2 and 12.3). Linked into the meeting image a box runs
+# (`compositions/bramble-meeting-box.wac`); a tab serves the same interface from the browser's own
+# peer connections and does not use it. `src/lib.rs` is the logic (a link: `bramble-webrtc`'s
+# peer, its STUN Binding and its events), tested natively and inside wasmtime;
+# `src/component.rs` the glue, compiled for wasm only. Built by `cargo run -p xtask -- build`.
+
+[lib]
+# The artifact is `bramble_peers.wasm`.
+name = "bramble_peers"
+crate-type = ["cdylib"]
+
+# Built as a component by `cargo run -p xtask -- build`; compositions name it `bramble:peers`.
+[package.metadata.component]
+package = "bramble:peers"
+
+[dependencies]
+# One peer connection with the door's three channels: str0m, sans-IO.
+bramble-webrtc.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async", "async-spawn"] }
+# The standard WASI 0.3 bindings: UDP sockets, clocks, random bytes.
+wasip3 = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+proptest.workspace = true
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
+# wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module
+# (`component.rs`). Our own code stays free of it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

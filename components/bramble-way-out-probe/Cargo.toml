@@ -1,0 +1,50 @@
+[package]
+name = "bramble-way-out-probe"
+version = "0.0.0"
+description = "A device that tries a box's way out from where the meeting device stands (requests and a WebSocket through the node, UDP and STUN through the router's uplink) and journals what came back: brambled's checks."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A WASI 0.3 component in wasmnet's app shape (world `wasmnet:app/app`), composed with wasmnet's
+# netstack and `bramble-http-out` (`compositions/bramble-way-out-probe.wac`): a device of the box's
+# own on its system segment, at the meeting device's address, made by `brambled --probe` for its
+# checks (decision 0067, stage b1.5). `src/lib.rs` is the STUN codec, tested natively and inside
+# wasmtime; `src/component.rs` the glue, compiled for wasm only.
+
+[lib]
+# The artifact is `bramble_way_out_probe.wasm`.
+name = "bramble_way_out_probe"
+crate-type = ["cdylib"]
+
+# Built as a component by `cargo run -p xtask -- build`; compositions name it
+# `bramble:way-out-probe`.
+[package.metadata.component]
+package = "bramble:way-out-probe"
+
+[dependencies]
+# URLs read as the way out reads them.
+bramble-http-wire.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# The bindings of world `wasmnet:app/app` (wasi:config, wasmnet:link/log), from the same wasmnet
+# revision as the host.
+wasmnet-app-kit.workspace = true
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async", "async-spawn"] }
+# The standard WASI 0.3 bindings: sockets, `wasi:http`, clocks, `wasi:cli/run`.
+wasip3 = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+proptest.workspace = true
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
+# wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module
+# (`component.rs`). Our own code stays free of it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

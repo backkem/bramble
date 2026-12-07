@@ -16,12 +16,13 @@ import { STEP_MS, type Action, type Applied, type Done, type Frame, type FrameBy
 import { Reader, T, type View, type Visit } from './reader.js';
 import { Room } from './room.js';
 import { Shelf, clearShelf, drawBranding } from './shelf.js';
-import { NOTE_MAX, TERMINAL, WORLD, lanName, laptop, linked, setGround } from './world.js';
+import { EDGE_IMAGE, MEETING_IMAGE, NOTE_MAX, TERMINAL, WORLD, lanName, laptop, linked, setGround } from './world.js';
 import type { Injected } from './edge.js';
 import type { TabsInit, TabsLink } from './tabs.js';
 import type { Login } from './passkey.js';
 import { Owner } from './owner.js';
 import { Expand } from './expand.js';
+import { MeetingMark, heldText, replicationWords, starvedWords, type MeetingDoor } from './mark.js';
 import { takeItHome } from './home.js';
 
 type AssetComponent = { module: string; moduleBytes: number; componentBytes: number; coreModules: { file: string; path: string; bytes: number }[]; imports: string[]; digest: string };
@@ -65,6 +66,16 @@ let tabsLink: TabsLink | null = null;
  * does is the page as before. `login` is the door the tab's key opened.
  */
 const RELAY = document.querySelector<HTMLMetaElement>('meta[name="bramble-relay"]')?.content.trim() || null;
+/**
+ * The build's switch (`BRAMBLE_MEETING=device`, decision 0067, section 13.4): a tab that expands
+ * meets through its own node, its meeting device and HTTP edge device started through its fabric
+ * as a `brambled` box's are, the page serving their imports (`meet.ts`, `peers.ts`), in place of
+ * the door the page runs itself (`passkey.ts`, `door.ts`). Off by default until it carries every
+ * check of the page.
+ */
+const MEETING = document.querySelector<HTMLMetaElement>('meta[name="bramble-meeting"]')?.content.trim() === 'device';
+/** The meeting device's peer connections, while a run that meets is live. */
+let peers: import('./peers.js').Peers | null = null;
 let login: Login | null = null;
 let expand: Expand | null = null;
 /**
@@ -174,6 +185,92 @@ async function loadTerminal(loaded: Loaded, changed: () => void): Promise<Compon
   return terminalLoad.state === 'ready' ? terminalLoad.source : null;
 }
 
+/**
+ * An on-demand component other than the terminal: the two images a tab's node that meets starts
+ * (decision 0067, section 13.4), fetched and compiled when the tab expands, and kept for the page.
+ */
+async function loadDemand(loaded: Loaded, key: string): Promise<ComponentSource> {
+  const known = loaded.components[key];
+  if (known) return known;
+  const c = loaded.onDemand[key];
+  if (!c) throw new Error(`this build of the page has no ${key}`);
+  const compiled = await Promise.all(c.coreModules.map(async (f) => [f.file, await loaded.compile(f.path)] as const));
+  const source: ComponentSource = { url: new URL(c.module, document.baseURI).href, modules: Object.fromEntries(compiled), imports: c.imports, digest: c.digest };
+  loaded.components[key] = source;
+  return source;
+}
+
+/** The signaller root's text for a run that meets (decision 0067): in this page's memory and the run's only, never in `window.bramble`. */
+let meetingRoot: string | null = null;
+/** The replication mark of a tab that meets through its own node, from its meeting device's lines (`mark.ts`). */
+let meetMark: MeetingMark | null = null;
+/** The `held` text last sent to the run, so that only a change is sent. */
+let heldSent: string | null = null;
+/** The new path's door and mark as last drawn, with the tab's mesh mark (`fingerprint`, as the page's own door says it). */
+let meetDoor: (MeetingDoor & { fingerprint: string | null }) | null = null;
+
+/** The objects this tab's boxes that are on and members hold (decision 0062: whether it may close), ascending. */
+function heldNow(): string[] {
+  const v = live?.reader.view;
+  return v ? [...new Set(v.boxes.filter((b) => b.power === 'on' && b.member).flatMap((b) => [...b.objects]))].sort() : [];
+}
+
+const unloadGuard = (e: BeforeUnloadEvent): void => {
+  e.preventDefault();
+  e.returnValue = '';
+};
+let guarded = false;
+
+/**
+ * Each second while a tab meets through its own node: what its boxes hold to the meeting's disk
+ * when it changed; the mark beside the control and its words; closing asks first while objects
+ * are only here (decision 0064), as `passkey.ts` does for the page's own door.
+ */
+function drawMeeting(mark: HTMLElement, line: HTMLElement): void {
+  if (!meetMark || !live) return;
+  const mine = heldNow();
+  const text = heldText(mine);
+  if (text !== null && text !== heldSent) {
+    heldSent = text;
+    live.send({ type: 'held', text });
+  }
+  const d = meetMark.state(mine);
+  // What `window.bramble.door()` gives: the state as drawn, not fresher than the mark on screen.
+  meetDoor = { ...d, fingerprint: owner?.mark ?? null };
+  const starved = d.replication?.state === 'starved';
+  if (starved !== guarded) {
+    if (starved) addEventListener('beforeunload', unloadGuard);
+    else removeEventListener('beforeunload', unloadGuard);
+    guarded = starved;
+  }
+  const w = replicationWords(d);
+  mark.style.display = w === null ? 'none' : 'inline-block';
+  if (w && d.replication) {
+    mark.textContent = w.mark;
+    mark.title = w.detail;
+    mark.dataset.state = d.replication.state;
+    mark.dataset.short = d.replication.state === 'replicated' ? 'replicated' : `starved: ${d.replication.only}`;
+  }
+  // The dialog's line: where the door is, and what stands in the way in the meeting's own words.
+  const where = d.phase === 'keeping' || d.phase === 'checking' ? 'keeps the door' : d.phase === 'in' ? 'is in' : 'is calling at the door';
+  const others = d.links.length === 1 ? '1 other place linked' : `${d.links.length} other places linked`;
+  line.textContent = `This tab ${where}; ${others}.${d.problem ? ` ${d.problem}` : ''}`;
+  // The control from the same state, in the same turn.
+  expand?.draw();
+}
+
+/** Where the page itself ends a run that meets: its own question while objects are only here; true to go on. */
+function confirmMeetingEnd(what: string): boolean {
+  const r = meetMark?.state(heldNow()).replication;
+  if (r?.state !== 'starved') return true;
+  const ok = confirm(`${starvedWords(r.only)}. ${what} ends this tab’s boxes as closing it would. Go on?`);
+  if (ok && guarded) {
+    removeEventListener('beforeunload', unloadGuard);
+    guarded = false;
+  }
+  return ok;
+}
+
 const plain = <V>(v: V): V => JSON.parse(JSON.stringify(v, (_k, x: unknown) => (typeof x === 'bigint' ? String(x) : x instanceof Set ? [...x] : x instanceof Map ? Object.fromEntries(x) : x)));
 
 /** One live run: its Worker, its reader, and what the page draws from it. */
@@ -233,7 +330,7 @@ class Live implements Source {
     private readonly carried: { id: string; text: string }[] = [],
   ) {
     this.run = runInWorker<Init, Done>(new URL('run.js', import.meta.url), {
-      init: { seed, simulator: loaded.simulator, components: loaded.components, speed: SPEED, ...(tabsInit ? { tabs: tabsInit } : {}) },
+      init: { seed, simulator: loaded.simulator, components: loaded.components, speed: SPEED, wall: Date.now(), ...(tabsInit ? { tabs: meetingRoot && RELAY ? { ...tabsInit, meet: { relay: RELAY, root: meetingRoot } } : tabsInit } : {}) },
       onMessage: (p) => this.message(p as FromRun),
     });
     this.outcome = this.run.outcome.then((o) => {
@@ -262,6 +359,7 @@ class Live implements Source {
       this.step = m.step;
       this.lag = Math.round(performance.timeOrigin + performance.now() - m.sent);
       for (const l of m.lines) this.reader.line(l);
+      meetMark?.read(m.lines);
       this.reader.frames(m.frames);
       this.room.lines(m.lines);
       this.room.heard(m.said);
@@ -331,6 +429,7 @@ class Live implements Source {
     } else if (m.type === 'started') {
       this.mark('devices', 0);
     } else if (m.type === 'edge' || m.type === 'mesh') (tabsLink ?? login?.door)?.fromRun(m);
+    else if (m.type === 'peer') peers?.serve(m.id, m.op);
     else if (m.type === 'node') {
       // A box to enter (decision 0064): the page makes its admission with the owner key and the
       // run types `enter` with it. The owner secret itself never goes to the run.
@@ -722,20 +821,20 @@ function onePlace(): void {
  * for 15 s of their clock and then beat again; the replication mark says what the others see.
  */
 function leaving(): void {
-  if (login && live && !live.stopped) live.act({ kind: 'leave' });
+  if ((login || meetMark) && live && !live.stopped) live.act({ kind: 'leave' });
 }
 
 /** Where the page itself ends a linked run: the word of leaving first, and a short wait for it to go out. */
 async function leaveThen(then: () => void): Promise<void> {
   leaving();
-  if (login) await new Promise((r) => setTimeout(r, 600));
+  if (login || meetMark) await new Promise((r) => setTimeout(r, 600));
   then();
 }
 
 async function main(): Promise<void> {
   drawBranding();
   // Take it home (decision 0066): wired before anything that needs JSPI; it fetches nothing.
-  takeItHome();
+  takeItHome(RELAY, () => owner?.mark ?? null);
   if (!hasJspi()) {
     setState('unsupported');
     $('nowh').textContent = 'This browser cannot run the boxes.';
@@ -830,16 +929,51 @@ async function main(): Promise<void> {
     expand = new Expand({
       owner: () => owner!,
       linked: () => {
-        if (!login) return null;
+        if (!login && !meetMark) return null;
         // The run is in when every box of its start is a member (a run starting again is not).
         const v = live?.reader.view;
         const ready = !!v && tabsInit !== null && WORLD.boxes.every((b, i) => b.added || v.boxes[i]!.member);
-        return { ...login.linked(), ready };
+        if (meetMark) {
+          // A tab that meets through its own node: its door and links as last drawn (`drawMeeting`), so that
+          // the control, the mark and `window.bramble.door()` never disagree.
+          const d = meetDoor ?? meetMark.state([]);
+          return { open: d.links.length, problem: d.problem !== null, kept: d.phase === 'keeping' || d.phase === 'checking', ready };
+        }
+        return { ...login!.linked(), ready };
       },
-      confirmEnd: (what) => login?.confirmEnd(what) ?? true,
+      confirmEnd: (what) => (meetMark ? confirmMeetingEnd(what) : (login?.confirmEnd(what) ?? true)),
       // The tab expands with a key (its own, imported, or a passkey's): to that key's door, whose
       // first decision starts the run again as a linked tab's, entered by that key.
       expand: async (o) => {
+        if (MEETING) {
+          // Through the tab's own node (the build's switch): the two images its node starts, fetched
+          // now; the root's text for its meeting device's disk; the run again as one place that meets.
+          const [{ drawGround, drawSeed }, { Peers }, { rootText }] = await Promise.all([import('./ground.js'), import('./peers.js'), import('./owner.js')]);
+          await Promise.all([MEETING_IMAGE, EDGE_IMAGE].map((key) => loadDemand(loaded, key)));
+          owner = o;
+          const root = await o.signallerRoot();
+          meetingRoot = await rootText(root);
+          root.fill(0);
+          if (!ground) {
+            SEED = drawSeed();
+            ground = drawGround(SEED, WORLD.sites.length, WORLD.boxes.length, WORLD.sites.map((s) => s.label));
+            setGround(ground);
+            clearShelf();
+            shelf = new Shelf(WORLD, shelfActions);
+            onePlace();
+          }
+          peers?.closeAll();
+          const stun = (document.querySelector<HTMLMetaElement>('meta[name="bramble-stun"]')?.content ?? '').split(',').filter(Boolean);
+          peers = new Peers((id, event) => live?.send({ type: 'peer', id, event }), stun.length ? [{ urls: stun }] : []);
+          tabsInit = { role: 'host', ground, keep: false, alone: true };
+          // Its mark from its meeting device's lines, drawn each second (`mark.ts`).
+          if (!meetMark) setInterval(() => drawMeeting(expand!.mark, expand!.line), 1_000);
+          meetMark = new MeetingMark();
+          meetDoor = null;
+          heldSent = null;
+          start(live && live.owner === owner ? live.notes() : []);
+          return;
+        }
         const [mod, { drawGround, drawSeed }] = await Promise.all([import('./passkey.js'), import('./ground.js')]);
         owner = o;
         // Another key: this tab's boxes say they leave first (decision 0063), then its door closes.
@@ -975,7 +1109,7 @@ async function main(): Promise<void> {
     login: () => (expand ? plain({ ...expand.state, door: login ? login.state : null }) : null),
     /** The tab's mesh mark (decision 0064): the same in every tab of its key. Never the key. */
     mark: () => owner?.mark ?? null,
-    door: () => (login?.door ? (login.door.weighReplication(), plain(login.door.state)) : null),
+    door: () => (meetMark ? (meetDoor ? plain(meetDoor) : null) : login?.door ? (login.door.weighReplication(), plain(login.door.state)) : null),
     memoryLog: () => live?.memoryLog ?? [],
     lines: () => live?.lines ?? [],
     slow: () => ({ lag: live?.lag, slow: live?.slow ?? [] }),

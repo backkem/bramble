@@ -137,6 +137,27 @@ directory: started again with the same `--dir` and `--box`, it is the same box, 
 mesh. The key is needed once per box: afterwards, keep it as you would a password, and delete
 `owner.key` if it is only a try.
 
+**A box and your tab, one mesh.** Start a box that meets at the playground's relay, then, in
+another terminal where the playground's **Expand mesh**, **Download key** saved the tab's key,
+give the box that key:
+
+```sh
+brambled --dir box --box 1 --meet https://siggy.backkem.me --way-out 'any,loopback'
+chmod 600 bramble-owner-<mark>.key && brambled ctl box enter bramble-owner-<mark>.key
+```
+```powershell
+brambled --dir box --box 1 --meet https://siggy.backkem.me --way-out 'any,loopback'
+brambled ctl box enter bramble-owner-<mark>.key
+```
+
+`<mark>` is the key's mark, in the file's name; `chmod 600` because a key file is for its owner
+alone, and `brambled` refuses one others can read.
+
+The tab and the box link and are one mesh: a note written in the tab is copied to the box, and
+stays there when the tab closes. `--way-out 'any,loopback'` lets the box reach the relay and a
+browser on the same machine; [`crates/brambled`](crates/brambled) ("Meeting your tabs") says what
+it grants, and what a browser on another machine needs.
+
 ## The ethos
 
 Modern infrastructure relies on centralizing power, both physically and computationally. The

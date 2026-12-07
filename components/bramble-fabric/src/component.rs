@@ -9,7 +9,10 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::tunnel::{self, Change, Phase};
-use crate::{FRONT_LABEL, FRONT_NAMED, Front, LABEL, Prefix, Replica, Router, Wiring, front_named};
+use crate::{
+    DEVICE_LABEL, FRONT_LABEL, FRONT_NAMED, Front, LABEL, Prefix, Replica, Router, Wiring,
+    front_named,
+};
 
 mod bindings {
     wit_bindgen::generate!({
@@ -228,6 +231,10 @@ impl fabric::Guest for Fabric {
         )
         .map_err(error)?;
         if applied.changed {
+            // A new router's way out lets nothing out until its rules are added (decision 0067).
+            for (command, argument) in wiring.uplink_commands() {
+                control(&wiring.router, command, &argument)?;
+            }
             let again: Vec<Kept> = TUNNELS.with(|t| t.borrow().values().cloned().collect());
             for kept in again {
                 for (command, argument) in &kept.commands {
@@ -401,6 +408,15 @@ impl fabric::Guest for Fabric {
         let spec = wiring.front_spec(&front)?;
         let labels = vec![(FRONT_LABEL.0.to_owned(), FRONT_LABEL.1.to_owned())];
         devices::apply(None, &place.device, &labels, &spec)
+            .map(|_| ())
+            .map_err(error)
+    }
+
+    fn start_device(role: String) -> Result<(), String> {
+        let wiring = wiring()?;
+        let (device, spec) = wiring.device_spec(&role)?;
+        let labels = vec![(DEVICE_LABEL.0.to_owned(), DEVICE_LABEL.1.to_owned())];
+        devices::apply(None, &device, &labels, &spec)
             .map(|_| ())
             .map_err(error)
     }

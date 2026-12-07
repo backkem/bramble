@@ -1,0 +1,19 @@
+[package]
+name = "bramble-webrtc"
+version = "0.0.0"
+description = "One WebRTC peer connection between two places of one key, sans-IO over str0m: the offer and the answer, trickled candidates, and the three negotiated channels of the door's links."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The WebRTC stack: ICE, DTLS (dimpl) and SCTP (sctp-proto), sans-IO, with its pure-Rust crypto
+# backend, patched in this tree (`patches/str0m-rust-crypto`, decision 0067) so that it builds
+# no C. Promoted from the R10 spike (decision 0056).
+str0m = { version = "=0.26.0", default-features = false, features = ["rust-crypto"] }
+# The channels every link has (the door's protocol).
+bramble-door.workspace = true
+
+[lints]
+workspace = true

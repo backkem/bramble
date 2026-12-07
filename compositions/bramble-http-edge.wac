@@ -1,0 +1,23 @@
+// node-bramble-http-edge = wasmnet's netstack + bramble-http-edge: the box's HTTP edge device
+// (decision 0067, section 13.4), a device of the box's own on its system segment that the node
+// starts through the fabric (`start-device edge`) on a box that has a way out.
+//
+// The netstack takes the device's address and MAC from its config and serves the edge's TCP
+// listener. The edge's two imports, `wasi:http/client` (with `wasi:http/types`) and
+// `bramble:http/websocket`, are left to the host with `...`: the page's binding serves them in a
+// tab; in `brambled` a later image plugs `bramble-http-client` into them. Every other import is
+// forwarded to the host too. The device exports the netstack's device side and the edge's
+// `wasi:cli/run`, renamed `app-bramble-http-edge`.
+package bramble:node-bramble-http-edge;
+
+let net = new wasmnet:netstack { ... };
+
+let edge = new bramble:http-edge {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    ...
+};
+
+export net["wasmnet:link/device@0.1.0"];
+export net["wasmnet:link/lifecycle@0.1.0"];
+export net["wasmnet:link/counters@0.1.0"];
+export edge["wasi:cli/run@0.3.0"] as "app-bramble-http-edge";

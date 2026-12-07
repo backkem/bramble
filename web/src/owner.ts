@@ -129,6 +129,15 @@ export async function decodeText(text: string): Promise<{ secret: Uint8Array } |
   }
 }
 
+/** A signaller root's text, as `bramble_owner::encode_root` writes it: what the meeting device reads from its disk (decision 0067). */
+export async function rootText(root: Uint8Array): Promise<string> {
+  const sum = (await sha256(utf8('bramble-owner signaller root text\0'), Uint8Array.of(VERSION), root)).slice(0, 4);
+  const body = cat(Uint8Array.of(VERSION), root, sum);
+  const text = 'BRAMBLE-SIGNALLER-ROOT:' + base32(body);
+  body.fill(0);
+  return text;
+}
+
 async function encodeText(secret: Uint8Array): Promise<string> {
   const body = cat(Uint8Array.of(VERSION), secret, await check(secret));
   const text = PREFIX + base32(body);

@@ -321,7 +321,7 @@ h1{font:500 clamp(1.8rem,1.1rem + 2.1vw,2.7rem)/1.1 var(--serif);letter-spacing:
 .install .ostabs button[aria-pressed="true"]{background:#2B2452;border-color:#7C5DF2;color:#ECE8F7}
 .install .oscmd{position:relative}
 .install .oscmd+.oscmd{border-top:1px solid #2F2A40}
-.home[data-os="unix"] .oscmd[data-os="win"],.home[data-os="win"] .oscmd[data-os="unix"]{display:none}
+.home[data-os="unix"] [data-os="win"].oscmd,.home[data-os="win"] [data-os="unix"].oscmd,.home[data-os="unix"] [data-os="win"].step,.home[data-os="win"] [data-os="unix"].step{display:none}
 .install .oscap{margin:0;padding:10px 16px 0;font:400 12px var(--mono);color:#6C6880}
 .install pre.iline{padding-right:78px;white-space:pre-wrap;overflow-wrap:anywhere}
 .install .copy{position:absolute;top:10px;right:10px;padding:4px 10px;font-size:11.5px;background:#2B2452;border-color:#4B4662;color:#ECE8F7}
@@ -330,6 +330,18 @@ h1{font:500 clamp(1.8rem,1.1rem + 2.1vw,2.7rem)/1.1 var(--serif);letter-spacing:
 .home[data-os="both"] .termout{display:none}
 .home[data-os="both"] .iline{padding-bottom:14px}
 .term .ln.ps::before{content:"PS> "}
+/* The three steps (decision 0067, section 11.13): install, a box that meets, the key. Steps 2 and
+   3 only on a page built with a relay; their lines are the same on every system. */
+.install .stepcap{margin:0;padding:12px 16px 0;font:600 12px var(--mono);color:#B9B4CB}
+/* A caption beside a Copy keeps clear of it, wrapped on a phone. */
+.install .step .stepcap{padding-right:78px}
+.install .step{position:relative;border-top:1px solid #2F2A40}
+.install .step pre.iline{padding-bottom:14px}
+.home .install .step .copy{top:34px}
+.home[data-meet="off"] .meetonly{display:none}
+.home[data-os="both"] .step[data-os="win"] .stepcap{display:none}
+.home[data-os="both"] .step[data-os="win"] .copy{top:10px}
+.home[data-os="win"] .step .ln::before{content:"PS> "}
 @media (max-width:940px){ .two.home>div+div{margin-top:20px} }
 /* On a phone the header's row keeps its two links, as before (the link below the stage names this
    one too), and the card's bar keeps the switch. */

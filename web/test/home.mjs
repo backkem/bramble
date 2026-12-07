@@ -1,5 +1,6 @@
-// "Take it home" (decision 0066, "As built": the page's section), in headless Chromium: the
-// section is below the playground, never above the title; with a Windows user agent the
+// "Take it home" (decision 0066, "As built": the page's section; decision 0067, section 11.14), in
+// headless Chromium: the section is below the playground, never above the title; with a Windows
+// user agent the
 // PowerShell line shows, with a macOS and a Linux one the `curl` line, on a phone both; the
 // switch in the card's bar shows the other; each Copy puts exactly the README's line on the
 // clipboard; its links name places the README has; and the page asks for nothing but its own
@@ -55,6 +56,18 @@ const README = {
   win: only(/^irm https:\/\/\S+\/install\.ps1 \| iex$/),
 };
 check(README.unix !== null && README.win !== null, 'the README gives each install line once, as a line of its own', `(${README.unix} | ${README.win})`);
+// A box and a tab, one mesh (decision 0067, section 11.13): the line that starts a box meeting at
+// the published page's relay (the same on every system), and the line that enters it with the
+// tab's key file (on macOS and Linux after a `chmod 600`, which brambled asks of a key file).
+const meetLines = [...new Set(lines.filter((l) => /^brambled --dir box --box 1 --meet https:\/\/\S+ --way-out 'any,loopback'$/.test(l)))];
+const MEET = {
+  meet: meetLines.length === 1 ? meetLines[0] : null,
+  unix: only(/^chmod 600 bramble-owner-<mark>\.key && brambled ctl box enter bramble-owner-<mark>\.key$/),
+  win: only(/^brambled ctl box enter bramble-owner-<mark>\.key$/),
+};
+check(MEET.meet !== null && MEET.unix !== null && MEET.win !== null, 'the README gives the box’s line, and the key’s line for each system once, as lines of their own', JSON.stringify(MEET));
+/** The relay this page was built for (its `bramble-relay` meta), or null. */
+const RELAY = /<meta name="bramble-relay" content="([^"]+)">/.exec(fs.readFileSync(path.join(site, 'index.html'), 'utf8'))?.[1] ?? null;
 /** GitHub's anchor for a heading: lower case, punctuation but hyphens gone, spaces as hyphens. */
 const slug = (h) => h.trim().toLowerCase().replace(/[^\p{L}\p{N}\s-]/gu, '').replace(/\s/g, '-');
 const anchors = new Set(lines.filter((l) => /^#{1,6} /.test(l)).map((l) => slug(l.replace(/^#+ /, ''))));
@@ -112,6 +125,14 @@ async function copy(page, os) {
   return page.evaluate((o) => navigator.clipboard.readText().then((clip) => ({ clip, said: document.querySelector(`#home .oscmd[data-os="${o}"] .copy`).textContent })), os);
 }
 const NAMES = { unix: 'the curl line', win: 'the PowerShell line' };
+/** On a page built with a relay: waits until the key's lines name this tab's key file (it is made once the page has loaded). */
+async function markFilled(page) {
+  if (!RELAY) return;
+  await page.waitForFunction(() => {
+    const m = window.bramble?.mark?.();
+    return !!m && [...document.querySelectorAll('#home .step[data-line="enter"] .ln')].every((e) => e.textContent.includes(`bramble-owner-${m}.key`));
+  }, null, { timeout: 30_000 });
+}
 
 // ======== 1. Windows, macOS, Linux at 1360 wide: their line, the other a tap away ========
 for (const [agent, mine, other] of [
@@ -131,6 +152,7 @@ for (const [agent, mine, other] of [
   check(c2.clip === README[other] && c2.said === 'Copied', `${agent}: and its Copy puts exactly the README’s line`, `(“${c2.clip}”)`);
   if (agent === 'macos') {
     await page.click('#home .ostabs button[data-os="unix"]');
+    await markFilled(page);
     await (await page.$('#home')).screenshot({ path: path.join(SHOTS, 'home-wide-1360.png') });
   }
   if (agent === 'linux') {
@@ -156,7 +178,51 @@ for (const [agent, mine, other] of [
     });
     check(where.homeTop >= where.stageBottom && where.homeTop > where.titleBottom && !where.inHeader && where.firstOfUnder, 'the section is below the playground, the first thing under it, not above the title and not in the header', `(section at ${Math.round(where.homeTop)} px, the playground ends at ${Math.round(where.stageBottom)}, the title at ${Math.round(where.titleBottom)})`);
     check(where.nav[0] === 'take it home=#home' && /take it home/.test(where.down ?? ''), 'at 1360 wide the header’s link row and the link below the stage name it', `(${where.nav.join(', ')}; “${where.down}”)`);
-    check(where.title === 'Take it home' && /preview/.test(where.text) && /loopback address only/.test(where.text) && /not encrypted/.test(where.text) && /cannot reach each other yet/.test(where.text), 'it says what holds today: a preview, the loopback address only, links not encrypted, a box and a tab not linked yet');
+    check(where.title === 'Take it home' && !/preview|loopback address only|not encrypted|cannot reach each other/.test(where.text), 'straight to the point: no preview, loopback-only or encryption caveats, no “cannot reach each other yet”', JSON.stringify(where.text.split('\n').slice(0, 4)));
+    // The box's line and the key's line: on a page built with a relay, the README's lines with
+    // this page's relay and this tab's key mark, each copied whole; without a relay, neither shows.
+    // This agent is Linux's; the switch above left Windows' lines showing.
+    await page.click('#home .ostabs button[data-os="unix"]');
+    const stepsNow = () =>
+      page.evaluate(() => {
+        const on = (e) => !!e && getComputedStyle(e).display !== 'none' && e.getClientRects().length > 0;
+        const shownOf = (k) => [...document.querySelectorAll(`#home .step[data-line="${k}"]`)].filter(on).map((e) => e.querySelector('.ln').textContent);
+        return { meet: shownOf('meet'), enter: shownOf('enter'), mark: window.bramble?.mark?.() ?? null };
+      });
+    // The tab's key is made once its page has loaded; the line names it within a second.
+    const end = performance.now() + 30_000;
+    let steps = await stepsNow();
+    while (RELAY && performance.now() < end && !(steps.mark && steps.enter.join().includes(steps.mark))) {
+      await new Promise((r) => setTimeout(r, 250));
+      steps = await stepsNow();
+    }
+    if (RELAY) {
+      // This agent is Linux's: its key line is the chmod one.
+      const wantMeet = MEET.meet?.replace(/--meet https:\/\/\S+/, `--meet ${RELAY}`);
+      const wantEnter = MEET.unix?.replaceAll('<mark>', steps.mark ?? '<mark>');
+      check(steps.meet.join() === wantMeet && steps.enter.join() === wantEnter && !!steps.mark, 'built with a relay: the box’s line meets at this page’s relay, the key’s line names this tab’s key file, both the README’s', JSON.stringify(steps));
+      for (const [k, sel, want] of [
+        ['meet', '[data-line="meet"]', wantMeet],
+        ['enter', '[data-line="enter"][data-os="unix"]', wantEnter],
+      ]) {
+        await page.evaluate(() => navigator.clipboard.writeText(''));
+        await page.click(`#home .step${sel} .copy`);
+        await page.waitForFunction((x) => document.querySelector(`#home .step${x} .copy`).textContent !== 'Copy', sel, { timeout: 5_000 }).catch(() => {});
+        const clip = await page.evaluate(() => navigator.clipboard.readText());
+        check(clip === want, `its Copy puts exactly the ${k === 'meet' ? 'box’s' : 'key’s'} line on the clipboard`, `(“${clip}”)`);
+      }
+      await page.click('#home .ostabs button[data-os="win"]');
+      const win = await page.evaluate(() => [...document.querySelectorAll('#home .step[data-line="enter"]')].filter((e) => getComputedStyle(e).display !== 'none').map((e) => e.querySelector('.ln').textContent));
+      check(win.join() === MEET.win?.replaceAll('<mark>', steps.mark ?? '<mark>'), 'switched to Windows, the key’s line has no chmod', JSON.stringify(win));
+      const prompts = await page.evaluate(() => [...document.querySelectorAll('#home .oscmd, #home .step')].filter((e) => getComputedStyle(e).display !== 'none').map((e) => getComputedStyle(e.querySelector('.ln'), '::before').content));
+      check(prompts.length === 3 && prompts.every((p) => p === '"PS> "'), 'on Windows every shown step has PowerShell’s prompt', JSON.stringify(prompts));
+      await page.evaluate(() => navigator.clipboard.writeText(''));
+      await page.click('#home .step[data-line="meet"] .copy');
+      await page.waitForFunction(() => document.querySelector('#home .step[data-line="meet"] .copy').textContent !== 'Copy', null, { timeout: 5_000 }).catch(() => {});
+      const winMeet = await page.evaluate(() => navigator.clipboard.readText());
+      check(winMeet === wantMeet && winMeet.includes("'any,loopback'"), 'on Windows the box’s line is copied with its way out quoted, as PowerShell needs', `(“${winMeet}”)`);
+      await page.click('#home .ostabs button[data-os="unix"]');
+    } else check(steps.meet.length === 0 && steps.enter.length === 0, 'built without a relay: the box’s line and the key’s line do not show', JSON.stringify(steps));
     // Legible: the line light on the card's dark ground, no other rule's box laid over it.
     const ink = await page.evaluate(() => {
       const line = document.querySelector('#home .oscmd[data-os="unix"] .iline');
@@ -221,6 +287,7 @@ for (const [agent, mine, other] of [
     const r = document.getElementById('home').getBoundingClientRect();
     return { x: r.x + window.scrollX, y: r.y + window.scrollY, width: r.width, height: r.height };
   });
+  await markFilled(page);
   await page.screenshot({ path: path.join(SHOTS, 'home-phone-390.png'), fullPage: true, clip });
   await page.click('#home .ostabs button[data-os="unix"]');
   const one = await shown(page);

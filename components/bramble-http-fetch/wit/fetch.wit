@@ -1,0 +1,64 @@
+package bramble:http-fetch@0.1.0;
+
+/// One HTTP request made whole by the host (decision 0067, section 13.4): what a browser's
+/// `fetch` can do for a tab's HTTP edge device, without `wasi:http`'s resources, streams and
+/// futures crossing into JavaScript. The request is checked and its body read before the call;
+/// the answer comes back whole.
+interface fetch {
+    /// An answer, whole.
+    record answer {
+        /// Its status.
+        status: u16,
+        /// Its fields, in order.
+        fields: list<tuple<string, list<u8>>>,
+        /// Its body.
+        body: list<u8>,
+    }
+
+    /// Makes the request: `method` (`GET`), `url` in absolute form, its fields and its body.
+    /// Fails, in words, when it reached no server or broke on the way.
+    send: async func(
+        method: string,
+        url: string,
+        fields: list<tuple<string, list<u8>>>,
+        body: list<u8>,
+    ) -> result<answer, string>;
+}
+
+/// WebSockets whose host carries their messages whole: what a browser's `WebSocket` can do for a
+/// tab's HTTP edge device. Each socket is a number the host gave at its opening; no type of
+/// `wasi:http` crosses (the edge device's `bramble:http/websocket` is this component's, served
+/// over these calls).
+interface socket {
+    /// One message, whole.
+    variant message {
+        text(string),
+        binary(list<u8>),
+    }
+
+    /// Why a socket did not open.
+    variant refusal {
+        /// The server answered the upgrade with this status and did not switch.
+        status(u16),
+        /// It reached no server, or broke on the way, in words (a browser says no more).
+        failed(string),
+    }
+
+    /// Opens a WebSocket to `url` (`ws:` or `wss:`) offering these subprotocols: its number and
+    /// the subprotocol the server chose, if any.
+    open: async func(url: string, protocols: list<string>) -> result<tuple<u32, option<string>>, refusal>;
+    /// Sends one message on socket `id`; false once it is closed.
+    send: async func(id: u32, message: message) -> bool;
+    /// The next message on socket `id`; none once it has closed.
+    receive: async func(id: u32) -> option<message>;
+    /// The close code and reason of socket `id`, once either end closed it.
+    closed: func(id: u32) -> option<tuple<u16, string>>;
+    /// Closes socket `id` with `code` and `reason`; the host forgets it.
+    close: async func(id: u32, code: u16, reason: string);
+}
+
+/// What the component imports beside what `bramble-http-exports` exports.
+world fetch-host {
+    import fetch;
+    import socket;
+}

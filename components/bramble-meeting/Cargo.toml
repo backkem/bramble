@@ -1,0 +1,66 @@
+[package]
+name = "bramble-meeting"
+version = "0.0.0"
+description = "How a place meets the other places of its key, once for every host: the door's rules, the owner lines, the rooms from the signaller root and the signaller's session and doorbell, as a sans-IO reactor whose host gives only the relay's transport, peer connections and time."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The logic is the library (`src/lib.rs`), tested natively and inside wasmtime; its component
+# (decision 0067, sections 10 and 12) is the glue in `src/component.rs`, compiled for wasm only:
+# the loop over the core for the world `meeting`, one set of bytes for every host, composed with
+# the netstack and `bramble-http-out` into the meeting device (`compositions/bramble-meeting.wac`).
+# Built by `cargo run -p xtask -- build`.
+
+[lib]
+# The artifact is `bramble_meeting.wasm`.
+name = "bramble_meeting"
+crate-type = ["cdylib"]
+
+# Built as a component by `cargo run -p xtask -- build`; compositions name it `bramble:meeting`.
+[package.metadata.component]
+package = "bramble:meeting"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async", "async-spawn"] }
+# The standard WASI 0.3 bindings: `wasi:http`'s client, clocks, random, `wasi:cli/run`.
+wasip3 = { workspace = true, features = ["std"] }
+
+[dependencies]
+# The signaller root text the meeting's disk holds (decision 0064).
+bramble-owner.workspace = true
+# The door's rules, its lines and channels: the same code in every place.
+bramble-door.workspace = true
+# The signaller's Rust client at the pinned revision: its sans-IO session, request signing and
+# proof of work (no driver: this crate is the driver), its doorbell, its rooms from a root, the
+# codecs of its wire.
+siggy-client.workspace = true
+siggy-doorbell.workspace = true
+siggy-passkey.workspace = true
+siggy-proto.workspace = true
+siggy-binding.workspace = true
+siggy-e2e.workspace = true
+siggy-room.workspace = true
+siggy-room-client.workspace = true
+# The place's random bytes, drawn from the seed its host gives it.
+sha2.workspace = true
+
+[dev-dependencies]
+# Places that meet through the signaller's own relay core, in memory.
+siggy-relay-core.workspace = true
+siggy-room-pk.workspace = true
+siggy-admission.workspace = true
+siggy-admission-pow.workspace = true
+proptest.workspace = true
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
+# wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module
+# (`component.rs`). Our own code stays free of it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

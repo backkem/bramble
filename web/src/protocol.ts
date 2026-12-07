@@ -100,6 +100,8 @@ export interface Init {
   records?: { keep: Keep; frameLog: Keep; journal: Keep; opStates: Keep; output: Keep; laptop: Keep };
   /** A linked tab (decision 0058): its role and its ground. None: the page's own world, alone. */
   tabs?: TabsInit;
+  /** The page's wall clock when it started the run (ms since the epoch): the clock a run that meets signs by, so that the tab has one clock (decision 0067, section 11.13). */
+  wall?: number;
   /** A replay of a linked tab: the frames its live run put in at its edge (`Done.edge.injected`). */
   injected?: Injected[];
 }
@@ -240,7 +242,29 @@ export type FromRun =
   /** A linked tab's host: its box 0's contact and the invites the joining tab asked for, for the link. */
   | { type: 'mesh'; contact: string; invites: string[] }
   /** Box `box` booted as `node` and is to be entered by the tab's owner key (decision 0064): the page answers with `enter`. */
-  | { type: 'node'; box: number; node: string };
+  | { type: 'node'; box: number; node: string }
+  /** The meeting device asks for peer connection `id` (decision 0067, `meet.ts`): the page carries it out with its own `RTCPeerConnection` (`peers.ts`). */
+  | { type: 'peer'; id: number; op: PeerOp };
+
+/**
+ * What the meeting device asks of one peer connection (`bramble:meeting/peers`, decision 0067,
+ * section 11.8): make it, describe it (an offer or an answer), set the other end's description,
+ * add a candidate of the other end's (the empty text ends them), send on a channel, close it.
+ */
+export type PeerOp =
+  | { kind: 'make' }
+  | { kind: 'describe'; offer: boolean }
+  | { kind: 'remote'; offer: boolean; sdp: string }
+  | { kind: 'candidate'; candidate: string }
+  | { kind: 'send'; channel: number; text: boolean; data: Uint8Array }
+  | { kind: 'close' };
+
+/** An event of a peer connection, as `bramble:meeting/peers` gives it (jco's form of a variant). */
+export type PeerEvent =
+  | { tag: 'description'; val: [boolean, string] }
+  | { tag: 'candidate'; val: string }
+  | { tag: 'channel-open'; val: number }
+  | { tag: 'message'; val: [number, boolean, Uint8Array] };
 
 /** Page to run. */
 export type ToRun =
@@ -263,6 +287,10 @@ export type ToRun =
   | { type: 'screen'; want: boolean; site: number; from: number }
   /** A linked tab: frames the other tab sent, put in at the end of the step they reach the run in. */
   | { type: 'edge'; frames: Uint8Array[] }
+  /** What peer connection `id` did, for the meeting device; null: it failed or closed. */
+  | { type: 'peer'; id: number; event: PeerEvent | null }
+  /** What this tab's boxes hold, for the meeting device's disk (`mark.ts`'s `heldText`): it tells the linked places. */
+  | { type: 'held'; text: string }
   | { type: 'stop' };
 
 /** The run's value when it ends (stopped, or a replay at its last step). */

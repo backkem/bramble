@@ -1,0 +1,31 @@
+// node-bramble-meeting-trial = node-bramble-meeting with `bramble:meeting/peers` plugged by
+// `bramble-meeting-probe`'s peers, which connect nothing: the meeting device as the scenarios run
+// it (decision 0067, the trial of stage b1), where no host serves peer connections. Everything
+// else is `compositions/bramble-meeting.wac`, line for line.
+package bramble:node-bramble-meeting-trial;
+
+let net = new wasmnet:netstack { ... };
+
+let out = new bramble:http-out {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    ...
+};
+
+let probe = new bramble:meeting-probe {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    ...
+};
+
+let meeting = new bramble:meeting {
+    "wasi:http/types@0.3.0": out["wasi:http/types@0.3.0"],
+    "wasi:http/client@0.3.0": out["wasi:http/client@0.3.0"],
+    "bramble:http/websocket@0.1.0": out["bramble:http/websocket@0.1.0"],
+    "bramble:meeting/peers@0.1.0": probe["bramble:meeting/peers@0.1.0"],
+    "wasmnet:link/device@0.1.0": net["wasmnet:link/device@0.1.0"],
+    ...
+};
+
+export meeting["wasmnet:link/device@0.1.0"];
+export net["wasmnet:link/lifecycle@0.1.0"];
+export net["wasmnet:link/counters@0.1.0"];
+export meeting["wasi:cli/run@0.3.0"] as "app-bramble-meeting";

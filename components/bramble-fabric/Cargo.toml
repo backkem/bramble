@@ -27,6 +27,10 @@ package = "bramble:fabric"
 wasmnet-det-cbor.workspace = true
 wit-bindgen = { workspace = true, features = ["macros", "realloc", "async"] }
 
+[dev-dependencies]
+# Property tests of the declarations' escapes.
+proptest.workspace = true
+
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"

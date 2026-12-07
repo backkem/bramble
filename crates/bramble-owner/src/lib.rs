@@ -22,7 +22,9 @@
 //! - whoever holds the secret makes a node's **admission** from the node's id ([`admission`]),
 //!   and the node, given it, is a member with no member reachable;
 //! - the **signaller root** ([`signaller_root`]) is what the page hands the signaller's SDK, from
-//!   which it derives every room the tabs meet in; the signaller never holds the secret.
+//!   which it derives every room the tabs meet in; the signaller never holds the secret. A box
+//!   that meets the tabs is given it by the owner's tool as a [signaller root
+//!   text](encode_root) (decision 0067), never the secret.
 //!
 //! The text is one line, `BRAMBLE-OWNER-SECRET:` and base32 over a version, the 32 bytes and a
 //! check: canonical, one text per secret, and [`decode`] refuses every other string, saying why
@@ -40,6 +42,7 @@ extern crate alloc;
 mod base32;
 mod derive;
 mod hkdf;
+mod root;
 mod text;
 
 pub use bramble_membership::{OwnerKey, OwnerSecret};
@@ -47,4 +50,5 @@ pub use derive::{
     ADMISSION_PREFIX, PRF_INPUT, admission, admission_text, from_passkey, mesh, mesh_mark,
     mesh_nonce, signaller_root,
 };
+pub use root::{ROOT_PREFIX, ROOT_TEXT_LEN, RootTextError, decode_root, encode_root};
 pub use text::{LOCKED_PREFIX, MAX_TEXT, PREFIX, TEXT_LEN, TextError, VERSION, decode, encode};

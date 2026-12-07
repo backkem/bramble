@@ -1,0 +1,19 @@
+// node-bramble-meeting-probe = wasmnet's netstack + bramble-meeting-probe: a stand-in for the world
+// beyond a box's HTTP edge device in the scenarios (decision 0067, stage b1.5). Not part of any box.
+//
+// The netstack takes the device's address and MAC from its config and serves the probe's TCP
+// listener. Every other import is forwarded to the host with `...`. The device exports the
+// netstack's device side and the probe's `wasi:cli/run`, renamed `app-bramble-meeting-probe`.
+package bramble:node-bramble-meeting-probe;
+
+let net = new wasmnet:netstack { ... };
+
+let probe = new bramble:meeting-probe {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    ...
+};
+
+export net["wasmnet:link/device@0.1.0"];
+export net["wasmnet:link/lifecycle@0.1.0"];
+export net["wasmnet:link/counters@0.1.0"];
+export probe["wasi:cli/run@0.3.0"] as "app-bramble-meeting-probe";

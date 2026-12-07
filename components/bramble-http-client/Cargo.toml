@@ -1,0 +1,53 @@
+[package]
+name = "bramble-http-client"
+version = "0.0.0"
+description = "A wasi:http client and a WebSocket client that reach the server itself: names through the netstack, TCP through the router's uplink, TLS by rustls with a pure-Rust provider and Mozilla's roots."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A WASI 0.3 component plugged into the HTTP edge device's image on a box with a way out
+# (`compositions/bramble-http-edge-client.wac`; decision 0067, sections 10.3 and 13.4): it exports
+# `wasi:http/types` and `wasi:http/client` 0.3.0 and `bramble:http/websocket` (the code of
+# `bramble-http-exports`, as `bramble-http-out` does) and imports the netstack's `wasi:sockets`,
+# its name lookup among them, a clock, randomness and `wasi:config` for its one setting,
+# `app.bramble-http-client.roots`. `src/lib.rs` is its TLS, tested natively and inside wasmtime;
+# `src/component.rs` the glue, compiled for wasm only.
+
+[lib]
+# The artifact is `bramble_http_client.wasm`.
+name = "bramble_http_client"
+crate-type = ["cdylib"]
+
+# Built as a component by `cargo run -p xtask -- build`; compositions name it `bramble:http-client`.
+[package.metadata.component]
+package = "bramble:http-client"
+
+[dependencies]
+bramble-http-wire.workspace = true
+bramble-http-exports.workspace = true
+# TLS without C (decision 0067, section 10.3): rustls, its cryptography RustCrypto's provider,
+# Mozilla's roots compiled in.
+rustls.workspace = true
+rustls-rustcrypto.workspace = true
+webpki-roots.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async", "async-spawn"] }
+# The standard WASI 0.3 bindings: sockets and their name lookup.
+wasip3 = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+proptest.workspace = true
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
+# wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module
+# (`component.rs`). Our own code stays free of it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

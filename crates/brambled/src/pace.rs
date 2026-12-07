@@ -13,8 +13,9 @@
 //! armed at or before the event; a tick for an earlier event only wakes the loop once more.
 
 use std::io::Write as _;
-use std::sync::PoisonError;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, PoisonError};
+use std::task::Waker;
 use std::time::{Duration, Instant};
 
 use wasmnet_host::sim::{Op, Placement};
@@ -23,6 +24,7 @@ use wasmnet_host::{Nanos, Record, Stream};
 use crate::ctl::Ctl;
 use crate::edge::Edge;
 use crate::fabric::Fabric;
+use crate::way_out::Woken;
 
 /// Something for the loop: from the edge's thread, the console's or a timer's.
 pub(crate) enum Input {
@@ -41,6 +43,9 @@ pub(crate) enum Input {
     Tick(Nanos),
     /// A line of the host's own for the console: a peer heard or forgotten (decision 0054).
     Say(String),
+    /// The network's outside waker: a device's socket answered on another thread (decision
+    /// 0067, `way_out::Woken`).
+    Woken,
 }
 
 /// What the loop counted, for `host stats`.
@@ -157,14 +162,36 @@ pub(crate) fn run(
     let mut journal = 0usize;
     let mut pending: Vec<Input> = Vec::new();
     let mut stopping: Option<Stopping> = None;
+    // What the fabric could not do for one of the box's own devices: the box stops, and says so
+    // (decision 0067, section 11.9).
+    let mut broken: Option<String> = None;
+    // With the host's sockets granted, the loop also wakes when one of them answers.
+    let woken = fabric.sockets.then(|| Woken::new(ticks.clone()));
+    if let Some(w) = &woken {
+        fabric
+            .network
+            .set_outside_waker(Some(Waker::from(Arc::clone(w))));
+    }
 
     loop {
+        #[cfg(feature = "probe")]
+        let mut probes = Vec::new();
         let net = &mut fabric.network;
         let t = clock().max(net.now() + 1);
         let mut quit = false;
         let mut now_stop = false;
         for input in pending.drain(..) {
             match input {
+                Input::Woken => {
+                    if let Some(w) = &woken {
+                        w.taken();
+                    }
+                    net.woken_outside();
+                }
+                #[cfg(feature = "probe")]
+                Input::Line(line) if typed(&line).starts_with("host probe") => {
+                    probes.push(typed(&line).trim_start_matches("host probe").to_owned());
+                }
                 Input::Frame(k, bytes) => {
                     let Some(&from) = fabric.edges.get(k) else {
                         continue;
@@ -175,7 +202,24 @@ pub(crate) fn run(
                 }
                 Input::Line(line) => match typed(&line) {
                     "host quit" => quit = true,
-                    "host stats" => say(ctl, &stats.line(start.elapsed())),
+                    "host stats" => {
+                        say(ctl, &stats.line(start.elapsed()));
+                        // What the node and the box's own devices spent: the peak instant is
+                        // what has to fit in each one's fuel per instant.
+                        for (device, cost) in net.costs() {
+                            if fabric.own.holds(&device) {
+                                say(
+                                    ctl,
+                                    &format!(
+                                        "host cost device={device} fuel={} peak={} per-instant={}",
+                                        cost.fuel,
+                                        cost.peak_fuel,
+                                        crate::fabric::FUEL_PER_INSTANT
+                                    ),
+                                );
+                            }
+                        }
+                    }
                     "" => {}
                     line => {
                         net.add_op(
@@ -213,6 +257,12 @@ pub(crate) fn run(
             }
         }
 
+        #[cfg(feature = "probe")]
+        for settings in probes {
+            let said = fabric.start_probe(&settings);
+            say(ctl, &said);
+        }
+        let net = &mut fabric.network;
         net.run_until(t)
             .map_err(|e| format!("the network failed: {e}"))?;
         stats.steps += 1;
@@ -243,13 +293,25 @@ pub(crate) fn run(
                     }
                     say(ctl, line);
                 }
+                // The box's own devices' lines (the meeting device's peers: what each STUN
+                // server saw, a link that never opened), as `host <device> <line>`.
+                Record::Output {
+                    stream: Stream::Stdout,
+                    line,
+                } if fabric.own.holds(&e.device) => {
+                    say(ctl, &format!("host {} {line}", e.device));
+                }
                 Record::Event { kind, fields } => {
-                    let fields: Vec<String> =
+                    let said: Vec<String> =
                         fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
-                    say(
-                        ctl,
-                        &format!("host {} {kind} {}", e.device, fields.join(" ")),
-                    );
+                    say(ctl, &format!("host {} {kind} {}", e.device, said.join(" ")));
+                    if broken.is_none()
+                        && let Some(words) = fabric.own.failed(&e.device, kind, fields)
+                    {
+                        say(ctl, &format!("host failed {words}"));
+                        broken = Some(words);
+                        let _ = ticks.send(Input::Stop);
+                    }
                 }
                 _ => {}
             }
@@ -261,7 +323,7 @@ pub(crate) fn run(
 
         if now_stop || stopping.as_ref().is_some_and(Stopping::done) {
             say(ctl, &stats.line(start.elapsed()));
-            return Ok(());
+            return broken.map_or(Ok(()), |words| Err(format!("the box stopped: {words}")));
         }
 
         let got = match net.next_event_time() {

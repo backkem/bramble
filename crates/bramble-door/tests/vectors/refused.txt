@@ -1,0 +1,30 @@
+shape 
+shape {}
+shape {"hello":1}
+shape {"tab":{"keeper":true,"id":"0a1b2c3d"}}
+shape { "tab":{"id":"0a1b2c3d","keeper":true}}
+shape {"tab":{"id":"0a1b2c3d","keeper":true}}}
+shape {"tab":{"id":"0a1b2c3d","keeper":1}}
+shape {"tab":{"id":"0a1b2c3d","keeper":true,"x":1}}
+shape {"want":"objects","boxes":0}
+shape {"want":"invites","boxes":1.0}
+shape {"roster":"0a1b2c3d"}
+name {"tab":{"id":"0A1B2C3D","keeper":true}}
+name {"tab":{"id":"0a1b2c3","keeper":true}}
+name {"roster":["0a1b2c3d","door"]}
+hash {"held":["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]}
+hash {"held":["00"]}
+number {"want":"invites","boxes":01}
+number {"want":"invites","boxes":-1}
+number {"want":"invites","boxes":9}
+text {"mesh":{"contact":"","invites":[]}}
+text {"mesh":{"contact":"a\"b","invites":[]}}
+text {"mesh":{"contact":"a\\b","invites":[]}}
+text {"mesh":{"contact":"café","invites":[]}}
+count {"roster":[]}
+count {"roster":["0a1b2c00","0a1b2c01","0a1b2c02","0a1b2c03","0a1b2c04","0a1b2c05","0a1b2c06","0a1b2c07","0a1b2c08","0a1b2c09","0a1b2c0a","0a1b2c0b","0a1b2c0c","0a1b2c0d","0a1b2c0e","0a1b2c0f","0a1b2c10"]}
+count {"mesh":{"contact":"c","invites":["I0","I1","I2","I3","I4","I5","I6","I7","I8"]}}
+repeated {"roster":["0a1b2c3d","0a1b2c3d"]}
+repeated {"held":["0000000000000000000000000000000000000000000000000000000000000000","0000000000000000000000000000000000000000000000000000000000000000"]}
+repeated {"mesh":{"contact":"c","invites":["I","I"]}}
+order {"held":["abababababababababababababababababababababababababababababababab","0000000000000000000000000000000000000000000000000000000000000000"]}

@@ -1,0 +1,49 @@
+[package]
+name = "bramble-http-edge"
+version = "0.0.0"
+description = "The box's HTTP edge device: it takes the node's absolute-form requests over the netstack's TCP and makes each through wasi:http/client and a WebSocket interface, the same bytes on every host."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A WASI 0.3 component in wasmnet's app shape (world `wasmnet:app/app`), composed with wasmnet's
+# netstack into a device of the box's own on its system segment (decision 0067, section 13.4),
+# which the node starts through the fabric (`start-device edge`) on a box that has a way out. It
+# imports `wasi:http/client` 0.3.0 and `bramble:http/websocket`; what serves them is the image's:
+# `compositions/bramble-http-edge.wac` leaves them to the host (the page's binding),
+# `compositions/bramble-http-edge-trial.wac` plugs `bramble-http-out` towards a stand-in for the
+# scenarios. Its one setting is `app.bramble-http-edge.listen`. `src/lib.rs` is what it decides,
+# tested natively and inside wasmtime; `src/component.rs` the glue, compiled for wasm only.
+
+[lib]
+# The artifact is `bramble_http_edge.wasm`.
+name = "bramble_http_edge"
+crate-type = ["cdylib"]
+
+# Built as a component by `cargo run -p xtask -- build`; compositions name it `bramble:http-edge`.
+[package.metadata.component]
+package = "bramble:http-edge"
+
+[dependencies]
+# Requests, answers and frames as bytes: the codec the node's out side speaks to it.
+bramble-http-wire.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# The bindings of world `wasmnet:app/app` (wasi:config, wasmnet:link/log), from the same wasmnet
+# revision as the host.
+wasmnet-app-kit.workspace = true
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async", "async-spawn"] }
+# The standard WASI 0.3 bindings: sockets, `wasi:http`, `wasi:cli/run`.
+wasip3 = { workspace = true, features = ["std"] }
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
+# wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module
+# (`component.rs`). Our own code stays free of it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

@@ -1,0 +1,57 @@
+[package]
+name = "bramble-meeting-relay"
+version = "0.0.0"
+description = "A stand-in for the meeting's world in scenarios: the signaller's own relay core behind HTTP/1.1 and WebSocket on the fabric, and peer connections carried through it."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A WASI 0.3 component in wasmnet's app shape (world `wasmnet:app/app`) for the scenarios only
+# (decision 0067, stage b1.5, second slice). Composed with wasmnet's netstack and
+# `bramble-http-out` into a device (`compositions/bramble-meeting-relay.wac`) that the scenarios
+# place on their stand-in for the real network, where the boxes' HTTP edge devices send what
+# their nodes allow, in absolute form: it answers as the signaller's relay. Not part of any box or
+# release.
+# `src/lib.rs` is the logic, `src/component.rs` the glue, compiled for wasm only.
+
+[lib]
+# The artifact is `bramble_meeting_relay.wasm`; `rlib` too, for `brambled`'s meeting check, which
+# serves the same `Hall` on a native listener.
+name = "bramble_meeting_relay"
+crate-type = ["cdylib", "rlib"]
+
+# Built as a component by `cargo run -p xtask -- build`; compositions name it
+# `bramble:meeting-relay`.
+[package.metadata.component]
+package = "bramble:meeting-relay"
+
+[dependencies]
+# Requests, answers and frames as bytes: the codec of the box's way out.
+bramble-http-wire.workspace = true
+# The signaller's relay at the revision the meeting pins: its host-agnostic core, its binding's
+# paths and frames, its wire's codes, its admission policy and the rooms of a root.
+siggy-relay-core.workspace = true
+siggy-binding.workspace = true
+siggy-proto.workspace = true
+siggy-admission.workspace = true
+siggy-room-pk.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# The bindings of world `wasmnet:app/app` (wasi:config, wasmnet:link/log), from the same wasmnet
+# revision as the host.
+wasmnet-app-kit.workspace = true
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async", "async-spawn"] }
+# The standard WASI 0.3 bindings: sockets, clocks, random, `wasi:cli/run`.
+wasip3 = { workspace = true, features = ["std"] }
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
+# wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module
+# (`component.rs`). Our own code stays free of it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

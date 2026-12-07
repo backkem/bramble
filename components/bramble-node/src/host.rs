@@ -85,6 +85,7 @@ use crate::apps::Apps;
 use crate::clients::{self, ClientId, Clients};
 use crate::config::NodeConfig;
 use crate::consumer::{Consumer, Note, Request};
+use crate::forward::{self, Forward};
 use crate::front::FrontPlan;
 use crate::gossip::{self, Gossip};
 use crate::ingress::{self, Ingress};
@@ -229,6 +230,10 @@ pub enum Effect {
     /// (decision 0030). While the box has a front, the glue follows what it says it holds and
     /// reports it with [`Host::front_events`]. A failure is a line.
     Front(Option<FrontPlan>),
+    /// Start the box's device of this role on its system segment, as its embedder declared it,
+    /// through `bramble:node/fabric`'s `start-device` (decision 0067: `edge`, the box's HTTP
+    /// edge device). No answer; a failure is a line.
+    StartDevice(String),
     /// The node cannot go on (its state store failed); the glue stops it with this reason.
     Stop(String),
 }
@@ -364,6 +369,10 @@ pub struct Host<S, D, E> {
     apphost: AppHost,
     /// The store interface's connections, if the interface is on.
     clients: Option<Clients>,
+    /// The layer 7 router's out side, if it is on (decision 0067).
+    forward: Option<Forward>,
+    /// This node's contact, if it has one: its id, system address and outer address.
+    own_contact: Option<String>,
     /// The layer 7 router's connections, if it is on.
     ingress: Option<Ingress>,
     /// What the host served, in order, for the tests of cross-consumer order.
@@ -449,6 +458,26 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         );
         let clients = clients.map(|c| c.addressed(addressed));
         let listen_port = config.listen.port();
+        let forward = config.http_out.map(|listen| {
+            Forward::new(forward::Setup {
+                listen,
+                edge: config.http_edge,
+                rules: config.meeting.clone().into_iter().collect(),
+            })
+        });
+        let own_contact = match (config.system, config.outer) {
+            (Some(system), Some(outer)) => Some(
+                crate::config::Contact {
+                    node: id,
+                    system,
+                    outer,
+                }
+                .to_string(),
+            ),
+            _ => None,
+        };
+        let start_edge = config.http_edge.is_some();
+        let meet = config.meet;
         let net = Net::new(id, config.net_transit)
             .between_sites(config.system, config.outer, config.contact)
             .with_front(config.front, config.site.as_ref().map(|s| s.as_str()));
@@ -465,6 +494,8 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
             apphost,
             clients,
             ingress,
+            forward,
+            own_contact,
             #[cfg(test)]
             journal: Vec::new(),
             links: BTreeMap::new(),
@@ -513,6 +544,16 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
                 ],
             ))
         }));
+        if start_edge {
+            // The box's way out: its HTTP edge device, started through the fabric (decision 0067).
+            out.push(Effect::StartDevice("edge".to_owned()));
+        }
+        if meet {
+            // The place's two outsides (decision 0067, section 12.2): its meeting device, then
+            // its home router, whose port 1 is cabled to the meeting device's.
+            out.push(Effect::StartDevice("meeting".to_owned()));
+            out.push(Effect::StartDevice("home".to_owned()));
+        }
         let mut requests = tag(Channel::GOSSIP, gossip_requests);
         requests.extend(tag(Channel::STATE, state_requests));
         host.serve(requests, &mut out);
@@ -930,10 +971,25 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         (id, out)
     }
 
+    /// The layer 7 router's out side accepted a connection from `remote`, a device of the box's
+    /// own (decision 0067). Returns the node's name for it. A node whose out side is off, or
+    /// that stopped, drops it at once.
+    pub fn forward_accepted(&mut self, now: Time, remote: SocketAddr) -> (ClientId, Vec<Effect>) {
+        let mut id = forward::FORWARD_BIT;
+        let out = self.with_forward(now, |f, cx| id = f.accepted(cx, remote));
+        if id == forward::FORWARD_BIT {
+            return (id, vec![Effect::ClientDrop { client: id }]);
+        }
+        (id, out)
+    }
+
     /// The connection [`Effect::ClientConnect`] asked for is up.
     pub fn client_connected(&mut self, now: Time, client: ClientId) -> Vec<Effect> {
         if AppHost::owns(client) {
             return self.with_apphost(now, |a, cx| a.connected(cx, client));
+        }
+        if Forward::owns(client) {
+            return self.with_forward(now, |f, cx| f.connected(cx, client));
         }
         self.with_ingress(now, |i, cx| i.connected(cx, client))
     }
@@ -943,6 +999,9 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         if AppHost::owns(client) {
             return self.with_apphost(now, |a, cx| a.connect_failed(cx, client));
         }
+        if Forward::owns(client) {
+            return self.with_forward(now, |f, cx| f.connect_failed(cx, client));
+        }
         self.with_ingress(now, |i, cx| i.connect_failed(cx, client))
     }
 
@@ -950,6 +1009,9 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
     pub fn client_bytes(&mut self, now: Time, client: ClientId, bytes: &[u8]) -> Vec<Effect> {
         if Ingress::owns(client) {
             return self.with_ingress(now, |i, cx| i.bytes(cx, client, bytes));
+        }
+        if Forward::owns(client) {
+            return self.with_forward(now, |f, cx| f.bytes(cx, client, bytes));
         }
         self.with_clients(now, |c, now, o| c.bytes(now, client, bytes, o))
     }
@@ -959,6 +1021,9 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         if Ingress::owns(client) {
             return self.with_ingress(now, |i, cx| i.eof(cx, client));
         }
+        if Forward::owns(client) {
+            return self.with_forward(now, |f, cx| f.eof(cx, client));
+        }
         self.with_clients(now, |c, now, o| c.eof(now, client, o))
     }
 
@@ -966,6 +1031,9 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
     pub fn client_written(&mut self, now: Time, client: ClientId) -> Vec<Effect> {
         if Ingress::owns(client) {
             return self.with_ingress(now, |i, cx| i.written(cx, client));
+        }
+        if Forward::owns(client) {
+            return self.with_forward(now, |f, cx| f.written(cx, client));
         }
         self.with_clients(now, |c, now, o| c.written(now, client, o))
     }
@@ -975,7 +1043,53 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         if Ingress::owns(client) {
             return self.with_ingress(now, |i, cx| i.gone(cx, client));
         }
+        if Forward::owns(client) {
+            return self.with_forward(now, |f, cx| f.gone(cx, client));
+        }
         self.with_clients(now, |c, now, o| c.gone(now, client, o))
+    }
+
+    /// Runs `f` on the out side, then carries out what it asked: its effects, then the one
+    /// command it may give, `contact <text>`, as the owner's line.
+    fn with_forward(
+        &mut self,
+        now: Time,
+        f: impl FnOnce(&mut Forward, &mut forward::Ctx<'_>),
+    ) -> Vec<Effect> {
+        self.advance(now);
+        let mut out = Vec::new();
+        if self.stopped {
+            return out;
+        }
+        let (at, contact) = (self.now, self.own_contact.clone());
+        let Host {
+            forward,
+            entropy,
+            objects,
+            ..
+        } = self;
+        let Some(forward) = forward.as_mut() else {
+            return out;
+        };
+        let mut random = |bytes: &mut [u8]| entropy.fill(bytes);
+        let held = || objects.held_hashes(forward::MAX_HELD);
+        let mut cx = forward::Ctx {
+            now: at,
+            contact,
+            held: &held,
+            random: &mut random,
+            effects: Vec::new(),
+            commands: Vec::new(),
+        };
+        f(forward, &mut cx);
+        let forward::Ctx {
+            effects, commands, ..
+        } = cx;
+        out.extend(effects);
+        for line in commands {
+            out.extend(self.line(now, &line));
+        }
+        out
     }
 
     /// Runs `f` on the layer 7 router, then carries out what it asked: its effects, then its
@@ -1093,6 +1207,14 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         {
             out.extend(self.with_ingress(now, |i, cx| i.tick(cx)));
         }
+        if self
+            .forward
+            .as_ref()
+            .and_then(Forward::next_deadline)
+            .is_some_and(|at| at <= now)
+        {
+            out.extend(self.with_forward(now, |f, cx| f.tick(cx)));
+        }
         if self.apphost.next_deadline().is_some_and(|at| at <= now) {
             out.extend(self.with_apphost(now, |a, cx| a.tick(cx)));
         }
@@ -1122,6 +1244,9 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
             at(t.as_millis());
         }
         if let Some(t) = self.ingress.as_ref().and_then(Ingress::next_deadline) {
+            at(t.as_millis());
+        }
+        if let Some(t) = self.forward.as_ref().and_then(Forward::next_deadline) {
             at(t.as_millis());
         }
         if let Some(t) = self.apps.next_deadline() {
@@ -1508,6 +1633,20 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
                 requests: Vec::new(),
             };
             ingress.stop(&mut cx);
+            out.extend(cx.effects);
+        }
+        if let Some(forward) = self.forward.as_mut() {
+            let entropy = &mut self.entropy;
+            let mut random = |bytes: &mut [u8]| entropy.fill(bytes);
+            let mut cx = forward::Ctx {
+                now: self.now,
+                contact: None,
+                held: &Vec::new,
+                random: &mut random,
+                effects: Vec::new(),
+                commands: Vec::new(),
+            };
+            forward.stop(&mut cx);
             out.extend(cx.effects);
         }
         out.push(Effect::Stop(reason));

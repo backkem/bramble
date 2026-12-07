@@ -131,7 +131,9 @@ export const INTERNET_LATENCY = 10_000_000n;
 /** The ports of each place's LAN switch (16 with fronts, as the harness has them), each box's app segment and system segment. */
 export const LAN_PORTS = 16;
 export const SEGMENT_PORTS = 16;
-export const SYSTEM_PORTS = 2;
+// A box's system segment: bramble-box's `SYSTEM_PORTS`; a box that meets puts its meeting device and
+// its HTTP edge device there (decision 0067, section 12.2).
+export const SYSTEM_PORTS = 8;
 /** The LAN switch port of a place's home router; a visitor `k` is on port `VISITOR_PORT + k`. The fronts take the first free ports. */
 export const GW_PORT = 6;
 export const VISITOR_PORT = 8;
@@ -213,7 +215,7 @@ export const contact = (node0: string) => `${node0}@[${systemAddress(0)}]:${LINK
  * given that mesh's contact as well (`reach`): it joins through it and is still its own place's
  * reachable box; the tab's other boxes join through their box 0, as the founding tab's do.
  */
-export function boxConfig(world: World, i: number, node0: string | null, ports: [node: number, router: number] = [nodePort(world, i), routerPort(world, i)], reach?: string): Record<string, string> {
+export function boxConfig(world: World, i: number, node0: string | null, ports: [node: number, router: number] = [nodePort(world, i), routerPort(world, i)], reach?: string, meet?: Meet): Record<string, string> {
   const h = hostOf(world, i);
   const site = world.sites[world.boxes[i]!.site]!;
   const transit = `fd00:1a::1:${h.toString(16)}`;
@@ -252,7 +254,51 @@ export function boxConfig(world: World, i: number, node0: string | null, ports: 
   if (i === 0) config['app.bramble-node.outer'] = `${outerIp(0)}:${TUNNEL_PORT}`;
   if (reach !== undefined) config['app.bramble-node.contact'] = reach;
   else if (i !== 0 && node0 !== null) config['app.bramble-node.contact'] = contact(node0);
+  if (meet) Object.assign(config, meetConfig(i, h, site.lan, meet));
   return config;
+}
+
+/**
+ * What a tab's node that meets is told (decision 0067, sections 12.2 and 13.4), as `bramble-box`
+ * says it for `Parts::meet` with a way out and no uplink (its vector `tab-box-0-meets.txt`): its
+ * out side on the system segment, the relay its one rule allows, and the three devices it starts
+ * through its fabric at its boot: its HTTP edge device `x<i>` (`EDGE_IMAGE`, whose `fetch` and
+ * WebSocket the page serves), its meeting device `m<i>` (`MEETING_IMAGE`, whose peers the page
+ * serves; its disk holds the signaller root) and its home router `h<i>` in place of the page's own
+ * (on the LAN switch's port `GW_PORT`, its outside cabled to the meeting device's port 1).
+ */
+export interface Meet {
+  /** The relay's base URL. */
+  relay: string;
+  /** The place's outer address on the key's shared Internet, and its home router's MAC: the tab's ground. */
+  outer: string;
+  mac: string;
+}
+/** The images a tab's node that meets starts, as the page names them (`xtask web` stages them on demand). */
+export const MEETING_IMAGE = 'bramble-meeting';
+export const EDGE_IMAGE = 'bramble-http-edge-page';
+/** A box's own devices on its system segment (`bramble-box`'s `NODE_ON_SEGMENT`, ...), and the out side's port. */
+const ON_SEGMENT = { node: '169.254.1.1', meeting: '169.254.1.2', edge: '169.254.1.3' };
+const OUT_PORT = 3128;
+/** A value in a device declaration: `bramble-box`'s `escape` (`%`, spaces and anything not printable ASCII as `%XX`). */
+const declared = (v: string) => [...new TextEncoder().encode(v)].map((b) => (b === 0x25 || b <= 0x20 || b >= 0x7f ? `%${b.toString(16).toUpperCase().padStart(2, '0')}` : String.fromCharCode(b))).join('');
+/** Box `i`'s own device number `n` on its system segment: its MAC (`bramble-box`'s `device_mac`). */
+const deviceMac = (i: number, n: number) => `02:00:00:03:${hex2(i + 1)}:${hex2(n)}`;
+/** The devices of a tab's node that meets: the node's keys of `meet` beside the ones `boxConfig` gives every box. */
+function meetConfig(i: number, h: number, lan: string, m: Meet): Record<string, string> {
+  const node = `${ON_SEGMENT.node}:${OUT_PORT}`;
+  const forwards = `udp ${TUNNEL_PORT} to 10.0.0.${200 + h}:${TUNNEL_PORT} port 1`;
+  return {
+    'port1.ipv4': `${ON_SEGMENT.node}/24`,
+    'app.bramble-node.http-out': node,
+    'app.bramble-node.meeting': `${ON_SEGMENT.meeting} ${m.relay}`,
+    'app.bramble-node.http-edge': `${ON_SEGMENT.edge}:${OUT_PORT}`,
+    'app.bramble-node.meet': 'on',
+    'app.bramble-node.outer': `${m.outer}:${TUNNEL_PORT}`,
+    'app.bramble-fabric.device.edge': `x${i} ${EDGE_IMAGE} mac=${deviceMac(i, 3)} ipv4=${ON_SEGMENT.edge}/24 app.bramble-http-edge.listen=${ON_SEGMENT.edge}:${OUT_PORT}`,
+    'app.bramble-fabric.device.meeting': `m${i} ${MEETING_IMAGE} mac=${deviceMac(i, 2)} ipv4=${ON_SEGMENT.meeting}/24 app.bramble-meeting.relay=${declared(m.relay)} app.bramble-meeting.node=http://${node} app.bramble-http-out.proxy=${node} @disk=meeting`,
+    'app.bramble-fabric.device.home': `h${i} router ports=2 mac=${m.mac} port0.ipv4=10.0.0.254/24 port1.ipv4=${m.outer}/15 port1.nat=masquerade nat.forwards=${declared(forwards)} @0=${declared(lan)}:${GW_PORT} @1=m${i}:1`,
+  };
 }
 
 /** Site `s`'s home router: the LAN on port 0, the Internet on port 1, translating; site 0 forwards the tunnel port to box 0's router. */

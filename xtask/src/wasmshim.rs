@@ -190,7 +190,7 @@ pub(crate) fn stage_on_demand(
             .arg(node)
             .arg("-o")
             .arg(&to),
-        "stripping the terminal's node",
+        "stripping an on-demand component",
     )?;
     let out = Command::new("wasm-tools")
         .args(["component", "wit"])

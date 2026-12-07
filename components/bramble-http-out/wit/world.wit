@@ -1,0 +1,17 @@
+package bramble:http-out@0.1.0;
+
+/// A `wasi:http` client and a WebSocket client for a component that imports no socket: every
+/// request and every WebSocket goes over TCP to one forward proxy, whose address is the config
+/// key `app.bramble-http-out.proxy` (`address:port`), in absolute form (decision 0067, section
+/// 13.2). No TLS and no name lookup happen here: the URL's scheme and host tell the proxy what to
+/// reach.
+world http-out {
+    import wasi:sockets/types@0.3.0;
+    import wasi:clocks/monotonic-clock@0.3.0;
+    import wasi:random/random@0.3.0;
+    import wasi:config/store@0.2.0-rc.1;
+
+    export wasi:http/types@0.3.0;
+    export wasi:http/client@0.3.0;
+    export bramble:http/websocket@0.1.0;
+}

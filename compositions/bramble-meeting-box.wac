@@ -1,0 +1,36 @@
+// node-bramble-meeting-box = wasmnet's netstack + bramble-http-out + bramble-peers +
+// bramble-meeting: the meeting device a box runs (decision 0067, sections 12.3 and 11.8), which
+// the node that meets starts through the fabric's hooks. It is `compositions/bramble-meeting.wac`
+// (the page's image, whose `peers` the page serves) with the meeting's peer connections linked
+// in: `bramble-peers`, str0m over the same netstack's UDP, its STUN servers the config key
+// `app.bramble-peers.stun` (on `brambled`, the box router's uplink and a server `--stun` names,
+// whose name the same netstack looks up; in a scenario, a STUN server on its Internet). Every other import (clocks, random, wasi:config, the disk, the netstack's
+// wire and log) is forwarded to the host with `...`.
+package bramble:node-bramble-meeting-box;
+
+let net = new wasmnet:netstack { ... };
+
+let out = new bramble:http-out {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    ...
+};
+
+let peers = new bramble:peers {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    "wasi:sockets/ip-name-lookup@0.3.0": net["wasi:sockets/ip-name-lookup@0.3.0"],
+    ...
+};
+
+let meeting = new bramble:meeting {
+    "wasi:http/types@0.3.0": out["wasi:http/types@0.3.0"],
+    "wasi:http/client@0.3.0": out["wasi:http/client@0.3.0"],
+    "bramble:http/websocket@0.1.0": out["bramble:http/websocket@0.1.0"],
+    "bramble:meeting/peers@0.1.0": peers["bramble:meeting/peers@0.1.0"],
+    "wasmnet:link/device@0.1.0": net["wasmnet:link/device@0.1.0"],
+    ...
+};
+
+export meeting["wasmnet:link/device@0.1.0"];
+export net["wasmnet:link/lifecycle@0.1.0"];
+export net["wasmnet:link/counters@0.1.0"];
+export meeting["wasi:cli/run@0.3.0"] as "app-bramble-meeting";

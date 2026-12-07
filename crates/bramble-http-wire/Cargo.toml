@@ -1,0 +1,17 @@
+[package]
+name = "bramble-http-wire"
+version = "0.0.0"
+description = "HTTP/1.1 and WebSocket as a forward proxy and its clients speak them, as bytes in and bytes out: the codec of the box's layer 7 way out, for the requesting device's adapter, the node's out side and the HTTP edge device."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Sans-IO and `no_std` with `alloc` (decision 0067, section 13): no clock, no randomness, no
+# sockets. Tested natively and inside wasmtime.
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

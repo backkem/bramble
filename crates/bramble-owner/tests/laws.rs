@@ -2,8 +2,8 @@
 
 use bramble_membership::SecretKey;
 use bramble_owner::{
-    OwnerSecret, PREFIX, TEXT_LEN, admission, decode, encode, mesh, mesh_mark, mesh_nonce,
-    signaller_root,
+    OwnerSecret, PREFIX, ROOT_PREFIX, ROOT_TEXT_LEN, RootTextError, TEXT_LEN, admission, decode,
+    decode_root, encode, encode_root, mesh, mesh_mark, mesh_nonce, signaller_root,
 };
 use proptest::prelude::*;
 
@@ -91,5 +91,34 @@ proptest! {
         prop_assert_ne!(signaller_root(&a), signaller_root(&b));
         prop_assert_eq!(mesh_mark(mesh(&a)).len(), 8);
         prop_assert!(mesh(&a).to_string().starts_with(&mesh_mark(mesh(&a))));
+    }
+
+    /// Every signaller root has one text, of the one length, and it decodes back (decision 0067).
+    #[test]
+    fn the_root_text_round_trips(bytes in any::<[u8; 32]>()) {
+        let text = encode_root(&bytes);
+        prop_assert_eq!(text.len(), ROOT_TEXT_LEN);
+        prop_assert!(text.starts_with(ROOT_PREFIX));
+        prop_assert_eq!(decode_root(&text), Ok(bytes));
+    }
+
+    /// No string decodes as a root but a canonical root text; nothing panics.
+    #[test]
+    fn only_the_canonical_root_text_decodes(text in ".{0,120}") {
+        if let Ok(root) = decode_root(&text) {
+            prop_assert_eq!(encode_root(&root), text);
+        }
+    }
+
+    /// The two texts are never taken for each other: the secret's is no root, the root's no
+    /// secret, and the body of one under the other's prefix fails the check.
+    #[test]
+    fn a_root_text_is_never_a_secret(bytes in any::<[u8; 32]>()) {
+        let secret = encode(&OwnerSecret::from_bytes(&bytes));
+        let root = encode_root(&bytes);
+        prop_assert_eq!(decode_root(&secret), Err(RootTextError::NotARoot));
+        prop_assert!(decode(&root).is_err());
+        let swapped = format!("{ROOT_PREFIX}{}", &secret[PREFIX.len()..]);
+        prop_assert_eq!(decode_root(&swapped), Err(RootTextError::BadCheck));
     }
 }

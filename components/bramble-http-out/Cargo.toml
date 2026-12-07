@@ -1,0 +1,48 @@
+[package]
+name = "bramble-http-out"
+version = "0.0.0"
+description = "A wasi:http client and a WebSocket client in a component that does no TLS and no name lookup: it carries every request to one forward proxy over the sockets it imports, in absolute form."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A WASI 0.3 component that a requesting device's image links (decision 0067, section 13.2): it
+# exports `wasi:http/types` and `wasi:http/client` 0.3.0 and `bramble:http/websocket`, and imports
+# only `wasi:sockets` (the netstack's, in the image), a clock, randomness for WebSocket keys and
+# masks, and `wasi:config` for its one setting, `app.bramble-http-out.proxy` (the netstack takes
+# keys under `app.<name>.` as an app's own). The codec is `bramble-http-wire`, sans-IO and `no_std`,
+# shared with the node's out side and the HTTP edge device; `src/component.rs` is the glue,
+# compiled for wasm only.
+# Built by `cargo run -p xtask -- build`.
+
+[lib]
+# The artifact is `bramble_http_out.wasm`.
+name = "bramble_http_out"
+crate-type = ["cdylib"]
+
+# Built as a component by `cargo run -p xtask -- build`; compositions name it `bramble:http-out`.
+[package.metadata.component]
+package = "bramble:http-out"
+
+[dependencies]
+# The codec: requests, answers and frames as bytes (decision 0067, section 13), and the exports
+# over it, shared with `bramble-http-client`.
+bramble-http-wire.workspace = true
+bramble-http-exports.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async", "async-spawn"] }
+# The standard WASI 0.3 bindings: sockets, clocks, random.
+wasip3 = { workspace = true, features = ["std"] }
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
+# wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module
+# (`component.rs`). Our own code stays free of it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

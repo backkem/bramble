@@ -1,0 +1,34 @@
+// node-bramble-meeting = wasmnet's netstack + bramble-http-out + bramble-meeting: the meeting
+// device (decision 0067, sections 12 and 13), which the node that meets starts through the
+// fabric's hooks (stage b1.5).
+//
+// The netstack is instantiated once and takes the device's address and MAC from its config. Its
+// `wasi:sockets` serve `bramble-http-out`, which serves the meeting's `wasi:http` and
+// `bramble:http/websocket` by carrying each request to the node's forward proxy (the config key
+// `app.bramble-http-out.proxy`). The meeting takes the netstack's device side and exports its
+// own: port 0 passed through, port 1 its links'. `peers` is left to the host: `bramble-peers` in `brambled`, the
+// page's binding in a tab. Every other import (clocks, random, wasi:config, the disk, the
+// netstack's wire and log) is forwarded to the host with `...`. The device exports the meeting's
+// device side, the netstack's lifecycle and counters, and the meeting's `wasi:cli/run`, renamed
+// `app-bramble-meeting`.
+package bramble:node-bramble-meeting;
+
+let net = new wasmnet:netstack { ... };
+
+let out = new bramble:http-out {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    ...
+};
+
+let meeting = new bramble:meeting {
+    "wasi:http/types@0.3.0": out["wasi:http/types@0.3.0"],
+    "wasi:http/client@0.3.0": out["wasi:http/client@0.3.0"],
+    "bramble:http/websocket@0.1.0": out["bramble:http/websocket@0.1.0"],
+    "wasmnet:link/device@0.1.0": net["wasmnet:link/device@0.1.0"],
+    ...
+};
+
+export meeting["wasmnet:link/device@0.1.0"];
+export net["wasmnet:link/lifecycle@0.1.0"];
+export net["wasmnet:link/counters@0.1.0"];
+export meeting["wasi:cli/run@0.3.0"] as "app-bramble-meeting";

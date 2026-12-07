@@ -129,6 +129,8 @@ enum Io {
     ClientBroken(ClientId),
     /// The client's task ended after a close.
     ClientDone(ClientId),
+    /// The layer 7 router's out side accepted a connection from a device of the box's own.
+    ForwardAccepted(TcpSocket, SocketAddr),
     /// The layer 7 router accepted a connection.
     IngressAccepted(TcpSocket, SocketAddr),
     /// A connection the router asked for is up.
@@ -309,6 +311,28 @@ async fn serve(executor: Executor, lines: Lines) -> Result<(), String> {
             ))
         }
     };
+    // The layer 7 router's out side, on the node's address on its system segment only
+    // (decision 0067).
+    let _out_side = match config.http_out {
+        None => None,
+        Some(at) => {
+            let at = SocketAddr::V4(at);
+            let (socket, incoming, local) =
+                listen_http(at).map_err(|e| format!("listen on {at}: {e}"))?;
+            let _ = lines.send(event_line(
+                "listening",
+                &[
+                    ("address", local.to_string()),
+                    ("for", "http-out".to_owned()),
+                ],
+            ));
+            let accepted = |socket, remote| Io::ForwardAccepted(socket, remote);
+            Some((
+                socket,
+                executor.spawn(accept_clients(incoming, io.clone(), accepted)),
+            ))
+        }
+    };
 
     // Links on the LAN, and on the system network too if the host gave the box an address
     // there (decision 0019).
@@ -452,6 +476,11 @@ async fn serve(executor: Executor, lines: Lines) -> Result<(), String> {
             }
             Some(Io::IngressAccepted(socket, remote)) => {
                 let (client, effects) = host.ingress_accepted(now, remote);
+                glue.open_client(client, socket);
+                effects
+            }
+            Some(Io::ForwardAccepted(socket, remote)) => {
+                let (client, effects) = host.forward_accepted(now, remote);
                 glue.open_client(client, socket);
                 effects
             }
@@ -766,6 +795,14 @@ impl Glue {
                             self.io.clone(),
                             self.front_cursor.clone(),
                         )));
+                    }
+                }
+                Effect::StartDevice(role) => {
+                    if let Err(reason) = fabric::start_device(&role) {
+                        let _ = self.lines.send(event_line(
+                            "device-failed",
+                            &[("role", role), ("reason", reason)],
+                        ));
                     }
                 }
                 Effect::ListTunnels => {

@@ -1,0 +1,20 @@
+// node-bramble-meeting-relay = wasmnet's netstack + bramble-meeting-relay: a stand-in for the
+// meeting's world in the scenarios (decision 0067, stage b1.5, second slice), the signaller's
+// relay core behind HTTP/1.1 and WebSocket on TCP port 3128. Not part of any box.
+//
+// The netstack takes the device's address and MAC from its config and serves the relay's TCP
+// listener. Every other import is forwarded to the host with `...`. The device exports the
+// netstack's device side and the relay's `wasi:cli/run`, renamed `app-bramble-meeting-relay`.
+package bramble:node-bramble-meeting-relay;
+
+let net = new wasmnet:netstack { ... };
+
+let relay = new bramble:meeting-relay {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    ...
+};
+
+export net["wasmnet:link/device@0.1.0"];
+export net["wasmnet:link/lifecycle@0.1.0"];
+export net["wasmnet:link/counters@0.1.0"];
+export relay["wasi:cli/run@0.3.0"] as "app-bramble-meeting-relay";

@@ -1,0 +1,41 @@
+# devices: n0 a0 s0 r0 f0
+# cable: n0.0 lan0.0
+# cable: n0.1 s0.0
+app.bramble-fabric.device.edge=x0 bramble-http-edge-page mac=02:00:00:03:01:03 ipv4=169.254.1.3/24 app.bramble-http-edge.listen=169.254.1.3:3128
+app.bramble-fabric.device.home=h0 router ports=2 mac=02:a5:06:07:08:00 port0.ipv4=10.0.0.254/24 port1.ipv4=198.18.4.7/15 port1.nat=masquerade nat.forwards=udp%206081%20to%2010.0.0.201:6081%20port%201 @0=lan0:6 @1=m0:1
+app.bramble-fabric.device.meeting=m0 bramble-meeting mac=02:00:00:03:01:02 ipv4=169.254.1.2/24 app.bramble-meeting.relay=https://relay.example app.bramble-meeting.node=http://169.254.1.1:3128 app.bramble-http-out.proxy=169.254.1.1:3128 @disk=meeting
+app.bramble-fabric.front=f0
+app.bramble-fabric.front-uplink=lan0:12
+app.bramble-fabric.image.board:1=bramble-app-noticeboard app.bramble-app-noticeboard.listen=[::]:{port} app.bramble-app-noticeboard.instance={replica}
+app.bramble-fabric.image.pages-nocache:1=bramble-app-pages app.bramble-app-pages.listen=[::]:{port} app.bramble-app-pages.instance={replica} app.bramble-app-pages.cache-bytes=0
+app.bramble-fabric.image.pages:1=bramble-app-pages app.bramble-app-pages.listen=[::]:{port} app.bramble-app-pages.instance={replica}
+app.bramble-fabric.ipv4=10.0.0.201/24
+app.bramble-fabric.ipv4-gateway=10.0.0.254
+app.bramble-fabric.latency=500000
+app.bramble-fabric.mac=02:00:00:02:01:00
+app.bramble-fabric.replica-fuel=4000000000
+app.bramble-fabric.router=r0
+app.bramble-fabric.segment=a0
+app.bramble-fabric.system=s0
+app.bramble-fabric.uplink=lan0:1
+app.bramble-node.apps-store=[fd00:1a::1]:8080
+app.bramble-node.front=10.0.0.1:80
+app.bramble-node.http=[::]:8080
+app.bramble-node.http-edge=169.254.1.3:3128
+app.bramble-node.http-out=169.254.1.1:3128
+app.bramble-node.ingress=0.0.0.0:80
+app.bramble-node.listen=0.0.0.0:7000
+app.bramble-node.meet=on
+app.bramble-node.meeting=169.254.1.2 https://relay.example
+app.bramble-node.net-transit=fd00:1a::1:1/64
+app.bramble-node.outer=198.18.4.7:6081
+app.bramble-node.site=home
+app.bramble-node.system=[fd62:7261:6d00::1]:7000
+ipv4=10.0.0.1/24
+ipv6=fd00:1a::1/64
+ipv6-gateway=fd00:1a::1:1
+mac=02:00:00:00:00:01
+port1.ipv4=169.254.1.1/24
+port1.ipv6=fd62:7261:6d00::1/128
+port1.mac=02:00:00:00:01:01
+routes=fd00::/8 via fe80::1 port 1

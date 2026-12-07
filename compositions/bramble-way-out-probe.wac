@@ -1,0 +1,28 @@
+// node-bramble-way-out-probe = wasmnet's netstack + bramble-http-out + bramble-way-out-probe: a
+// device that tries a box's way out from the meeting device's address on its system segment,
+// for `brambled`'s checks (`brambled --probe`; decision 0067, stage b1.5). Its requests and
+// WebSocket go through `bramble-http-out` to the node's out side, as the meeting image's do; its
+// datagrams go through the netstack to the router's uplink. Every other import is forwarded to
+// the host. The device exports the netstack's device side and the probe's `wasi:cli/run`,
+// renamed `app-bramble-way-out-probe`.
+package bramble:node-bramble-way-out-probe;
+
+let net = new wasmnet:netstack { ... };
+
+let out = new bramble:http-out {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    ...
+};
+
+let probe = new bramble:way-out-probe {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    "wasi:http/types@0.3.0": out["wasi:http/types@0.3.0"],
+    "wasi:http/client@0.3.0": out["wasi:http/client@0.3.0"],
+    "bramble:http/websocket@0.1.0": out["bramble:http/websocket@0.1.0"],
+    ...
+};
+
+export net["wasmnet:link/device@0.1.0"];
+export net["wasmnet:link/lifecycle@0.1.0"];
+export net["wasmnet:link/counters@0.1.0"];
+export probe["wasi:cli/run@0.3.0"] as "app-bramble-way-out-probe";

@@ -1,8 +1,13 @@
 # The components a release of `brambled` carries in `components/` (decision 0066): what a box
-# reads from its components directory (decision 0057). `pack.sh` copies these from
-# `target/components/`; a unit test in `src/fabric.rs` checks the list against `bramble-box`.
+# reads from its components directory (decision 0057), with a way out (`--way-out`, decision
+# 0067) and without, and meeting (`--meet`: the meeting image; the home router is `router.wasm`).
+# `pack.sh` copies these from `target/components/`; a unit test in
+# `src/fabric.rs` checks the list against `bramble-box`.
 node-bramble-app-noticeboard.wasm
 node-bramble-app-pages.wasm
+node-bramble-http-edge-client.wasm
+node-bramble-meeting-box.wasm
 node-bramble-node.wasm
+router-uplink.wasm
 router.wasm
 switch.wasm
