@@ -15,12 +15,12 @@ to the mesh, not to any one machine. Pull a plug, or cut the places apart, and w
 keeps working, then catches up when it is back.
 
 > [!NOTE]
-> **Bramble runs in a browser tab, and there is nothing to install yet.** The node is built and
-> tested on a simulated network. A first host program, `brambled`, runs the same node as a native
-> process, and its checks run several boxes on one machine; for now it talks over the loopback
-> address only, its links are not encrypted, and its store takes writes through its HTTP
-> interface from the owner's key alone but reads from anyone who can reach it. What it does not do
-> yet is listed [below](#what-is-not-there-yet), once.
+> **Bramble is a preview: it runs in a browser tab, and as a program on one machine.** The node is
+> built and tested on a simulated network. A first host program, `brambled`, runs the same node as
+> a native process, and can be [installed](#brambled-on-your-machine) to run several boxes on one
+> machine; for now it talks over the loopback address only, its links are not encrypted, and its
+> store takes writes through its HTTP interface from the owner's key alone but reads from anyone
+> who can reach it. What it does not do yet is listed [below](#what-is-not-there-yet), once.
 
 ## Try it
 
@@ -42,6 +42,100 @@ behind. The key is never shown on the page, and the page stores no secret: the k
 tab's memory while the tab is open, and a reload makes a new key (a new mesh), forgets an
 imported one (import it again), or asks the passkey again (one tap). Whoever holds the key owns the mesh: keep it as you would a password. A `brambled` box
 takes the same key file (`brambled ctl <dir> enter <file>`, `crates/brambled`).
+
+### `brambled` on your machine
+
+`brambled` runs a box as a process: the same node as the page's, its state kept in files. It is a
+preview, released for Linux (x86_64 and arm64, one static binary for any distribution), macOS
+(Intel and Apple silicon) and Windows (x86_64). **For now its boxes talk over the loopback
+address only, so every box is on the one machine, and the links between them are not
+encrypted.** It installs into one directory, `~/.bramble`, and asks for no administrator rights.
+
+On Linux or macOS:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/backkem/bramble/main/install.sh | sh
+```
+
+On Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/backkem/bramble/main/install.ps1 | iex
+```
+
+The installer works out your platform, downloads the newest release from this repository's
+[Releases](https://github.com/backkem/bramble/releases) with its SHA-256, refuses it if the two do
+not agree, checks that it starts, and puts it in `~/.bramble/bin`. It changes no profile and no
+setting: it prints the line that puts `brambled` on your `PATH` for the shell you are in. Run it
+again to update. `BRAMBLE_VERSION` names a release instead of the newest, `BRAMBLE_HOME` another
+directory. To remove everything, delete `~/.bramble`.
+
+The cautious way is to read the script before it runs:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/backkem/bramble/main/install.sh
+less install.sh
+sh install.sh
+```
+```powershell
+irm https://raw.githubusercontent.com/backkem/bramble/main/install.ps1 -OutFile install.ps1
+notepad install.ps1
+powershell -ExecutionPolicy Bypass -File install.ps1    # this run only; no setting changes
+```
+
+Or by hand: download `brambled-<version>-<platform>.tar.gz` (`.zip` on Windows) and its
+`.sha256` from the release, compare the archive's SHA-256 with the file's, and unpack it anywhere;
+`brambled` reads the components beside it. **What the checks prove:** the `.sha256` comes from the
+same place as the archive, so it proves the download is whole, not who made it. Each archive also
+has a build provenance attestation, signed through Sigstore, which says that this repository's
+`release` workflow built it from the commit it names; check it with the GitHub CLI:
+`gh attestation verify <archive> --repo backkem/bramble`. Neither says the code is safe: that is
+for you to read. The binaries are not signed by a developer identity: macOS stops one fetched by
+a browser ("cannot be opened because the developer cannot be verified"; the installer's copy,
+fetched by `curl`, is not stopped), and `xattr -dr com.apple.quarantine <unpacked directory>` lets it run;
+Windows SmartScreen may say "Windows protected your PC" for a file a browser fetched (More info,
+Run anyway), and an antivirus may hold a new unsigned program until it has seen it. The installer's
+copies carry no such mark.
+
+**The first five minutes**: a key, three boxes on this machine, one mesh. `brambled key new`
+makes an owner key and writes it to a new file; it never prints it. **Whoever holds that file
+owns the mesh**: it is the same kind of key the page's **Download key** gives, so a tab given it
+joins the same mesh. On Linux and macOS the file is readable by you alone (`ctl enter` refuses
+it otherwise); on Windows it has the folder's access, and nothing checks it.
+
+On Linux or macOS, after the `export PATH=...` line the installer printed:
+
+```sh
+mkdir -p ~/.bramble/try && cd ~/.bramble/try
+brambled key new owner.key                         # key written file=owner.key mesh=<8 hex>
+for n in 1 2 3; do brambled --dir box$n --box $n --daemon > box$n.log 2>&1 & done
+for n in 1 2 3; do until grep -q '^host ready' box$n.log; do sleep 1; done; done  # a few seconds
+for n in 1 2 3; do brambled ctl box$n enter owner.key; done   # reply command=enter mesh=...
+echo "put hello world" | brambled ctl box1
+echo "get hello" | brambled ctl box3               # reply command=get key=hello ... value=world
+for n in 1 2 3; do echo "host quit" | brambled ctl box$n; done
+```
+
+On Windows, in Windows PowerShell or PowerShell 7, after the `$env:Path = ...` line the
+installer printed:
+
+```powershell
+New-Item -ItemType Directory -Force "$HOME\.bramble\try" | Out-Null; Set-Location "$HOME\.bramble\try"
+brambled key new owner.key
+foreach ($n in 1..3) { Start-Process brambled "--dir box$n --box $n --daemon" -NoNewWindow -RedirectStandardOutput "box$n.log" }
+foreach ($n in 1..3) { while (-not (Select-String -Quiet '^host ready' "box$n.log" -ErrorAction SilentlyContinue)) { Start-Sleep 1 } }
+foreach ($n in 1..3) { brambled ctl "box$n" enter owner.key }
+"put hello world" | brambled ctl box1
+"get hello" | brambled ctl box3
+foreach ($n in 1..3) { "host quit" | brambled ctl "box$n" }
+```
+
+The boxes found each other with no address typed, and the value put on the first is read on the
+third. `brambled ctl <dir>` alone is a box's console: `map`, `put`, `get`, `id`, and the app
+commands of [`crates/brambled`](crates/brambled), which says more of what a box is. A box is its
+directory: started again with the same `--dir` and `--box`, it is the same box, still in the
+mesh. The key is needed once per box: afterwards, keep it as you would a password, and delete
+`owner.key` if it is only a try.
 
 ## The ethos
 
@@ -137,7 +231,9 @@ formats, [`docs/glossary.md`](docs/glossary.md) the words, and
 Said once, here:
 
 - **Nothing has run across real machines.** `brambled` starts a node of your own as a process,
-  and its checks run several of them on one machine. For now its boxes talk over the loopback
+  and its checks run several of them on one machine. Its releases are built and their first five
+  minutes run on GitHub's runners for each platform; on macOS, and on arm64 Linux, those runners
+  are the only place it has run so far. For now its boxes talk over the loopback
   address only, because neither their tunnel nor their hello is authenticated: any process that
   can send to them becomes a peer. Two machines on a real LAN, and anything lived on, are still
   ahead.
