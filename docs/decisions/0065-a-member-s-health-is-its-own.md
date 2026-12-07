@@ -213,3 +213,102 @@ after the cut), the noticeboard's plug (3 of 6 notes stored only) and `brambled`
 `down` 5 ms after `host quit`, both copies held 10 ms after).
 
 **10,000 seeds** over the 57 scenarios: 0 failed.
+
+## Addendum (2026-12-07): a signed incarnation that went on to no one
+
+**Found.** `bramble-gossip`'s property `claims_and_joins_converge` failed once in a full run of
+the checks, on a drawn mesh of nine: node 7 saw node 6 `down`, three hops away, where `up` was
+due. Replayed, it fails every time (the in-test network is deterministic). At 2,000 cases the
+property failed on the code before this addendum in 5 runs of 5, after 399, 209, 83, 36 and 748
+cases: about one drawn mesh in 300. Every failure shrank to five members. The smallest found is
+five nodes linked `0-1 0-2 1-3 2-3 2-4`, every one invited by node 0, all joining at once: node
+4's one link is to 2, and nodes 1 and 3 never held 4's signed incarnation. No mesh of three or
+four nodes failed in a search over every connected one, 256 delivery orders and 8 patterns of
+invitations each; that is a search, not a proof. What a failure needs is a node with no link to
+the member, all of whose neighbours took the member's signed incarnation before they counted
+either the member or that node.
+
+**The cause, in the rule as written.** A node passed a signed incarnation on to the peers it
+counted as members when it took it, and kept one about a node it did not count yet, passing it on
+to no one. It sent everything it held again only when a *peer's* digest changed, never when *its
+own* grant set grew. So a node that heard a member's signed incarnation before it counted that
+member, or before it counted the peer it should pass it to, passed nothing on later. A node all
+of whose neighbours were in that state took none of the member's beats, since it held no signed
+incarnation of it: the member stayed `down` there (`Seen` starts `down`). Node 7's three
+neighbours in the first failure: node 8 took 6's signed incarnation before it counted 7, and
+passed it on to node 1 only. Node 2 took it before it counted 6, kept it, and on counting 6 told
+no one. The run is the example `nine_members_converge`.
+
+**What a person would have seen**, from decision 0065 until this addendum (in the published tree
+and its first release): while several boxes join at about the same time, one box counts a member
+`down` that every other box counts `up`, and what decision 0063 does for a member seen `down`
+follows, on that box only. It lasts until one of that box's links comes up again (the new link's
+`hello` hands everything over), that box or the member restarts (a new signed incarnation goes to
+every member peer), or a grant changes at that box (a new member: its digest changes, and its
+neighbours hand everything over). Nothing heals it while the mesh stays as it is. The simulator
+never showed it: `second-box-9`, `second-box-5` and `second-box-star-9`, at seeds 0 to 19,999
+each, and `rough-weather-9` at seeds 0 to 4,999, gave no failure of this kind (why its joins,
+with latency on every link, never made the order that leaves a node out was not studied). It has
+been seen only on the in-test network, whose links deliver at once in any interleaving. How
+often real boxes joining by hand would meet it is not known.
+
+**The decision.** When a node's grant set gains members, it sends what it passed on to no one
+while it did not count them: everything it holds (signed incarnations and words of leaving, as on
+a new link) to each peer it now counts a member, and the signed incarnations it kept of the
+members it now counts to every other member peer. The law it restores: whichever end of a link
+learns of a member last, what the other end holds crosses the link, at that instant, with no
+timer. `claims_and_joins_converge` now asserts it when the joins end, before any timer: every
+node holds every member's signed incarnation. Two examples stand beside it: the five members
+above (`five_members_converge`) and the nine of the first failure. `docs/protocol.md` ("Signed
+incarnations", "Leaving", and the traffic paragraph) says the rule.
+
+**Not chosen.**
+
+- **Every link hears everything again** whenever the grant set gains a member: the same law,
+  less code, at about half again the traffic of a join. Measured with `measure_what_joins_send`
+  (300 drawn meshes of nine, and a star, a line and a ring of nine) and in the simulator (100
+  seeds; the busiest node's busiest second):
+
+  | | before | this rule | every link |
+  |---|---|---|---|
+  | nine at once, mean messages / bytes | 804 / 97,210 | 867 / 103,852 | 1,184 / 137,493 |
+  | one late joiner, mean messages / bytes | 243 / 32,118 | 259 / 33,831 | 386 / 47,368 |
+  | star, line, ring at once (messages) | 421, 745, 858 | 437, 773, 899 | 488, 1,068, 1,250 |
+  | `second-box-9` peak msgs/s, B/s | 47, 9,226 | 46, 9,384 | 61, 10,655 |
+  | `rough-weather-9` peak msgs/s, B/s | 27, 5,616 | 28, 5,486 | 37, 5,935 |
+  | `new-box-catches-up` peak msgs/s, B/s | 8, 1,576 | 9, 1,618 | 10, 1,730 |
+
+  This rule costs about 8% more join traffic, against 47 to 59% for sending everything, and it
+  is the relay a node would have made had it counted the member sooner. Neither costs anything
+  in a settled mesh.
+- **Relaying to every peer of the mesh**, members or not, as the new link's hand-over already
+  does: it covers a peer not yet counted, not a signed incarnation kept for a member not yet
+  counted.
+- **Resending on a timer** (signed incarnations with every heartbeat, or every so often): idle
+  traffic for good, and the law would hold only after a timer.
+- **A narrower generator, more rounds, or an ignored case**: the property was right.
+
+**A second finding, of the simulator's checker, not the gossip.** Looking for this one in the
+simulator, `rough-weather-9` failed at seed 4660 (of 0 to 4,999) on the code before this
+addendum: I4, "n5 sees n2 Suspect, but ... n5 must see it down by 92510 ms". The trace (`--seed
+4660 --trace`) shows why, and it is not the missing signed incarnation: n5 held n2's (`incarnation
+n2:1 signed` reached it from all eight others after its restart at 63.2 s). At 77.404 s n3 handled
+n2's heartbeat carrying beat `1.78`. `Node::handle` runs the due timers first, so n3's own
+heartbeat, due then, was built before it took that beat, and carried `n2:1.77`. The checker works
+out what a heartbeat carries (`Checks::carried`) when the call's sends go out, after the whole
+call, so it credited n3's heartbeat with `1.78`. n5 took that heartbeat at 77.410 s. The checker
+dated n5's latest rise of n2 at 77.410 s. The node, by the rule above, rose at 77.646 s, when
+`1.78` reached it through n6. So it was `down` at 92.646 s, 136 ms after the checker's bound with
+its 100 ms margin. The gossip kept its rule; the checker's model of a heartbeat is wrong whenever
+a call both sends a heartbeat built by its first timers and takes a later beat. The `down` by a
+node's own observation since this decision is what made that model's error matter. The same seed
+passes on the code before decision 0065, and on the gossip of this addendum (each a different
+run). With this addendum's gossip, the standing sweep (`all --seeds 0..10000 --spread`) met the
+same error at `rough-weather-9` seed 7714 (n1's heartbeat at 39.440 s, built before it took n2's
+beat `1.40` in the same call, credited with it), so it is fixed here, in a commit of its own:
+`Checks::carried` reads which beat each entry is from the heartbeat's bytes and maps it to when
+its member first sent that beat, by the simulator's clock (an entry of a beat no member sent, a
+forged one, carries nothing), and the receiver's filter compares the beat's incarnation with
+the signed one it holds, as the node does. A unit test pins the case
+(`a_heartbeat_carries_the_beat_it_names_not_one_taken_after`). With it, seeds 7714 and 4660 pass.
+The pinned run's trace is unchanged (the checker adds nothing to it).

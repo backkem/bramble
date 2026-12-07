@@ -51,34 +51,113 @@ fn near(h: u64) -> bool {
     (h + 1) * HB < SUSPECT
 }
 
+/// The law of `claims_and_joins_converge`, for one shape.
+fn converges((n, edges, noise, picks): Shape) -> Result<(), TestCaseError> {
+    let mut net = mesh(n, &edges, &picks, noise);
+    let digest = net.node(0).grants().unwrap().digest();
+    for i in 0..n {
+        prop_assert!(net.is_member(i), "node {i} did not join");
+        prop_assert_eq!(net.node(i).grants().unwrap().digest(), digest);
+        prop_assert_eq!(members_of(net.node(i)), all_ids(&net));
+        // And every member's signed incarnation, which its beats need (decision 0065).
+        for j in (0..n).filter(|&j| j != i) {
+            let own = net.node(j).signed_incarnation(&net.id(j));
+            prop_assert_eq!(
+                net.node(i).signed_incarnation(&net.id(j)),
+                own,
+                "{}'s signed incarnation on {}",
+                j,
+                i
+            );
+        }
+    }
+    net.advance(u64::try_from(n).unwrap() * HB + HB);
+    for j in 0..n {
+        for (i, h) in hops(n, &edges, j).into_iter().enumerate() {
+            let health = net.node(i).health(&net.id(j));
+            if near(h.unwrap()) {
+                prop_assert_eq!(health, Some(Health::Up), "{} on {}", j, i);
+            } else {
+                prop_assert_ne!(health, Some(Health::Down), "{} on {}", j, i);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The smallest kind of mesh found that a node could leave without a member's signed
+/// incarnation (decision 0065's addendum of 2026-12-07): five nodes, `0-1 0-2 1-3 2-3 2-4`,
+/// every one invited by node 0 and joining at once, deliveries always from the same queue.
+/// Node 4's one link is to node 2. Before the addendum, nodes 1 and 3 never held 4's signed
+/// incarnation, took none of its beats, and saw it `down` for good, three and two hops away.
+#[test]
+fn five_members_converge() {
+    let edges = vec![(0, 1), (0, 2), (1, 3), (2, 3), (2, 4)];
+    converges((5, edges, vec![184], vec![0; 16])).unwrap();
+}
+
+/// A shape `claims_and_joins_converge` once drew and failed on: nine members, `6` seen `down`
+/// on `7`, three hops away, where `up` was due.
+#[test]
+fn nine_members_converge() {
+    let edges = vec![
+        (0, 1),
+        (0, 2),
+        (0, 3),
+        (0, 5),
+        (1, 3),
+        (1, 8),
+        (2, 4),
+        (2, 7),
+        (3, 4),
+        (4, 7),
+        (5, 6),
+        (5, 8),
+        (7, 8),
+    ];
+    let noise = vec![
+        3_532_615_715,
+        1_353_014_848,
+        2_783_526_468,
+        507_320_372,
+        233_599_401,
+        1_274_552_610,
+        2_418_441_533,
+    ];
+    let picks = vec![
+        3_077_948_838,
+        1_572_923_641,
+        2_073_530_538,
+        541_465_764,
+        1_686_912_376,
+        2_344_638_538,
+        2_436_325_318,
+        1_444_142_319,
+        510_716_641,
+        4_223_094_406,
+        2_853_050_304,
+        3_229_061_029,
+        2_995_779_751,
+        3_238_309_814,
+        109_360_263,
+        242_804_119,
+    ];
+    converges((9, edges, noise, picks)).unwrap();
+}
+
 proptest! {
     #![proptest_config(config(24))]
 
     /// After one claim and the joins, with the network connected and quiet, every node is a
-    /// member with the same digest and the same members. No timer is needed for this: with
+    /// member with the same digest, the same members and every member's signed incarnation
+    /// (whichever way the joins ran, and wherever a node first heard of another: a node that
+    /// learns of more members tells its peers again). No timer is needed for this: with
     /// links that deliver at once, joins and sync finish at the instant of the last command.
     /// A few heartbeats later, every member is `up` on every node near enough ([`near`]), and
     /// not `down` on any.
     #[test]
-    fn claims_and_joins_converge((n, edges, noise, picks) in shape()) {
-        let mut net = mesh(n, &edges, &picks, noise);
-        let digest = net.node(0).grants().unwrap().digest();
-        for i in 0..n {
-            prop_assert!(net.is_member(i), "node {i} did not join");
-            prop_assert_eq!(net.node(i).grants().unwrap().digest(), digest);
-            prop_assert_eq!(members_of(net.node(i)), all_ids(&net));
-        }
-        net.advance(u64::try_from(n).unwrap() * HB + HB);
-        for j in 0..n {
-            for (i, h) in hops(n, &edges, j).into_iter().enumerate() {
-                let health = net.node(i).health(&net.id(j));
-                if near(h.unwrap()) {
-                    prop_assert_eq!(health, Some(Health::Up), "{} on {}", j, i);
-                } else {
-                    prop_assert_ne!(health, Some(Health::Down), "{} on {}", j, i);
-                }
-            }
-        }
+    fn claims_and_joins_converge(shape in shape()) {
+        converges(shape)?;
     }
 
     /// Nodes that start from different grant sets of one mesh end with the union, whatever
@@ -794,5 +873,93 @@ proptest! {
             let later = Time::from_millis(net.now + 3 * HB);
             prop_assert_eq!(dirty.handle(later, Input::Tick), clean.handle(later, Input::Tick));
         }
+    }
+}
+
+/// What joins send: a measure, not a check (decision 0065's addendum of 2026-12-07). Over 300
+/// drawn shapes of nine nodes, and a star, a line and a ring of nine: the messages and bytes sent
+/// while all join at once (until nothing is in flight), and while the last joins a settled mesh
+/// of the other eight; of each, the signed incarnations among them.
+/// `cargo test --release -p bramble-gossip --test laws -- --ignored --nocapture measure`
+#[test]
+#[ignore = "a measure, not a check"]
+fn measure_what_joins_send() {
+    use proptest::strategy::ValueTree;
+    use proptest::test_runner::TestRunner;
+
+    /// Messages, bytes, signed incarnations and their bytes sent from `from` on.
+    fn sum(net: &Net, from: usize) -> [u64; 4] {
+        let mut out = [0u64; 4];
+        for r in &net.log[from..] {
+            if let Output::Send { bytes, .. } = &r.output {
+                let len = u64::try_from(bytes.len()).unwrap();
+                out[0] += 1;
+                out[1] += len;
+                if kind(bytes) == INCARNATION {
+                    out[2] += 1;
+                    out[3] += len;
+                }
+            }
+        }
+        out
+    }
+    /// All join at once; then, apart, the last joins a settled mesh of the others.
+    fn both((n, edges, noise, picks): Shape) -> [[u64; 4]; 2] {
+        let all = sum(&mesh(n, &edges, &picks, noise.clone()), 0);
+        let mut net = Net::new(n).with_noise(noise);
+        for &(a, b) in &edges {
+            net.connect(a, b);
+        }
+        net.claim(0);
+        for i in 1..n - 1 {
+            let invite = net.invite(0, [u8::try_from(i).unwrap(); 16]);
+            net.join(i, invite);
+        }
+        net.deliver_all();
+        net.advance(5 * HB);
+        let mark = net.log.len();
+        let members = net.members();
+        let pick = picks[1] as usize % members.len();
+        let invite = net.invite(members[pick], [0xee; 16]);
+        net.join(n - 1, invite);
+        net.deliver_all();
+        [all, sum(&net, mark)]
+    }
+    fn print(name: &str, rows: &[[[u64; 4]; 2]]) {
+        for (k, when) in ["all at once", "one late"].iter().enumerate() {
+            let col = |c: usize| {
+                let v: Vec<u64> = rows.iter().map(|r| r[k][c]).collect();
+                let mean = v.iter().sum::<u64>() / u64::try_from(v.len()).unwrap();
+                format!("{mean} (max {})", v.iter().max().unwrap())
+            };
+            println!(
+                "{name}, {when}: messages {} bytes {} | signed incarnations {} bytes {}",
+                col(0),
+                col(1),
+                col(2),
+                col(3)
+            );
+        }
+    }
+
+    let mut runner = TestRunner::deterministic();
+    let mut drawn = Vec::new();
+    while drawn.len() < 300 {
+        let shape = shape().new_tree(&mut runner).unwrap().current();
+        if shape.0 == 9 {
+            drawn.push(both(shape));
+        }
+    }
+    print("300 drawn shapes of nine", &drawn);
+    let noise: Vec<u32> = (0..32u32)
+        .map(|i| i.wrapping_mul(2_654_435_761) >> 7)
+        .collect();
+    let picks: Vec<u32> = (0..16).map(|i| i * 7 + 3).collect();
+    let star: Vec<(usize, usize)> = (1..9).map(|i| (0, i)).collect();
+    let line: Vec<(usize, usize)> = (1..9).map(|i| (i - 1, i)).collect();
+    let mut ring = line.clone();
+    ring.push((0, 8));
+    for (name, edges) in [("a star", star), ("a line", line), ("a ring", ring)] {
+        print(name, &[both((9, edges, noise.clone(), picks.clone()))]);
     }
 }

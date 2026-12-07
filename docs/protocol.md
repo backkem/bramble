@@ -487,7 +487,11 @@ and sends the same bytes on to every other link to a member but the member's own
 about a node that is not a member in its view yet is kept, verified, until it is one (at most
 as many as the grant set's bound). A node sends every signed incarnation it holds, and the
 words of leaving it holds, to a peer when that peer's `hello` names this mesh, and again when
-that peer's digest changes (it may count members now that it did not before).
+that peer's digest changes (it may count members now that it did not before). When its own
+grant set gains members, it sends what it passed on to no one while it did not count them
+(decision 0065's addendum of 2026-12-07): everything it holds to each peer it now counts a
+member, and the signed incarnations it kept of the members it now counts to every other member
+peer. So what one end of a link holds reaches the other, whichever end learns of a member last.
 
 About itself, a signed incarnation later than its own means the node booted from state older
 than its last boot: it moves past it, to the next incarnation, counter 0, persisted. An
@@ -517,7 +521,8 @@ while its beat is of that incarnation or earlier (a later beat, from the member'
 the end of its quiet, makes it `up` again by the rules above), and sends the same bytes on to
 every other link to a member but the member's own: once per node, so a word crosses each link
 at most once each way. On a new link to a member (its `hello` naming this mesh, from a
-member), a node sends the words it holds of members whose beat is still of that incarnation
+member), when the peer's digest changes, and when this node first counts the peer a member (as
+signed incarnations, above), a node sends the words it holds of members whose beat is still of that incarnation
 or earlier.
 
 Only the member itself can make its word, so no member can make a word of another's leaving; a
@@ -597,8 +602,9 @@ it.
 An idle member with `p` member peers in a mesh of `n` members sends `p` heartbeats per
 interval, each at most `36 + 52·n` bytes, and nothing else.
 A member sends its signed incarnation (106 bytes) once per link and incarnation, and each other
-member passes a new one on at most once per link; a new link, or a peer whose digest changed,
-is sent one per member held (decision 0065).
+member passes a new one on at most once per link (one it kept until it counted its member, when
+it counts it); a new link, a peer whose digest changed, and a peer just counted a member are
+sent one per member held (decision 0065). In a settled mesh none of these happen.
 A member that leaves sends one leaving message (106 bytes) per link to a member, and each
 other member passes it on at most once per link; a new link to a member carries one per member
 that left and is `down` since.

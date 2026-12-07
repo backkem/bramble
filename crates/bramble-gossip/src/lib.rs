@@ -71,8 +71,10 @@
 //! node id and its incarnation, and sends this signed incarnation on each link to a member before
 //! its first heartbeat of that incarnation. A member that takes one (it verifies, and is later than
 //! the one held) holds it and passes it on once to its other member peers; it hands every one it
-//! holds to a new link of its mesh, and again to a peer whose grant set changed (which may not
-//! have counted the member before). No beat of an incarnation later than the one its member
+//! holds to a new link of its mesh, again to a peer whose grant set changed (which may not
+//! have counted the member before). When its own grant set gains members, it sends what it
+//! passed on to no one while it did not count them: everything it holds to a peer it now counts,
+//! and the ones it kept of members it now counts to its other member peers. No beat of an incarnation later than the one its member
 //! signed is taken: others can relay a member's incarnation, never mint one.
 //!
 //! A member whose beat rose [`Config::suspect`] (default 5 s) ago or more is

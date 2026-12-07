@@ -884,12 +884,22 @@ impl Node {
             return;
         };
         let resolved = mesh.grants.resolve();
+        let mut added = BTreeSet::new();
+        let mut kept = Vec::new();
         for member in resolved.iter() {
             if mesh.members.insert(*member) {
+                added.insert(*member);
                 out.events.push(Event::MemberAdded(*member));
                 if *member != self.id {
                     let mut seen = Seen::new(*member);
                     seen.signed = mesh.pending.remove(member.as_bytes());
+                    if let Some((incarnation, signature)) = seen.signed {
+                        kept.push(Statement {
+                            node: *member.as_bytes(),
+                            incarnation,
+                            signature,
+                        });
+                    }
                     mesh.health.insert(*member.as_bytes(), seen);
                 }
             }
@@ -913,6 +923,27 @@ impl Node {
             }
         }
         out.persist = true;
+        // What this node passed on to no one while it did not count a member (decision 0065's
+        // addendum of 2026-12-07): a peer it now counts hears everything it holds, which it was
+        // not sent as it came; every other member peer hears the signed incarnations this node
+        // kept of members it now counts, which it took and did not pass on. Otherwise a member
+        // whose paths all run through such nodes is never signed for on the far side, and stays
+        // `down` there.
+        let peers: Vec<NodeId> = self
+            .links
+            .keys()
+            .copied()
+            .filter(|p| self.member_peer(p))
+            .collect();
+        for peer in peers {
+            if added.contains(&peer) {
+                self.introduce(peer, out);
+                continue;
+            }
+            for statement in kept.iter().filter(|s| s.node != *peer.as_bytes()) {
+                out.send(peer, &Message::Incarnation(*statement));
+            }
+        }
     }
 
     // ---- Health. ----
@@ -1114,7 +1145,7 @@ impl Node {
     /// later than the one held and verifies, and passed on once to every other member peer.
     /// About this node itself: a later one it signed before booting from older state; it moves
     /// past it. Anything else is dropped. One about a node this node does not count a member yet
-    /// is dropped too: it hears it again when its grant set changes (`on_digest`).
+    /// is kept, verified, and passed on once it counts that node (`grants_changed`).
     fn on_incarnation(&mut self, peer: NodeId, statement: &Statement, bytes: &[u8], out: &mut Out) {
         let Some(mesh) = &mut self.mesh else {
             return;
