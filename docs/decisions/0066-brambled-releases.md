@@ -364,3 +364,45 @@ GitHub as written.
 4. **`~/.bramble` as the place.** Recommended: yes, `bin/` under it replaced on update, the rest
    the person's; `BRAMBLE_HOME` moves it.
 5. **The Intel Mac build** while GitHub has Intel runners. Recommended: ship it, tested there.
+
+## As built: the page's section (2026-12-07)
+
+On the day the first release was cut (`v0.1.0-preview.1`, a pre-release), the owner asked for the
+install to be on the page too. It is the mock-up's "Take it home" (`docs/target/playground.html`),
+brought up to what holds now, the first block under the playground (`web/page/index.html`,
+`#home`): the caption "Run it yourself", the heading, one paragraph (one command installs
+`brambled`, the same boxes as a program on your machine; a preview, its boxes on the loopback
+address only, so all on that one machine, their links not encrypted), three links (the README's
+"`brambled` on your machine", the releases, the first five minutes) and one line on how a box
+meets the page: it takes the key file "Expand mesh" downloads and is of the same mesh by its key,
+but a box and a tab cannot reach each other yet. Beside them, the mock-up's terminal card: the
+README's install line for the visitor's system, chosen from the browser's user agent
+(`web/src/home.ts`: Windows the PowerShell line; macOS and Linux the `curl` line; a phone,
+ChromeOS or anything unnamed both, with a word that it runs on a computer), the other behind a
+switch in the card's bar, a Copy beside each that says it copied (or selects the line where the
+clipboard is refused), and under it, when one line shows, the installer's own last lines (the
+version line and the `PATH` line), cut where it shows "…". The header's link row names it first at a computer's width
+and leaves it out on a phone, where the link below the stage, now "take it home · the bigger idea
+· on this page ↓", names it.
+
+From the mock-up, kept: the place, the caption, the heading, the card and its look (the page's
+stylesheet already carried the mock-up's rules for it). Changed: its paragraph, which predated the
+key; `brambled` alone as the command (an install comes first now); one Copy in the bar became one
+beside each line, since a phone shows both; the switch added to the bar; the link line below the
+stage drops "real packets" to name the section and stay short.
+
+The page fetches nothing for it: no call to GitHub's API, no version number that could go stale,
+nothing its content security policy would have to allow. **The lines cannot drift from the
+README's**: `xtask web` stages the public README and its two installers in `web/inputs/public/`
+(from `public/` here, from the root of the public tree), and `web/test/home.mjs`, part of
+`pnpm test`, reads the two install lines out of that README and compares each Copy with them byte
+for byte. It also checks that the links' places are the README's headings and words, that what
+the card shows after each line is what that installer prints, where the section sits (below the
+playground, not above the title, not in the header), the line chosen for a Windows, a macOS, a
+Linux and a phone user agent, the switch, that the header's row and the card's bar stay one line
+at 390 wide with nothing scrolling sideways, and that every page asked for its own files alone,
+and the section, used, for nothing.
+
+Not chosen: the newest release's version on the page (a request to GitHub from every visitor, and
+a number that goes stale); a link between a tab and a box on the visitor's machine (not built:
+the line says so rather than promising it).

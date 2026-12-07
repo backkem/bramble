@@ -16,7 +16,7 @@
     "test:tabs": "node test/tabs.mjs",
     "test:signaller": "node test/signaller.mjs",
     "test:passkey": "node test/passkey.mjs",
-    "test": "node test/box.mjs && node test/owner.mjs && node test/run.mjs && node test/terminal.mjs"
+    "test": "node test/box.mjs && node test/owner.mjs && node test/home.mjs && node test/run.mjs && node test/terminal.mjs"
   },
   "devDependencies": {
     "@siggy/client": "file:vendor/siggy-client-0.1.0.tgz",

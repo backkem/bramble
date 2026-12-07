@@ -308,6 +308,32 @@ h1{font:500 clamp(1.8rem,1.1rem + 2.1vw,2.7rem)/1.1 var(--serif);letter-spacing:
 .two.home>div+div{padding-top:0;margin-top:0;border-top:0}
 .home .cap{color:var(--accent-ink)}
 .under .hometitle{font:500 clamp(1.7rem,1.1rem + 1.8vw,2.3rem)/1.1 var(--serif);margin:0 0 8px}
+/* Take it home (decision 0066): the install line for the visitor's system (src/home.ts), the
+   other a tap away in the card's bar; both on a phone or a system the page does not know. */
+.home .homep{margin:0;max-width:46ch}
+.home .homelinks{display:flex;flex-wrap:wrap;gap:4px 16px;margin:14px 0 0;font:400 12.5px/1.6 var(--mono)}
+.home .homenote{margin:10px 0 0;max-width:52ch;font-size:.92rem;line-height:1.45;color:var(--label)}
+.home .homeos{margin:8px 0 0;font:400 12.5px var(--mono);color:var(--label)}
+.home:not([data-os="both"]) .homeos,.home:not([data-os="both"]) .oscap{display:none}
+.install .tlab{white-space:nowrap}
+.install .ostabs{display:flex;gap:4px;margin-left:auto}
+.install .ostabs button{margin:0;padding:3px 9px;font-size:11.5px;background:transparent;border-color:#4B4662;color:#9C97B0;white-space:nowrap}
+.install .ostabs button[aria-pressed="true"]{background:#2B2452;border-color:#7C5DF2;color:#ECE8F7}
+.install .oscmd{position:relative}
+.install .oscmd+.oscmd{border-top:1px solid #2F2A40}
+.home[data-os="unix"] .oscmd[data-os="win"],.home[data-os="win"] .oscmd[data-os="unix"]{display:none}
+.install .oscap{margin:0;padding:10px 16px 0;font:400 12px var(--mono);color:#6C6880}
+.install pre.iline{padding-right:78px;white-space:pre-wrap;overflow-wrap:anywhere}
+.install .copy{position:absolute;top:10px;right:10px;padding:4px 10px;font-size:11.5px;background:#2B2452;border-color:#4B4662;color:#ECE8F7}
+.home[data-os="both"] .copy{top:34px}
+.install .termout{white-space:pre-wrap;overflow-wrap:anywhere}
+.home[data-os="both"] .termout{display:none}
+.home[data-os="both"] .iline{padding-bottom:14px}
+.term .ln.ps::before{content:"PS> "}
+@media (max-width:940px){ .two.home>div+div{margin-top:20px} }
+/* On a phone the header's row keeps its two links, as before (the link below the stage names this
+   one too), and the card's bar keeps the switch. */
+@media (max-width:520px){ .brandrow nav .navhome{display:none} .two.home{padding:20px 16px} .install .tlab{display:none} }
 .term{background:#0E0C16;border:1px solid #2F2A40;border-radius:12px;overflow:hidden;color:#ECE8F7;box-shadow:0 14px 30px -18px rgba(0,0,0,.6)}
 .termbar{display:flex;align-items:center;gap:10px;padding:8px 10px 8px 12px;background:#1B1827;font:400 12px var(--mono);color:#9C97B0}
 .termbar .dots i{background:#4B4662}
@@ -506,8 +532,8 @@ body.mropen{padding-bottom:44vh}
 
 /* "Expand mesh" (decision 0064): one small control at the right end of the header's top row, the
    replication mark beside it (decision 0062), and the dialog it opens. Never above the title; on a
-   phone the row stays one line: the nav's two links give way there (the link below the stage,
-   "the bigger idea · on this page", names both). */
+   phone the row stays one line: the nav's links give way there (the link below the stage,
+   "take it home · the bigger idea · on this page", names them). */
 .expandrow{display:inline-flex;align-items:center;gap:8px;margin-left:auto;min-width:0}
 .expand{display:inline-flex;align-items:center;gap:7px;padding:5px 10px;font-size:12px;white-space:nowrap}
 .expand .dot{width:7px;height:7px;border-radius:50%;background:var(--led-off);flex:none}

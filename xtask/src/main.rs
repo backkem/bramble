@@ -828,6 +828,20 @@ fn web() -> Result<()> {
             copy(&path, &owner.join(path.file_name().unwrap_or_default()))?;
         }
     }
+    // The public README and its two installers, whose install lines the page's "Take it home"
+    // offers and its check compares with (`web/test/home.mjs`, decision 0066): under `public/`
+    // in this tree, at the root of the public one, which the export makes of `public/`.
+    let public = inputs.join("public");
+    fs::create_dir_all(&public)?;
+    for file in ["README.md", "install.sh", "install.ps1"] {
+        let here = ws.root.join("public").join(file);
+        let from = if here.is_file() {
+            here
+        } else {
+            ws.root.join(file)
+        };
+        copy(&from, &public.join(file))?;
+    }
 
     // wasmnet's browser binding, compiled with the page's own sources (beside them: it imports
     // the kit by a path relative to itself), and its host kit.

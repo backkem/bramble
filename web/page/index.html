@@ -26,7 +26,7 @@
 <header class="wrap top">
   <div class="brandrow">
     <span class="brand"><svg id="mark" viewBox="-27 -8 54 76" aria-hidden="true"></svg>Bramble</span>
-    <nav><a href="#idea-act">the bigger idea</a><a href="#inside">on this page</a></nav>
+    <nav><a class="navhome" href="#home">take it home</a><a href="#idea-act">the bigger idea</a><a href="#inside">on this page</a></nav>
   </div>
   <h1>The computers you own, working as one.</h1>
   <p class="sub">A personal compute mesh with no master. Below, one noticeboard lives on three boxes at two places, home and the cabin, joined over the internet. Each box runs Bramble’s own components, here in this tab. Pull a plug, or cut the places apart, and it keeps working.</p>
@@ -103,10 +103,49 @@
   </aside>
 </main>
 
-<div class="down"><a href="#under">the bigger idea · on this page · real packets ↓</a></div>
+<div class="down"><a href="#under">take it home · the bigger idea · on this page ↓</a></div>
 
 <section class="under" id="under">
   <div class="wrap">
+    <!--
+      Take it home (decision 0066, "As built": the page's section; its design the mock-up's,
+      docs/target/playground.html): the install line for the visitor's system, chosen by
+      src/home.ts from what the browser says of its platform. The page fetches nothing for it.
+      The lines are the public README's, which test/home.mjs compares them with; what follows
+      each is the installer's own last lines, shortened where it says "…".
+    -->
+    <div class="two home" id="home" data-os="both">
+      <div>
+        <p class="cap">Run it yourself</p>
+        <h2 class="hometitle">Take it home</h2>
+        <p class="homep">One command installs <code>brambled</code>: the same boxes as on this page, as a program on your machine. A preview: for now its boxes talk over the loopback address only, so all of them are on that one machine, and the links between them are not encrypted.</p>
+        <p class="homelinks"><a href="https://github.com/backkem/bramble#brambled-on-your-machine">What this does, and the cautious way</a><a href="https://github.com/backkem/bramble/releases">Releases</a><a href="https://github.com/backkem/bramble#try-it:~:text=The%20first%20five%20minutes">The first five minutes</a></p>
+        <p class="homenote">A box takes the key file this page’s Expand mesh downloads, and is then of the same mesh by its key; but a box and a tab cannot reach each other yet.</p>
+      </div>
+      <div>
+        <div class="term install" id="install">
+          <div class="termbar"><span class="dots"><i></i><i></i><i></i></span><span class="tlab">your terminal</span><span class="ostabs" role="group" aria-label="Your system"><button type="button" data-os="unix" aria-pressed="false">macOS and Linux</button><button type="button" data-os="win" aria-pressed="false">Windows</button></span></div>
+          <div class="oscmd" data-os="unix">
+            <p class="oscap">macOS and Linux</p>
+            <pre class="iline"><span class="ln">curl -fsSL https://raw.githubusercontent.com/<wbr>backkem/bramble/main/<wbr>install.sh | sh</span></pre>
+            <button type="button" class="copy" aria-label="Copy the macOS and Linux line">Copy</button>
+            <pre class="termout">bramble: installed: brambled v… commit=… components=…
+bramble: to use it in this shell, run:
+    export PATH="…/.bramble/bin:$PATH"</pre>
+          </div>
+          <div class="oscmd" data-os="win">
+            <p class="oscap">Windows, in PowerShell</p>
+            <pre class="iline"><span class="ln ps">irm https://raw.githubusercontent.com/<wbr>backkem/bramble/main/<wbr>install.ps1 | iex</span></pre>
+            <button type="button" class="copy" aria-label="Copy the Windows line">Copy</button>
+            <pre class="termout">bramble: installed: brambled v… commit=… components=…
+bramble: to use it in this PowerShell window, run:
+    $env:Path = "…\.bramble\bin;$env:Path"</pre>
+          </div>
+        </div>
+        <p class="homeos" id="installWhere">It runs on a computer: Linux, macOS or Windows.</p>
+      </div>
+    </div>
+
     <div class="two act" id="idea-act">
       <div>
         <p class="cap">01 / The bigger idea</p>

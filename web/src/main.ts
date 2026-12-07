@@ -22,6 +22,7 @@ import type { TabsInit, TabsLink } from './tabs.js';
 import type { Login } from './passkey.js';
 import { Owner } from './owner.js';
 import { Expand } from './expand.js';
+import { takeItHome } from './home.js';
 
 type AssetComponent = { module: string; moduleBytes: number; componentBytes: number; coreModules: { file: string; path: string; bytes: number }[]; imports: string[]; digest: string };
 interface Assets {
@@ -733,6 +734,8 @@ async function leaveThen(then: () => void): Promise<void> {
 
 async function main(): Promise<void> {
   drawBranding();
+  // Take it home (decision 0066): wired before anything that needs JSPI; it fetches nothing.
+  takeItHome();
   if (!hasJspi()) {
     setState('unsupported');
     $('nowh').textContent = 'This browser cannot run the boxes.';

@@ -138,10 +138,12 @@ door or the link, and closes without a question.
 | `src/owner.ts`, `src/expand.ts` | the tab's owner key (decision 0064): its text, the mesh, the signaller root, a passkey's key and each box's admission, with WebCrypto, byte for byte as `bramble-owner`; the header's control and its dialog (sources, Copy, Download, import), what storage remembers |
 | `src/passkey.ts`, `src/door.ts` | the door a key opens (decisions 0061 and 0064), fetched only when the tab expands: the passkey's ceremony under Bramble's own PRF input, the door's line and the replication mark, the confirmation while starved; the door, the roster, the pair rooms, the links and which frame goes over which |
 | `src/main.ts`, `page/` | loading, the visitor's pane, the controls, the tail, `window.bramble` for tests |
+| `src/home.ts`, `page/index.html` (`#home`) | "Take it home" (decision 0066, "As built"), first under the playground: `brambled`'s install line for the visitor's system as the README has it, chosen from the user agent (both on a phone), the other behind the card's switch, a Copy beside each; fetches nothing |
 | `scripts/build.mjs` | `dist/`: tsc, the kit's browser modules, the simulator, each component transpiled with the kit |
 | `scripts/serve.mjs` | a static server for `dist/` under `/bramble/`; also the test's |
 | `test/run.mjs` | the check, in headless Chromium: the page used as a person would; it never opens the Terminal, and checks that nothing of it was fetched |
 | `test/terminal.mjs` | the Terminal's check: its fetch (and a failed one), lines typed and answered, a delete from the laptop refused, the cabin's laptop, the guard, memory, a replay |
+| `test/home.mjs` | "Take it home", in headless Chromium: below the playground and not above the title; the line for a Windows, a macOS, a Linux and a phone user agent, the switch, each Copy byte for byte the line read out of the public README (`inputs/public/`); its links' places in the README; the installers' own lines after each; one line rows at 390 wide; only the page's own files asked for, nothing when used; screenshots `home-wide-1360.png` and `home-phone-390.png` in `shots/` |
 | `test/box.mjs` | the page's box (`boxConfig`) against `bramble-box`'s golden vector `site-home-host-2.txt` (decision 0057, way (a)): every key, the devices and the cables, with the few differences it names and why |
 | `test/signaller.mjs` | two tabs through the signaller (decision 0060): pages in browser contexts that share nothing, against a standalone relay on loopback; the policy, a relay that never answers, none, one; the link and one mesh by the invitation alone, the check code, notes across; an expired invitation, one opened twice and by two at once, a clock ahead, a relay unavailable, proof of work |
 | `test/owner.mjs` | the page's owner key against `bramble-owner`'s golden vectors (decision 0064): the text, owner key, mesh, signaller root, a passkey's key, an admission byte for byte, and every refused text refused for the same reason (no browser) |
@@ -164,7 +166,7 @@ cd web
 node scripts/signaller.mjs     # the signaller's package from its pinned revision, into vendor/ (git, pnpm)
 pnpm install --frozen-lockfile
 pnpm run build                 # dist/
-pnpm test                      # the box and owner key checks, then both headless checks; CHROMIUM=/path/to/chromium; SPEED (default: the page's, 4); SHOT=<png>; REST_S=1800 for the memory at rest (the simulator, the devices and the run's Worker flat after 5 minutes, each within a ceiling; with the machine room open and the Terminal used once, REST_DRAWER=0 to keep it closed)
+pnpm test                      # the box and owner key checks, "Take it home" (SHOTS), then both headless checks; CHROMIUM=/path/to/chromium; SPEED (default: the page's, 4); SHOT=<png>; REST_S=1800 for the memory at rest (the simulator, the devices and the run's Worker flat after 5 minutes, each within a ceiling; with the machine room open and the Terminal used once, REST_DRAWER=0 to keep it closed)
 node test/box.mjs              # the page's box against bramble-box's golden vector alone (no browser)
 node test/terminal.mjs         # the Terminal's alone; REST_S (default 20) for its rest with the terminal open
 pnpm run serve                 # http://127.0.0.1:8080/bramble/ (?speed=1, ?seed=3; two tabs of one browser: ?tabs=host in one, ?tabs=join in the other, &room=<name>, &meet=hand to pass the envelopes by hand)
@@ -182,6 +184,7 @@ import names, their interfaces as `wasm-tools component wit` prints them, the co
 composed ones were made from, and each key's file name; in `inputs/on-demand/` the
 terminal, stripped, with its import names, interface, composition and the wasmshim commit it
 was built from; and in `inputs/vectors/` `bramble-box`'s golden vectors, which `test/box.mjs`
-reads, and in `inputs/vectors/owner/` `bramble-owner`'s, which `test/owner.mjs` reads),
+reads, and in `inputs/vectors/owner/` `bramble-owner`'s, which `test/owner.mjs` reads; and in
+`inputs/public/` the public README and its two installers, which `test/home.mjs` reads),
 `src/network.ts`, `src/codec.ts` and `vendor/codelib-web-*.tgz`, all ignored. If
 the Node step runs on another machine, copy `web/` without `node_modules/` and `dist/`.
