@@ -187,10 +187,11 @@ on [wasmnet](https://github.com/backkem/wasmnet)'s simulated network; the playgr
 same components in a tab and shows most of it:
 
 - **Membership.** Each node has its own key. A mesh is rooted in an owner key, which admits boxes
-  by signed admissions, or founded by a first box that is claimed; any member can also invite
-  another box in. Who is in is a set of signed grants that every member
-  resolves the same way. No node is in charge.
-- **Gossip.** Grants spread, and every member knows who is up, suspect or down, also through
+  by signed admissions; any member can also invite another box in. Who is in is a set of signed
+  records that every member resolves the same way; the owner removes a box; a member, one it
+  admitted or invited and what the boxes it admitted bring in; and a box, itself, for good. No
+  node is in charge.
+- **Gossip.** Records spread, and every member knows who is up, suspect or down, also through
   others.
 - **A shared map.** A small replicated map the members share, last writer wins, repaired after a
   split. Desired state lives here.
@@ -201,6 +202,9 @@ same components in a tab and shows most of it:
   reconciler works out the same placement on its own, and its app host runs each replica as a
   device of its own, on an app network with a subnet per box and a layer 7 router in every node.
   Two apps: Pages (static pages from the store) and the noticeboard (the first that writes).
+  An app of your own reaches the boxes as an object: its component put into the store by the
+  owner (`brambled ctl <dir> image`), named in a Deployment by its SHA-256, read back, checked
+  and run by each box asked to; no box restarts for a new version.
 - **Places.** Boxes at two places behind home routers reach each other over tunnels, directly
   or through a member both can reach; an app's replicas and an object's copies are spread over
   the places, so each side keeps working when they are cut apart.
@@ -211,7 +215,7 @@ same components in a tab and shows most of it:
 - **A box as a process.** `brambled` runs the composed node as one native process per box: the
   node's network leaves the process as frames over UDP, and its state is kept in files that
   survive a kill, a restart and a copy of the directory. Boxes on one LAN find each other, and a
-  box nobody has claimed, by Multicast DNS, with no address typed in (on the simulated network,
+  box in no mesh yet, by Multicast DNS, with no address typed in (on the simulated network,
   and between processes on one machine). Each box carries its app space, so the first app runs
   across three processes and moves when one is killed.
 - **Tabs of one key, one mesh.** A mesh is rooted in an owner key, not in a box: every tab and
@@ -221,10 +225,11 @@ same components in a tab and shows most of it:
 
 | Crate | What it is |
 |---|---|
-| [`bramble-membership`](crates/bramble-membership) | Who is in: node keys, signed grants, and the member set they resolve to. |
+| [`bramble-keys`](crates/bramble-keys) | A node's key and the owner key, and the signatures each makes under its own domain. |
 | [`bramble-owner`](crates/bramble-owner) | The owner's secret as a person carries it: its one-line text, and the mesh, admissions and signaller rooms a place derives from it. |
-| [`bramble-access`](crates/bramble-access) | Who may do what through a box's store interface: requests signed in the shape of S3's Signature Version 4, by the owner key or an app's key, and the rule. |
-| [`bramble-gossip`](crates/bramble-gossip) | How grants spread and who is alive: one sans-IO state machine per node. |
+| [`bramble-access`](crates/bramble-access) | The access core: every record's bytes (membership's among them), the record set and its resolution, and, through a box's store interface, requests signed in the shape of S3's Signature Version 4 by the owner key or an app's key, and the rule. |
+| [`bramble-sigv4`](crates/bramble-sigv4) | Requests signed in the shape of S3's Signature Version 4, by the owner key or an app's key: what a client signs with, and the canonical request the access core checks. |
+| [`bramble-gossip`](crates/bramble-gossip) | How records spread and who is alive: one sans-IO state machine per node; and the crossing's reader of the old release's stored blob, until the release after. |
 | [`bramble-state`](crates/bramble-state) | The replicated map the members share: last writer wins, owned keys, repair by digest tree. |
 | [`bramble-store`](crates/bramble-store) | Whole objects by content on at least two boxes: placement by rendezvous hashing, copies pulled, the index in the map. |
 | [`bramble-apps`](crates/bramble-apps) | Which app replicas each box runs, from Deployment-shaped desired state: one reconciler per node, no master. |
@@ -234,7 +239,8 @@ same components in a tab and shows most of it:
 | [`components/bramble-disk`](components/bramble-disk) | A box's two disks as the node asks for them: the format of its state files (written once, checked by SHA-256, recovered after a kill) and its objects, over names a host maps to files. |
 | [`components/bramble-fabric`](components/bramble-fabric) | The box's router and devices as the node asks for them, over wasmnet's interface for controllers. |
 | [`components/bramble-front`](components/bramble-front) | A place's way in: answers apps' LAN names by Multicast DNS and relays each visitor to its box. |
-| [`components/bramble-mdns`](components/bramble-mdns) | How boxes on one LAN find each other and an unclaimed box: Multicast DNS between nodes. |
+| [`components/bramble-localhost`](components/bramble-localhost) | A device's own names: sends each request on its loopback port to the page or app called `<name>.localhost`. |
+| [`components/bramble-mdns`](components/bramble-mdns) | How boxes on one LAN find each other and a box in no mesh: Multicast DNS between nodes. |
 | [`components/bramble-facts`](components/bramble-facts), [`bramble-appnet`](components/bramble-appnet) | What a box says about itself, and the app network's records, in the shared map, with their bytes. |
 | [`components/bramble-client`](components/bramble-client) | A client device for the store's interface; the visitor's browser on the page. |
 | [`components/karyon-wasi`](components/karyon-wasi) | [karyon](https://github.com/karyontech/karyon)'s runtime and TCP transport inside a WASI 0.3 component, and a transport by which peers prove their node ids. |
@@ -265,17 +271,18 @@ Said once, here:
   whose public half is in the mesh's seed; an app writes with a key its box gives it, to its own
   bucket and, in the bucket `apps`, to the keys that start with its name and `.` or `-` (so the
   key of an app `a` also reaches those of an app named `a-b`). Reads need no key: anything that
-  can reach the interface can read every bucket, and nothing is encrypted on the way. A mesh made
-  with `claim` has no owner key, so nothing writes to it from the LAN. Without the key, these can
-  still write: any member box (it writes the shared map and the store directly, so a stolen box
-  can too); anyone at a box's console or holding its `ctl` token (the page acts as the owner by
-  typing on its boxes' consoles); and anyone on the path of a link between boxes, since links
-  have no integrity yet. Keys
+  can reach the interface can read every bucket, and nothing is encrypted on the way. Without
+  the key, these can still write: any member box (it writes the shared map and the store
+  directly, so a stolen box can too); anyone at a box's console or holding its `ctl` token (the
+  page acts as the owner by typing on its boxes' consoles); and anyone on the path of a link
+  between boxes, since links have no integrity yet. Keys
   are handled by hand: the owner keeps the key (a line of text, or a file the page downloads) and
   copies it to a tool or box that needs it, and there are no narrower keys for devices and no way
   to take one back but starting a new mesh. A lost key, or a lost passkey, means a new mesh. The
   noticeboard's visitors need no key: the board is open to anyone who can reach it.
-- **A member cannot be removed.** Membership only grows for now.
+- **A removed box is told by the records alone.** A box taken out stops being a member wherever
+  the taking back has spread; a box cut off from every member that holds it goes on until it
+  hears it.
 - **Health can still be bent, not broken.** Heartbeats are not signed, but a box's incarnations
   are, and a box is `down` only by each member's own observation (or its own word that it
   leaves). So any member, or anyone on a link's path (until links have integrity), can make a box
@@ -295,7 +302,7 @@ Said once, here:
   (in its own words, and not on most phones). A tab that closes tells the others its boxes are
   going, so they take over its copies at once, but only if the browser lets the page send that in
   time; otherwise they notice some 15 seconds later. A closed tab's boxes stay members, marked
-  down: a member cannot be removed yet.
+  down: the page has no control that removes them yet.
 - **A tab that shares its key or takes another starts its boxes again.** The tab that shares its
   key keeps its notes, put again (with the time they were put again); a tab that takes another
   key leaves what it held behind.

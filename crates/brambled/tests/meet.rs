@@ -7,7 +7,9 @@
 //! the inside address that stands for it (`198.51.100.1`, `--way-out loopback`), as a real relay
 //! is, over TLS.
 //!
-//! Two boxes of one owner key, each its own directory and process, entered from one key file by
+//! Two boxes of one owner key, each its own directory and process and each a `--box 1` (as every
+//! home's first box is), with system addresses each drew when its directory was new (decision
+//! 0089), entered from one key file by
 //! `ctl enter`, sharing nothing but the relay's URL and the key: each meeting device reads its
 //! signaller root, reaches the relay through its node, its edge device, the HTTP client and its
 //! router's uplink; they meet at the door, one keeps and one calls, their descriptions cross the
@@ -23,331 +25,21 @@
 //! only.
 
 mod common;
+mod relay;
 
-use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::io::{ErrorKind, Read as _, Write as _};
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::path::{Path, PathBuf};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use bramble_http_wire::{Message, Received, Receiver, RequestTarget, server};
-use bramble_meeting_relay::{Hall, Out, Outs};
 use common::{BOOT, Host, STEP, field, fresh};
-use rustls::pki_types::pem::PemObject as _;
-use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
-use rustls::{ServerConfig, ServerConnection, StreamOwned};
-
-/// The made-up certificates (`components/bramble-http-client/tests/tls/README.md`).
-fn tls_file(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../components/bramble-http-client/tests/tls")
-        .join(name)
-}
+use relay::{Relay, tls_file};
 
 /// How long a meeting may take once both boxes hold their roots.
 const MEET: Duration = Duration::from_secs(90);
-
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
-/// What every connection shares: the hall, and each WebSocket's outbox.
-struct Shared {
-    hall: Hall,
-    outboxes: BTreeMap<u64, Sender<Out>>,
-    next: u64,
-}
-
-fn deliver(shared: &Mutex<Shared>, outs: Outs) {
-    let s = shared.lock().unwrap();
-    for (id, out) in outs {
-        if let Some(tx) = s.outboxes.get(&id) {
-            let _ = tx.send(out);
-        }
-    }
-}
-
-/// The relay on the loopback address: the hall behind TLS, HTTP/1.1 and WebSocket, one thread
-/// per connection, as the relay device's glue serves it on the fabric. Keeps a line per request
-/// and per socket: `request <method> <route> <status>`, `socket <route> <status>`.
-struct Relay {
-    port: u16,
-    lines: Arc<Mutex<Vec<String>>>,
-    stop: Arc<AtomicBool>,
-    threads: Vec<JoinHandle<()>>,
-}
-
-type Tls = StreamOwned<ServerConnection, TcpStream>;
-
-/// Whether an I/O error is a read timeout (`WouldBlock` on Unix, `TimedOut` on Windows).
-fn timed_out(e: &std::io::Error) -> bool {
-    matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)
-}
-
-/// A route as kept: its path without the query.
-fn route(path: &str) -> String {
-    path.split('?').next().unwrap_or_default().to_owned()
-}
-
-fn serve(mut conn: Tls, source: Vec<u8>, shared: &Mutex<Shared>, lines: &Mutex<Vec<String>>) {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 16384];
-    let deadline = Instant::now() + STEP;
-    let (request, used) = loop {
-        match bramble_http_wire::request(&buf) {
-            Ok(Some(done)) => break done,
-            Ok(None) => {}
-            Err(_) => return,
-        }
-        match conn.read(&mut chunk) {
-            Ok(0) => return,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(e) if timed_out(&e) && Instant::now() < deadline => {}
-            Err(_) => return,
-        }
-    };
-    let mut rest = buf.split_off(used.min(buf.len()));
-    let path = match &request.target {
-        RequestTarget::Absolute(t) => t.path_and_query.clone(),
-        RequestTarget::Origin(p) => p.clone(),
-        _ => String::new(),
-    };
-    let auth = request
-        .values(siggy_binding::wspost::AUTH_HEADER)
-        .next()
-        .and_then(|v| std::str::from_utf8(v).ok())
-        .map(str::to_owned);
-    if let Some(key) = request.websocket_key().map(str::to_owned) {
-        let offered = request.protocols();
-        let protocols = (!offered.is_empty()).then(|| offered.join(", "));
-        return socket(
-            conn, &source, &path, auth, protocols, &key, rest, shared, lines,
-        );
-    }
-    while rest.len() < request.length {
-        match conn.read(&mut chunk) {
-            Ok(0) => return,
-            Ok(n) => rest.extend_from_slice(&chunk[..n]),
-            Err(e) if timed_out(&e) && Instant::now() < deadline => {}
-            Err(_) => return,
-        }
-    }
-    rest.truncate(request.length);
-    let (reply, outs) =
-        shared
-            .lock()
-            .unwrap()
-            .hall
-            .request(unix_now(), &source, &path, auth.as_deref(), rest);
-    deliver(shared, outs);
-    lines.lock().unwrap().push(format!(
-        "request {} {} {}",
-        request.method,
-        route(&path),
-        reply.status
-    ));
-    let mut fields = Vec::new();
-    if let Some(c) = reply.content_type {
-        fields.push(("content-type".to_owned(), c.as_bytes().to_vec()));
-    }
-    let mut bytes = bramble_http_wire::answer_head(reply.status, &fields, reply.body.len());
-    bytes.extend_from_slice(&reply.body);
-    let _ = conn.write_all(&bytes);
-    let _ = conn.flush();
-    conn.conn.send_close_notify();
-    let _ = conn.flush();
-}
-
-#[allow(clippy::too_many_arguments)]
-fn socket(
-    mut conn: Tls,
-    source: &[u8],
-    path: &str,
-    auth: Option<String>,
-    protocols: Option<String>,
-    key: &str,
-    early: Vec<u8>,
-    shared: &Mutex<Shared>,
-    lines: &Mutex<Vec<String>>,
-) {
-    let (tx, rx) = channel();
-    let (id, opened) = {
-        let mut s = shared.lock().unwrap();
-        s.next += 1;
-        let id = s.next;
-        s.outboxes.insert(id, tx);
-        let opened = s.hall.open(
-            unix_now(),
-            source,
-            id,
-            path,
-            auth.as_deref(),
-            protocols.as_deref(),
-        );
-        (id, opened)
-    };
-    let outs = match opened {
-        Ok(outs) => outs,
-        Err(status) => {
-            shared.lock().unwrap().outboxes.remove(&id);
-            lines
-                .lock()
-                .unwrap()
-                .push(format!("socket {} {status}", route(path)));
-            let _ = conn.write_all(&bramble_http_wire::answer_head(status, &[], 0));
-            let _ = conn.flush();
-            return;
-        }
-    };
-    lines
-        .lock()
-        .unwrap()
-        .push(format!("socket {} 101", route(path)));
-    let chosen = protocols
-        .as_deref()
-        .filter(|p| {
-            p.split(',')
-                .any(|w| w.trim() == siggy_binding::wspost::SUBPROTOCOL)
-        })
-        .map(|_| siggy_binding::wspost::SUBPROTOCOL);
-    let _ = conn.write_all(&bramble_http_wire::switch_head(key, chosen));
-    let _ = conn.flush();
-    deliver(shared, outs);
-    let _ = conn.sock.set_read_timeout(Some(Duration::from_millis(10)));
-    let mut frames = Receiver::from_client(&early);
-    let mut chunk = [0u8; 16384];
-    'run: loop {
-        // To the client: what the hall sent this socket.
-        while let Ok(out) = rx.try_recv() {
-            let frame = match out {
-                Out::Text(t) => server::message_frame(&Message::Text(t)).ok(),
-                Out::Binary(b) => server::message_frame(&Message::Binary(b)).ok(),
-                Out::Close(code) => {
-                    let _ = conn.write_all(&server::close_frame(code, ""));
-                    let _ = conn.flush();
-                    break 'run;
-                }
-            };
-            if let Some(f) = frame {
-                if conn.write_all(&f).is_err() {
-                    break 'run;
-                }
-                let _ = conn.flush();
-            }
-        }
-        // From the client: whole messages to the hall.
-        loop {
-            match frames.read() {
-                Ok(Some(Received::Message(m))) => {
-                    let (text, data) = match m {
-                        Message::Text(t) => (true, t.into_bytes()),
-                        Message::Binary(b) => (false, b),
-                    };
-                    let outs = shared.lock().unwrap().hall.message(id, text, data);
-                    deliver(shared, outs);
-                }
-                Ok(Some(Received::Close(..))) | Err(_) => break 'run,
-                Ok(Some(_)) => {}
-                Ok(None) => break,
-            }
-        }
-        match conn.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => frames.push(&chunk[..n]),
-            Err(e) if timed_out(&e) => {}
-            Err(_) => break,
-        }
-    }
-    let outs = {
-        let mut s = shared.lock().unwrap();
-        s.outboxes.remove(&id);
-        s.hall.closed(id)
-    };
-    deliver(shared, outs);
-}
-
-impl Relay {
-    fn start() -> Relay {
-        let chain = vec![CertificateDer::from_pem_file(tls_file("server.pem")).unwrap()];
-        let key = PrivatePkcs8KeyDer::from(std::fs::read(tls_file("server.key.der")).unwrap());
-        let config = Arc::new(
-            ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(chain, key.into())
-                .unwrap(),
-        );
-        let shared = Arc::new(Mutex::new(Shared {
-            hall: Hall::new().expect("the relay core"),
-            outboxes: BTreeMap::new(),
-            next: 0,
-        }));
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
-        listener.set_nonblocking(true).unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let stop = Arc::new(AtomicBool::new(false));
-        let mut threads = Vec::new();
-        // Sessions end at their expiry, as the relay device's timer ends them.
-        let (s, stopping) = (shared.clone(), stop.clone());
-        threads.push(std::thread::spawn(move || {
-            while !stopping.load(Ordering::SeqCst) {
-                let outs = s.lock().unwrap().hall.expire(unix_now());
-                deliver(&s, outs);
-                std::thread::sleep(Duration::from_millis(200));
-            }
-        }));
-        let (seen, stopping) = (lines.clone(), stop.clone());
-        threads.push(std::thread::spawn(move || {
-            while !stopping.load(Ordering::SeqCst) {
-                let (stream, from) = match listener.accept() {
-                    Ok(pair) => pair,
-                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(5));
-                        continue;
-                    }
-                    Err(_) => return,
-                };
-                let _ = stream.set_nonblocking(false);
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(100)));
-                let source = match from {
-                    SocketAddr::V4(a) => a.ip().octets().to_vec(),
-                    SocketAddr::V6(a) => a.ip().octets().to_vec(),
-                };
-                let conn = StreamOwned::new(ServerConnection::new(config.clone()).unwrap(), stream);
-                let (shared, seen) = (shared.clone(), seen.clone());
-                std::thread::spawn(move || serve(conn, source, &shared, &seen));
-            }
-        }));
-        Relay {
-            port,
-            lines,
-            stop,
-            threads,
-        }
-    }
-
-    fn lines(&self) -> Vec<String> {
-        self.lines.lock().unwrap().clone()
-    }
-}
-
-impl Drop for Relay {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        for t in self.threads.drain(..) {
-            let _ = t.join();
-        }
-    }
-}
 
 /// A STUN server on the loopback address, for the boxes' `--stun` (decision 0067, section
 /// 11.10). It answers each Binding request as a server on the network the boxes share would:
@@ -598,18 +290,19 @@ fn two_boxes_of_one_key_meet_at_a_relay_and_a_box_of_another_key_does_not() {
         says(l, "m0", "door keeping")
     });
 
-    // The second box of the key: it calls, the keeper answers, a link opens.
-    let mut b = meeting_box(2, &dirs[1], &url, Some(&silent_at));
+    // The second box of the key: it calls, the keeper answers, a link opens. A `--box 1` too, as
+    // every home's first box is: each new box drew its own system address (decision 0089).
+    let mut b = meeting_box(1, &dirs[1], &url, Some(&silent_at));
     b.expect(BOOT, "host ready", |l| l.starts_with("host ready"));
     let id_b = common::booted_id(&mut b);
     // How long the second box takes, on the wall clock, from its root to a link and to a read.
     let entered = Instant::now();
     enter(&dirs[1], &key);
     b.expect(STEP, "the root read", |l| {
-        says(l, "m1", "a signaller root: meeting")
+        says(l, "m0", "a signaller root: meeting")
     });
     let linked_b = wait(&mut b, &[&a], &relay, MEET, "linked", |l| {
-        says(l, "m1", "door ") && !l.ends_with("links=none")
+        says(l, "m0", "door ") && !l.ends_with("links=none")
     });
     let to_link = entered.elapsed();
     let linked_a = wait(&mut a, &[&b], &relay, MEET, "linked", |l| {
@@ -664,6 +357,18 @@ fn two_boxes_of_one_key_meet_at_a_relay_and_a_box_of_another_key_does_not() {
         assert!(Instant::now() < deadline, "never read across: {got}");
         std::thread::sleep(Duration::from_millis(500));
     }
+    // Both are `--box 1`, and each new box drew its system address once, kept in its directory: two
+    // of their own, neither `::2` (decision 0089).
+    let drawn: Vec<String> = (dirs.iter().take(2))
+        .map(|d| std::fs::read_to_string(d.join("system-address")).expect("a drawn system address"))
+        .collect();
+    assert!(
+        drawn
+            .iter()
+            .all(|t| bramble_box::system_from_text(t).is_some()),
+        "{drawn:?}"
+    );
+    assert_ne!(drawn[0], drawn[1], "two boxes, two addresses");
 
     // Box a's peer asked its STUN server through the uplink, as an ordinary flow: the server saw
     // the uplink's host socket, and the box offered that address, the one the uplink's own
@@ -691,7 +396,7 @@ fn two_boxes_of_one_key_meet_at_a_relay_and_a_box_of_another_key_does_not() {
     );
     assert!(
         a.seen.iter().any(|l| l.starts_with(&format!(
-            "host m0 peers-gathered server=10.255.255.2:3478 mapped={mapped} "
+            "host m0 peers-gathered server=192.0.2.254:3478 mapped={mapped} "
         ))),
         "the uplink's own answer for that socket: {}",
         a.tail()
@@ -700,7 +405,7 @@ fn two_boxes_of_one_key_meet_at_a_relay_and_a_box_of_another_key_does_not() {
     // once its four requests went unanswered.
     let unanswered = wait(&mut b, &[&a], &relay, MEET, "the silent server", |l| {
         l.starts_with(&format!(
-            "host m1 peers-ungathered server={inside}:{} tries=4",
+            "host m0 peers-ungathered server={inside}:{} tries=4",
             silent.port
         ))
     });
@@ -712,7 +417,7 @@ fn two_boxes_of_one_key_meet_at_a_relay_and_a_box_of_another_key_does_not() {
     assert!(silent.seen().len() >= 4, "{:?}", silent.seen());
 
     // What each meeting device spent at its busiest instant fits the box's fuel per instant.
-    for (h, device) in [(&mut a, "m0"), (&mut b, "m1")] {
+    for (h, device) in [(&mut a, "m0"), (&mut b, "m0")] {
         let mark = h.mark();
         h.send("host stats");
         let cost = h.expect_after(mark, STEP, "the meeting device's cost", |l| {
@@ -741,7 +446,7 @@ fn two_boxes_of_one_key_meet_at_a_relay_and_a_box_of_another_key_does_not() {
         says(l, "m2", "door ") && !l.ends_with("links=none")
     });
     assert_eq!(met, None, "{}", c.tail());
-    for (h, mark, device) in [(&mut a, mark_a, "m0"), (&mut b, mark_b, "m1")] {
+    for (h, mark, device) in [(&mut a, mark_a, "m0"), (&mut b, mark_b, "m0")] {
         let more = h.wait_after(mark, Duration::from_millis(10), |l| {
             says(l, device, "door ") && l.contains(',')
         });

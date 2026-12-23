@@ -162,6 +162,38 @@ fn urls_and_fields_it_does_not_carry_are_refused() {
     assert_eq!(proxy_address("proxy:3128"), Err(Failure::BadProxy));
 }
 
+/// A rule's own body bound (decision 0075): what the caller says, up to the large bound and never
+/// past it, both ways.
+#[test]
+fn a_body_bound_of_the_callers() {
+    let t = Target::parse("https://provider.example/v1/messages").unwrap();
+    let large = bounds::LARGE_BODY;
+    for (max, body, ok) in [
+        (256 * 1024, 256 * 1024, true),
+        (256 * 1024, 256 * 1024 + 1, false),
+        (large, large, true),
+        (large * 4, large + 1, false),
+    ] {
+        let head = crate::request_head_within(crate::Form::Absolute, "POST", &t, &[], body, max);
+        assert_eq!(head.is_ok(), ok, "{max} {body}");
+        let read = format!(
+            "POST {} HTTP/1.1\r\nContent-Length: {body}\r\n\r\n",
+            t.in_form(crate::Form::Absolute)
+        );
+        match crate::request_within(read.as_bytes(), max) {
+            Ok(Some((r, _))) => assert!(ok && r.length == body, "{max} {body}"),
+            Err(refusal) => assert!(!ok && refusal.status == 413, "{max} {body}"),
+            Ok(None) => unreachable!("a whole head"),
+        }
+    }
+    // The default bound is unchanged.
+    let read = format!(
+        "POST / HTTP/1.1\r\nContent-Length: {}\r\n\r\n",
+        bounds::REQUEST_BODY + 1
+    );
+    assert_eq!(crate::request(read.as_bytes()).unwrap_err().status, 413);
+}
+
 #[test]
 fn the_request_bounds() {
     let t = Target::parse("http://relay.example/").unwrap();
@@ -549,4 +581,5 @@ proptest! {
     }
 }
 
+mod routing;
 mod server_half;

@@ -1,0 +1,32 @@
+# The sign-in device's answers to a lease's ask (decision 0091): a status, a tab, the body with
+# each line feed written \n, each carriage return \r and each tab \t. "ok" lines are read and written back byte for byte;
+# "no" lines are refused. Every token here is made up.
+ok	200	Bearer made-up-access-1\n1700000000000\n
+ok	200	Bearer made_up-access.2-0123456789abcdef~\n1781234567890\n
+ok	200	Bearer x\n0\n
+ok	404	no-sign-in\n
+ok	410	sign-in-ended\n
+ok	503	busy\n
+ok	502	failed\n
+no	200	made-up-access-1\n1700000000000\n
+no	200	bearer made-up-access-1\n1700000000000\n
+no	200	Bearer  made-up-access-1\n1700000000000\n
+no	200	Bearer \n1700000000000\n
+no	200	Bearer made up\n1700000000000\n
+no	200	Bearer made-up-access-1\n01700000000000\n
+no	200	Bearer made-up-access-1\n1700000000000
+no	200	Bearer made-up-access-1\n1700000000000\n\n
+no	200	Bearer made-up-access-1\r\n1700000000000\n
+no	200	Bearer made-up-access-1\n-1\n
+no	200	Bearer made-up-access-1\n18446744073709551616\n
+no	200	Bearer made-up-access-1\n1.5\n
+no	200	Bearer made-up\taccess\n1\n
+no	200	
+no	404	
+no	404	no-sign-in
+no	404	busy\n
+no	410	sign-in-ended\r\n
+no	503	BUSY\n
+no	502	failed\nmore\n
+no	401	no-sign-in\n
+no	500	failed\n

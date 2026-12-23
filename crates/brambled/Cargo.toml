@@ -8,23 +8,33 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-# What a box is made of: its devices, cables and config from `--box N` (decision 0057).
+# The host itself: the box built and run, its fabric, files, pace, edge and way out (rung E1).
+bramble-native-host.workspace = true
+# The names of a box's disks and ports, for the tools (decision 0057).
 bramble-box.workspace = true
-# The fabric, its paced run and the wasmtime host that runs the components.
+# The per-user cache directory wasmnet names, beside which the compile cache is (decision 0069).
 wasmnet-host.workspace = true
-# The typed adapter that links the node's disk imports to the host's file server, and the
-# names of the interfaces it serves (decision 0053).
-wasmnet-disk.workspace = true
-# The hello to other hosts on the LAN (decision 0054): `SO_REUSEADDR` and a multicast interface.
-socket2.workspace = true
 # `ctl enter`, the owner's tool (decision 0064): the owner secret's text, and the box's
-# admission made from it off the box; a node id from the box's `id`.
+# admission made from it off the box (the access core's, decision 0081).
 bramble-owner.workspace = true
-bramble-membership.workspace = true
-# The manifest of a release's components, checked by SHA-256 (decision 0066).
+# `ctl image` and `ctl put` sign their one request as the owner themselves, so that the key
+# never reaches the box (decision 0072, part B).
+bramble-sigv4.workspace = true
+# The app grant `--grant` states (decision 0077); the owner's taking back `ctl remove` signs,
+# and its records text (decision 0081).
+bramble-access.workspace = true
+# The SHA-256 of what `ctl image`, `ctl put` and `ctl made` send (decisions 0070 and 0073).
 sha2.workspace = true
 # `key new`: an owner key from the operating system's generator (decision 0066).
 getrandom.workspace = true
+# `--allow` and `ctl <dir> secret` (decision 0074): the out rule's and the secret's text.
+bramble-out-rules.workspace = true
+# The lease of kind `federation`: the box's own key made and shown by `ctl lease`, and the
+# issuer's keys by `ctl jwks` (decision 0078).
+bramble-federation.workspace = true
+# The lease of kind `sign-in`: its text, written by `ctl sign-in` once the owner signed in, and
+# the names the sign-in device takes (decision 0091).
+bramble-sign-in-lease.workspace = true
 
 [dev-dependencies]
 # The way out's check (decision 0067): a TLS responder on the loopback address with a made-up
@@ -37,14 +47,28 @@ bramble-http-wire.workspace = true
 # header and subprotocol names.
 bramble-meeting-relay = { path = "../../components/bramble-meeting-relay" }
 siggy-binding.workspace = true
+# The lease's check (decision 0078): the provider's token endpoint and API, stood in.
+bramble-provider-standin.workspace = true
 
 [features]
 # `host probe` (decision 0067, section 11.7): a device that tries the way out, for the way out's
 # check. A release does not build it (`release/pack.sh`).
-probe = []
+probe = ["bramble-native-host/probe"]
 
 [[test]]
 name = "way_out"
+required-features = ["probe"]
+
+[[test]]
+name = "one_key"
+required-features = ["probe"]
+
+[[test]]
+name = "lease"
+required-features = ["probe"]
+
+[[test]]
+name = "cross_used"
 required-features = ["probe"]
 
 # The workspace's lints, written out, but for `unsafe_code`: `deny` here, not `forbid`, so that

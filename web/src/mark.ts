@@ -77,6 +77,11 @@ export class MeetingMark {
   private problem: string | null = null;
   private name: string | null = null;
 
+  /** Whether the meeting device is at the door: it holds the key's root, so it can keep a join room. */
+  atDoor(): boolean {
+    return this.name !== null;
+  }
+
   /** Takes lines of the run, as they come. */
   read(lines: readonly Line[]): void {
     for (const l of lines) {

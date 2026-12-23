@@ -17,6 +17,16 @@
 #       set: the manifest hash the components job published), builds brambled for <target> with
 #       the tag, the commit and the manifest's hash compiled in, and writes
 #       <out dir>/brambled-<tag>-<target>.tar.gz (.zip for Windows) and its .sha256.
+#
+#   pack.sh kit <tag> <built dir> <components dir> <out dir>
+#       The app kit of that release (decision 0068): what building and composing an app needs and
+#       nothing of the system's source. From <built dir>, the full build <components dir> was
+#       copied from (checked: each of its components is there, the same bytes): wasmnet's
+#       netstack (the visitor, `node-bramble-client.wasm`, is in the release itself: decision
+#       0070); from the tree: `wit/` and the apps' recipes (compositions/bramble-app-*.wac);
+#       `RELEASE`, naming the tag, the commit and the SHA-256 of <components dir>/SHA256SUMS (the
+#       release it goes with); and `SHA256SUMS` of every other file. Writes
+#       <out dir>/bramble-app-kit-<tag>.tar.gz and its .sha256.
 set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -109,6 +119,7 @@ archive() {
     done
     cp "$from/SHA256SUMS" "$stage/components/"
     cp "$here/README.md" "$stage/README.md"
+    cp "$here/UPGRADING.md" "$stage/UPGRADING.md"
     cp LICENSE-APACHE LICENSE-MIT "$stage/"
     (
         cd "$out"
@@ -116,13 +127,65 @@ archive() {
             *-windows-*)
                 file="$name.zip"
                 rm -f "$file"
-                7z a -tzip "$file" "$name" > /dev/null
+                if command -v 7z > /dev/null 2>&1; then
+                    7z a -tzip "$file" "$name" > /dev/null
+                else
+                    # Windows' own tar (bsdtar, in Windows since 10, version 1803) writes a zip
+                    # when the name says so.
+                    "${SYSTEMROOT:-/c/Windows}/System32/tar.exe" -a -cf "$file" "$name"
+                fi
                 ;;
             *)
                 file="$name.tar.gz"
                 tar -czf "$file" "$name"
                 ;;
         esac
+        printf '%s  %s\n' "$(sha256 "$file")" "$file" > "$file.sha256"
+        rm -rf "$name"
+        echo "$out/$file"
+    )
+}
+
+kit() {
+    tag=$1
+    built=$2
+    from=$3
+    out=$4
+    case $tag in
+        v[0-9]*.[0-9]*.[0-9]* | dev-*) ;;
+        *) die "a tag is v<major>.<minor>.<patch>[-<pre-release>] (or dev-<commit> for a manual run): $tag" ;;
+    esac
+    check_components "$from"
+    # The same build: the release's components are the built directory's, byte for byte.
+    while read -r hash file; do
+        [ "$(sha256 "$built/$file")" = "$hash" ] || die "$built/$file is not the release's: not the build $from was copied from"
+    done < "$from/SHA256SUMS"
+    manifest=$(sha256 "$from/SHA256SUMS")
+    commit=${GITHUB_SHA:-$(git rev-parse HEAD)}
+
+    name="bramble-app-kit-$tag"
+    stage="$out/$name"
+    rm -rf "$stage"
+    mkdir -p "$stage/compositions"
+    [ -f "$built/netstack.wasm" ] || die "$built/netstack.wasm is missing: not built"
+    cp "$built/netstack.wasm" "$stage/netstack.wasm"
+    cp -R wit "$stage/wit"
+    cp compositions/bramble-app-*.wac "$stage/compositions/"
+    cp "$here/kit-README.md" "$stage/README.md"
+    cp LICENSE-APACHE LICENSE-MIT "$stage/"
+    printf 'release=%s commit=%s components=%s\n' "$tag" "$commit" "$manifest" > "$stage/RELEASE"
+    (
+        cd "$stage"
+        # Written beside the stage, then moved in: the list is of every other file.
+        find . -type f | sed 's|^\./||' | LC_ALL=C sort | while read -r file; do
+            printf '%s  %s\n' "$(sha256 "$file")" "$file"
+        done > ../SHA256SUMS.kit
+        mv ../SHA256SUMS.kit SHA256SUMS
+    )
+    (
+        cd "$out"
+        file="$name.tar.gz"
+        tar -czf "$file" "$name"
         printf '%s  %s\n' "$(sha256 "$file")" "$file" > "$file.sha256"
         rm -rf "$name"
         echo "$out/$file"
@@ -138,5 +201,9 @@ case ${1:-} in
         [ $# -eq 5 ] || die "usage: pack.sh archive <tag> <target> <components dir> <out dir>"
         archive "$2" "$3" "$4" "$5"
         ;;
-    *) die "usage: pack.sh components ... | pack.sh archive ..." ;;
+    kit)
+        [ $# -eq 5 ] || die "usage: pack.sh kit <tag> <built dir> <components dir> <out dir>"
+        kit "$2" "$3" "$4" "$5"
+        ;;
+    *) die "usage: pack.sh components ... | pack.sh archive ... | pack.sh kit ..." ;;
 esac

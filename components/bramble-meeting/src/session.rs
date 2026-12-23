@@ -7,25 +7,33 @@ use std::collections::VecDeque;
 
 use bramble_door::{OWNER_CHANNEL, SIGNALING_CHANNEL};
 use siggy_binding::wspost;
-use siggy_client::request;
 use siggy_client::{
     Candidate, FailReason, Input, Output, PowProvider, RelayHint, RelayState, Session,
     SessionConfig,
 };
+use siggy_client::{NoAdmission, request};
 use siggy_doorbell::{
     Command as Bell, Config as BellConfig, Doorbell, Health, Input as BellInput, SubId,
     TransportConfig, TransportEvent,
 };
-use siggy_proto::{AdmissionPolicy, ErrorCode, Info, LogicalRequest, Offer, Op, Role};
+use siggy_proto::{
+    Admission, AdmissionPolicy, ErrorCode, Info, LogicalRequest, Offer, Op, RequestProof, Role,
+};
 use siggy_room::ClientRoomScheme as _;
 use siggy_room_client::Ed25519Client;
 
 use crate::relay::{self, Answer, Request};
 use crate::rng::Rng;
+use crate::work::{Found, Work};
 use crate::{Action, Event, Millis};
+
+/// The proof of work's scheme (`admission-pow.md`).
+const POW_SCHEME: &str = "pow";
 
 /// How long a capability minted for a meeting is valid, in seconds (passkey-keys §3).
 const CAPABILITY_S: u64 = 3_600;
+/// What [`News::Sas`] says for a short code whose exchange the other peer never started.
+pub(crate) const SAS_NOT_STARTED: &str = "not-started";
 /// How many ids a meeting may give out (its requests, sockets and peer connections).
 const IDS: u64 = 1 << 16;
 
@@ -42,6 +50,12 @@ pub(crate) enum News {
     Closed,
     /// Words about it.
     Say(String),
+    /// The short authentication string (siggy's spec, section 10.6): its 8 characters in two
+    /// groups of four once it appeared, or why it failed (a code that appeared is then withdrawn).
+    Sas(Result<String, String>),
+    /// The attempt started over after the other peer had answered, or another party holds the
+    /// other peer's role (siggy's role contention): for a join room, a second caller (decision 0090).
+    Restarted,
 }
 
 /// What a socket of the meeting is.
@@ -62,7 +76,27 @@ enum Sock {
 enum Call {
     Info,
     Send { envelope: Vec<u8>, retried: bool },
-    Ring,
+    Ring { ring: Vec<u8>, retried: bool },
+}
+
+/// What a signed request becomes once its admission is ready.
+#[derive(Clone, Debug)]
+enum Then {
+    /// A socket at `path` (a Listen or a Connect).
+    Socket { path: String, kind: Sock },
+    /// A `POST` to `path` (a Ring or a Send).
+    Call {
+        path: String,
+        content_type: &'static str,
+        what: Call,
+    },
+}
+
+/// A request whose proof of work is being found.
+struct Solving {
+    work: Work,
+    req: LogicalRequest,
+    then: Then,
 }
 
 /// Doorbell sync (siggy's `sync_bell`): what the doorbell was last told.
@@ -88,6 +122,11 @@ pub(crate) struct Meeting {
     policy: Option<AdmissionPolicy>,
     info: Option<u64>,
     connect_wanted: bool,
+    /// Doorbell subscriptions asked for before the relay's policy was known: opened once it is.
+    listens_wanted: Vec<SubId>,
+    /// Whether a Listen refused for its admission has had the policy asked again (once a
+    /// meeting: a relay that keeps refusing is left to the doorbell's backoff).
+    listen_policy_asked: bool,
     generation: u64,
     rollover_pending: bool,
     sockets: Vec<(u64, Sock)>,
@@ -95,6 +134,10 @@ pub(crate) struct Meeting {
     send_queue: VecDeque<(Vec<u8>, bool)>,
     sending: bool,
     pending: VecDeque<Output>,
+    /// Requests whose proof of work is being found, a slice an instant ([`crate::work`]).
+    solving: VecDeque<Solving>,
+    /// When the next slice is due: the next instant, while a search goes on.
+    solve_at: Option<Millis>,
     synced: BellSync,
     peer: Option<u64>,
     channels: [bool; 3],
@@ -170,6 +213,8 @@ impl Meeting {
             policy: None,
             info: None,
             connect_wanted: false,
+            listens_wanted: Vec::new(),
+            listen_policy_asked: false,
             generation: 0,
             rollover_pending: false,
             sockets: Vec::new(),
@@ -177,6 +222,8 @@ impl Meeting {
             send_queue: VecDeque::new(),
             sending: false,
             pending: VecDeque::new(),
+            solving: VecDeque::new(),
+            solve_at: None,
             synced: BellSync::default(),
             peer: None,
             channels: [false; 3],
@@ -202,24 +249,107 @@ impl Meeting {
         self.peer
     }
 
-    /// A signed request with a nonce of the place's random bytes (siggy's `request::build`).
-    fn build(
+    /// A signed request with a nonce of the place's random bytes (siggy's `request::build`), sent
+    /// as `then` says: at once if the relay's policy asks no proof of work of it, else once its
+    /// proof is found, a slice an instant (`crate::work`), in place of siggy's solver, which
+    /// finds it in one call.
+    fn signed(
         &mut self,
+        now: Millis,
         offers: Option<&[Offer]>,
         op: Op,
         body: Vec<u8>,
         timestamp: u64,
-    ) -> LogicalRequest {
+        then: Then,
+    ) {
         let nonce = self.rng.bytes16();
-        request::build(
-            &self.room,
-            &self.admission,
-            offers,
-            op,
-            body,
-            timestamp,
-            nonce,
-        )
+        let req = request::build(&self.room, &NoAdmission, offers, op, body, timestamp, nonce);
+        match self.admission.bits_for(op, offers) {
+            None => self.carry(req, then),
+            Some(bits) => {
+                // What siggy's `build` hands the provider: the request's canonical proof.
+                let proof = RequestProof::new(
+                    op,
+                    &req.scheme,
+                    &req.auth.credential,
+                    req.auth.timestamp,
+                    req.auth.request_nonce,
+                    &req.body,
+                )
+                .encode();
+                self.solving.push_back(Solving {
+                    work: Work::new(&proof, bits),
+                    req,
+                    then,
+                });
+                self.solve_at = Some(now);
+            }
+        }
+    }
+
+    /// A slice of the searches, oldest first, while `budget` lasts.
+    fn solve(&mut self, now: Millis, budget: &mut u64) {
+        while let Some(s) = self.solving.front_mut() {
+            match s.work.step(budget) {
+                Found::More => break,
+                Found::Credential(credential) => {
+                    let Some(mut s) = self.solving.pop_front() else {
+                        break;
+                    };
+                    s.req.auth.admission = Some(Admission {
+                        scheme: POW_SCHEME.into(),
+                        credential: credential.to_vec(),
+                    });
+                    self.carry(s.req, s.then);
+                }
+                Found::GivenUp => {
+                    let Some(s) = self.solving.pop_front() else {
+                        break;
+                    };
+                    self.news.push(News::Say(format!(
+                        "the relay's proof of work at {} bits found nothing in {} hashes: the \
+                         request is given up, as one the relay refused for its admission",
+                        s.work.bits(),
+                        s.work.tried()
+                    )));
+                    self.given_up(now, s.then);
+                }
+            }
+        }
+        // The next slice in the next instant: the host waits a millisecond, so the device's
+        // instant ends between slices.
+        self.solve_at = (!self.solving.is_empty()).then(|| now.saturating_add(1));
+    }
+
+    /// Sends a request whose admission is ready.
+    fn carry(&mut self, req: LogicalRequest, then: Then) {
+        match then {
+            Then::Socket { path, kind } => self.open_socket(&path, &req, kind),
+            Then::Call {
+                path,
+                content_type,
+                what,
+            } => {
+                let headers = relay::headers(&req, Some(content_type));
+                self.call("POST", &path, headers, req.body, what);
+            }
+        }
+    }
+
+    /// A request whose proof of work was given up, answered as one the relay refused for it.
+    fn given_up(&mut self, now: Millis, then: Then) {
+        match then {
+            Then::Socket { kind, .. } => {
+                let socket = self.id();
+                self.sockets.push((socket, kind));
+                self.socket_closed(now, socket, Some(ErrorCode::AdmissionRequired));
+            }
+            Then::Call { what, .. } => {
+                let call = self.id();
+                self.calls.push((call, what));
+                self.answered_call(now, call, None);
+            }
+        }
     }
 
     fn id(&mut self) -> u64 {
@@ -232,14 +362,20 @@ impl Meeting {
         if self.ended {
             return None;
         }
-        [self.session.poll_timeout(), self.bell.poll_timeout()]
-            .into_iter()
-            .flatten()
-            .min()
+        [
+            self.session.poll_timeout(),
+            self.bell.poll_timeout(),
+            self.solve_at,
+        ]
+        .into_iter()
+        .flatten()
+        .min()
     }
 
     /// Stops the meeting and its link.
     pub(crate) fn stop(&mut self) {
+        self.solving.clear();
+        self.solve_at = None;
         self.close_relay();
         for (id, s) in std::mem::take(&mut self.sockets) {
             if matches!(s, Sock::Listen(_)) {
@@ -252,12 +388,21 @@ impl Meeting {
         self.ended = true;
     }
 
-    pub(crate) fn tick(&mut self, now: Millis) {
+    /// A tick at `now`; `budget` is what the place's instant still has for proofs of work.
+    pub(crate) fn tick(&mut self, now: Millis, budget: &mut u64) {
         if self.ended {
             return;
         }
+        if self.solve_at.is_some_and(|t| t <= now) {
+            self.solve(now, budget);
+        }
         if self.bell.poll_timeout().is_some_and(|t| t <= now) {
             self.feed_bell(now, BellInput::Tick);
+        }
+        // What the bell's commands handed the session (`later`) is said now, a failure among them
+        // (the capability ended in a sleep), not at the next event (decision 0088).
+        if !self.pending.is_empty() {
+            self.drain(now);
         }
         if self.session.poll_timeout().is_some_and(|t| t <= now) {
             self.feed(now, Input::Tick);
@@ -304,7 +449,9 @@ impl Meeting {
                     Input::LocalCandidate(Candidate {
                         candidate,
                         sdp_mid: None,
-                        sdp_mline_index: None,
+                        // A place's description has one media line, its data channels': index
+                        // 0. A browser refuses a candidate that names neither (`addIceCandidate`).
+                        sdp_mline_index: Some(0),
                         username_fragment: None,
                     }),
                 );
@@ -457,9 +604,16 @@ impl Meeting {
     fn bell_command(&mut self, now: Millis, cmd: Bell) {
         match cmd {
             Bell::Subscribe { sub, .. } => {
-                let req = self.build(None, Op::Listen, Vec::new(), now / 1000);
-                let path = format!("/v1/r/{}/listen", req.scheme);
-                self.open_socket(&path, &req, Sock::Listen(sub));
+                if self.policy.is_none() {
+                    // The policy first, as for a Connect: a Listen is admitted as a Connect is
+                    // (siggy's `PowProvider`: Connect and Listen take the connect offers).
+                    self.listens_wanted.push(sub);
+                    if self.info.is_none() {
+                        self.ask_info();
+                    }
+                } else {
+                    self.open_listen(now, sub);
+                }
             }
             Bell::Keepalive { sub } => {
                 // A browser cannot send a WebSocket ping: the binding's text ping (§7.3) does.
@@ -474,6 +628,9 @@ impl Meeting {
                 }
             }
             Bell::Close { sub } => {
+                self.solving.retain(
+                    |s| !matches!(s.then, Then::Socket { kind, .. } if kind == Sock::Listen(sub)),
+                );
                 if let Some(pos) = self
                     .sockets
                     .iter()
@@ -483,14 +640,7 @@ impl Meeting {
                     self.actions.push(Action::CloseSocket(socket));
                 }
             }
-            Bell::Publish { ring, .. } => {
-                if let Ok(decoded) = siggy_proto::Ring::decode(&ring) {
-                    let req = self.build(None, Op::Ring, ring, decoded.created_at);
-                    let path = format!("/v1/r/{}/ring", req.scheme);
-                    let headers = relay::headers(&req, Some(wspost::CONTENT_TYPE_CBOR));
-                    self.call("POST", &path, headers, req.body, Call::Ring);
-                }
-            }
+            Bell::Publish { ring, .. } => self.ring(now, ring, false),
             Bell::AttemptNow { until, .. } => self.later(now, Input::AttemptUntil(until)),
             Bell::MaxLevel(level) => self.later(now, Input::MaxLevel(level)),
             Bell::FallbackSchedule(level) => self.later(now, Input::FallbackSchedule(level)),
@@ -530,6 +680,9 @@ impl Meeting {
                 self.next_send(now);
             }
             Output::ResetPeer => {
+                if self.answered {
+                    self.news.push(News::Restarted);
+                }
                 if let Some(p) = self.peer.take() {
                     self.actions.push(Action::ClosePeer(p));
                 }
@@ -571,6 +724,23 @@ impl Meeting {
                     });
                 }
             }
+            Output::SasCode(code) => {
+                // Eight characters of Crockford's base32, shown in two groups of four.
+                let c = code.characters();
+                let text: String = c
+                    .iter()
+                    .take(4)
+                    .map(|&b| char::from(b))
+                    .chain(std::iter::once(' '))
+                    .chain(c.iter().skip(4).map(|&b| char::from(b)))
+                    .collect();
+                self.news.push(News::Sas(Ok(text)));
+            }
+            Output::SasFailed(why) => self.news.push(News::Sas(Err(match why {
+                siggy_client::SasFailure::NotStarted => SAS_NOT_STARTED.to_owned(),
+                other => other.to_string(),
+            }))),
+            Output::RoleContention => self.news.push(News::Restarted),
             Output::PeerClosed { .. } => self.end(),
             Output::Failed(FailReason::Relay(ErrorCode::ClockSkew)) => {
                 self.ask_info();
@@ -609,22 +779,83 @@ impl Meeting {
         }
     }
 
+    /// The doorbell's Listen, with the admission the relay's policy asks of a Connect.
+    fn open_listen(&mut self, now: Millis, sub: SubId) {
+        let offers = self.policy.as_ref().map(|p| p.connect.clone());
+        let path = format!("/v1/r/{}/listen", self.room.id());
+        let then = Then::Socket {
+            path,
+            kind: Sock::Listen(sub),
+        };
+        self.signed(
+            now,
+            offers.as_deref(),
+            Op::Listen,
+            Vec::new(),
+            now / 1000,
+            then,
+        );
+    }
+
+    /// A Ring, with the admission the relay's policy asks of a Send (siggy's `PowProvider`: Send
+    /// and Ring take the send offers); `retried` once it was refused for its admission.
+    fn ring(&mut self, now: Millis, ring: Vec<u8>, retried: bool) {
+        let Ok(decoded) = siggy_proto::Ring::decode(&ring) else {
+            return;
+        };
+        let offers = self.policy.as_ref().map(|p| p.send.clone());
+        let then = Then::Call {
+            path: format!("/v1/r/{}/ring", self.room.id()),
+            content_type: wspost::CONTENT_TYPE_CBOR,
+            what: Call::Ring {
+                ring: ring.clone(),
+                retried,
+            },
+        };
+        self.signed(
+            now,
+            offers.as_deref(),
+            Op::Ring,
+            ring,
+            decoded.created_at,
+            then,
+        );
+    }
+
     fn open_connect(&mut self, now: Millis, rollover: bool) {
         let offers = self.policy.as_ref().map(|p| p.connect.clone());
-        let req = self.build(offers.as_deref(), Op::Connect, Vec::new(), now / 1000);
-        let path = format!("/v1/r/{}/connect", req.scheme);
-        let kind = Sock::Connect {
-            generation: self.generation,
-            rollover,
-            subscribed: false,
+        let then = Then::Socket {
+            path: format!("/v1/r/{}/connect", self.room.id()),
+            kind: Sock::Connect {
+                generation: self.generation,
+                rollover,
+                subscribed: false,
+            },
         };
-        self.open_socket(&path, &req, kind);
+        self.signed(
+            now,
+            offers.as_deref(),
+            Op::Connect,
+            Vec::new(),
+            now / 1000,
+            then,
+        );
     }
 
     fn close_relay(&mut self) {
         self.generation += 1;
         self.rollover_pending = false;
         self.send_queue.clear();
+        // A connect still searching for its proof of work is of the closed generation: dropped.
+        self.solving.retain(|s| {
+            !matches!(
+                s.then,
+                Then::Socket {
+                    kind: Sock::Connect { .. },
+                    ..
+                }
+            )
+        });
         let (connects, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut self.sockets)
             .into_iter()
             .partition(|(_, s)| matches!(s, Sock::Connect { .. }));
@@ -642,20 +873,16 @@ impl Meeting {
             return;
         };
         let offers = self.policy.as_ref().map(|p| p.send.clone());
-        let req = self.build(offers.as_deref(), Op::Send, env.clone(), now / 1000);
         self.sending = true;
-        let path = format!("/v1/r/{}/send", req.scheme);
-        let headers = relay::headers(&req, Some(wspost::CONTENT_TYPE_OCTET_STREAM));
-        self.call(
-            "POST",
-            &path,
-            headers,
-            req.body,
-            Call::Send {
-                envelope: env,
+        let then = Then::Call {
+            path: format!("/v1/r/{}/send", self.room.id()),
+            content_type: wspost::CONTENT_TYPE_OCTET_STREAM,
+            what: Call::Send {
+                envelope: env.clone(),
                 retried,
             },
-        );
+        };
+        self.signed(now, offers.as_deref(), Op::Send, env, now / 1000, then);
     }
 
     fn answered_call(&mut self, now: Millis, call: u64, answer: Option<Answer>) {
@@ -682,6 +909,17 @@ impl Meeting {
                     self.news
                         .push(News::Say("the relay was not reached".into()));
                 }
+                if self.policy.is_none() && !self.listens_wanted.is_empty() && !self.connect_wanted
+                {
+                    // Unreached, or no policy given: none is asked for.
+                    self.policy = Some(AdmissionPolicy {
+                        connect: Vec::new(),
+                        send: Vec::new(),
+                        admit: Vec::new(),
+                        grants: Vec::new(),
+                        ticket_ttl: 0,
+                    });
+                }
                 if self.connect_wanted {
                     self.connect_wanted = false;
                     if self.policy.is_none() {
@@ -695,6 +933,9 @@ impl Meeting {
                         });
                     }
                     self.open_connect(now, false);
+                }
+                for sub in std::mem::take(&mut self.listens_wanted) {
+                    self.open_listen(now, sub);
                 }
             }
             Call::Send { envelope, retried } => {
@@ -721,7 +962,22 @@ impl Meeting {
                 }
                 self.next_send(now);
             }
-            Call::Ring => {}
+            Call::Ring { ring, retried } => {
+                // A Ring refused for its admission is made again once with the offers of the
+                // refusal, as a Send is.
+                if let Some(a) = answer
+                    && a.status != wspost::STATUS_ACCEPTED
+                    && let (ErrorCode::AdmissionRequired | ErrorCode::AdmissionRejected, offers) =
+                        relay::refusal(&a)
+                    && !offers.is_empty()
+                    && !retried
+                {
+                    if let Some(p) = self.policy.as_mut() {
+                        p.send = offers;
+                    }
+                    self.ring(now, ring, true);
+                }
+            }
         }
         self.drain(now);
     }
@@ -805,6 +1061,18 @@ impl Meeting {
         )));
         match kind {
             Sock::Listen(sub) => {
+                // Refused for its admission (an upgrade refused carries no offers to a browser):
+                // the policy asked again, once, for the doorbell's next try after its backoff.
+                if matches!(
+                    code,
+                    Some(ErrorCode::AdmissionRequired | ErrorCode::AdmissionRejected)
+                ) && !self.listen_policy_asked
+                {
+                    self.listen_policy_asked = true;
+                    if self.info.is_none() {
+                        self.ask_info();
+                    }
+                }
                 self.feed_bell(now, BellInput::Transport(TransportEvent::Closed { sub }));
                 self.drain(now);
             }

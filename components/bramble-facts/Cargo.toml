@@ -11,7 +11,7 @@ publish.workspace = true
 # store and the reconciler (components to come) read every box's facts with it.
 
 [dependencies]
-bramble-membership.workspace = true
+bramble-keys.workspace = true
 bramble-state.workspace = true
 
 [dev-dependencies]

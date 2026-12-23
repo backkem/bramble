@@ -4,9 +4,11 @@ mod common;
 
 use std::collections::BTreeSet;
 
+use bramble_keys::NodeId;
 use bramble_state::Time;
 use bramble_store::{
-    Config, ContentType, Event, Input, List, Listed, ObjectHash, Output, Reply, Store,
+    Config, ContentType, Event, IndexRecord, Input, List, Listed, ObjectHash, Output, Reply, Store,
+    index_key,
 };
 use common::*;
 
@@ -54,6 +56,101 @@ fn safe_waits_for_a_second_box() {
     net.settle();
     assert_eq!(safe_keys(&net), 1);
     assert_eq!(net.placement().values().next().unwrap().len(), 2);
+}
+
+/// Bytes the boxes already hold safely, put again under another key through a box that is not
+/// one of their holders: the writer lets its new copy go at once, and the put is safe all the
+/// same (the same manifest under two images' names, decision 0070).
+#[test]
+fn the_same_bytes_put_through_a_box_that_does_not_hold_them_are_safe() {
+    let mut net = Net::new(3);
+    net.connect_all();
+    let bytes = object("same", 100);
+    let hash = ObjectHash::of(&bytes);
+    net.put(0, "first", bytes.clone());
+    net.settle();
+    assert_eq!(safe_keys(&net), 1);
+    let holders = net.chosen(&hash);
+    let outsider = (0..3).find(|i| !holders.contains(i)).unwrap();
+    let request = net.put(outsider, "second", bytes);
+    net.settle();
+    assert_eq!(net.reply(request), Some(&Reply::Stored(hash)));
+    assert_eq!(safe_keys(&net), 2);
+    assert_eq!(net.placement()[&hash], holders);
+}
+
+/// A holder that told a peer it lacked an object, and then came to hold it by a put of its own
+/// rather than by fetching it, tells that peer it holds it now. Else the peer counts one holder
+/// short for ever and keeps a copy it is not chosen for (found by the law of any delivery order,
+/// when the same bytes were put through two boxes at once).
+#[test]
+fn a_holder_that_said_it_lacked_an_object_says_it_holds_it_once_its_own_put_keeps_it() {
+    let t = Time::from_millis(0);
+    let ids: Vec<NodeId> = (0..3).map(id_of).collect();
+    // Bytes box 0 is a holder of and box 1 is not.
+    let (bytes, hash) = (0..)
+        .map(|n| object(&format!("photo {n}"), 1_000))
+        .map(|b| {
+            let h = ObjectHash::of(&b);
+            (b, h)
+        })
+        .find(|(_, h)| {
+            let chosen = &ranked(h, &ids)[..2];
+            chosen.contains(&ids[0]) && !chosen.contains(&ids[1])
+        })
+        .unwrap();
+    let to_box_1 = |out: &[Output], message: Vec<u8>| {
+        out.iter().any(
+            |o| matches!(o, Output::Send { peer, bytes } if *peer == ids[1] && *bytes == message),
+        )
+    };
+    let mut store = Store::boot(Config::default(), ids[0], Vec::new(), t).unwrap();
+    store.handle(t, Input::Members(ids.clone()));
+    store.handle(t, Input::PeerUp(ids[1]));
+    store.handle(t, Input::PeerUp(ids[2]));
+    // Box 1 took a put of the bytes: box 0 hears its entry, then its offer, before it has them.
+    store.handle(
+        t,
+        Input::Index(vec![IndexRecord {
+            key: index_key(b"photo").unwrap(),
+            value: Some(index_value(hash.as_bytes(), 1_000, ContentType::DEFAULT)),
+            writer: ids[1],
+        }]),
+    );
+    let out = store.handle(
+        t,
+        Input::Message {
+            peer: ids[1],
+            bytes: offer(&[*hash.as_bytes()]),
+        },
+    );
+    assert!(
+        to_box_1(&out, status(&[(*hash.as_bytes(), false)])),
+        "{out:?}"
+    );
+    // The same bytes put through box 0 itself, before its fetch from box 1 is answered.
+    let mut out = store.handle(
+        t,
+        Input::Put {
+            request: 1,
+            key: b"photo".to_vec(),
+            bytes,
+            content_type: ContentType::default(),
+        },
+    );
+    out.extend(store.handle(t, Input::Kept(hash)));
+    out.extend(store.handle(
+        t,
+        Input::Indexed {
+            request: 1,
+            written: true,
+        },
+    ));
+    assert!(store.holds(&hash));
+    assert!(
+        to_box_1(&out, status(&[(*hash.as_bytes(), true)])),
+        "{out:?}"
+    );
 }
 
 #[test]
@@ -392,11 +489,7 @@ fn a_store_that_never_heard_of_anything_sends_nothing() {
 #[test]
 fn requests_out_of_range_are_refused() {
     let id = id_of(0);
-    let config = Config {
-        max_object: 10,
-        ..Config::default()
-    };
-    let mut store = Store::boot(config, id, Vec::new(), Time::from_millis(0)).unwrap();
+    let mut store = Store::boot(Config::default(), id, Vec::new(), Time::from_millis(0)).unwrap();
     let t = Time::from_millis(0);
     let refused = |out: Vec<Output>, e| {
         assert_eq!(
@@ -421,9 +514,28 @@ fn requests_out_of_range_are_refused() {
         store.handle(t, put(vec![b'k'; bramble_store::MAX_KEY + 1], vec![1])),
         bramble_store::Error::Key,
     );
+    // A put that carries more than it stated, or other bytes than its hash.
+    let start = |size: u64, bytes: &[u8]| Input::PutStart {
+        request: 1,
+        key: b"k".to_vec(),
+        size,
+        content_type: ContentType::default(),
+        hash: ObjectHash::of(bytes),
+    };
+    let more = |bytes: &[u8]| Input::PutBytes {
+        request: 1,
+        bytes: bytes.to_vec(),
+    };
+    assert!(store.handle(t, start(3, b"abc")).is_empty());
+    refused(store.handle(t, more(b"abcd")), bramble_store::Error::Length);
+    assert!(store.handle(t, start(3, b"abc")).is_empty());
     refused(
-        store.handle(t, put(b"k".to_vec(), vec![0; 11])),
-        bramble_store::Error::TooLarge,
+        store.handle(t, more(b"abd")),
+        bramble_store::Error::Mismatch,
+    );
+    assert!(
+        store.handle(t, more(b"abc")).is_empty(),
+        "an answered put takes no more"
     );
     assert!(
         Store::boot(

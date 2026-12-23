@@ -252,7 +252,7 @@ pub fn store_request(
     }
     if let Some((key, now)) = key
         && let Ok(s) =
-            bramble_access::sign_with_key(&key.id, &key.secret, method, path, &host, body, now)
+            bramble_sigv4::sign_with_key(&key.id, &key.secret, method, path, &host, body, now)
     {
         for (name, value) in s.fields() {
             out.push_str(&format!("{name}: {value}\r\n"));

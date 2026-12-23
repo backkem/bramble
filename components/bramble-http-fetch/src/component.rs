@@ -26,7 +26,8 @@ mod host {
 use host::bramble::http_fetch::fetch;
 use host::bramble::http_fetch::socket::{self, Refusal};
 
-/// To the host, whole.
+/// To the host, whole. It names no tunnel (decision 0091): a tab has no TCP, so its
+/// `bramble:http/tunnel` answers `not-here`, which the edge says as `no-tunnels-here`.
 struct Fetch;
 
 impl Way for Fetch {

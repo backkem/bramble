@@ -22,6 +22,7 @@ const OFFER: u8 = 1;
 const STATUS: u8 = 2;
 const FETCH: u8 = 3;
 const DATA: u8 = 4;
+const REFUSALS: u8 = 5;
 
 /// Version, kind and count.
 pub(crate) const HEADER: usize = 4;
@@ -58,6 +59,9 @@ pub(crate) enum Message {
     Fetch(Vec<Want>),
     /// The answer to one fetch: per piece, in order, its bytes or `None` (not held).
     Data(Vec<(ObjectHash, u32, Option<Vec<u8>>)>),
+    /// For each object, whether the sender refuses it for room (decision 0072), or withdraws
+    /// its refusal. Strictly ascending; the shape of a status.
+    Refusals(Vec<(ObjectHash, bool)>),
 }
 
 pub(crate) fn offer(hashes: &[ObjectHash]) -> Vec<u8> {
@@ -72,9 +76,18 @@ pub(crate) fn offer(hashes: &[ObjectHash]) -> Vec<u8> {
 }
 
 pub(crate) fn status(items: &[(ObjectHash, bool)]) -> Vec<u8> {
+    flags(STATUS, items)
+}
+
+pub(crate) fn refusals(items: &[(ObjectHash, bool)]) -> Vec<u8> {
+    flags(REFUSALS, items)
+}
+
+/// A status or a refusals message: hashes, each with a flag.
+fn flags(kind: u8, items: &[(ObjectHash, bool)]) -> Vec<u8> {
     let mut out = Vec::with_capacity(HEADER.saturating_add(items.len().saturating_mul(33)));
     out.push(VERSION);
-    out.push(STATUS);
+    out.push(kind);
     put_u16(&mut out, items.len());
     for (h, held) in items {
         out.extend_from_slice(h.as_bytes());
@@ -142,7 +155,7 @@ impl Message {
                 }
                 Self::Offer(hashes)
             }
-            STATUS => {
+            STATUS | REFUSALS => {
                 let mut items: Vec<(ObjectHash, bool)> = Vec::new();
                 for _ in 0..count {
                     let h = ObjectHash::from_bytes(r.array()?);
@@ -152,7 +165,11 @@ impl Message {
                     }
                     items.push((h, held));
                 }
-                Self::Status(items)
+                if kind == STATUS {
+                    Self::Status(items)
+                } else {
+                    Self::Refusals(items)
+                }
             }
             FETCH => {
                 let mut wants = Vec::new();

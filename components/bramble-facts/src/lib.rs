@@ -13,6 +13,9 @@
 //! - Its **site label** ([`Site`], decision 0026): boxes that state the same label are at one
 //!   site, and placement spreads copies and replicas over sites.
 //! - The **front** field (decision 0030): the box may hold its site's front.
+//! - **Runs images** ([`Facts::runs_images`], decision 0070): the box's host lets its node supply
+//!   components, so it can run an app whose image is a reference; placement asks such an app
+//!   only of boxes that state it.
 //! - **Labels** (decision 0031): [`Facts::low_power`], the box runs on a battery or is otherwise
 //!   short of power (a phone); [`Facts::ephemeral`], the box comes and goes and may come back
 //!   without what it held (a browser tab). A box that states either is **in reserve**
@@ -29,13 +32,15 @@
 //!  tag 2  = front: no bytes; the box may hold its site's front (decision 0030)
 //!  tag 3  = low power: no bytes (decision 0031)
 //!  tag 4  = ephemeral: no bytes (decision 0031)
+//!  tag 5  = runs images: no bytes; the box runs images by reference (decision 0070)
 //! ```
 //!
-//! Tags 1 to 4 are the fields defined; other tags are kept for what comes next (capacity, more
+//! Tags 1 to 5 are the fields defined; other tags are kept for what comes next (capacity, more
 //! labels). A reader keeps fields it does not know, as bytes, so a box that writes more than a
 //! reader understands is still read, and a reader from before a tag keeps that field as bytes.
 //! Canonical: tags strictly ascending, nothing after the last field, a site field that is a
-//! [`Site`], a front, low power or ephemeral field of no bytes; decoding refuses anything else.
+//! [`Site`], a front, low power, ephemeral or runs-images field of no bytes; decoding refuses anything
+//! else.
 //! At most [`MAX_LEN`] bytes.
 //!
 //! Version 1 had a flags byte after the version, whose bit 0 said the box was *intermittent*:
@@ -85,7 +90,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use bramble_membership::NodeId;
+use bramble_keys::NodeId;
 
 /// The name of the facts record after the owner's prefix.
 pub const NAME: &[u8] = b"facts";
@@ -108,6 +113,10 @@ pub const LOW_POWER_TAG: u8 = 3;
 
 /// The tag of the ephemeral label (decision 0031). It has no bytes.
 pub const EPHEMERAL_TAG: u8 = 4;
+
+/// The tag of the runs-images field: the box runs images by reference, its host letting its node
+/// supply components (decision 0070). It has no bytes.
+pub const RUNS_IMAGES_TAG: u8 = 5;
 
 /// The longest site label, in bytes (a DNS label's longest).
 pub const MAX_SITE: usize = 63;
@@ -187,6 +196,7 @@ pub struct Facts {
     front: bool,
     low_power: bool,
     ephemeral: bool,
+    runs_images: bool,
     /// Fields of later versions this reader does not know, by tag, kept as they came. Never
     /// holds a tag this crate defines.
     others: BTreeMap<u8, Vec<u8>>,
@@ -224,6 +234,20 @@ impl Facts {
     pub fn with_ephemeral(mut self) -> Self {
         self.ephemeral = true;
         self
+    }
+
+    /// The same facts, stating that the box runs images by reference: its host lets its node
+    /// supply components it read from the store (decision 0070). Placement asks an app by
+    /// reference only of boxes that state it; it is a hint, not a promise: a box that states it
+    /// and cannot run the image fails as any replica does, and the others stand in.
+    pub fn with_runs_images(mut self) -> Self {
+        self.runs_images = true;
+        self
+    }
+
+    /// Whether the box states that it runs images by reference.
+    pub fn runs_images(&self) -> bool {
+        self.runs_images
     }
 
     /// Whether the box says it may hold its site's front.
@@ -267,6 +291,7 @@ impl Facts {
             (FRONT_TAG, self.front),
             (LOW_POWER_TAG, self.low_power),
             (EPHEMERAL_TAG, self.ephemeral),
+            (RUNS_IMAGES_TAG, self.runs_images),
         ] {
             if stated {
                 fields.insert(tag, &[]);
@@ -286,8 +311,8 @@ impl Facts {
     }
 
     /// Reads a record. Refuses another version, tags out of order, a site field that is not a
-    /// [`Site`], a front, low power or ephemeral field with bytes, a short or long record;
-    /// never panics.
+    /// [`Site`], a front, low power, ephemeral or runs-images field with bytes, a short or long
+    /// record; never panics.
     pub fn decode(bytes: &[u8]) -> Result<Self, Malformed> {
         if bytes.len() > MAX_LEN {
             return Err(Malformed);
@@ -321,6 +346,7 @@ impl Facts {
                 FRONT_TAG => Some(&mut facts.front),
                 LOW_POWER_TAG => Some(&mut facts.low_power),
                 EPHEMERAL_TAG => Some(&mut facts.ephemeral),
+                RUNS_IMAGES_TAG => Some(&mut facts.runs_images),
                 _ => {
                     facts.others.insert(*tag, field.to_vec());
                     None
@@ -349,6 +375,7 @@ impl fmt::Debug for Facts {
             .field("front", &self.front)
             .field("low_power", &self.low_power)
             .field("ephemeral", &self.ephemeral)
+            .field("runs_images", &self.runs_images)
             .field("unknown_fields", &self.others.len())
             .finish()
     }
@@ -372,7 +399,7 @@ mod tests {
 
     use super::*;
     use alloc::vec;
-    use bramble_membership::SecretKey;
+    use bramble_keys::SecretKey;
     use proptest::prelude::*;
 
     #[test]
@@ -385,7 +412,7 @@ mod tests {
             vec![2, 1, 1, 0, 7, b'c', b'a', b'b', b'i', b'n', b'-', b'2']
         );
         // A later writer's fields are kept and written back unchanged, around the site.
-        let later = [2, 3, 1, 0, 1, b'a', 5, 0, 2, 9, 9, 7, 0, 0];
+        let later = [2, 3, 1, 0, 1, b'a', 6, 0, 2, 9, 9, 7, 0, 0];
         let facts = Facts::decode(&later).unwrap();
         assert!(!facts.reserve());
         assert_eq!(facts.site().map(Site::as_str), Some("a"));
@@ -404,6 +431,12 @@ mod tests {
         // The labels: tags 3 and 4, no bytes.
         assert_eq!(Facts::new().with_low_power().encode(), vec![2, 1, 3, 0, 0]);
         assert_eq!(Facts::new().with_ephemeral().encode(), vec![2, 1, 4, 0, 0]);
+        // Runs images: tag 5, no bytes (decision 0070); with bytes it is refused.
+        let runs = Facts::new().with_runs_images();
+        assert_eq!(runs.encode(), vec![2, 1, 5, 0, 0]);
+        assert!(Facts::decode(&[2, 1, 5, 0, 0]).unwrap().runs_images());
+        assert!(!runs.reserve());
+        assert_eq!(Facts::decode(&[2, 1, 5, 0, 1, 0]), Err(Malformed));
         // A phone's tab at the cabin that may hold the front: everything at once.
         let tab = both.with_low_power().with_ephemeral();
         let bytes = vec![
@@ -525,6 +558,7 @@ mod tests {
             front in any::<bool>(),
             low_power in any::<bool>(),
             ephemeral in any::<bool>(),
+            runs_images in any::<bool>(),
             site in "[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?",
         ) {
             let mut facts = Facts::new();
@@ -537,6 +571,10 @@ mod tests {
             if ephemeral {
                 facts = facts.with_ephemeral();
             }
+            if runs_images {
+                facts = facts.with_runs_images();
+            }
+            prop_assert_eq!(facts.runs_images(), runs_images);
             prop_assert_eq!(facts.reserve(), low_power || ephemeral);
             prop_assert_eq!(Facts::decode(&facts.encode()), Ok(facts.clone()));
             let placed = facts.with_site(Site::new(&site).unwrap());

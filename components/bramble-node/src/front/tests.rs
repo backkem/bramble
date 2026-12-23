@@ -1,7 +1,7 @@
 use super::*;
 use bramble_appnet::front_ranking;
 use bramble_facts::Site;
-use bramble_membership::SecretKey;
+use bramble_keys::SecretKey;
 use bramble_state::Change;
 
 fn id(n: u8) -> NodeId {
@@ -180,7 +180,7 @@ fn home_ranking() -> Vec<u8> {
             claim: None,
         })
         .collect();
-    front_ranking(&mesh(), b"home", &candidates)
+    front_ranking(mesh().as_bytes(), b"home", &candidates)
         .iter()
         .map(|c| (1..=3).find(|n| id(*n) == c.node).unwrap())
         .collect()
@@ -200,7 +200,7 @@ fn the_first_box_up_holds_the_front_with_every_apps_lan_name() {
         .expect("the first box takes the front");
     assert_eq!(plan.address, "10.0.0.250".parse::<Ipv4Addr>().unwrap());
     assert_eq!(plan.length, 24);
-    assert_eq!(plan.mac, front_mac(&mesh(), b"home"));
+    assert_eq!(plan.mac, front_mac(mesh().as_bytes(), b"home"));
     assert_eq!(plan.names, ["noticeboard", "site"]);
     // Asked once: the same view asks nothing more.
     assert_eq!(asked(&decide(&mut f, 2_100, &health(&[]))), None);

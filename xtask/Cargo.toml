@@ -1,7 +1,7 @@
 [package]
 name = "xtask"
 version = "0.0.0"
-description = "Build tasks for this workspace: wasmnet's and our components, the composed nodes, the WIT copies and the page's inputs."
+description = "Build tasks for this workspace: wasmnet's and our components, the composed nodes, the WIT copies and the page's inputs; and the access rule's own check (tests/access_rule)."
 # `cargo run -p xtask` runs `src/main.rs`, also where `src/bin/` holds more binaries.
 default-run = "xtask"
 edition.workspace = true

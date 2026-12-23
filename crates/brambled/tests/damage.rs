@@ -10,7 +10,7 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
-use common::{BOOT, Host, STEP, booted_id, copy_dir, field, fresh};
+use common::{BOOT, Host, STEP, booted_id, copy_dir, enter, field, fresh};
 
 /// The files of `disk` in `dir`, by name, with their sizes.
 fn listing(dir: &Path, disk: &str) -> Vec<(String, u64)> {
@@ -86,8 +86,7 @@ fn damaged_files_come_back_by_the_rule_or_are_refused() {
     // A box that founds a mesh, keeps two objects and writes 70 entries, one write each.
     let mut b = start(&dir);
     let id = booted_id(&mut b);
-    b.send("claim");
-    b.expect(STEP, "claimed", |l| l.starts_with("reply command=claim"));
+    enter(&mut b, &id);
     b.send("object-make photos/a 2000 1");
     b.send("object-make photos/b 70000 1");
     for key in ["photos/a", "photos/b"] {

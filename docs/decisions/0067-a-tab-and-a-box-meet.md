@@ -296,7 +296,9 @@ it says; `refused.txt`, lines refused and why). The page's encoder and decoder m
   keeper, is `<node id>@[<system address>]:7000 via <outer>:6081`. A new outer address at each
   start is a new reach record, as a reloaded tab's is.
 - **Its system address** stays `brambled`'s `fd62:7261:6d00::<N>`, whose middle groups are zero;
-  a tab's are drawn with no zero group, so they never collide.
+  a tab's are drawn with no zero group, so they never collide. (Two `brambled` homes each a
+  `--box 1` did collide, so the owner steps below never linked; since decision 0089 a new box draws
+  its own, as a tab does, and keeps it in its directory.)
 - **Its site** is the unlabelled one: `brambled` boxes state no label, the tabs state
   `home-<4 hex>` each. The store's rule (two copies at two sites) then keeps a note's copies in a
   tab and in the box, or in two tabs. Two machines each with `brambled` would be one unlabelled
@@ -1469,6 +1471,15 @@ the disk, the page's binding.
   have the same one, so each would send checks to itself), or giving the reflexive address to str0m
   as a host candidate (it would be offered as `typ host`, and a second reflexive address, the
   uplink's and a server's on the Internet, would have no single base).
+- **A stranger's DTLS does not end a link** (mended 2026-12-21, found by decision 0083's voice).
+  str0m takes a DTLS record from any address, so one datagram from anyone who knew a socket's
+  address ended a handshake on its way: no link, for as long as it was sent. Now, until the
+  connection is up, `Peer::receive` drops whatever is no connectivity check from an address the peer
+  has sent nothing to. A true check is answered, so an end known only by its checks (a browser's mDNS
+  name, a translation's address) is heard; the loopback's inside address is what this peer both
+  sends to and hears from. Once up nothing is dropped by its address: each record proves itself, and
+  a peer whose home router gives it a new mapping is heard before its first check from there. Not
+  covered: whoever sees the setting up and can add to it.
 - **The meeting image for a box**, `compositions/bramble-meeting-box.wac`
   (`node-bramble-meeting-box.wasm`): the netstack, `bramble-http-out`, `bramble-peers` and the
   meeting. It is 7,543,996 bytes: the page's image (`node-bramble-meeting.wasm`, the same three
@@ -2211,3 +2222,68 @@ an unquoted comma.
 of `bramble-owner`, and the text alone would not remove the copy: `owner.ts` also derives the root
 (HKDF of the owner secret), so the text and the derivation move together, with a page artifact of
 their own (xtask, `build.mjs`), in a slice of their own.
+
+### 11.15 The doorbell's admission (seventeenth builder, 2026-12-07)
+
+Branch `r11-r`, from `main` at `b4e0422`. Against the published relay every box's doorbell listen
+was refused `402` (`the doorbell's listen (socket 4) ended: AdmissionRequired`, sixteen times in
+about ten seconds on one box), and a box calling a tab linked in 6 s against under one on the
+loopback relay.
+
+**The relay's policy.** The published relay's Info (read once, by hand) asks proof of work of a
+Connect (16 bits) and of a Send (10 bits), no Admit and no grants. siggy's client admits a Listen
+as a Connect and a Ring as a Send (`PowProvider`: `Op::Connect | Op::Listen` take the connect bits,
+`Op::Send | Op::Ring` the send bits). The meeting built its Listen and its Ring with no offers, so
+on a relay that asks proof of work of a Connect the doorbell never listened.
+
+**Reproduced without the published relay.** The page's meeting check now starts its loopback relay
+with `--public` (proof of work for every Connect, Listen, Send and Ring, 18 and 10 bits), and asks
+that no socket of either tab be refused for its admission. At `0232b05` (the check, without the
+fix) tab b never linked to tab a within 120 s, and 24 listens of the run ended `AdmissionRequired`.
+
+**Fixed** (`77cb45f`): a Listen takes the policy's connect offers and a Ring its send offers; a
+Listen asked for before the policy is known waits for the relay's Info, as a Connect does; a Ring
+refused for its admission is made again once with the refusal's offers, as a Send is; a Listen
+refused for it asks the policy again, once a meeting (a refused upgrade carries no offers, to a
+browser least of all), and the doorbell's own backoff decides when it tries again. With it, at the
+same check: no socket of either tab refused for its admission, tab b linked 1,468 ms after its key
+(1,265 ms in 11.11, against a relay that asked nothing), one mesh 2,353 ms after it.
+
+**A refused listen does not hammer.** Each meeting's doorbell backs off (siggy's: 1 s, doubling,
+each 0.8 to 1.2 times, to 60 s), but the door makes a meeting for every call and check, each with a
+fresh doorbell: a calling tab whose listens are refused for good (its clock ten minutes ahead) had
+14 end in its first minute at `0232b05`, and 13 with the admission fixed. The place now counts the
+listens of all its meetings and holds back the seventh in a minute, refused to its meeting as the
+relay would (`429`), so that meeting's doorbell backs off; it says `a doorbell's listen held back`.
+The check counts the listens that reached the relay in the skewed tab's first minute: six reached
+it and were refused, fourteen were held back (`1e258ce`); a law of the meeting says the same of a
+place whose every request and listen is refused, over five minutes. The place still *asks* for
+twenty listens a minute while it cannot meet: its door calls at the door, hears nobody (its call is
+refused), and calls again in a new meeting, each with a doorbell that subscribes at once, about
+every three seconds. A door that cannot reach the relay should space its calls out as the doorbell
+spaces its listens, and its meetings should share one doorbell rather than one each; not changed
+in this slice (the door is `bramble-door`'s), and written here so that it can be a rung.
+
+**The caller's `429`** (seen in `test:meeting-box`): a caller listens too, by the doorbell's design
+(each side rings the other, `doorbell.md` §6.2: a doorbell listens while it wants contact, whatever
+its role). Its listen in the door's room is refused `RateLimited` when the place's meetings have
+subscribed too often for that room and role: the door opens a new meeting, and so a new listen, for
+every call and check. What it loses: that meeting's doorbell, until its backoff; the call goes on
+by its Connect and links. The place's bound above keeps the place inside the relay's limit.
+
+**The cost of the proof of work.** In a tab, from the key copied to the door kept: 5,786 and 5,802
+ms with `--public` (18 bits for the Connect and for the Listen), 5,822 ms in 11.11 against a relay
+that asked nothing: what a proof costs at each listen is below what that measure resolves, and the
+logs give no finer time. In a box: not measured (`test:meeting-box`'s relay asks nothing).
+
+**The idle closes of 11.14: not explained by this.** The listens closed idle there had been
+admitted (the loopback relay asked nothing); their keepalive still did not go out. In the hand-back
+run the 135 s note named four closed sockets, all doorbell listens and no session connect, where
+11.14's runs had two connects among five; one run cannot say whether this slice changed that. The
+cause stays open, as 11.14 says.
+
+**Verified** (the guest, at `1e258ce` with its fmt, and `1b0a35a` for the meeting's tests): fmt;
+clippy native and wasm; `cargo test -p bramble-meeting` 16 passed, 1 ignored, natively and as wasm;
+`--test meeting` 4 passed; switch build: `test:meeting` 23/0 (`aKeyToDoorMs 5802`, `bKeyToLinkedMs
+1469`, `bKeyToOneMeshMs 2145`), `test:meeting-box` 40/0, `test:passkey` 45/0, `pnpm test` 193/0;
+default build: `pnpm test` 187/0, `test:signaller` 34/0; a plain build last.

@@ -1,0 +1,23 @@
+# Lease texts of kind sign-in (decision 0091): each "ok" text, with \n for its line breaks, is
+# read and written back byte for byte; each "no" text is refused. The host is always written: no
+# host is assumed.
+ok	bramble-lease 1 sign-in\nprofile=provider\nhost=api.example\n
+ok	bramble-lease 1 sign-in\nprofile=box-2\nhost=provider.example\n
+ok	bramble-lease 1 sign-in\nprofile=provider\nhost=127.0.0.1:47844\n
+ok	bramble-lease 1 sign-in\nprofile=provider\nhost=api.example:8443\n
+no	bramble-lease 1 sign-in\n
+no	bramble-lease 1 sign-in\nprofile=provider\n
+no	bramble-lease 1 sign-in\nhost=provider.example\nprofile=provider\n
+no	bramble-lease 1 sign-in\nprofile=provider\nhost=api.example:443\n
+no	bramble-lease 1 sign-in\nprofile=provider\nhost=Provider.example\n
+no	bramble-lease 1 sign-in\nprofile=provider\nhost=provider.example:0443\n
+no	bramble-lease 1 sign-in\nprofile=provider\nhost=provider.example:0\n
+no	bramble-lease 1 sign-in\nprofile=provider\nhost=provider.example:65536\n
+no	bramble-lease 1 sign-in\nprofile=provider\nhost=.example\n
+no	bramble-lease 1 sign-in\nprofile=provider\nhost=a..example\n
+no	bramble-lease 1 sign-in\nprofile=provider\nhost=[::1]:443\n
+no	bramble-lease 1 sign-in\nprofile=Provider\nhost=api.example\n
+no	bramble-lease 1 sign-in\nprofile=provider\nworkspace=w\n
+no	bramble-lease 1 sign-in\nprofile=provider\nhost=provider.example\nhost=other.example\n
+no	bramble-lease 1 federation\nprofile=provider\nhost=api.example\n
+no	bramble-lease 1 sign-in\nprofile=provider\nhost=api.example

@@ -12,12 +12,30 @@ publish.workspace = true
 
 [dependencies]
 # The owner key, as the mesh's seed names it, and its signatures.
-bramble-membership.workspace = true
+bramble-keys.workspace = true
+# The canonical request of a request signed in S3's shape, rebuilt to check its signature.
+bramble-sigv4.workspace = true
+# Ed25519, strict, for the access core's records (`spec/records.md`, section 1): the same crate
+# and version the tree verifies membership with.
+ed25519-dalek.workspace = true
 # SHA-256, under HMAC-SHA256 (written here) and the canonical request's hash.
 sha2.workspace = true
+# X25519 and ChaCha20Poly1305, under HPKE (RFC 9180, written here over them, base mode and one
+# suite only) for sealed values (`spec/delivery.md`, section 4).
+curve25519-dalek.workspace = true
+chacha20poly1305.workspace = true
+# Wipes a sealed value's value and its keys on drop.
+zeroize.workspace = true
+
+[features]
+# Deliberately wrong cores, switched on one at a time by the seeded simulator's tests (rung
+# W2b). Only tests turn it on; no release build has it.
+mutation = []
 
 [dev-dependencies]
 proptest.workspace = true
+# The out rules the access core replaces, to compare the evaluator with them (rung W1).
+bramble-out-rules.workspace = true
 
 [lints]
 workspace = true

@@ -3,11 +3,15 @@
 //! more; and no bytes make the checker panic.
 
 use bramble_access::{
-    Act, PLACES, Reach, Refusal, Request, SKEW, Signature, Signer, Who, allows, sign_as_owner,
-    sign_with_key, signer,
+    Act, AppGrant, GRANT_VERSION, MAX_COUNT, MAX_GRANT_REPLICAS, PLACES, Reach, Refusal, Request,
+    SKEW, Signer, Who, allows, signer,
 };
-use bramble_membership::OwnerSecret;
+use bramble_keys::OwnerSecret;
+use bramble_sigv4::{
+    Signature, sign_as_owner, sign_hash_as_owner, sign_hash_with_key, sign_with_key,
+};
 use proptest::prelude::*;
+use sha2::{Digest as _, Sha256};
 
 const NOW: u64 = 1_767_225_600_000;
 
@@ -44,6 +48,25 @@ fn target() -> impl Strategy<Value = String> {
 }
 
 proptest! {
+    /// Signing with the body's SHA-256 (decision 0072) gives the signature signing the body
+    /// gives, for the owner and for an app's key.
+    #[test]
+    fn a_body_or_its_hash_sign_alike(
+        m in method(), t in target(), body in prop::collection::vec(any::<u8>(), 0..256),
+        k in any::<[u8; 32]>(), secret in "[0-9a-f]{64}",
+    ) {
+        let owner = OwnerSecret::from_bytes(&k);
+        let hash: [u8; 32] = Sha256::digest(&body).into();
+        prop_assert_eq!(
+            sign_as_owner(&owner, m, &t, "h", &body, NOW),
+            sign_hash_as_owner(&owner, m, &t, "h", &hash, NOW)
+        );
+        prop_assert_eq!(
+            sign_with_key("K", &secret, m, &t, "h", &body, NOW),
+            sign_hash_with_key("K", &secret, m, &t, "h", &hash, NOW)
+        );
+    }
+
     /// What the owner signs, a box takes as the owner's, anywhere within the skew.
     #[test]
     fn the_owners_signature_holds(
@@ -162,7 +185,7 @@ fn what_a_signature_must_cover() {
     let owner = OwnerSecret::from_bytes(&[3; 32]);
     let key = owner.owner_key();
     let mut s = sign_as_owner(&owner, "PUT", "/b/k", "h", b"x", NOW).unwrap();
-    s.payload = bramble_access::UNSIGNED_PAYLOAD.to_owned();
+    s.payload = bramble_sigv4::UNSIGNED_PAYLOAD.to_owned();
     let f = fields("h", &s);
     let r = Request {
         method: "PUT",
@@ -337,4 +360,79 @@ fn a_signature_is_taken_once() {
     };
     assert_eq!(fresh.take(&ru, NOW + 1_000), Ok(()));
     assert_eq!(fresh.len(), 1);
+}
+
+/// A valid app grant's fields: an app, a prefix under it, a count, replicas and an image.
+fn grant_fields() -> impl Strategy<Value = String> {
+    (
+        "[a-z][a-z0-9-]{0,20}[a-z0-9]",
+        "[a-z0-9][a-z0-9-]{0,20}",
+        1u16..=MAX_COUNT,
+        1u16..=MAX_GRANT_REPLICAS,
+        prop_oneof![
+            "[!-~]{1,40}".prop_filter("not a reference", |s| !s.starts_with("sha256:")),
+            "[0-9a-f]{64}".prop_map(|h| format!("sha256:{h}")),
+        ],
+    )
+        .prop_map(|(app, mid, count, replicas, image)| {
+            format!("app={app} prefix={app}-{mid}- count={count} replicas={replicas} image={image}")
+        })
+}
+
+proptest! {
+    /// A grant made from valid fields encodes to `app-grant 1` and those fields, and decodes to
+    /// itself.
+    #[test]
+    fn a_grant_round_trips(fields in grant_fields()) {
+        let grant = AppGrant::from_fields(&fields).unwrap();
+        let text = grant.encode();
+        prop_assert_eq!(&text, &format!("{GRANT_VERSION} {fields}"));
+        prop_assert_eq!(AppGrant::decode(&text), Ok(grant));
+    }
+
+    /// One encoding per grant: whatever text decodes is exactly what its grant encodes; and no
+    /// text makes the decoder panic.
+    #[test]
+    fn a_grant_has_one_encoding(
+        fields in grant_fields(),
+        at in any::<prop::sample::Index>(),
+        byte in prop::sample::select(b" =-0aZ+:\t".to_vec()),
+        noise in "[ -~]{0,80}",
+    ) {
+        let mut text = format!("{GRANT_VERSION} {fields}").into_bytes();
+        let i = at.index(text.len());
+        text[i] = byte;
+        for t in [String::from_utf8(text).unwrap(), noise] {
+            if let Ok(grant) = AppGrant::decode(&t) {
+                prop_assert_eq!(grant.encode(), t);
+            }
+        }
+    }
+
+    /// The grant admits its own app's key and nobody else; it covers exactly the names longer
+    /// than its prefix that start with it, never its own app.
+    #[test]
+    fn a_grant_admits_its_app_and_covers_its_prefix(
+        fields in grant_fields(),
+        other in "[a-z][a-z0-9-]{0,30}",
+        tail in "[a-z0-9-]{0,10}",
+    ) {
+        let grant = AppGrant::from_fields(&fields).unwrap();
+        let own = Who::App { bucket: grant.app() };
+        let another = Who::App { bucket: &other };
+        prop_assert!(grant.admits(own));
+        prop_assert!(!grant.admits(Who::Owner));
+        prop_assert!(!grant.admits(Who::Anyone));
+        prop_assert_eq!(grant.admits(another), other == grant.app());
+        prop_assert!(!grant.covers(grant.app()));
+        prop_assert!(!grant.covers(grant.prefix()));
+        let under = format!("{}{tail}x", grant.prefix());
+        prop_assert!(grant.covers(&under));
+        prop_assert_eq!(
+            grant.covers(&other),
+            other.len() > grant.prefix().len() && other.starts_with(grant.prefix())
+        );
+        // The rule itself is unchanged: desired state stays the owner's.
+        prop_assert!(!allows(own, Reach::Apps, Act::Desire));
+    }
 }

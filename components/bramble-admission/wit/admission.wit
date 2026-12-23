@@ -1,0 +1,39 @@
+package bramble:admission@0.1.0;
+
+/// The owner's admission of a node, for a holder of the owner key that signs elsewhere: a page
+/// whose owner secret is a non-extractable WebCrypto key (decision 0081, "The page"). Every value
+/// that crosses is public: the owner key, a node's id, what to sign, the signatures and the
+/// admission's text. No call takes a secret.
+///
+/// An admission is made in two calls, because the key signs elsewhere and asynchronously:
+/// `to-sign` gives the two `ToBeSigned`, the holder signs each with Ed25519 (pure, RFC 8032), and
+/// `admission` makes the admission from the two signatures. Refusals are words: `length` (a key or
+/// a signature of another length), `bad-key` (not an owner key), `owner-as-node`, or the access
+/// core's word for an admission it refuses (`record` for a signature that does not verify).
+interface owner {
+    /// What the owner key signs to admit a node.
+    record signing {
+        /// The mesh the owner key roots, 32 bytes: its first four are the mesh mark.
+        mesh: list<u8>,
+        /// The seed's `ToBeSigned`.
+        seed: list<u8>,
+        /// The owner's membership grant's `ToBeSigned`.
+        grant: list<u8>,
+    }
+
+    /// The mesh the owner key (32 bytes) roots.
+    mesh: func(owner-key: list<u8>) -> result<list<u8>, string>;
+
+    /// What the owner key signs to admit the node `node` (its id, 32 bytes).
+    to-sign: func(owner-key: list<u8>, node: list<u8>) -> result<signing, string>;
+
+    /// The admission's text (`BRAMBLE-ADMISSION:`) of the node `node` by the owner key, from the
+    /// signatures (64 bytes each) of the seed's and the grant's `ToBeSigned` as `to-sign` gave
+    /// them.
+    admission: func(owner-key: list<u8>, node: list<u8>, seed-signature: list<u8>, grant-signature: list<u8>) -> result<string, string>;
+}
+
+/// The component: the owner's calls, and nothing imported.
+world admission {
+    export owner;
+}

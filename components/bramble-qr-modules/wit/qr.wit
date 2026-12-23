@@ -1,0 +1,21 @@
+package bramble:qr@0.1.0;
+
+/// A QR code of a text (alphanumeric mode, versions 1 to 6, level M; `bramble-qr`), as its
+/// modules: the drawer adds the quiet zone of 4 and draws dark on light in every theme.
+interface code {
+    /// A code's modules.
+    record modules {
+        /// Modules a side: 21 to 41.
+        size: u8,
+        /// Its rows from the top, each module one byte: 1 dark, 0 light. `size` x `size` bytes.
+        dark: list<u8>,
+    }
+
+    /// The code of `text`; refused in words that never repeat the text.
+    encode: func(text: string) -> result<modules, string>;
+}
+
+/// The component: the one call, and nothing imported.
+world qr {
+    export code;
+}

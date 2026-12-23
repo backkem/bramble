@@ -13,7 +13,7 @@
 //
 // The owner, as the front scenarios' harness does, acts on what the devices printed: box 0 is entered
 // by the tab's owner key (decision 0064: the run tells the page its node id, the page answers with an
-// admission, `enter`, an action of the run) where it once typed `claim`, at 100 ms at the earliest;
+// admission, `enter`, an action of the run), at 100 ms at the earliest;
 // once box 0 is a member, the other boxes of the start are made (their contact
 // names box 0's node id, read from its `booted` line) and box 0 is asked for an `invite` for
 // each; each box is given `join <invite>` once it has booted and its invite is there; once every
@@ -29,7 +29,8 @@
 import { serveRun } from './codelib-web/dist/worker/index.js';
 import { Network, type EdgeFrame, type JournalEntry, type Outcome } from './network.js';
 import { FrameReader, RECORDS, bound } from './frames.js';
-import { STEP_MS, readLine, termLine, typable, type Action, type Applied, type Done, type FromRun, type Init, type Line, type Memory, type Said, type ToRun } from './protocol.js';
+import { supplier } from './supply.js';
+import { OWNER_PUT_MAX, STEP_MS, readLine, termLine, typable, type Action, type Applied, type Done, type FromRun, type Init, type Line, type Memory, type Said, type ToRun } from './protocol.js';
 import {
   GW_PORT,
   GUARD_BYTES,
@@ -43,6 +44,7 @@ import {
   laptopConfig,
   LATENCY,
   OBJECTS_QUOTA,
+  DEVICE_IMPORTS,
   SEGMENT_PORTS,
   SERVICE,
   STATE_QUOTA,
@@ -55,6 +57,8 @@ import {
   boxConfig,
   contact,
   deployment,
+  ingressAddr,
+  valueText,
   front,
   homeConfig,
   lanName,
@@ -129,14 +133,21 @@ serveRun<Init, Done>(async (init, ctx) => {
   const meetMod = meeting ? await import('./meet.js') : null;
   // The page's clock, not the Worker's own: one clock per tab, as the visitor sees it.
   meetMod?.setWall((init.wall ?? Date.now()) - Date.now());
+  // An app's image by its hash (decisions 0070 and 0071): what a box's node supplies is translated
+  // here, in a Worker of its own, when a replica is first made from it; the page is told of each.
+  const images = supplier((translated) => post({ type: 'translated', translated }));
   const net = await Network.create(init.simulator, {
     seed: BigInt(init.seed),
     components: init.components,
+    supply: images.supply,
     ...(meetMod ? { deviceImports: meetMod.meetingImports({ post: (id, op) => post({ type: 'peer', id, op }) }) } : {}),
   });
   // What the boxes' fabric may create devices from: their routers, the noticeboard's replicas
   // and each place's front.
   net.setCatalog(['router', 'bramble-app-noticeboard', 'bramble-front', ...(meeting ? [MEETING_IMAGE, EDGE_IMAGE] : [])]);
+  // What a supplied image may import: what an ordinary device does, as on a box (decision 0070,
+  // section 4): no `wasmnet:infra`, no host extension.
+  net.setSupplyAdmission(DEVICE_IMPORTS);
   // What the simulator keeps of the run's records, set before any device or link is made
   // (decisions 0037 and 0041): every link a ring of its newest packets' first bytes, for the tail
   // (frames.ts), the links the boxes' fabric wires (a router's uplink, a front's cable) by the
@@ -204,6 +215,36 @@ serveRun<Init, Done>(async (init, ctx) => {
     net.callExport('wn_disk_load', input);
     heldText = null;
   };
+  // The join room (decision 0090): what the dialog asks put on the meeting device's disk between
+  // steps, and the room's lines read back from it, told to the page when they changed.
+  const joinPut: [string, string][] = [];
+  let joinSaid: string | null = null;
+  let joinRead = 0;
+  const syncJoin = () => {
+    if (!meetMod || rootImage) return;
+    joinRead += 1;
+    if (joinPut.length === 0 && joinRead % 4 !== 0) return;
+    const names = new TextEncoder().encode('m0\0meeting');
+    let entries: Map<string, Uint8Array>;
+    try {
+      entries = meetMod.diskEntries(net.callExport('wn_disk_export', names));
+    } catch {
+      return;
+    }
+    const said = entries.get('join-said');
+    const text = said ? new TextDecoder().decode(said) : '';
+    if (text !== joinSaid) {
+      joinSaid = text;
+      post({ type: 'join-said', text });
+    }
+    if (joinPut.length === 0) return;
+    for (const [k, v] of joinPut.splice(0)) entries.set(k, new TextEncoder().encode(v));
+    const image = meetMod.diskImage(entries);
+    const input = new Uint8Array(names.length + 1 + image.length);
+    input.set(names);
+    input.set(image, names.length + 1);
+    net.callExport('wn_disk_load', input);
+  };
   /** Makes box `i`: its app and system segments, the composed node with its two disks, its cables; `reach`: another tab's mesh's contact (decision 0058). */
   const made: boolean[] = Array(boxes).fill(false);
   const make = async (i: number, node0: string | null, reach?: string) => {
@@ -223,6 +264,8 @@ serveRun<Init, Done>(async (init, ctx) => {
     const box = await net.device(b.device, 'bramble-node', boxConfig(world, i, node0, ports, reach, meeting && i === 0 ? { relay: meeting.relay, outer: outerIp(0), mac: tabs!.ground.gwMac[0]! } : undefined), {
       journalStdio: true,
       infra: true,
+      // Its node may supply images, so it states that it runs them (decision 0070, section 5).
+      infraSupply: true,
       'disk.specs': [
         { name: 'state', quota: STATE_QUOTA },
         { name: 'objects', quota: OBJECTS_QUOTA },
@@ -333,6 +376,8 @@ serveRun<Init, Done>(async (init, ctx) => {
   let linksChanged = true;
   const boxOf = (device: string) => world.boxes.findIndex((b) => b.device === device);
 
+  /** The boxes that hold each supplied image, by digest, from the journal's `infra-supply` and `component-dropped`. */
+  const holders = new Map<string, Set<string>>();
   const read = (fresh: JournalEntry[]) => {
     // The journal is a ring (decision 0041): entries it dropped before the run read them would
     // start this batch past the next index; counted, never expected.
@@ -347,6 +392,21 @@ serveRun<Init, Done>(async (init, ctx) => {
       const at = Number(e.at) / 1e6;
       if (e.record === 'event') {
         if (e.kind === 'link-added' || e.kind === 'link-removed') linksChanged = true;
+        // A supplied image is held by the boxes whose nodes supplied it; once none does, the
+        // simulator has let it go, and its glue's URL is revoked (decision 0071).
+        if (e.kind === 'infra-supply' || e.kind === 'component-dropped') {
+          const digest = e.fields.find(([k]) => k === 'digest')?.[1];
+          if (digest) {
+            const by = holders.get(digest) ?? new Set<string>();
+            if (e.kind === 'infra-supply') by.add(e.device);
+            else by.delete(e.device);
+            if (by.size > 0) holders.set(digest, by);
+            else {
+              holders.delete(digest);
+              images.dropped(digest);
+            }
+          }
+        }
         const ls = laptopAt(e.device);
         if (ls >= 0 && e.kind === 'device-crashed' && laptops[ls]!.crashed === null) {
           // Started again at the step's end (the guard, below).
@@ -394,13 +454,13 @@ serveRun<Init, Done>(async (init, ctx) => {
     }
   };
   /** Types `line` to `device`: by the page playing the owner, or by the person (the machine room's console). The console is told what a box was typed, and when. */
-  const stdin = (device: string, line: string, at: bigint, by: 'page' | 'you' = 'page') => {
+  const stdin = (device: string, line: string, at: bigint, by: 'page' | 'you' = 'page', shown = line) => {
     const box = boxOf(device);
     const held = booting[box];
     const ms = Number(at) / 1e6;
     if (held) held.lines.push({ line, by });
     else net.op({ kind: 'stdin', device, bytes: `${line}\n`, at });
-    if (box >= 0) said.push({ at: ms, box, rec: 'in', text: line, by, ...(held ? { held: true } : {}) });
+    if (box >= 0) said.push({ at: ms, box, rec: 'in', text: shown, by, ...(held ? { held: true } : {}) });
   };
 
   // ---- what the person does ----
@@ -435,6 +495,7 @@ serveRun<Init, Done>(async (init, ctx) => {
     else if (m.type === 'edge' && !replay) edge?.take(m.frames);
     else if (m.type === 'peer') meetMod?.peerHeard(m.id, m.event);
     else if (m.type === 'held') heldText = m.text;
+    else if (m.type === 'join') joinPut.push(...Object.entries(m.put));
   };
   /** What the page asked of the captures, answered between steps: never while the simulator runs. */
   const asks: Extract<ToRun, { type: 'frame' | 'pcap' }>[] = [];
@@ -487,10 +548,14 @@ serveRun<Init, Done>(async (init, ctx) => {
     linkState(fresh, false, at);
     for (const n of fresh) downed[b]!.add(n);
   };
+  /** Starts asked of the simulator, their end not seen yet: one it refuses (the tab out of memory, say) is said, its box off again. */
+  const starts: { op: number; box: number | null; site: number | null }[] = [];
   const restore = (b: number, at: bigint) => {
     linkState([...downed[b]!], true, at);
     downed[b]!.clear();
   };
+  /** The first box of site `s` that is made, on and cabled, or -1. */
+  const entry = (s: number) => world.boxes.findIndex((b, i) => b.site === s && made[i] && on[i] && cabled[i]);
   /** Carries out what the person did; an action that changes nothing is not recorded. */
   const carryOut = async (action: Action, step: number, at: bigint): Promise<void> => {
     const done: Applied = { step, action };
@@ -509,7 +574,7 @@ serveRun<Init, Done>(async (init, ctx) => {
       on[b] = false;
     } else if (action.kind === 'plug' && made[action.box] && !on[action.box]) {
       if (cabled[action.box]) restore(action.box, at);
-      net.op({ kind: 'start-device', device: world.boxes[action.box]!.device, at });
+      starts.push({ op: net.op({ kind: 'start-device', device: world.boxes[action.box]!.device, at }), box: action.box, site: null });
       on[action.box] = true;
       booting[action.box] = { lines: booting[action.box]?.lines ?? [], booted: false };
     } else if (action.kind === 'cable' && made[action.box] && cabled[action.box] !== action.up) {
@@ -562,6 +627,29 @@ serveRun<Init, Done>(async (init, ctx) => {
       // The page's admission for a box (decision 0064): its owner key's rooted seed and an owner
       // add of the box's node id. No secret: it names its box.
       stdin(world.boxes[action.box]!.device, `enter ${action.text}`, at);
+    } else if (action.kind === 'put' && made[0] && on[0] && action.objects.length > 0 && action.objects.every((o) => /^[\x21-\x7e]{1,1024}$/.test(o.key) && (o.bytes.length <= OWNER_PUT_MAX || /^[0-9a-f]{64}$/.test(o.sha256 ?? '')))) {
+      // The owner's objects (an app's image as one object, a site's files: decisions 0070 and
+      // 0072), typed to box 0's node as the page types the owner's other commands; the console
+      // shows each by its key and size. One past a line's room goes in pieces, after a start that
+      // names its size and hash (the owner's put in pieces).
+      const box = world.boxes[0]!.device;
+      for (const o of action.objects) {
+        const type = o.type ? ` ${text(o.type)}` : '';
+        if (o.bytes.length <= OWNER_PUT_MAX) {
+          stdin(box, `object-put ${text(o.key)} ${valueText(o.bytes)}${type}`, at, 'page', `object-put ${o.key} (${o.bytes.length} bytes)`);
+          continue;
+        }
+        stdin(box, `object-put-start ${text(o.key)} ${o.bytes.length} ${o.sha256}${type}`, at, 'page', `object-put-start ${o.key} (${o.bytes.length} bytes)`);
+        for (let from = 0; from < o.bytes.length; from += OWNER_PUT_MAX) {
+          stdin(box, `object-put-more ${valueText(o.bytes.subarray(from, from + OWNER_PUT_MAX))}`, at, 'page', `object-put-more (${Math.min(OWNER_PUT_MAX, o.bytes.length - from)} bytes)`);
+        }
+      }
+    } else if (action.kind === 'apply' && made[0] && on[0]) {
+      stdin(world.boxes[0]!.device, `app-apply ${text(action.text)}`, at);
+    } else if (action.kind === 'visit' && visitorOf[visitorAt] && entry(visitorAt) >= 0 && /^i[a-z0-9-]{1,31}$/.test(action.id) && /^[a-z0-9-]{1,63}$/.test(action.app) && /^\/[\x21-\x7e]{0,200}$/.test(action.path)) {
+      // The visitor where the person stands asks an app by its name (the layer 7 router's `Host`)
+      // at the way in of a box of its place that is on, as the images scenario's visitor does.
+      stdin(visitorOf[visitorAt]!, `get ${action.id} ${ingressAddr(world, entry(visitorAt))} ${action.path} host=${action.app} body=head timeout=${REQUEST_TIMEOUT_MS}`, at);
     } else if (action.kind === 'leave') {
       // The word of leaving (decision 0063): each box says it for itself.
       for (let i = 0; i < boxes; i++) if (made[i] && on[i]) stdin(world.boxes[i]!.device, 'leave', at);
@@ -587,7 +675,7 @@ serveRun<Init, Done>(async (init, ctx) => {
     virtualAnchor = step * STEP_MS;
   }
 
-  let claimed = false;
+  let entering = false;
   let started = false;
   let applies = false;
   let requests = 0;
@@ -596,9 +684,21 @@ serveRun<Init, Done>(async (init, ctx) => {
   let outcome: Outcome = { kind: 'deadline', at: 0n, pending: 0n };
   // A step that takes long says so while it runs: the simulator's time and each device's costs.
   let stepStarted: number | null = null;
+  // While the simulator waits on a call that suspended (a supplied image's translation, decision
+  // 0071), the network refuses to be called again: the step's start and the last memory read
+  // between steps stand in.
+  let lastMemory: Memory | null = null;
   const watch = setInterval(() => {
     if (stepStarted === null || performance.now() - stepStarted < 2_000) return;
-    post({ type: 'slow', step, virtualMs: Number(net.now() / 1000n) / 1000, wallMs: Math.round(performance.now() - stepStarted), memory: memory() });
+    let virtualMs = step * STEP_MS;
+    let now: Memory | null = lastMemory;
+    try {
+      virtualMs = Number(net.now() / 1000n) / 1000;
+      now = memory();
+    } catch {
+      // the network is inside a call
+    }
+    if (now) post({ type: 'slow', step, virtualMs, wallMs: Math.round(performance.now() - stepStarted), memory: now });
   }, 2_000);
   ctx.running();
   handle = onRun;
@@ -644,6 +744,7 @@ serveRun<Init, Done>(async (init, ctx) => {
     if (edge) await edge.putIn(step, deadline + 1n);
     loadRoot();
     loadHeld();
+    syncJoin();
 
     // A box started again that said `booted` in this step is typed what waited for it.
     for (const [i, held] of booting.entries()) {
@@ -663,9 +764,9 @@ serveRun<Init, Done>(async (init, ctx) => {
     // Box 0 is entered by the tab's owner key (decision 0064): the run tells the page its node id
     // once it booted, and the page answers with an admission (`enter`, an action of the run). Every
     // tab's box 0 alike, but for a tab joining by invites another tab gave (0058's `?tabs=join`).
-    if (!claimed && made[0] && ids[0] !== null && ms >= 100 && (!joining || (mesh !== null && inviteFor[0] === null))) {
+    if (!entering && made[0] && ids[0] !== null && ms >= 100 && (!joining || (mesh !== null && inviteFor[0] === null))) {
       if (!replay) post({ type: 'node', box: 0, node: ids[0]! });
-      claimed = true;
+      entering = true;
     }
     // A linked tab that joins (decisions 0058 and 0062): its box 0 first, with the contact of the
     // tab that gave the invites (any tab whose box 0 is a member) and the first of them. Box 0 is
@@ -764,7 +865,7 @@ serveRun<Init, Done>(async (init, ctx) => {
         // Started again: a fresh boot of the same laptop, on the same cable. Its console output
         // goes on where it was.
         if (stop) net.op({ kind: 'stop-device', device: laptop(s), at });
-        net.op({ kind: 'start-device', device: laptop(s), at: at + MS });
+        starts.push({ op: net.op({ kind: 'start-device', device: laptop(s), at: at + MS }), box: null, site: s });
         laptopNews.push({ type: 'laptop', site: s, at: ms, what, why });
         l.busySince = null;
         l.interrupted = null;
@@ -824,6 +925,19 @@ serveRun<Init, Done>(async (init, ctx) => {
     said = [];
     for (const done of appliedNow.splice(0)) post({ type: 'applied', applied: done });
     for (const n of laptopNews.splice(0)) post(n);
+    const states = starts.length ? net.opStates() : [];
+    for (const s of starts.splice(0)) {
+      const st = states[s.op - net.opStatesFirst()];
+      if (st?.state === 'pending') starts.push(s);
+      if (st?.state !== 'failed') continue;
+      if (s.box !== null) {
+        // Off again, as before it was plugged in: plugging it in tries again.
+        on[s.box] = false;
+        booting[s.box] = null;
+        if (cabled[s.box]) cut(s.box, cables(s.box, [world.boxes[s.box]!.device, router(s.box)]), at);
+      }
+      post({ type: 'start-failed', box: s.box, site: s.site, at: ms, why: st.message ?? '' });
+    }
     for (const sc of screens) ctx.post(sc satisfies FromRun, [sc.bytes.buffer as ArrayBuffer]);
     if (step % MEMORY_EVERY === 0) post({ type: 'memory', step, memory: memory() });
     if (digestAsked && replay) {
@@ -842,7 +956,8 @@ serveRun<Init, Done>(async (init, ctx) => {
     const costs = net.costs();
     const devices = costs.reduce((n, c) => n + Number(c.memory), 0);
     const each = costs.map((c) => ({ name: c.name, memory: Number(c.memory), calls: Number(c.calls), polls: Number(c.polls) }));
-    return { simulator, devices, each, entries, journalLost, frames: frames.bytesRead };
+    lastMemory = { simulator, devices, each, entries, journalLost, frames: frames.bytesRead };
+    return lastMemory;
   }
 });
 

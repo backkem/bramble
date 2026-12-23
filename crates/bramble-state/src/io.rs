@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use bramble_membership::NodeId;
+use bramble_keys::NodeId;
 
 use crate::codec::write_hex;
 use crate::{Change, Version};
@@ -15,7 +15,7 @@ pub enum Input {
     /// Nothing happened but time passed. Call with this at
     /// [`Replica::next_deadline`](crate::Replica::next_deadline).
     Tick,
-    /// The members of the mesh now, as this node's grant set resolves them. Replaces the set
+    /// The members of the mesh now, as this node's access core counts them. Replaces the set
     /// given before. A node takes part only while it is among them; until the first call,
     /// and while it is not, it treats every peer as a stranger.
     Members(Vec<NodeId>),

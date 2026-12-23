@@ -2,6 +2,7 @@
 //! `bramble-refused` from outside), the two endpoints, a WebSocket relayed both ways, every
 //! bound, and no bytes from a device or from the edge that make it panic.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 
 use bramble_gossip::Time;
@@ -10,7 +11,7 @@ use bramble_http_wire::{
 };
 use proptest::prelude::*;
 
-use super::{Ctx, Forward, MAX_AT_ONCE, Rule, Setup};
+use super::{Ctx, Forward, Listener, MAX_AT_ONCE, Rule, Setup};
 use bramble_store::ObjectHash;
 
 use crate::clients::ClientId;
@@ -31,21 +32,51 @@ struct Harness {
     held: Vec<ObjectHash>,
     effects: Vec<Effect>,
     commands: Vec<String>,
+    /// The replicas' keys: id to secret and app.
+    keys: BTreeMap<String, (String, String)>,
+    /// How far the box's wall clock is from `WALL + now`, in ms.
+    skew: i64,
 }
 
+/// The wall clock at the out side's start, in ms since the Unix epoch.
+const WALL: u64 = 1_800_000_000_000;
+/// This box's app subnet, and a replica in it.
+const SUBNET: &str = "fd00:1a:5::";
+const REPLICA: &str = "fd00:1a:5::10";
+/// Where the out side listens for apps.
+const APPS: &str = "[fd00:1a::1]:3128";
+
 fn harness(edge: bool) -> Harness {
+    harness_with(edge, &[])
+}
+
+/// With the owner's out rules, their fields as `brambled --allow` takes them.
+fn harness_with(edge: bool, out_rules: &[&str]) -> Harness {
     Harness {
-        forward: Forward::new(Setup {
-            listen: "169.254.1.1:3128".parse().unwrap(),
-            edge: edge.then(|| EDGE.parse().unwrap()),
-            rules: vec![Rule::parse(&format!("{MEETING} https://relay.example")).unwrap()],
-        }),
+        forward: Forward::new(
+            Setup {
+                listen: "169.254.1.1:3128".parse().unwrap(),
+                edge: edge.then(|| EDGE.parse().unwrap()),
+                rules: vec![Rule::parse(&format!("{MEETING} https://relay.example")).unwrap()],
+                out_rules: out_rules
+                    .iter()
+                    .map(|r| bramble_out_rules::Rule::from_fields(r).unwrap())
+                    .collect(),
+                apps: out_rules
+                    .iter()
+                    .any(|r| r.starts_with("from=app:"))
+                    .then(|| APPS.parse().unwrap()),
+            },
+            WALL,
+        ),
         now: 1_000,
         seed: 7,
         contact: Some(CONTACT.to_owned()),
         held: Vec::new(),
         effects: Vec::new(),
         commands: Vec::new(),
+        keys: BTreeMap::new(),
+        skew: 0,
     }
 }
 
@@ -73,6 +104,9 @@ impl Harness {
             random: &mut random,
             effects: Vec::new(),
             commands: Vec::new(),
+            wall: self.wall(),
+            subnet: bramble_appnet::Prefix::new(SUBNET.parse().unwrap(), 64),
+            keys: &self.keys,
         };
         let r = g(&mut self.forward, &mut cx);
         let (effects, commands) = (cx.effects, cx.commands);
@@ -83,7 +117,17 @@ impl Harness {
     }
 
     fn accept(&mut self, ip: &str) -> ClientId {
-        self.with(|f, cx| f.accepted(cx, from(ip)))
+        self.with(|f, cx| f.accepted(cx, from(ip), Listener::System))
+    }
+
+    /// A connection at the apps' listener.
+    fn accept_app(&mut self, ip: &str) -> ClientId {
+        self.with(|f, cx| f.accepted(cx, from(ip), Listener::Apps))
+    }
+
+    /// The box's wall clock now.
+    fn wall(&self) -> u64 {
+        (WALL + self.now).saturating_add_signed(self.skew)
     }
 
     fn send(&mut self, id: ClientId, bytes: &[u8]) {
@@ -112,11 +156,12 @@ impl Harness {
         }
     }
 
-    /// The connection asked for to the edge device, reported up.
+    /// The last connection asked for to the edge device, reported up.
     fn edge_up(&mut self) -> ClientId {
         let up = self
             .effects
             .iter()
+            .rev()
             .find_map(|e| match e {
                 Effect::ClientConnect { client, to, .. } if *to == EDGE.parse().unwrap() => {
                     Some(*client)
@@ -323,10 +368,10 @@ fn the_bounds_of_a_request() {
         b"POST https://relay.example/ HTTP/1.1\r\nContent-Length: 65537\r\n\r\n",
     );
     assert_eq!(read_answer(&h.written_to(id)).status, 413);
-    // CONNECT.
+    // A CONNECT no tunnel rule names (decision 0091).
     let id = h.accept(MEETING);
     h.send(id, b"CONNECT relay.example:443 HTTP/1.1\r\n\r\n");
-    assert_eq!(read_answer(&h.written_to(id)).status, 501);
+    assert_eq!(read_answer(&h.written_to(id)).status, 403);
     // Too many at once.
     let mut h = harness(true);
     for _ in 0..MAX_AT_ONCE {
@@ -412,6 +457,323 @@ fn the_held_endpoint_says_what_the_box_holds() {
     h.send(id, b"POST /held HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
     assert_eq!(read_answer(&h.written_to(id)).status, 404);
     assert!(h.lines().iter().all(|l| !l.contains("held")));
+}
+
+// ---- The owner's out rules (decision 0074). ----
+
+const PROVIDER: &str = "from=169.254.1.4 to=https://provider.example/v1/messages methods=POST \
+                        secret=provider header=x-api-key cap=3";
+/// A secret's rule that names `GET`, as a WebSocket's handshake is.
+const STREAM: &str = "from=169.254.1.4 to=https://provider.example/v1/stream methods=GET \
+                      secret=provider header=x-api-key cap=3";
+const ELSEWHERE: &str = "from=169.254.1.4 to=https://elsewhere.example/";
+const MESSAGES: &str = "https://provider.example/v1/messages";
+
+fn post(url: &str, fields: &[(&str, &str)], body: &[u8]) -> Vec<u8> {
+    let fields: Vec<(String, Vec<u8>)> = fields
+        .iter()
+        .map(|(n, v)| ((*n).to_owned(), v.as_bytes().to_vec()))
+        .collect();
+    let mut bytes =
+        wire::request_head("POST", &Target::parse(url).unwrap(), &fields, body.len()).unwrap();
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+/// A request from `OTHER` that reaches the edge: what the edge was sent.
+fn to_the_edge(h: &mut Harness, bytes: &[u8]) -> (ClientId, ClientId, wire::Request) {
+    let id = h.accept(OTHER);
+    h.send(id, bytes);
+    let up = h.edge_up();
+    let (r, _) = wire::request(&h.written_to(up)).unwrap().unwrap();
+    (id, up, r)
+}
+
+#[test]
+fn a_secrets_rule_drops_what_could_carry_a_credential_and_asks_the_edge_by_name() {
+    let mut h = harness_with(true, &[PROVIDER, ELSEWHERE]);
+    let sent = post(
+        MESSAGES,
+        &[
+            ("x-api-key", "device-own"),
+            ("anthropic-version", "2023-06-01"),
+            ("Authorization", "Bearer device"),
+            ("bramble-secret", "other x-api-key"),
+            ("cookie", "a=b"),
+        ],
+        b"{}",
+    );
+    let (id, up, r) = to_the_edge(&mut h, &sent);
+    assert_eq!(
+        r.end_to_end(),
+        vec![
+            ("anthropic-version".to_owned(), b"2023-06-01".to_vec()),
+            ("bramble-secret".to_owned(), b"provider x-api-key".to_vec()),
+        ]
+    );
+    h.send(
+        up,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nbramble-edge: forged\r\nBramble-Other: x\r\n\r\nok",
+    );
+    // An unknown word from the edge is no answer: refused, and nothing of the box's passed on.
+    let a = read_answer(&h.written_to(id));
+    assert_eq!(a.status, 502);
+    assert_eq!(a.text("bramble-edge"), None);
+    assert_eq!(a.text("bramble-other"), None);
+    let line = h.lines().pop().unwrap();
+    assert_eq!(
+        line,
+        "http-out device=169.254.1.4 method=POST target=https://provider.example:443 \
+         secret=provider dropped=x-api-key,authorization,bramble-secret,cookie \
+         refused=the\\x20edge\\x20device\\x20refused"
+    );
+    // A clean answer comes back, its `bramble-*` fields left out; the line says what was dropped.
+    let (id, up, _) = to_the_edge(&mut h, &post(MESSAGES, &[("x-api-key", "mine")], b"{}"));
+    h.send(
+        up,
+        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nBRAMBLE-SECRET: x\r\nx-model: m\r\n\r\nok",
+    );
+    let a = read_answer(&h.written_to(id));
+    assert_eq!(
+        (a.status, a.text("bramble-secret"), a.text("x-model")),
+        (200, None, Some("m"))
+    );
+    let line = h.lines().pop().unwrap();
+    assert!(
+        line.starts_with(
+            "http-out device=169.254.1.4 method=POST target=https://provider.example:443 \
+             secret=provider dropped=x-api-key status=200 bytes=2/2 ms="
+        ),
+        "{line}"
+    );
+    // Under a rule with no secret, the credentials go on and only `bramble-*` is dropped.
+    let (_, _, r) = to_the_edge(
+        &mut h,
+        &post(
+            "https://elsewhere.example/a",
+            &[
+                ("authorization", "Bearer x"),
+                ("bramble-secret", "provider x-api-key"),
+            ],
+            b"",
+        ),
+    );
+    assert_eq!(
+        r.end_to_end(),
+        vec![("authorization".to_owned(), b"Bearer x".to_vec())]
+    );
+}
+
+#[test]
+fn a_secrets_rule_lets_nothing_else_through() {
+    let mut h = harness_with(true, &[PROVIDER, STREAM]);
+    for (ip, method, url) in [
+        (OTHER, "GET", MESSAGES),
+        (
+            OTHER,
+            "POST",
+            "https://provider.example/v1/messages/batches",
+        ),
+        (
+            OTHER,
+            "POST",
+            "https://provider.example/v1/messages/../models",
+        ),
+        (OTHER, "POST", "https://provider.example/v1/%6dessages"),
+        (OTHER, "POST", "https://provider.example:8443/v1/messages"),
+        (OTHER, "POST", "http://provider.example/v1/messages"),
+        (OTHER, "POST", "https://other.example/v1/messages"),
+        (MEETING, "POST", MESSAGES),
+    ] {
+        let id = h.accept(ip);
+        let bytes = wire::request_head(method, &Target::parse(url).unwrap(), &[], 0).unwrap();
+        h.send(id, &bytes);
+        let a = read_answer(&h.written_to(id));
+        assert_eq!(
+            (a.status, a.text("bramble-refused")),
+            (403, Some("not allowed")),
+            "{method} {url}"
+        );
+    }
+    assert!(
+        !h.effects
+            .iter()
+            .any(|e| matches!(e, Effect::ClientConnect { .. })),
+        "nothing reached the edge"
+    );
+    // A WebSocket to the rule's own URL.
+    let id = h.accept(OTHER);
+    let t = Target::parse_websocket("wss://provider.example/v1/stream").unwrap();
+    h.send(id, &wire::upgrade_head(&t, &[], &[], &[3; 16]).unwrap());
+    let a = read_answer(&h.written_to(id));
+    assert_eq!(
+        (a.status, a.text("bramble-refused")),
+        (403, Some("a secret goes on requests only"))
+    );
+}
+
+#[test]
+fn the_cap_counts_what_went_through_in_the_last_hour() {
+    let mut h = harness_with(true, &[PROVIDER]);
+    for _ in 0..3 {
+        let (id, up, _) = to_the_edge(&mut h, &post(MESSAGES, &[], b"{}"));
+        h.send(up, b"HTTP/1.1 500 Oops\r\nContent-Length: 0\r\n\r\n");
+        assert_eq!(read_answer(&h.written_to(id)).status, 500);
+        h.now += 1_000;
+    }
+    // The fourth in the hour, and a fifth: refused, before a byte of the body, not counted.
+    for _ in 0..2 {
+        let id = h.accept(OTHER);
+        let head = post(MESSAGES, &[], b"{}");
+        h.send(id, &head[..head.len() - 2]);
+        let a = read_answer(&h.written_to(id));
+        assert_eq!(
+            (a.status, a.text("bramble-refused"), a.text("retry-after")),
+            (429, Some("over the cap of 3 an hour"), Some("3597"))
+        );
+    }
+    let line = h.lines().pop().unwrap();
+    assert!(
+        line.ends_with("secret=provider refused=over\\x20the\\x20cap\\x20of\\x203\\x20an\\x20hour"),
+        "{line}"
+    );
+    // The first leaves the hour: one more goes.
+    h.now = 1_000 + bramble_out_rules::HOUR_MS;
+    to_the_edge(&mut h, &post(MESSAGES, &[], b"{}"));
+}
+
+#[test]
+fn the_edges_refusals_reach_the_device_in_the_boxs_words() {
+    let mut h = harness_with(true, &[PROVIDER]);
+    for (word, status, words) in [
+        ("no-secret", 403, "this box holds no secret provider"),
+        ("no-secrets-here", 403, "this host keeps no secrets"),
+        ("not-https", 403, "the secret provider goes over https only"),
+        (
+            "echoed",
+            502,
+            "the answer carried the secret provider: withheld",
+        ),
+    ] {
+        h.now += bramble_out_rules::HOUR_MS;
+        let (id, up, _) = to_the_edge(&mut h, &post(MESSAGES, &[], b"{}"));
+        let answer =
+            format!("HTTP/1.1 {status} No\r\nbramble-edge: {word}\r\nContent-Length: 0\r\n\r\n");
+        h.send(up, answer.as_bytes());
+        let a = read_answer(&h.written_to(id));
+        assert_eq!((a.status, a.text("bramble-refused")), (status, Some(words)));
+        assert_eq!(a.text("bramble-edge"), None);
+    }
+}
+
+// ---- A lease in a secret's place (decision 0078). ----
+
+const LEASED: &str = "from=169.254.1.4 to=https://provider.example/v1/messages methods=POST \
+                      lease=provider header=authorization cap=3";
+const LEASED_STREAM: &str = "from=169.254.1.4 to=https://provider.example/v1/stream methods=GET \
+                             lease=provider header=authorization cap=3";
+
+/// The node asks its edge for a lease by name as for a secret: the same fields dropped, its own
+/// field added, `lease=` in its line; it never sees the value.
+#[test]
+fn a_leases_rule_asks_the_edge_by_name_and_drops_what_a_secrets_does() {
+    let mut h = harness_with(true, &[LEASED, LEASED_STREAM]);
+    let sent = post(
+        MESSAGES,
+        &[
+            ("authorization", "Bearer device-own"),
+            ("anthropic-version", "2023-06-01"),
+            ("x-api-key", "device"),
+            ("bramble-lease", "other authorization"),
+            ("bramble-secret", "provider x-api-key"),
+        ],
+        b"{}",
+    );
+    let (id, up, r) = to_the_edge(&mut h, &sent);
+    assert_eq!(
+        r.end_to_end(),
+        vec![
+            ("anthropic-version".to_owned(), b"2023-06-01".to_vec()),
+            (
+                "bramble-lease".to_owned(),
+                b"provider authorization".to_vec()
+            ),
+        ]
+    );
+    h.send(up, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    assert_eq!(read_answer(&h.written_to(id)).status, 200);
+    let line = h.lines().pop().unwrap();
+    assert!(
+        line.starts_with(
+            "http-out device=169.254.1.4 method=POST target=https://provider.example:443 \
+             lease=provider dropped=authorization,x-api-key,bramble-lease,bramble-secret \
+             status=200 bytes=2/2 ms="
+        ),
+        "{line}"
+    );
+    // A WebSocket under a lease's rule: refused.
+    let id = h.accept(OTHER);
+    let t = Target::parse_websocket("wss://provider.example/v1/stream").unwrap();
+    h.send(id, &wire::upgrade_head(&t, &[], &[], &[3; 16]).unwrap());
+    let a = read_answer(&h.written_to(id));
+    assert_eq!(
+        (a.status, a.text("bramble-refused")),
+        (403, Some("a lease goes on requests only"))
+    );
+}
+
+/// The edge's refusals for a lease: the lease's words, or the kind's when the edge gives them,
+/// and its `retry-after` while the lease waits.
+#[test]
+fn the_edges_lease_refusals_reach_the_device_in_words() {
+    let mut h = harness_with(true, &[LEASED]);
+    for (edge, status, words, after) in [
+        (
+            "bramble-edge: no-lease\r\n",
+            403,
+            "this box holds no lease provider",
+            None,
+        ),
+        (
+            "bramble-edge: not-for-host\r\n",
+            403,
+            "the lease provider is not for this host",
+            None,
+        ),
+        (
+            "bramble-edge: lease-unanswered\r\nretry-after: 30\r\n",
+            502,
+            "whoever gives the lease provider did not answer",
+            Some("30"),
+        ),
+        (
+            "bramble-edge: lease-refused\r\nbramble-edge-words: this box's clock is 95 s ahead\r\n\
+             retry-after: 60\r\n",
+            403,
+            "this box's clock is 95 s ahead",
+            Some("60"),
+        ),
+        // Words that are no words, and a retry-after that is no number: the box's own, none.
+        (
+            "bramble-edge: lease-refused\r\nbramble-edge-words: \t\r\nretry-after: soon\r\n",
+            403,
+            "the lease provider has no value to give",
+            None,
+        ),
+    ] {
+        h.now += bramble_out_rules::HOUR_MS;
+        let (id, up, _) = to_the_edge(&mut h, &post(MESSAGES, &[], b"{}"));
+        let answer = format!("HTTP/1.1 {status} No\r\n{edge}Content-Length: 0\r\n\r\n");
+        h.send(up, answer.as_bytes());
+        let a = read_answer(&h.written_to(id));
+        assert_eq!(
+            (a.status, a.text("bramble-refused"), a.text("retry-after")),
+            (status, Some(words), after),
+            "{edge}"
+        );
+        assert_eq!(a.text("bramble-edge"), None);
+        assert_eq!(a.text("bramble-edge-words"), None);
+    }
 }
 
 /// A WebSocket from the meeting through the out side to the edge: its two handshakes, then
@@ -658,5 +1020,550 @@ fn the_accept_of_a_key_as_sent() {
     assert_eq!(
         accept_for_text("dGhlIHNhbXBsZSBub25jZQ=="),
         "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
+}
+
+// ---- An app as the requester (decision 0075). ----
+
+const AGENT_RULE: &str = "from=app:probe to=https://provider.example/v1/ methods=POST \
+                          secret=provider header=x-api-key cap=3 wait=120 body=256";
+const PROBE_KEY: (&str, &str) = ("probe-1-0", "0f1e2d3c4b5a69788796a5b4c3d2e1f0");
+const OTHER_KEY: (&str, &str) = ("pages-1-0", "a5b4c3d2e1f00f1e2d3c4b5a69788796");
+
+/// The out side with the agent's rule and two replicas' keys: `probe` and `pages`.
+fn app_harness() -> Harness {
+    let mut h = harness_with(true, &[AGENT_RULE]);
+    for ((id, secret), app) in [(PROBE_KEY, "probe"), (OTHER_KEY, "pages")] {
+        h.keys
+            .insert(id.to_owned(), (secret.to_owned(), app.to_owned()));
+    }
+    h
+}
+
+/// A post to `url` signed with `key` at the box's wall clock (or `at`), over `origin` as `host`.
+fn signed(
+    h: &Harness,
+    url: &str,
+    body: &[u8],
+    key: (&str, &str),
+    origin: Option<&str>,
+    at: Option<u64>,
+) -> Vec<u8> {
+    let target = Target::parse(url).unwrap();
+    let origin = origin.map_or_else(|| super::origin(&target), str::to_owned);
+    let s = bramble_sigv4::sign_with_key(
+        key.0,
+        key.1,
+        "POST",
+        &target.path_and_query,
+        &origin,
+        body,
+        at.unwrap_or(h.wall()),
+    )
+    .unwrap();
+    let mut fields: Vec<(String, Vec<u8>)> = s
+        .fields()
+        .iter()
+        .map(|(n, v)| ((*n).to_owned(), v.as_bytes().to_vec()))
+        .collect();
+    fields.push(("x-api-key".to_owned(), b"the-apps-own".to_vec()));
+    let mut bytes = wire::request_head_within(
+        wire::Form::Absolute,
+        "POST",
+        &target,
+        &fields,
+        body.len(),
+        wire::bounds::LARGE_BODY,
+    )
+    .unwrap();
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+fn connects(h: &Harness) -> usize {
+    h.effects
+        .iter()
+        .filter(|e| matches!(e, Effect::ClientConnect { .. }))
+        .count()
+}
+
+/// The listener for apps is the node's only while a rule names an app, and its config says
+/// where: the LAN address its replicas reach the store at, port 3128.
+#[test]
+fn no_listener_for_apps_without_a_rule_that_names_one() {
+    let mut config = NodeConfig::from_config(Vec::new()).unwrap();
+    config.http_out = Some("169.254.1.1:3128".parse().unwrap());
+    config.apps_store = Some("[fd00:1a::1]:8080".parse().unwrap());
+    config.out_rules = vec![bramble_out_rules::Rule::from_fields(PROVIDER).unwrap()];
+    assert_eq!(config.out_for_apps(), None);
+    config
+        .out_rules
+        .push(bramble_out_rules::Rule::from_fields(AGENT_RULE).unwrap());
+    assert_eq!(config.out_for_apps(), Some(APPS.parse().unwrap()));
+    config.http_out = None;
+    assert_eq!(config.out_for_apps(), None);
+    // An out side without the listener refuses what the glue might still hand it.
+    let mut h = harness_with(true, &[PROVIDER]);
+    assert!(!h.forward.takes_apps());
+    let id = h.accept_app(REPLICA);
+    let a = read_answer(&h.written_to(id));
+    assert_eq!(a.text("bramble-refused"), Some("not this box's apps"));
+}
+
+#[test]
+fn only_this_boxs_app_subnet_reaches_the_listener_for_apps() {
+    let mut h = app_harness();
+    for ip in ["fd00:1a:6::10", "fd00:1b:5::10", "169.254.1.4", "10.0.0.9"] {
+        let id = h.accept_app(ip);
+        h.send(
+            id,
+            &signed(
+                &h,
+                "https://provider.example/v1/messages",
+                b"{}",
+                PROBE_KEY,
+                None,
+                None,
+            ),
+        );
+        let a = read_answer(&h.written_to(id));
+        assert_eq!(a.status, 403, "{ip}");
+        assert_eq!(a.text("bramble-refused"), Some("not this box's apps"));
+    }
+    assert_eq!(connects(&h), 0);
+    assert!(h.lines()[0].starts_with("http-out from=fd00:1a:6::10 refused=not"));
+    // Nor are the meeting device's endpoints there.
+    let id = h.accept_app(REPLICA);
+    h.send(id, b"GET /contact HTTP/1.1\r\n\r\n");
+    assert_eq!(read_answer(&h.written_to(id)).status, 400);
+}
+
+#[test]
+fn an_app_proves_itself_by_its_replicas_signature_before_any_rule() {
+    let mut h = app_harness();
+    let url = "https://provider.example/v1/messages";
+    let refused = |h: &mut Harness, bytes: &[u8]| {
+        let id = h.accept_app(REPLICA);
+        h.send(id, bytes);
+        let a = read_answer(&h.written_to(id));
+        assert_eq!(a.status, 403);
+        a.text("bramble-refused").unwrap().to_owned()
+    };
+    // Unsigned.
+    assert_eq!(
+        refused(&mut h, &post(url, &[], b"{}")),
+        "a request out from an app must carry its replica's signature"
+    );
+    // A key this box did not make, and one signed for another destination.
+    let made_up = signed(
+        &h,
+        url,
+        b"{}",
+        ("probe-9-9", "00112233445566778899aabbccddeeff"),
+        None,
+        None,
+    );
+    assert_eq!(
+        refused(&mut h, &made_up),
+        "this signature is not one this box made"
+    );
+    let elsewhere = signed(
+        &h,
+        url,
+        b"{}",
+        PROBE_KEY,
+        Some("https://elsewhere.example"),
+        None,
+    );
+    assert_eq!(
+        refused(&mut h, &elsewhere),
+        "this signature is not one this box made"
+    );
+    let plain = signed(
+        &h,
+        url,
+        b"{}",
+        PROBE_KEY,
+        Some("http://provider.example"),
+        None,
+    );
+    assert_eq!(
+        refused(&mut h, &plain),
+        "this signature is not one this box made"
+    );
+    // Dated outside the skew.
+    let old = signed(
+        &h,
+        url,
+        b"{}",
+        PROBE_KEY,
+        None,
+        Some(h.wall() - 20 * 60 * 1_000),
+    );
+    assert_eq!(
+        refused(&mut h, &old),
+        "this signature's date is too far from this box's clock"
+    );
+    // A body that is not the one signed: read, then refused.
+    let mut swapped = signed(&h, url, b"{}", PROBE_KEY, None, None);
+    let n = swapped.len();
+    swapped[n - 2..].copy_from_slice(b"[]");
+    assert_eq!(refused(&mut h, &swapped), "the body is not the one signed");
+    // Signed well, taken once.
+    h.now += 1_000;
+    let once = signed(&h, url, b"{}", PROBE_KEY, None, None);
+    let (id, up, _) = {
+        let id = h.accept_app(REPLICA);
+        h.send(id, &once);
+        let up = h.edge_up();
+        let (r, _) = wire::request(&h.written_to(up)).unwrap().unwrap();
+        (id, up, r)
+    };
+    let _ = (id, up);
+    assert_eq!(refused(&mut h, &once), "this signature was used before");
+    assert_eq!(connects(&h), 1, "nothing refused reached the edge");
+    let lines = h.lines();
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("http-out from=fd00:1a:5::10 method=POST"))
+    );
+    assert!(
+        lines
+            .iter()
+            .all(|l| !l.contains("/v1") && !l.contains("probe-1-0"))
+    );
+}
+
+#[test]
+fn a_signed_request_is_held_to_its_apps_rule_and_its_signature_stays_here() {
+    let mut h = app_harness();
+    let url = "https://provider.example/v1/messages";
+    let id = h.accept_app(REPLICA);
+    h.send(id, &signed(&h, url, b"{\"q\":1}", PROBE_KEY, None, None));
+    let up = h.edge_up();
+    let sent = h.written_to(up);
+    let (r, used) = wire::request(&sent).unwrap().unwrap();
+    let names: Vec<String> = r
+        .end_to_end()
+        .into_iter()
+        .map(|(n, _)| n.to_ascii_lowercase())
+        .collect();
+    assert_eq!(names, vec!["bramble-secret", "bramble-wait"], "{names:?}");
+    assert_eq!(
+        field_of(&r, "bramble-secret").as_deref(),
+        Some("provider x-api-key")
+    );
+    assert_eq!(field_of(&r, "bramble-wait").as_deref(), Some("120000"));
+    assert_eq!(&sent[used..], b"{\"q\":1}");
+    h.send(up, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+    assert_eq!(read_answer(&h.written_to(id)).status, 200);
+    let line = h.lines().pop().unwrap();
+    assert!(
+        line.starts_with(
+            "http-out app=probe method=POST target=https://provider.example:443 \
+             secret=provider dropped=x-api-key status=200"
+        ),
+        "{line}"
+    );
+    // Another app's replica, signed well: no rule names it.
+    let id = h.accept_app(REPLICA);
+    h.send(id, &signed(&h, url, b"{}", OTHER_KEY, None, None));
+    let a = read_answer(&h.written_to(id));
+    assert_eq!(
+        (a.status, a.text("bramble-refused")),
+        (403, Some("not allowed"))
+    );
+    assert!(
+        h.lines()
+            .pop()
+            .unwrap()
+            .starts_with("http-out app=pages method=POST")
+    );
+    // A device is not the app.
+    let id = h.accept(OTHER);
+    h.send(id, &post(url, &[], b"{}"));
+    assert_eq!(read_answer(&h.written_to(id)).status, 403);
+}
+
+#[test]
+fn a_rules_wait_and_body_bound() {
+    let mut h = app_harness();
+    let url = "https://provider.example/v1/messages";
+    let id = h.accept_app(REPLICA);
+    h.send(id, &signed(&h, url, b"{}", PROBE_KEY, None, None));
+    let up = h.edge_up();
+    h.written_to(up);
+    // Past the default 30 s and short of the rule's 120: still waiting.
+    h.now += 119_999;
+    h.with(|f, cx| f.tick(cx));
+    assert!(h.written_to(id).is_empty());
+    h.now += 1;
+    h.with(|f, cx| f.tick(cx));
+    assert_eq!(read_answer(&h.written_to(id)).status, 504);
+    assert!(h.closed(up));
+    // A body of 200 KiB is read and sent; one of 300 KiB is refused before it is read.
+    let big = vec![b'a'; 200 * 1024];
+    let id = h.accept_app(REPLICA);
+    h.send(id, &signed(&h, url, &big, PROBE_KEY, None, None));
+    let up = h.edge_up();
+    let (r, _) = wire::request_within(&h.written_to(up), wire::bounds::LARGE_BODY)
+        .unwrap()
+        .unwrap();
+    assert_eq!(r.length, big.len());
+    let too_big = vec![b'a'; 300 * 1024];
+    let bytes = signed(&h, url, &too_big, PROBE_KEY, None, None);
+    let head_end = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let id = h.accept_app(REPLICA);
+    h.send(id, &bytes[..head_end]);
+    let a = read_answer(&h.written_to(id));
+    assert_eq!(a.status, 413);
+    assert_eq!(
+        a.text("bramble-refused"),
+        Some("a body larger than this rule's 256 KiB")
+    );
+    // A device's rule without the fields keeps 30 s and 64 KiB.
+    let mut h = harness_with(true, &[ELSEWHERE]);
+    let id = h.accept(OTHER);
+    h.send(id, &post("https://elsewhere.example/x", &[], b""));
+    let up = h.edge_up();
+    let (r, _) = wire::request(&h.written_to(up)).unwrap().unwrap();
+    assert_eq!(field_of(&r, "bramble-wait"), None);
+    h.now += super::ANSWER_TIME;
+    h.with(|f, cx| f.tick(cx));
+    assert_eq!(read_answer(&h.written_to(id)).status, 504);
+    let id = h.accept(OTHER);
+    h.send(
+        id,
+        b"POST https://elsewhere.example/x HTTP/1.1\r\nContent-Length: 65537\r\n\r\n",
+    );
+    assert_eq!(read_answer(&h.written_to(id)).status, 413);
+}
+
+/// A request's field, as text.
+fn field_of(r: &wire::Request, name: &str) -> Option<String> {
+    r.end_to_end()
+        .into_iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))
+        .map(|(_, v)| String::from_utf8(v).unwrap())
+}
+
+// ---- Tunnels (decision 0091). ----
+
+/// The sign-in device, and its one tunnel rule.
+const SIGN_IN: &str = "169.254.1.5";
+const TUNNEL_RULE: &str = "from=169.254.1.5 to=tunnel://api.anthropic.com:443 cap=2";
+/// What the node writes to its edge for that rule, whatever the device wrote.
+const TO_EDGE: &[u8] = b"CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\
+                         bramble-tunnel: api.anthropic.com:443\r\n\r\n";
+
+/// A tunnel opened for `ip` and answered `200` by the edge, its first bytes each way taken.
+fn opened(h: &mut Harness, ip: &str) -> (ClientId, ClientId) {
+    let id = h.accept(ip);
+    h.send(id, b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n");
+    let up = h.edge_up();
+    assert_eq!(h.written_to(up), TO_EDGE);
+    h.send(up, b"HTTP/1.1 200 OK\r\n\r\n");
+    assert_eq!(
+        h.written_to(id),
+        b"HTTP/1.1 200 Connection established\r\n\r\n"
+    );
+    (id, up)
+}
+
+#[test]
+fn a_tunnel_carries_bytes_both_ways_to_its_rules_host_alone() {
+    let mut h = harness_with(true, &[TUNNEL_RULE]);
+    let id = h.accept(SIGN_IN);
+    // The name in another case, a credential and a field of the device's, and the first bytes of
+    // its TLS before the answer: the edge gets the node's own CONNECT, the bytes after the `200`.
+    h.send(
+        id,
+        b"CONNECT API.Anthropic.com:443 HTTP/1.1\r\nHost: elsewhere.example:443\r\n\
+          Proxy-Authorization: Basic eA==\r\nbramble-tunnel: elsewhere.example:443\r\n\
+          User-Agent: Go-http-client/1.1\r\n\r\nhello",
+    );
+    let up = h.edge_up();
+    assert_eq!(h.written_to(up), TO_EDGE);
+    h.send(up, b"HTTP/1.1 200 OK\r\n\r\nfirst");
+    assert_eq!(
+        h.written_to(id),
+        b"HTTP/1.1 200 Connection established\r\n\r\nfirst"
+    );
+    assert_eq!(h.written_to(up), b"hello");
+    // Then as they come, each way.
+    h.send(id, b"more");
+    assert_eq!(h.written_to(up), b"more");
+    h.send(up, b"back");
+    assert_eq!(h.written_to(id), b"back");
+    // The far end closes: both are closed, one line with no byte of what was carried.
+    h.now += 2_000;
+    h.with(|f, cx| f.eof(cx, up));
+    assert!(h.closed(id) && h.closed(up));
+    let lines = h.lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].starts_with(
+            "tunnel-out device=169.254.1.5 target=api.anthropic.com:443 status=200 bytes=9/9 ms=2000"
+        ) && lines[0].ends_with("closed=ended"),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_tunnel_no_rule_names_is_refused_by_the_box() {
+    let app = "from=app:probe to=https://provider.example/v1/ methods=POST secret=provider \
+               header=x-api-key cap=3";
+    let mut h = harness_with(true, &[TUNNEL_RULE, app]);
+    let why = "no tunnel rule names this device, host and port";
+    for (ip, target) in [
+        (OTHER, "api.anthropic.com:443"),
+        (MEETING, "api.anthropic.com:443"),
+        (SIGN_IN, "api.anthropic.com:8443"),
+        (SIGN_IN, "elsewhere.example:443"),
+        (SIGN_IN, "relay.example:443"),
+    ] {
+        let id = h.accept(ip);
+        h.send(id, format!("CONNECT {target} HTTP/1.1\r\n\r\n").as_bytes());
+        let a = read_answer(&h.written_to(id));
+        assert_eq!(
+            (a.status, a.text("bramble-refused")),
+            (403, Some(why)),
+            "{ip} {target}"
+        );
+        assert!(h.closed(id));
+    }
+    // An app's replica opens none, even at its own listener.
+    let id = h.accept_app(REPLICA);
+    h.send(id, b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n");
+    let a = read_answer(&h.written_to(id));
+    assert_eq!(
+        (a.status, a.text("bramble-refused")),
+        (403, Some("a tunnel is a device's alone"))
+    );
+    // Not one reached the edge; each said in a line.
+    assert!(
+        !h.effects
+            .iter()
+            .any(|e| matches!(e, Effect::ClientConnect { .. }))
+    );
+    let lines = h.lines();
+    assert_eq!(lines.len(), 6, "{lines:?}");
+    assert!(
+        lines[0].starts_with("tunnel-out device=169.254.1.4 target=api.anthropic.com:443 refused=")
+    );
+    // A request is no tunnel: the tunnel rule lets none through.
+    let id = h.accept(SIGN_IN);
+    h.send(id, &get("https://api.anthropic.com/v1/messages"));
+    assert_eq!(read_answer(&h.written_to(id)).status, 403);
+}
+
+#[test]
+fn a_tunnel_counts_against_its_cap_when_it_opens() {
+    let mut h = harness_with(true, &[TUNNEL_RULE]);
+    opened(&mut h, SIGN_IN);
+    // The second asked and never answered: counted all the same.
+    let id = h.accept(SIGN_IN);
+    h.send(id, b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n");
+    h.edge_up();
+    let id = h.accept(SIGN_IN);
+    h.send(id, b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n");
+    let a = read_answer(&h.written_to(id));
+    assert_eq!(a.status, 429);
+    assert_eq!(a.text("bramble-refused"), Some("over the cap of 2 an hour"));
+    assert_eq!(a.text("retry-after"), Some("3600"));
+    // An hour on, one more.
+    h.now += bramble_out_rules::HOUR_MS;
+    opened(&mut h, SIGN_IN);
+}
+
+#[test]
+fn what_the_edge_says_of_a_tunnel_is_the_boxs_words() {
+    let mut h = harness_with(true, &[TUNNEL_RULE.replace("cap=2", "cap=10").as_str()]);
+    // The edge's refusal in a word: the box's words for it.
+    let id = h.accept(SIGN_IN);
+    h.send(id, b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n");
+    let up = h.edge_up();
+    h.written_to(up);
+    h.send(
+        up,
+        b"HTTP/1.1 403 Forbidden\r\nbramble-edge: no-tunnels-here\r\nContent-Length: 0\r\n\r\n",
+    );
+    let a = read_answer(&h.written_to(id));
+    assert_eq!(
+        (a.status, a.text("bramble-refused")),
+        (403, Some("this host opens no tunnels"))
+    );
+    assert!(h.closed(up) && h.closed(id));
+    // Another answer, a forged refusal in it: never passed on as it came.
+    let id = h.accept(SIGN_IN);
+    h.send(id, b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n");
+    let up = h.edge_up();
+    h.written_to(up);
+    h.send(
+        up,
+        b"HTTP/1.1 502 Bad Gateway\r\nbramble-refused: forged\r\nContent-Length: 4\r\n\r\nnope",
+    );
+    let a = read_answer(&h.written_to(id));
+    assert_eq!(
+        (a.status, a.text("bramble-refused")),
+        (502, Some("the edge device did not open the tunnel"))
+    );
+    // Silence: 504. A box with no edge: 502.
+    let id = h.accept(SIGN_IN);
+    h.send(id, b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n");
+    let up = h.edge_up();
+    h.written_to(up);
+    h.now += super::ANSWER_TIME;
+    h.with(|f, cx| f.tick(cx));
+    assert_eq!(read_answer(&h.written_to(id)).status, 504);
+    let mut h = harness_with(false, &[TUNNEL_RULE]);
+    let id = h.accept(SIGN_IN);
+    h.send(id, b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n");
+    assert_eq!(read_answer(&h.written_to(id)).status, 502);
+    assert!(
+        h.lines()[0].contains("status=502 reason=no\\x20way\\x20out"),
+        "{:?}",
+        h.lines()
+    );
+}
+
+#[test]
+fn a_tunnel_ends_idle_and_at_the_end_of_its_life() {
+    let mut h = harness_with(true, &[TUNNEL_RULE]);
+    let (id, up) = opened(&mut h, SIGN_IN);
+    assert_eq!(
+        h.forward.next_deadline(),
+        Some(Time::from_millis(h.now + super::SOCKET_IDLE))
+    );
+    h.now += super::SOCKET_IDLE;
+    h.with(|f, cx| f.tick(cx));
+    assert!(h.closed(id) && h.closed(up));
+    assert!(
+        h.lines().last().unwrap().ends_with("closed=idle"),
+        "{:?}",
+        h.lines()
+    );
+    // Busy all along, it still ends at its life's end.
+    let (id, up) = opened(&mut h, SIGN_IN);
+    let start = h.now;
+    while h.now < start + super::TUNNEL_LIFE - 100_000 {
+        h.now += 100_000;
+        h.send(id, b"x");
+        h.written_to(up);
+        h.with(|f, cx| f.tick(cx));
+        assert!(!h.closed(id));
+    }
+    assert_eq!(
+        h.forward.next_deadline(),
+        Some(Time::from_millis(start + super::TUNNEL_LIFE))
+    );
+    h.now = start + super::TUNNEL_LIFE;
+    h.with(|f, cx| f.tick(cx));
+    assert!(h.closed(id) && h.closed(up));
+    assert!(
+        h.lines().last().unwrap().ends_with("closed=life"),
+        "{:?}",
+        h.lines()
     );
 }

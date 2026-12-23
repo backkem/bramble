@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use bramble_membership::{NodeId, SecretKey};
+use bramble_keys::{NodeId, SecretKey};
 use bramble_state::{Change, Config, Entry, Input, Output, Replica, Reply, Time, Version, Wall};
 use proptest::test_runner::Config as ProptestConfig;
 use sha2::{Digest as _, Sha256};

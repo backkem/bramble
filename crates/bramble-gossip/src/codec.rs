@@ -1,8 +1,7 @@
 //! Byte-level helpers: a bounds-checked reader and fixed-width big-endian integers.
 //!
-//! Copied in small from `bramble-membership`, whose helpers are private: every integer that
-//! reaches bytes has a fixed width, so encodings are canonical by construction and identical
-//! on 32- and 64-bit targets.
+//! Every integer that reaches bytes has a fixed width, so encodings are canonical by construction
+//! and identical on 32- and 64-bit targets.
 
 use alloc::vec::Vec;
 
@@ -10,12 +9,6 @@ use alloc::vec::Vec;
 /// reason is not kept.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Malformed;
-
-impl From<bramble_membership::Error> for Malformed {
-    fn from(_: bramble_membership::Error) -> Self {
-        Self
-    }
-}
 
 /// Reads a byte slice front to back. Every read is bounds-checked.
 pub(crate) struct Reader<'a> {
@@ -77,6 +70,13 @@ impl<'a> Reader<'a> {
         self.take(len)
     }
 
+    /// Every byte not read yet.
+    pub(crate) fn rest(&mut self) -> &'a [u8] {
+        let rest = self.bytes.get(self.pos..).unwrap_or_default();
+        self.pos = self.bytes.len();
+        rest
+    }
+
     /// Succeeds only if every byte was read.
     pub(crate) fn finish(self) -> Result<(), Malformed> {
         if self.pos == self.bytes.len() {
@@ -91,11 +91,5 @@ impl<'a> Reader<'a> {
 /// would be written as `u16::MAX`, which the receiving decoder rejects.
 pub(crate) fn put_u16(out: &mut Vec<u8>, n: usize) {
     let n = u16::try_from(n).unwrap_or(u16::MAX);
-    out.extend_from_slice(&n.to_be_bytes());
-}
-
-/// Appends `n` as a `u32`, under the same rule as [`put_u16`].
-pub(crate) fn put_u32(out: &mut Vec<u8>, n: usize) {
-    let n = u32::try_from(n).unwrap_or(u32::MAX);
     out.extend_from_slice(&n.to_be_bytes());
 }

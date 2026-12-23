@@ -78,7 +78,7 @@ use std::net::{IpAddr, SocketAddr};
 use bramble_access::Reach;
 use bramble_facts::Facts;
 use bramble_gossip::Time;
-use bramble_membership::{GrantSet, NodeId};
+use bramble_keys::NodeId;
 
 use crate::apphost::{self, AppHost, ReplicaSpec};
 use crate::apps::Apps;
@@ -219,6 +219,18 @@ pub enum Effect {
     /// Ask the fabric which replicas it runs on this box; report with
     /// [`Host::replicas_polled`].
     ReplicaPoll,
+    /// Hand the fabric the bytes of the image by reference `image` (`sha256:<hex>`), read from
+    /// the store and checked against its name (decision 0070); report the fabric's answer with
+    /// [`Host::image_supplied`].
+    ImageSupply {
+        /// The image reference.
+        image: String,
+        /// The component's bytes.
+        bytes: Vec<u8>,
+    },
+    /// The fabric need no longer keep the image by reference `image`: no replica of this box
+    /// names it. No answer; a failure is a line.
+    ImageRelease(String),
     /// Add or remove a tunnel on the box's router, through `bramble:node/fabric` (decision
     /// 0019). From the first one on, the glue follows the router's tunnel events and reports
     /// them with [`Host::tunnel_events`]. A failure is a line.
@@ -234,6 +246,16 @@ pub enum Effect {
     /// through `bramble:node/fabric`'s `start-device` (decision 0067: `edge`, the box's HTTP
     /// edge device). No answer; a failure is a line.
     StartDevice(String),
+    /// Make `call` of the box's sign-in device at `to`, from the node's own address on its system
+    /// segment (decision 0091); report with [`Host::sign_in_answered`] and `id`.
+    SignIn {
+        /// The call's id, for its answer.
+        id: u64,
+        /// Where the device listens.
+        to: SocketAddr,
+        /// The call.
+        call: bramble_sign_in_lease::Call,
+    },
     /// The node cannot go on (its state store failed); the glue stops it with this reason.
     Stop(String),
 }
@@ -244,8 +266,8 @@ pub enum Effect {
 pub enum BootError {
     /// The state store failed.
     Store(StoreError),
-    /// The stored state does not decode. The node does not make a new key in its place: that
-    /// is the owner's decision, by clearing the store.
+    /// Gossip's blob (`gossip/held`) does not decode. The node does not make a new key in its
+    /// place: that is the owner's decision, by clearing the store.
     Stored(bramble_gossip::Error),
     /// The shared map's replica would not boot.
     State(bramble_state::Error),
@@ -259,7 +281,7 @@ impl fmt::Display for BootError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             BootError::Store(e) => write!(f, "state store: {e}"),
-            BootError::Stored(e) => write!(f, "stored state: {e}"),
+            BootError::Stored(e) => write!(f, "gossip/held: {e}"),
             BootError::State(e) => write!(f, "shared map: {e}"),
             BootError::Disk(e) => write!(f, "object disk: {e}"),
             BootError::Objects(e) => write!(f, "object store: {e}"),
@@ -371,6 +393,11 @@ pub struct Host<S, D, E> {
     clients: Option<Clients>,
     /// The layer 7 router's out side, if it is on (decision 0067).
     forward: Option<Forward>,
+    /// The box's sign-in device, if it has one (decision 0091).
+    sign_in: Option<crate::signin::Device>,
+    /// The owner's sign-in calls the device has not answered yet, by id.
+    sign_in_calls: BTreeMap<u64, bramble_sign_in_lease::Call>,
+    next_sign_in: u64,
     /// This node's contact, if it has one: its id, system address and outer address.
     own_contact: Option<String>,
     /// The layer 7 router's connections, if it is on.
@@ -380,8 +407,8 @@ pub struct Host<S, D, E> {
     journal: Vec<String>,
     /// The link of each peer karyon holds a session with.
     links: BTreeMap<NodeId, Link>,
-    /// The members, as gossip last told them: only they may speak on the channels other than
-    /// gossip's.
+    /// The members, as gossip last told them from the access core: the LAN dials them. Who may
+    /// speak on the channels other than gossip's is the core's to say, asked at each frame.
     members: BTreeSet<NodeId>,
     /// This box's own addresses: its interfaces', `listen`'s and its system address. A
     /// node never dials them (decision 7 in `PLAN.md`).
@@ -393,6 +420,8 @@ pub struct Host<S, D, E> {
     notices: VecDeque<Notice>,
     counters: [Counters; CHANNELS.len()],
     stopped: bool,
+    /// The box's wall clock, in ms since the Unix epoch.
+    wall: fn() -> u64,
 }
 
 impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
@@ -408,11 +437,14 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         wall: fn() -> u64,
         now: Time,
     ) -> Result<(Self, Vec<Effect>), BootError> {
-        let stored = store.get(&gossip_key()).map_err(BootError::Store)?;
+        let blob = store.get(gossip::HELD).map_err(BootError::Store)?;
+        let old = store.get(gossip::OLD).map_err(BootError::Store)?;
+        let kept = store::scan_all(&mut store, gossip::RECORDS).map_err(BootError::Store)?;
         let mut key = [0; 32];
         entropy.fill(&mut key);
         let (gossip, gossip_requests) =
-            Gossip::boot(stored.as_deref(), key, now).map_err(BootError::Stored)?;
+            Gossip::boot(blob.as_deref(), old.as_deref(), &kept, key, wall, now)
+                .map_err(BootError::Stored)?;
         let id = gossip.node().node_id();
         let records = store::scan_all(&mut store, state::PREFIX).map_err(BootError::Store)?;
         let entries = records.len();
@@ -429,18 +461,28 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         if config.ephemeral {
             facts = facts.with_ephemeral();
         }
+        if config.runs_images {
+            facts = facts.with_runs_images();
+        }
         let (state, state_requests) =
             State::boot(id, records, facts, wall, now).map_err(BootError::State)?;
         let (objects, held) = Objects::boot(id, disk, now).map_err(|e| match e {
             objects::BootError::Disk(e) => BootError::Disk(e),
             objects::BootError::Store(e) => BootError::Objects(e),
         })?;
-        let clients = config
-            .http
-            .map(|_| Clients::new(bramble_store::Config::default().max_object, wall));
+        let clients = config.http.map(|_| Clients::new(wall));
         let ingress = config.ingress.map(|_| Ingress::default());
         let apphost = AppHost::new(config.net_transit.is_some(), config.apps_store, id, now)
-            .with_site(config.site.as_ref().map(ToString::to_string));
+            .with_site(config.site.as_ref().map(ToString::to_string))
+            .with_memory(config.memory)
+            .with_out(config.out_for_apps())
+            // The sign-in device (decision 0091): read from the store by its hash, then started.
+            .with_device(
+                config
+                    .sign_in
+                    .as_ref()
+                    .map(|d| ("sign-in".to_owned(), d.image.clone())),
+            );
         let mut own: BTreeSet<IpAddr> = config.own.iter().copied().collect();
         own.extend(config.system.map(|s| IpAddr::V6(*s.ip())));
         if !config.listen.ip().is_unspecified() {
@@ -456,14 +498,26 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
                 .map(|s| s.ip())
                 .filter(|ip| !ip.is_unspecified()),
         );
-        let clients = clients.map(|c| c.addressed(addressed));
+        let clients = clients.map(|c| c.addressed(addressed).granted(config.app_grant.clone()));
         let listen_port = config.listen.port();
+        let out_for_apps = config.out_for_apps();
         let forward = config.http_out.map(|listen| {
-            Forward::new(forward::Setup {
-                listen,
-                edge: config.http_edge,
-                rules: config.meeting.clone().into_iter().collect(),
-            })
+            Forward::new(
+                forward::Setup {
+                    listen,
+                    edge: config.http_edge,
+                    rules: config.meeting.clone().into_iter().collect(),
+                    // The sign-in device's tunnel after the owner's rules: the node's own (0091).
+                    out_rules: config
+                        .out_rules
+                        .iter()
+                        .chain(config.sign_in.as_ref().map(|d| &d.rule))
+                        .cloned()
+                        .collect(),
+                    apps: out_for_apps,
+                },
+                wall(),
+            )
         });
         let own_contact = match (config.system, config.outer) {
             (Some(system), Some(outer)) => Some(
@@ -480,7 +534,8 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         let meet = config.meet;
         let net = Net::new(id, config.net_transit)
             .between_sites(config.system, config.outer, config.contact)
-            .with_front(config.front, config.site.as_ref().map(|s| s.as_str()));
+            .with_front(config.front, config.site.as_ref().map(|s| s.as_str()))
+            .with_way_out(start_edge || meet);
         let mut host = Host {
             store,
             entropy,
@@ -490,12 +545,15 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
             state,
             objects,
             net,
-            apps: Apps::new(id),
+            apps: Apps::new(id).with_grant(config.app_grant.clone()),
             apphost,
             clients,
             ingress,
             forward,
             own_contact,
+            sign_in: config.sign_in.clone(),
+            sign_in_calls: BTreeMap::new(),
+            next_sign_in: 0,
             #[cfg(test)]
             journal: Vec::new(),
             links: BTreeMap::new(),
@@ -507,6 +565,7 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
             notices: VecDeque::new(),
             counters: [Counters::default(); CHANNELS.len()],
             stopped: false,
+            wall,
         };
         // The configured peers, then the contact at its system address (decision 0019): karyon
         // dials them at its start (`boot_dials`), so each counts as dialed from now.
@@ -529,7 +588,7 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
                 ("node", id.to_string()),
                 (
                     "stored",
-                    if stored.is_some() { "yes" } else { "no" }.to_owned(),
+                    if blob.is_some() { "yes" } else { "no" }.to_owned(),
                 ),
                 ("entries", entries.to_string()),
                 ("objects", held.to_string()),
@@ -566,7 +625,7 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
     }
 
     /// The node's secret key: karyon runs under it, and the transport proves it (decision D3).
-    pub fn secret_key(&self) -> &bramble_membership::SecretKey {
+    pub fn secret_key(&self) -> &bramble_keys::SecretKey {
         self.gossip.node().secret_key()
     }
 
@@ -699,8 +758,8 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
 
     /// A frame arrived from `peer`, on its session.
     ///
-    /// **Admission (decision D8).** A peer that is not a member, as gossip last told the
-    /// members, may speak only on gossip's channel, which for a non-member carries the join
+    /// **Admission (decision D8).** A peer that is not a member, as the access core says (asked
+    /// through gossip), may speak only on gossip's channel, which for a non-member carries the join
     /// exchange and nothing else (`bramble-gossip`, "Peers that are not members"): its frames
     /// on every other channel, resets of them included, are dropped here and counted
     /// (`refused` in `stats`), before any consumer sees them.
@@ -719,7 +778,8 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
             counters.received_frames += 1;
             counters.received_bytes += frame.len() as u64;
         }
-        let member = self.members.contains(&peer);
+        // Whether the peer is a member is the access core's to say.
+        let member = self.gossip.is_member(&peer);
         let requests = if channel == Channel::CONTROL {
             match Control::decode(payload) {
                 Some(Control::Reset(ch)) if member || ch == Channel::GOSSIP => {
@@ -778,6 +838,10 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         let first = words.first().copied().unwrap_or_default();
         if words == ["stats"] {
             self.stats(&mut out);
+            return out;
+        }
+        if first == "sign-in" {
+            self.sign_in_command(&words, &mut out);
             return out;
         }
         let now = self.now;
@@ -884,21 +948,20 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         Advert {
             node: self.id,
             port: self.lan_port,
-            mesh: self.gossip.node().grants().map(|g| g.mesh()),
+            mesh: self.gossip.mesh(),
         }
     }
 
     /// Adds the boxes heard that this node has a reason to link to as addresses to dial.
     fn lan_dial(&mut self) {
-        let node = self.gossip.node();
-        let mesh = node.grants().map(|g| g.mesh());
-        let rooted = node.grants().is_some_and(|g| g.owner().is_some());
+        let mesh = self.gossip.mesh();
+        // A box awaiting its owner's crossing dials the boxes of the mesh it awaits, as a box
+        // joining with an invite dials those of the invite's (decision 0081, section 4).
+        let joining = self.gossip.joining().or_else(|| self.gossip.awaiting());
         let links = &self.links;
         let to_dial = self
             .lan
-            .to_dial(mesh, rooted, node.joining(), &self.members, |n| {
-                links.contains_key(n)
-            });
+            .to_dial(mesh, joining, &self.members, |n| links.contains_key(n));
         for addr in to_dial {
             self.add_target(addr);
         }
@@ -921,6 +984,48 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         out
     }
 
+    /// The owner's `sign-in` command (decision 0091): the call it makes of the box's sign-in
+    /// device, or why not.
+    fn sign_in_command(&mut self, words: &[&str], out: &mut Vec<Effect>) {
+        let Some(device) = &self.sign_in else {
+            out.push(command_error(
+                "this box has no sign-in device: start it with brambled --sign-in".to_owned(),
+            ));
+            return;
+        };
+        let call = match crate::signin::command(words) {
+            Ok(call) => call,
+            Err(why) => {
+                out.push(command_error(why));
+                return;
+            }
+        };
+        self.next_sign_in = self.next_sign_in.wrapping_add(1);
+        let id = self.next_sign_in;
+        self.sign_in_calls.insert(id, call.clone());
+        out.push(Effect::SignIn {
+            id,
+            to: device.at(),
+            call,
+        });
+    }
+
+    /// The sign-in device answered [`Effect::SignIn`] `id`: its status and body, or why it did
+    /// not. The owner's reply line says it.
+    pub fn sign_in_answered(
+        &mut self,
+        now: Time,
+        id: u64,
+        answered: Result<(u16, Vec<u8>), String>,
+    ) -> Vec<Effect> {
+        self.advance(now);
+        let Some(call) = self.sign_in_calls.remove(&id) else {
+            return Vec::new();
+        };
+        let host = self.sign_in.as_ref().map_or("", |d| d.host.as_str());
+        vec![Effect::Print(crate::signin::reply(&call, host, answered))]
+    }
+
     /// The fabric answered [`Effect::ReplicaStart`] for the replica `name`.
     pub fn replica_started(
         &mut self,
@@ -929,6 +1034,16 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         result: Result<(), String>,
     ) -> Vec<Effect> {
         self.with_apphost(now, |a, cx| a.started(cx, name, result))
+    }
+
+    /// The fabric answered [`Effect::ImageSupply`] for the image `image`.
+    pub fn image_supplied(
+        &mut self,
+        now: Time,
+        image: &str,
+        result: Result<(), String>,
+    ) -> Vec<Effect> {
+        self.with_apphost(now, |a, cx| a.supplied(cx, image, result))
     }
 
     /// The fabric answered [`Effect::ReplicaPoll`]: the replicas it runs on this box, by name,
@@ -955,9 +1070,25 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         }
         let mut cx = apphost::Ctx::new(self.now, self.net.subnet());
         f(&mut self.apphost, &mut cx);
-        out.extend(std::mem::take(&mut cx.effects));
-        self.serve(replica_notes(cx.reports), &mut out);
+        let requests = self.apphost_requests(cx, &mut out);
+        self.serve(requests, &mut out);
         out
+    }
+
+    /// What the app host asked in `cx`: its effects, put in `out`; then, as requests to serve,
+    /// what became of replicas (told to the consumers) and its reads of the store.
+    fn apphost_requests(
+        &mut self,
+        cx: apphost::Ctx,
+        out: &mut Vec<Effect>,
+    ) -> Vec<(Channel, Request)> {
+        out.extend(cx.effects);
+        let mut requests = replica_notes(cx.reports);
+        let now = self.now;
+        for (token, op) in cx.reads {
+            requests.extend(tag(Channel::STORE, self.objects.client(now, token, op)));
+        }
+        requests
     }
 
     /// The layer 7 router accepted a connection from `remote`. Returns the node's name for it.
@@ -975,8 +1106,27 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
     /// own (decision 0067). Returns the node's name for it. A node whose out side is off, or
     /// that stopped, drops it at once.
     pub fn forward_accepted(&mut self, now: Time, remote: SocketAddr) -> (ClientId, Vec<Effect>) {
+        self.out_accepted(now, remote, forward::Listener::System)
+    }
+
+    /// The out side's listener for this box's apps accepted a connection from `remote`, a
+    /// replica's, it may be (decision 0075). As [`forward_accepted`](Self::forward_accepted).
+    pub fn forward_app_accepted(
+        &mut self,
+        now: Time,
+        remote: SocketAddr,
+    ) -> (ClientId, Vec<Effect>) {
+        self.out_accepted(now, remote, forward::Listener::Apps)
+    }
+
+    fn out_accepted(
+        &mut self,
+        now: Time,
+        remote: SocketAddr,
+        listener: forward::Listener,
+    ) -> (ClientId, Vec<Effect>) {
         let mut id = forward::FORWARD_BIT;
-        let out = self.with_forward(now, |f, cx| id = f.accepted(cx, remote));
+        let out = self.with_forward(now, |f, cx| id = f.accepted(cx, remote, listener));
         if id == forward::FORWARD_BIT {
             return (id, vec![Effect::ClientDrop { client: id }]);
         }
@@ -1061,7 +1211,14 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         if self.stopped {
             return out;
         }
-        let (at, contact) = (self.now, self.own_contact.clone());
+        let (at, contact, wall) = (self.now, self.own_contact.clone(), (self.wall)());
+        let subnet = self.net.subnet();
+        let takes_apps = self.forward.as_ref().is_some_and(Forward::takes_apps);
+        let keys = if takes_apps {
+            self.apphost.keys()
+        } else {
+            BTreeMap::new()
+        };
         let Host {
             forward,
             entropy,
@@ -1080,6 +1237,9 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
             random: &mut random,
             effects: Vec::new(),
             commands: Vec::new(),
+            wall,
+            subnet,
+            keys: &keys,
         };
         f(forward, &mut cx);
         let forward::Ctx {
@@ -1133,7 +1293,7 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
             return out;
         }
         let now = self.now;
-        let owner = self.gossip.node().grants().and_then(GrantSet::owner);
+        let owner = self.gossip.owner_key();
         let keys = self.apphost.keys();
         let Some(clients) = self.clients.as_mut() else {
             return out;
@@ -1154,8 +1314,8 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         for (token, op) in o.asks {
             requests.extend(tag(Channel::STORE, self.objects.client(now, token, op)));
         }
-        for (token, desire) in o.desires {
-            requests.extend(tag(Channel::APPS, self.apps.desire(now, token, desire)));
+        for (token, desire, by) in o.desires {
+            requests.extend(tag(Channel::APPS, self.apps.desire(now, token, desire, by)));
         }
         self.serve(requests, out);
     }
@@ -1508,7 +1668,7 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
                     out.push(Effect::Print(line));
                 }
                 Request::Tell(note) => {
-                    // The admission rule reads the members as the consumers hear them.
+                    // The LAN dials the members as the consumers hear them.
                     if let Note::Members(members) = &note {
                         self.members = members.iter().copied().collect();
                     }
@@ -1525,6 +1685,11 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
                         }
                     }
                 }
+                Request::Answer { token, answer } if AppHost::reads(token) => {
+                    let mut cx = apphost::Ctx::new(self.now, self.net.subnet());
+                    self.apphost.read(&mut cx, token, answer);
+                    queue.extend(self.apphost_requests(cx, out));
+                }
                 Request::Answer { token, answer } => {
                     let now = self.now;
                     if let Some(clients) = self.clients.as_mut() {
@@ -1537,7 +1702,6 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
                         }
                     }
                 }
-                Request::Fail(reason) => self.stop(reason, out),
                 Request::Program(plan) => out.push(Effect::ProgramRouter(plan)),
                 Request::Tunnel(op) => out.push(Effect::Tunnel(op)),
                 Request::ListTunnels => out.push(Effect::ListTunnels),
@@ -1556,14 +1720,12 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
                     let mut cx = apphost::Ctx::new(self.now, self.net.subnet());
                     self.apphost
                         .start(&mut cx, replica, &app, *template, (incarnation, secret));
-                    out.append(&mut cx.effects);
-                    queue.extend(replica_notes(cx.reports));
+                    queue.extend(self.apphost_requests(cx, out));
                 }
                 Request::StopReplica { replica } => {
                     let mut cx = apphost::Ctx::new(self.now, self.net.subnet());
                     self.apphost.stop(&mut cx, replica);
-                    out.append(&mut cx.effects);
-                    queue.extend(replica_notes(cx.reports));
+                    queue.extend(self.apphost_requests(cx, out));
                 }
                 Request::Store { .. } | Request::Forget(_) => {}
             }
@@ -1645,6 +1807,9 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
                 random: &mut random,
                 effects: Vec::new(),
                 commands: Vec::new(),
+                wall: 0,
+                subnet: None,
+                keys: &BTreeMap::new(),
             };
             forward.stop(&mut cx);
             out.extend(cx.effects);
@@ -1697,11 +1862,6 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         self.entropy.fill(&mut bytes);
         u64::from_be_bytes(bytes) % (span + 1)
     }
-}
-
-/// Where gossip's stored state lives in the store.
-fn gossip_key() -> Vec<u8> {
-    [gossip::PREFIX, gossip::STORED].concat()
 }
 
 fn tag(channel: Channel, requests: Vec<Request>) -> Vec<(Channel, Request)> {

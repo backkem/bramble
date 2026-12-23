@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::cmp::Ordering;
 use core::fmt;
 
-use bramble_membership::NodeId;
+use bramble_keys::NodeId;
 
 use crate::Error;
 use crate::codec::{ENTRY_HASH, KEY_HASH, Malformed, Reader, hash, put_u16};

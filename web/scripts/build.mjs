@@ -6,6 +6,9 @@
 //   inputs/imports.json            each component's import names
 //   inputs/wit/<key>.wit           each component's interface, as `wasm-tools component wit` prints it
 //   inputs/compositions/<key>.wac  the composition each composed file was made from
+//   inputs/admission/bramble-admission.wasm  the owner key's admission component (decision
+//                                  0081): the page's main thread runs it, never the run
+//   inputs/qr/bramble-qr-modules.wasm  a join code's QR code (decision 0090), likewise
 //   inputs/stage.json              each key's file name, and the wasmnet commit
 //   inputs/on-demand/              what the page fetches only when asked (the terminal: decision
 //                                  0039): <key>.wasm, .imports.json, .wit, .wac, and stage.json
@@ -39,6 +42,7 @@ import { fileURLToPath } from 'node:url';
 import { transpile } from 'codelib-web/transpile';
 
 import { linkSettings, pageHead, policy } from './policy.mjs';
+import { copyTranslator } from './translator.mjs';
 
 const web = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const out = join(web, 'dist');
@@ -142,9 +146,23 @@ signaller();
 
 const kitCli = join(dirname(require.resolve('codelib-web/package.json')), 'dist', 'cli.js');
 execFileSync(process.execPath, [kitCli, 'browser-files', '-o', join(out, 'codelib-web', 'dist')], { encoding: 'utf8' });
+// The translator's modules (decision 0071), for a tab asked to run an image it was not built with.
+let translator;
+try {
+  translator = copyTranslator(join(out, 'tx'), import.meta.url);
+} catch (err) {
+  console.error(`build: the translator: ${err.message}`);
+  process.exit(2);
+}
+console.log(`  translator: ${translator.files.length} files, ${(translator.bytes / 1e6).toFixed(2)} MB in tx/, from ${translator.packages.join(', ')}; on demand`);
 
 cpSync(simulator, join(out, 'simulator.wasm'));
-const assets = { simulator: { file: 'simulator.wasm', bytes: statSync(simulator).size }, components: {} };
+const assets = {
+  simulator: { file: 'simulator.wasm', bytes: statSync(simulator).size },
+  components: {},
+  // Fetched only by a tab whose node is asked to run an image by its hash (decision 0071).
+  translator: { onDemand: true, worker: 'translator.js', dir: 'tx', bytes: translator.bytes, files: translator.files, kit: translator.versions.kit, jco: translator.versions.jco },
+};
 
 /** Transpiles one component with the kit into dist/components/<key>/, its core modules into dist/cores/; answers its assets entry. */
 async function pack(key, wasm, importNames) {
@@ -175,6 +193,24 @@ async function pack(key, wasm, importNames) {
   };
 }
 for (const key of KEYS) assets.components[key] = await pack(key, join(inputs, 'components', `${key}.wasm`), imports[key]);
+// The owner key's admission component (decision 0081, "The page"), as `xtask web` staged it: the
+// page's main thread instantiates it beside the owner key; it is never handed to the run. It
+// imports nothing.
+const ADMISSION = 'bramble-admission';
+const admissionWasm = join(inputs, 'admission', `${ADMISSION}.wasm`);
+if (!existsSync(admissionWasm)) {
+  console.error(`build: missing ${relative(web, admissionWasm)}: run \`cargo run -p xtask -- web\` first`);
+  process.exit(2);
+}
+assets.admission = await pack(ADMISSION, admissionWasm, []);
+// A join code's QR code (decision 0090): the same kind of component, for the "Add a phone" dialog.
+const QR = 'bramble-qr-modules';
+const qrWasm = join(inputs, 'qr', `${QR}.wasm`);
+if (!existsSync(qrWasm)) {
+  console.error(`build: missing ${relative(web, qrWasm)}: run \`cargo run -p xtask -- web\` first`);
+  process.exit(2);
+}
+assets.qr = await pack(QR, qrWasm, []);
 // The components the page fetches only when a visitor asks for them (the terminal: decision
 // 0039), as `xtask web` staged them in inputs/on-demand/: transpiled the same way, listed apart,
 // and not loaded at start.
@@ -205,6 +241,11 @@ assets.machine = {
     return { key, file, path: `files/${file}`, bytes: statSync(wasm).size, sha256: sha256(wasm), wit: `wit/${key}.wit`, wac, cores: assets.components[key].coreModules.map((c) => c.path), patches: assets.components[key].patches };
   }),
 };
+// The admission component, loaded at start.
+cpSync(admissionWasm, join(out, 'files', `${ADMISSION}.wasm`));
+assets.machine.files.push({ key: ADMISSION, file: `${ADMISSION}.wasm`, path: `files/${ADMISSION}.wasm`, bytes: statSync(admissionWasm).size, sha256: sha256(admissionWasm), wit: `wit/${ADMISSION}.wit`, wac: null, cores: assets.admission.coreModules.map((c) => c.path), patches: assets.admission.patches });
+cpSync(qrWasm, join(out, 'files', `${QR}.wasm`));
+assets.machine.files.push({ key: QR, file: `${QR}.wasm`, path: `files/${QR}.wasm`, bytes: statSync(qrWasm).size, sha256: sha256(qrWasm), wit: `wit/${QR}.wit`, wac: null, cores: assets.qr.coreModules.map((c) => c.path), patches: assets.qr.patches });
 // The on-demand files too: the Components list each once the page has loaded it.
 assets.machine.wasmshim = demand.wasmshim;
 for (const key of DEMAND) {

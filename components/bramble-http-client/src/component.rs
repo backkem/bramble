@@ -91,12 +91,31 @@ impl Seal for Sealed {
     }
 }
 
+/// A TCP connection to `host` (a name, or an address, an IPv6 one in brackets) at `port`: each of
+/// its addresses in turn until one answers.
+async fn connect(host: &str, port: u16) -> Result<Conn, ErrorCode> {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let mut last = ErrorCode::DestinationNotFound;
+    for address in addresses(bare).await? {
+        match Conn::connect(SocketAddr::new(address, port)).await {
+            Ok(c) => return Ok(c),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
 /// To the server itself: each of its addresses in turn until one answers, then TLS if the
-/// scheme says so, its name the URL's host.
+/// scheme says so, its name the URL's host. A tunnel (decision 0091) the same, without TLS: the
+/// device's own is inside it.
 struct Direct;
 
 impl Way for Direct {
     const FORM: Form = Form::Origin;
+
+    async fn tunnel(host: String, port: u16) -> Option<Result<Conn, ErrorCode>> {
+        Some(connect(&host, port).await)
+    }
 
     async fn open(target: &Target) -> Result<Conn, ErrorCode> {
         let host: String = target.host();
@@ -104,18 +123,7 @@ impl Way for Direct {
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_string();
-        let mut last = ErrorCode::DestinationNotFound;
-        let mut conn = None;
-        for address in addresses(&bare).await? {
-            match Conn::connect(SocketAddr::new(address, target.port())).await {
-                Ok(c) => {
-                    conn = Some(c);
-                    break;
-                }
-                Err(e) => last = e,
-            }
-        }
-        let conn = conn.ok_or(last)?;
+        let conn = connect(&host, target.port()).await?;
         match target.scheme {
             Scheme::Https => {
                 let tls = Tls::new(client_config()?, &bare).map_err(tls_error)?;

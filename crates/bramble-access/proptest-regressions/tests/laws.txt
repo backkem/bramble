@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 9f571657026153c0ed9beff60d6977cc7cf315960daceccd5cc5bfd6d1e48046 # shrinks to grants = [(139, 0, 0, (0, 0), Drawn { via: None, methods: None, until: None, not_before: None, rate: None, body: None, wait: None, field: false, toward: None, image: None, replicas: None, count: None, fresh: None }), (139, 10, 44, (8, 0), Drawn { via: None, methods: None, until: None, not_before: None, rate: None, body: None, wait: None, field: false, toward: None, image: None, replicas: None, count: None, fresh: None })], c = 1, draw = (8, 2, None, None, None, None, None, 0), history = []

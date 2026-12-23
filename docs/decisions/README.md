@@ -40,9 +40,13 @@ The records were written in the development tree, which holds more than the publ
 Some numbers are missing. 0040, 0049 and 0050 were never taken. These records are written and
 not published yet: 0045 and 0048 (Claude Code on the laptop, and from a prompt to a running app),
 which their author reads once more first; and 0055 (living on it), a plan of which nothing is
-built. Records and glossary rows that cite them say what is proposed or kept there, not what this
-tree does. 0059 (a mesh rooted in an owner key) is accepted and built: the bytes it defines with
-0052 (who may write), its simulator half after it, and the page's half in 0064.
+built; and 0083 and 0084 (a voice in a component, a call and its operator), the calling work,
+parked for a later release with its crate; and 0079 (a sign-in device), which built the one
+device that runs a provider's own command-line tool and is kept with it, apart from this tree:
+0091 states its general parts under its section numbers. Records and glossary rows that cite them
+say what is proposed or kept there, not what this tree does. 0059 (a mesh rooted in an owner key) is
+accepted and built: the bytes it defines with 0052 (who may write), its simulator half after it,
+and the page's half in 0064.
 
 Who speaks in the records: "the owner" is the project's author. The work is done by pairs of
 agents, a builder that designs and writes and a tester that runs builds and checks, and an

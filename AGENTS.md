@@ -2,7 +2,9 @@
 
 Rules for anyone changing this tree, AI coding agents included. The repository is public, so
 everything in a commit, pull request or comment is public too. `README.md` says what Bramble is;
-`docs/glossary.md` is the vocabulary; `docs/decisions/` records why things are as they are.
+`docs/glossary.md` is the vocabulary; `docs/decisions/` records why things are as they are;
+`spec/` is the access model and its seam, normative: where a part moved onto it and `spec/`
+differ, a decision record says which is wrong.
 
 ## Commits and pull requests
 
@@ -44,11 +46,49 @@ this is where it should go. Hard rule 1 is its first line made strict.
   fixed core only) or started through the fabric's hooks on the host's one engine, as a replica
   is.
 
+## Access is decided in one place
+
+The owner's rule, held as strictly as a hard rule. `spec/` says what the model is and where its
+seam lies. A part built before the rule and not yet moved onto it says so in its docs. Nothing
+new is built the old way.
+
+- **One crate decides who may do what**: the access core, sans-IO. The model (principals,
+  scopes, resources, actions, grants, contexts), every record's bytes, the checking of every
+  credential, grant and delegation, their resolution, and the one evaluator are there and
+  nowhere else. Secrets are under it as everything else is.
+- **Every other part of the stack is an enforcement point, and holds no rule.** It offers a
+  hook where a thing is asked for. At the hook it says what arrived (the bytes that claim who
+  is asking, the action, the resource), gets the core's answer, and carries it out: lets the
+  thing through, or refuses in the core's words and writes the core's line.
+- **Never outside the core:** a comparison of a principal, a key, a name, a prefix, an address,
+  a hash or a role that decides access; a permission type, an allow-list or a rule format of a
+  part's own; reading or checking a credential, a token, a signature of the model or a grant; a
+  default of a part's own ("no rule, so yes"); an answer kept longer than the answer says; the
+  wording of a refusal.
+- **A protocol's own way of saying who asks** (S3's signature, a token on a request, a key
+  proven on a link, the port a device is plugged into) is an adapter: it hands the core what
+  arrived, in the form `spec/` gives, and decides nothing.
+- **A new thing to guard is a resource kind and an action stated to the core**, not a check in
+  the part that holds the thing.
+- **Take what exists.** Where a published standard fits (an IETF RFC, OAuth), the bytes and the
+  exchange are the standard's and `spec/` names it with its section; a form of our own needs
+  its reason there.
+- **In review, a decision about access made outside the core is a defect**, whatever it saves,
+  and so is a second copy of one made inside it.
+
+**The rule's own check** is a test, `cargo test -p xtask --test access_rule` (in `cargo test
+--workspace`; `spec/enforcement.md`, section 7). It reads the crate graph and the sources and must
+find exactly what its ledger, `xtask/tests/access_rule/ledger.txt`, lists: each place outside the
+core that still decides, with the rung that moves it. A finding the ledger lacks is a new decision
+outside the core: ask the core instead, never add a line to pass. A line the tree lacks is a place
+that moved: delete it (or write the marks left) in the same commit. The ledger only shrinks. What
+a scan of tokens cannot see (a decision in plain code over plain values) stays a reviewer's.
+
 ## Package quality
 
 Every crate is written to be read by a stranger.
 
-- **One subject per crate**, named for the subject (`bramble-membership`, not `bramble-core`). A
+- **One subject per crate**, named for the subject (`bramble-gossip`, not `bramble-core`). A
   crate's docs open with what it is for, in one sentence.
 - **Apps apart from the system, by name and place.** System and core crates and components are
   `bramble-<subject>` under `crates/` and `components/`; an app is `bramble-app-<name>` under
@@ -90,12 +130,16 @@ wasm, at the versions the wasmnet revision uses:
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 # Each component, for its own target:
-for p in bramble-node bramble-client bramble-fabric bramble-front bramble-mdns bramble-disk \
+for p in bramble-node bramble-client bramble-fabric bramble-front bramble-localhost bramble-mdns bramble-disk \
          bramble-meeting bramble-http-out bramble-http-edge bramble-meeting-probe bramble-meeting-relay \
          bramble-http-exports bramble-http-client bramble-http-fetch bramble-way-out-probe bramble-peers \
          bramble-app-pages bramble-app-noticeboard bramble-terminal karyon-wasi; do
   cargo clippy --target wasm32-wasip2 -p $p --all-targets -- -D warnings
 done
+# The admission component (decision 0081) and the QR component (decision 0090) are built for
+# wasm32-unknown-unknown, where std imports nothing:
+cargo clippy --target wasm32-unknown-unknown -p bramble-admission --lib -- -D warnings
+cargo clippy --target wasm32-unknown-unknown -p bramble-qr-modules --lib -- -D warnings
 # wasmnet's netstack, switch and router, built from the pinned wasmnet revision; our
 # components; the composed nodes (compositions/*.wac); all validated. The terminal's root
 # filesystem is packed by wasmshim's packer from its recipe, its two programs downloaded over
@@ -103,36 +147,71 @@ done
 # target/components/. The first run builds wasmnet's components (a few minutes).
 cargo run -p xtask -- build
 # Includes `brambled`'s checks (`crates/brambled`, decision 0053), which start native processes
-# on the loopback address with the composed node from target/components/: boxes that claim and
-# join, one refused, one killed and seen `down`, one stopped with `host quit` and seen `down` at
+# on the loopback address with the composed node from target/components/: boxes entered by the
+# owner's admission and joined, one refused, one killed and seen `down`, one stopped with `host quit` and seen `down` at
 # once with its copy taken (decision 0063), one back from its files, one moved by a copy of
 # its directory, files damaged on purpose, `ctl` (a box entering a mesh rooted at an owner key
 # through it, decision 0059; two boxes entering one mesh from one key file by `ctl enter`, the
-# key in nothing they wrote, decision 0064), and three boxes given no address that find each
-# other by a hello on loopback multicast and by mDNS (decision 0054), and three boxes each with
-# its app space (decision 0057): Pages applied through one box's console runs on two, one is
-# killed and the third stands in (about 2.5 min); what a release relies on (decision 0066:
-# `key new`, `--version`, components checked against their manifest, a changed one refused);
+# key in nothing they wrote, decision 0064), a removal by the owner's `ctl remove` and a box's
+# `ctl leave --for-good` (decision 0081, section 6), the crossing of four boxes of membership
+# version 2 by one `ctl cross`, its failures, and their secret and lease used after it (decision
+# 0081, section 4, `tests/cross.rs`, `tests/cross_used.rs`), and three boxes given no address
+# that find each other by a hello on loopback multicast and by mDNS (decision 0054), and
+# three boxes each with its app space (decision 0057): Pages applied through one box's console
+# runs on two, one is killed and the third stands in (about 2.5 min); what a release relies on
+# (decision 0066:
+# `key new`, `--version`, components checked against their manifest, a changed one refused;
+# the owner's image, decision 0070: `ctl image` putting Pages by its hash into two boxes' store
+# and applying it, served through `host visit`; the same file again writing nothing; a wrong file
+# under a stated name refused in words; the owner's put, decision 0073: `ctl put` of one file,
+# and of ones of 1.5 and 40 MiB, safe, read back by a visitor, refused in words and by the store;
+# both tools signing their one request themselves, the key in nothing a relay between tool and
+# box carried, decision 0072);
 # boxes that meet (decision 0067: `--meet` at a relay on the loopback address over TLS with a
 # made-up authority: two boxes of one key entered by `ctl enter` link over the host's UDP and
 # read across a value put on one; with `--stun` one offers the address a STUN responder on the
 # loopback address saw, one whose server never answers links all the same and says so; a box of
 # another key never meets them; a box that cannot make
-# one of its own devices stops, saying which; every check fails at a box's first `infra-failed`);
+# one of its own devices stops, saying which; a box with no key joins by a code, decision 0090:
+# a box of the owner's key keeps the room as the page does, `ctl join` adds a box, and a box in a
+# mesh, a used code, a closed room, a No, another owner's answer and two phones at one code are
+# each refused in words; every check fails at a box's first `infra-failed`);
 # a box's way out (decision 0067: `--way-out loopback`, a TLS responder on the loopback address
 # with a made-up authority added by `--roots`, a request and a WebSocket through the node's one
 # rule, one no rule names refused, a UDP echo and the uplink's STUN answer from one socket; an
 # empty grant that lets nothing leave; `502` without a way out; with the cargo feature `probe`,
-# which a release does not build: the two commands after this);
-# `bramble-box`'s laws and vectors; and `bramble-disk`'s laws.
+# which a release does not build: the two commands after this); one key at the way out (decision
+# 0074, the same feature: a made-up key put by `ctl secret` from a file and from standard input,
+# put on what `--allow` names by the edge device and on nothing else, changed while the box runs,
+# removed, over the cap, under `--way-out none`; on Unix a key file and a secret others can read
+# refused; no eight characters of a key in a line, a file, the compile cache or the command line);
+# a box's own token (decision 0078, the same feature: its federation key made by `ctl lease`, the
+# issuer given what `ctl jwks` prints, a token asked with its assertion at a stand-in of the
+# provider's token endpoint over TLS on the loopback address and put on, a revoked one replaced by
+# one resend, the lease removed and refused in words; no eight characters of the key or a token
+# in a line or a file but the lease's); `--sign-in` refused without `--sign-in-host` (decision
+# 0091: no host is assumed);
+# `--grant` (decision 0077, a shortcut: `tests/grant.rs`): refused for a malformed field, given
+# twice, or covering an app an `--allow` rule names, and a box started with one saying so; and
+# `ctl made` (section 5) on two boxes given it: the names under its prefix listed with their
+# state and bytes and removed by the tool's own signed requests, the owner's app and the agent's
+# own place left, a covering prefix and (Unix) a key others can read refused, the key in nothing;
+# a box started twice with one compile cache that compiles nothing the second time, one given a
+# cache it cannot make that runs without and says so, and `--compile-cache off` (decision 0069);
+# `bramble-box`'s laws and vectors; `bramble-disk`'s laws; and the access rule's own check against
+# its ledger (`xtask/tests/access_rule`, section 7 of `spec/enforcement.md`). The checks' boxes
+# keep what they compile in target/compile-cache/ (`BRAMBLE_COMPILE_CACHE` names another
+# directory, or `off`).
 cargo test --workspace
 cargo clippy -p brambled --features probe --all-targets -- -D warnings
-cargo test -p brambled --features probe --test way_out
+cargo test -p brambled --features probe --test way_out --test one_key --test lease --test cross_used
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 # The protocol crates and the components also run their tests as wasm, inside wasmtime:
-for p in bramble-membership bramble-owner bramble-door bramble-access bramble-gossip bramble-state bramble-store bramble-apps \
-         bramble-facts bramble-appnet bramble-fabric bramble-front bramble-mdns bramble-disk \
-         bramble-http-wire bramble-meeting bramble-http-out bramble-http-edge \
+for p in bramble-keys bramble-owner bramble-qr bramble-admission bramble-door bramble-access bramble-sigv4 bramble-gossip bramble-state bramble-store bramble-apps \
+         bramble-facts bramble-appnet bramble-fabric bramble-front bramble-localhost bramble-mdns bramble-disk \
+         bramble-http-wire bramble-out-rules bramble-federation bramble-sign-in-lease bramble-provider-standin \
+         bramble-meeting \
+         bramble-http-out bramble-http-edge bramble-http-exports \
          bramble-meeting-probe bramble-meeting-relay bramble-http-client bramble-way-out-probe \
          bramble-peers bramble-webrtc bramble-node bramble-client bramble-app-pages bramble-app-noticeboard \
          bramble-terminal karyon-wasi; do
@@ -165,7 +244,8 @@ pnpm run test:passkey
 # A tab that meets through its own node (decision 0067, section 13.4), its own command and its
 # own build, behind the switch: its meeting device and HTTP edge device started by its node, the
 # page serving their fetch, WebSocket and peers; two tabs of one key through the loopback relay:
-# one mesh, notes both ways, the replication mark and the close rules, a wrong clock said in words.
+# one mesh, notes both ways, the replication mark and the close rules, a wrong clock said in words,
+# against a relay that asks proof of work as the published one does.
 # The published page is this build (pages.yml): on it run as well pnpm test, test:tabs and
 # test:passkey. Build again without the two variables afterwards.
 BRAMBLE_MEETING=device BRAMBLE_RELAY=http://127.0.0.1:47843 pnpm run build \
@@ -177,12 +257,29 @@ BRAMBLE_MEETING=device BRAMBLE_RELAY=http://127.0.0.1:47843 pnpm run build \
 # stopped and the tab starved; a box of another key never linked; the other order (a tab makes
 # and downloads its key and keeps the door, a box started with `--way-out any,loopback` and
 # entered with that file calls); a box granted a LAN that is not this machine's says why it
-# cannot link and runs on.
+# cannot link and runs on; given `BRAMBLED_V2` and `BRAMBLE_COMPONENTS_V2` (a release of
+# membership version 2), a box of it links to a tab of its key, is never a member, and the
+# tab's dialog says so (decision 0081).
 pnpm run test:meeting-box
+# A phone joins by a code (decision 0090), on the same build: boxes with no key started with
+# `--meet` at the loopback relay's TLS front; the tab makes a code in "Add a phone", a box takes it
+# by `brambled ctl <dir> join -`, the tab asks with the short code alone and the box shows the same;
+# added, entered, one mesh. Refused in words: the used code, a code whose dialog closed, a second
+# caller, a No, a damaged code, a box in a mesh already. No byte of the owner secret or the root in
+# the relay's traffic, a line or a file but the root's own. Screenshots at a phone's width.
+pnpm run test:join
+# A tab runs an app's image it was not built with (decision 0071), on the same build, after
+# `cargo run -p xtask -- build` (Pages from target/components): the owner's image put through box
+# 0, a Deployment by its hash, the node's supply translated in the tab, a replica serving a
+# visitor; the translator missing, a replica failed in the node's words and the tab running on;
+# wrong bytes under a name refused by the store; the tab's translation equal to the build's, byte
+# for byte.
+pnpm run test:images
 ```
 
-The `ci` workflow runs all of these but `test:tabs`, `test:signaller` and `test:passkey`, which
-are run by hand when the page's link or its key change; `test:passkey` holds the check that the
+The `ci` workflow runs all of these but `test:tabs`, `test:signaller`, `test:passkey` and
+`test:images`, which are run by hand when the page's link, its key or what runs an image change
+(`test:images` needs the components' build); `test:passkey` holds the check that the
 key is never shown on the page. The `pages` workflow, which publishes the page, runs `pnpm test`
 only before it does.
 
@@ -190,8 +287,7 @@ only before it does.
 installers (`install.sh`, `install.ps1`) or `.github/workflows/release.yml` change. The `release`
 workflow does it all on a tag, for five targets each on its own platform, and on a manual run,
 which releases nothing: run it by hand from the Actions tab before tagging. Locally, in a Linux
-environment with `musl-tools` (for `musl-gcc`), `python3` and `dash`, and `wasm-tools` and `wac`
-as above:
+environment with `musl-tools` (for `musl-gcc`), `wasm-tools` and `wac` as above:
 
 ```sh
 # Builds with `xtask build --without-image` (no terminal image, nothing fetched but crates),
@@ -204,18 +300,18 @@ done
 # The first five minutes against an archive, unpacked: three boxes, one mesh, a value read across.
 (mkdir -p dist/five && cd dist/five && tar -xzf ../out/brambled-v0.0.1-test.1-x86_64-unknown-linux-musl.tar.gz \
   && sh ../../crates/brambled/release/first-five.sh brambled-v0.0.1-test.1-x86_64-unknown-linux-musl run)
-# install.sh against the two releases served on loopback: installed through a pipe, updated, a
-# wrong checksum, an archive of another shape, an unknown platform and an unreadable API refused
-# in words, half the script doing nothing.
-sh crates/brambled/release/check-install.sh install.sh dist/out v0.0.1-test.1 v0.0.1-test.2 dist/inst
+# The app kit of the same build (decision 0068).
+sh crates/brambled/release/pack.sh kit v0.0.1-test.1 target/components dist/components dist/out
 shellcheck install.sh crates/brambled/release/*.sh
 ```
 
-On Windows, `install.ps1` against two archives laid out as local files (a `.zip` of
-`brambled-<tag>-x86_64-pc-windows-msvc/` with `brambled.exe` built with the release's three
-variables, `components/` and its manifest, and a `.sha256` beside it), into a directory of its own
-(nothing installed elsewhere, no `Path` changed):
-`powershell -ExecutionPolicy Bypass -File crates\brambled\release\check-install.ps1 -Script install.ps1 -Archives <dir> -One <tag 1> -Two <tag 2> -Work <dir>`.
+`cargo test --release -p bramble-access --lib -- --ignored --nocapture measure_resolution`
+measures what inserting and resolving the access core's records costs at 1,000, 10,000 and
+100,000 records (an insert and a taking back on the heads and concurrent with the last 100, and
+the whole resolve from nothing), and the bytes that bring a new box in step, not a check (about
+20 s; `BRAMBLE_MEASURE_N=<n>` measures one size alone, to read its memory, and
+`BRAMBLE_MEASURE_SECS=<s>` stops making a set after that long, 900 by default, and says where; the
+same under wasmtime with the runner above).
 
 The seeded simulator, the scenario tests on wasmnet and the measures that the decision records
 cite are kept in the development tree and are not part of these checks yet

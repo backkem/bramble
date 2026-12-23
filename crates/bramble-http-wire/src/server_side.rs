@@ -34,6 +34,15 @@ pub enum RequestTarget {
     Absolute(Target),
     /// The origin form, a path from its `/` with its query: a request for the server itself.
     Origin(String),
+    /// The authority form of a `CONNECT` (RFC 9110, section 9.3.6), read only by
+    /// [`request_or_tunnel`]: a tunnel to this host (in lower case; an IPv6 address in brackets)
+    /// and port.
+    Tunnel {
+        /// The host, in lower case.
+        host: String,
+        /// The port.
+        port: u16,
+    },
 }
 
 /// A request's head, as a server reads it.
@@ -138,6 +147,42 @@ impl Request {
             .cloned()
             .collect()
     }
+
+    /// The head to pass on in this one's place, for the next hop to answer once and close its
+    /// connection: every field end to end as it came, `Host` and what frames the body among them
+    /// (whatever `Connection` says of those); the ones that belong to one connection left out;
+    /// `Connection: close`. A WebSocket's handshake asks for its upgrade instead; any other
+    /// upgrade is left out, which its client must allow for (RFC 9110, section 7.8). `None` for a
+    /// target not in origin form.
+    pub fn relayed(&self) -> Option<Vec<u8>> {
+        const HOP: [&str; 5] = [
+            "connection",
+            "keep-alive",
+            "proxy-connection",
+            "te",
+            "upgrade",
+        ];
+        const KEPT: [&str; 3] = ["host", "content-length", "transfer-encoding"];
+        let RequestTarget::Origin(target) = &self.target else {
+            return None;
+        };
+        let mut out = format!("{} {target} HTTP/1.1\r\n", self.method).into_bytes();
+        for (name, value) in &self.fields {
+            let is = |list: &[&str]| list.iter().any(|n| name.eq_ignore_ascii_case(n));
+            if is(&HOP) || (!is(&KEPT) && self.has_token("connection", name)) {
+                continue;
+            }
+            crate::push_field(&mut out, name, value);
+        }
+        if self.websocket_key().is_some() {
+            crate::push_field(&mut out, "Connection", b"Upgrade");
+            crate::push_field(&mut out, "Upgrade", b"websocket");
+        } else {
+            crate::push_field(&mut out, "Connection", b"close");
+        }
+        out.extend_from_slice(b"\r\n");
+        Some(out)
+    }
 }
 
 /// Reads the request head at the start of `buf`: `Ok(None)` while more is needed; once whole,
@@ -145,6 +190,79 @@ impl Request {
 /// [`bounds::HEAD`] and [`bounds::FIELDS`] (`400`) and [`bounds::REQUEST_BODY`] (`413`); a request
 /// that is `CONNECT` or has a transfer coding is `501`.
 pub fn request(buf: &[u8]) -> Result<Option<(Request, usize)>, Refusal> {
+    request_within(buf, bounds::REQUEST_BODY)
+}
+
+/// [`request`] held to a body bound of the caller's, `max` (at most [`bounds::LARGE_BODY`]): for a
+/// server only the node's traffic reaches (decision 0075), or one that reads the body bound from
+/// a rule once it knows the requester.
+pub fn request_within(buf: &[u8], max: usize) -> Result<Option<(Request, usize)>, Refusal> {
+    read_request(buf, max, false)
+}
+
+/// [`request_within`] that also reads a `CONNECT` (decision 0091): its target in authority form,
+/// `host:port`, as [`RequestTarget::Tunnel`], the name in lower case; with no body (`400` for a
+/// `Content-Length` other than 0). For a server that relays tunnels, the node's out side and the
+/// HTTP edge device. Any other target of a `CONNECT` is `400`.
+pub fn request_or_tunnel(buf: &[u8], max: usize) -> Result<Option<(Request, usize)>, Refusal> {
+    read_request(buf, max, true)
+}
+
+/// A `CONNECT`'s authority: a host name (any case: read in lower case), an IPv4 address or an
+/// IPv6 address in brackets, then `:` and a port from 1 to 65535 with no leading zero.
+fn tunnel_target(target: &str) -> Option<RequestTarget> {
+    let (host, port) = target.rsplit_once(':')?;
+    let port = match port.parse::<u16>() {
+        Ok(n) if n != 0 && format!("{n}") == port => n,
+        _ => return None,
+    };
+    let host = host.to_ascii_lowercase();
+    let ok = if let Some(inner) = host.strip_prefix('[') {
+        let inner = inner.strip_suffix(']')?;
+        inner
+            .parse::<core::net::Ipv6Addr>()
+            .is_ok_and(|a| format!("{a}") == inner)
+    } else {
+        !host.is_empty()
+            && host.len() <= 253
+            && host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            })
+    };
+    ok.then_some(RequestTarget::Tunnel { host, port })
+}
+
+fn read_request(
+    buf: &[u8],
+    max: usize,
+    tunnels: bool,
+) -> Result<Option<(Request, usize)>, Refusal> {
+    let Some((mut request, taken)) = read_head(buf, tunnels)? else {
+        return Ok(None);
+    };
+    if request.values("transfer-encoding").next().is_some() {
+        return Err(refuse(501, "a transfer coding"));
+    }
+    let length = content_length(&request)?.unwrap_or(0);
+    if matches!(request.target, RequestTarget::Tunnel { .. }) && length != 0 {
+        return Err(refuse(400, "a CONNECT with a body"));
+    }
+    if length > max.min(bounds::LARGE_BODY) as u64 {
+        return Err(refuse(413, "a body too large"));
+    }
+    // At most bounds::LARGE_BODY: it fits.
+    request.length = length as usize;
+    Ok(Some((request, taken)))
+}
+
+/// A head read, its body's framing not looked at (`length` is 0).
+fn read_head(buf: &[u8], tunnels: bool) -> Result<Option<(Request, usize)>, Refusal> {
     let Some(end) = find(buf, b"\r\n\r\n") else {
         if buf.len() > bounds::HEAD {
             return Err(refuse(400, "a head too large"));
@@ -170,10 +288,16 @@ pub fn request(buf: &[u8]) -> Result<Option<(Request, usize)>, Refusal> {
     if !is_token(method) {
         return Err(refuse(400, "a method that is not a token"));
     }
-    if method.eq_ignore_ascii_case("CONNECT") {
+    let connect = method.eq_ignore_ascii_case("CONNECT");
+    if connect && !tunnels {
         return Err(refuse(501, "CONNECT"));
     }
-    let target = if target.starts_with('/') {
+    let target = if connect {
+        if method != "CONNECT" {
+            return Err(refuse(400, "a CONNECT not in upper case"));
+        }
+        tunnel_target(target).ok_or(refuse(400, "a CONNECT to no host and port"))?
+    } else if target.starts_with('/') {
         if !target.bytes().all(|b| b.is_ascii_graphic() && b != b'#') {
             return Err(refuse(400, "a bad target"));
         }
@@ -185,15 +309,17 @@ pub fn request(buf: &[u8]) -> Result<Option<(Request, usize)>, Refusal> {
         None => refuse(400, "too many fields"),
         Some(why) => refuse(400, why),
     })?;
-    let mut request = Request {
+    let request = Request {
         method: method.to_owned(),
         target,
         fields,
         length: 0,
     };
-    if request.values("transfer-encoding").next().is_some() {
-        return Err(refuse(501, "a transfer coding"));
-    }
+    Ok(Some((request, end + 4)))
+}
+
+/// What a request's `Content-Length` fields say, if it has any: one number.
+fn content_length(request: &Request) -> Result<Option<u64>, Refusal> {
     let mut length: Option<u64> = None;
     for v in request.values("content-length") {
         for part in v.split(|b| *b == b',') {
@@ -208,13 +334,22 @@ pub fn request(buf: &[u8]) -> Result<Option<(Request, usize)>, Refusal> {
             length = Some(n);
         }
     }
-    let length = length.unwrap_or(0);
-    if length > bounds::REQUEST_BODY as u64 {
-        return Err(refuse(413, "a body too large"));
+    Ok(length)
+}
+
+/// Reads the head of a request that is passed on, its body unread: [`request`]'s bounds on the
+/// head, none on the body, which may be of any length and in chunks. Its `length` stays 0. A body
+/// framed twice over (a transfer coding and a `Content-Length`, or two lengths) is `400`: whoever
+/// reads it next could take the other one (RFC 9112, section 11.2).
+pub fn request_to_relay(buf: &[u8]) -> Result<Option<(Request, usize)>, Refusal> {
+    let Some((request, taken)) = read_head(buf, false)? else {
+        return Ok(None);
+    };
+    let length = content_length(&request)?;
+    if length.is_some() && request.values("transfer-encoding").next().is_some() {
+        return Err(refuse(400, "a length and a transfer coding"));
     }
-    // At most bounds::REQUEST_BODY: it fits.
-    request.length = length as usize;
-    Ok(Some((request, end + 4)))
+    Ok(Some((request, taken)))
 }
 
 /// The reason phrase of a status this tree answers with; empty for others (RFC 9112 allows it).
@@ -231,6 +366,7 @@ fn reason(status: u16) -> &'static str {
         405 => "Method Not Allowed",
         408 => "Request Timeout",
         413 => "Content Too Large",
+        421 => "Misdirected Request",
         500 => "Internal Server Error",
         501 => "Not Implemented",
         502 => "Bad Gateway",

@@ -18,7 +18,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use bramble_http_wire::{Message, Received, Receiver};
-use common::{BOOT, Host, STEP, field, fresh};
+use common::{BOOT, Host, STEP, booted_id, enter, field, fresh};
 use rustls::pki_types::pem::PemObject as _;
 use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use rustls::{ServerConfig, ServerConnection, StreamOwned};
@@ -207,14 +207,14 @@ impl Drop for Echo {
     }
 }
 
-/// A box with `extra` arguments, claimed, its probe made with `settings` once its router and
+/// A box with `extra` arguments, entered by the owner's admission, its probe made with `settings` once its router and
 /// (with a way out) its edge device are up; returns it once the probe is done.
 fn probe(name: &str, extra: &[&str], way_out: bool, settings: &str) -> Host {
     let dir = fresh(name).join("box");
     let mut b = Host::start(1, &dir, 0, &[], extra);
     b.expect(BOOT, "host ready", |l| l.starts_with("host ready"));
-    b.send("claim");
-    b.expect(STEP, "claimed", |l| l.starts_with("reply command=claim"));
+    let id = booted_id(&mut b);
+    enter(&mut b, &id);
     if way_out {
         b.expect(STEP, "the edge device", |l| {
             l.starts_with("host x0 edge-listening")
@@ -251,10 +251,10 @@ fn a_box_with_a_way_out_reaches_tls_on_loopback_through_its_node_and_its_uplink(
     let ca = tls_file("ca.pem");
     let settings = format!(
         "get={relay}/hello,https://{INSIDE}:{}/nobody ws=wss://{INSIDE}:{}/ws \
-         stun={}:3478 udp={INSIDE}:{}",
+         stun={}:3478 udp-refused=192.0.2.1:9 udp={INSIDE}:{}",
         other.port,
         responder.port,
-        bramble_box::UPLINK_ADDRESS,
+        bramble_box::Inner::NATIVE.uplink(),
         echo.port
     );
     let mut b = probe(
@@ -296,6 +296,11 @@ fn a_box_with_a_way_out_reaches_tls_on_loopback_through_its_node_and_its_uplink(
     // (decision 0067, section 11.9), at the port of the host socket the echo saw.
     let stun = line(&mut b, "probe-stun", |_| true);
     let mapped: SocketAddr = field(&stun, "mapped").unwrap().parse().unwrap();
+    // A datagram to an address the host does not grant (as Android refuses one to the local
+    // network without its permission, decision 0089) is lost alone: the echo after it, from the
+    // same inside socket, is answered through the same host socket.
+    let refused = line(&mut b, "probe-udp-refused", |_| true);
+    assert_eq!(field(&refused, "to"), Some("192.0.2.1:9"), "{refused}");
     let udp = line(&mut b, "probe-udp", |_| true);
     assert_eq!(field(&udp, "bytes"), Some("4"), "{udp}");
     let peers = echo.peers.lock().unwrap().clone();

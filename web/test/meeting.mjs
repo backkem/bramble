@@ -42,7 +42,9 @@ if (!fs.existsSync(RELAY_BIN)) {
 const SPEED = process.env.SPEED ? Number(process.env.SPEED) : null;
 
 const relayLog = [];
-const relay = keep(spawn(RELAY_BIN, ['--trust-proxy', 'loopback', '--ws-listen', relayUrl.replace('http://', ''), '--no-wt', '--doorbell'], { stdio: ['ignore', 'pipe', 'pipe'] }));
+// `--public`: the relay asks proof of work of every Connect, Listen, Send and Ring, as the published
+// relay does (its Info: 16 bits a Connect or Listen, 10 a Send or Ring; this one 18 and 10).
+const relay = keep(spawn(RELAY_BIN, ['--trust-proxy', 'loopback', '--ws-listen', relayUrl.replace('http://', ''), '--no-wt', '--doorbell', '--public'], { stdio: ['ignore', 'pipe', 'pipe'] }));
 for (const s of [relay.stdout, relay.stderr]) s.on('data', (d) => relayLog.push(...String(d).split('\n').filter(Boolean)));
 {
   const end = performance.now() + 20_000;
@@ -151,6 +153,7 @@ for (const [name, ahead, way] of [
 ]) {
   const t = await tab(name, ahead);
   await openDialog(t);
+  const copied = performance.now();
   await t.click('#key-copy');
   const words = await until(
     () =>
@@ -162,6 +165,16 @@ for (const [name, ahead, way] of [
     120_000,
   );
   await check(!!words, `tab ${name}: its clock 10 minutes ${way} the relay’s, the dialog says so in the meeting’s words and the control’s dot says trouble`, JSON.stringify(words));
+  if (name === 'ahead') {
+    // Refused for good (its clock): each meeting's doorbell backs off, and the place lets at most
+    // six listens a minute reach the relay, every meeting of it together (the standalone relay's
+    // limit for a room and role); one more is held back and tried later.
+    await new Promise((r) => setTimeout(r, Math.max(0, 60_000 - (performance.now() - copied))));
+    const said = (await lines(t, 'm0')).filter((l) => l.kind === 'meeting-say').map((l) => l.f.words ?? '');
+    const ended = said.filter((w) => /the doorbell's listen \(socket \d+\) ended/.test(w)).length;
+    const held = said.filter((w) => /a doorbell's listen held back/.test(w)).length;
+    await check(ended - held > 0 && ended - held <= 6, `tab ${name}: refused for good, at most six of its doorbell’s listens a minute reach the relay`, `(${ended - held} reached it and were refused, ${held} held back, in its first minute)`);
+  }
   await t.context().close();
 }
 
@@ -223,6 +236,17 @@ await check(!!kept, 'tab a keeps a link to tab b', kept ? kept.f.words : '');
 const contact = await until(async () => (await lines(b, 'm0')).find((l) => l.kind === 'meeting-request' || l.kind === 'meeting-contact'), 30_000);
 await check(!!contact, 'tab b’s meeting device speaks with its node', contact ? `${contact.kind} ${JSON.stringify(contact.f)}` : '');
 if (!called) await finish();
+// Every Listen, Connect, Send and Ring carried the admission the relay asks (decision 0067,
+// section 11.15): no socket of either tab refused for it (402), no listen ended for it.
+{
+  const refused = [];
+  for (const p of [a, b]) {
+    for (const l of await lines(p, 'm0')) {
+      if ((l.kind === 'meeting-socket' && l.f.refused === 'status 402') || (l.kind === 'meeting-say' && /ended: Admission/.test(l.f.words ?? ''))) refused.push(l.f);
+    }
+  }
+  await check(refused.length === 0, 'tab a: with a relay that asks proof of work, no socket of either tab is refused for its admission', JSON.stringify(refused.slice(0, 6)));
+}
 // The dialog closed as a person would (the import leaves it open, as on the page's own door).
 await b.evaluate(() => document.getElementById('mesh-dialog')?.close());
 

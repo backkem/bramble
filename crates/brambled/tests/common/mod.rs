@@ -33,6 +33,39 @@ pub fn components() -> PathBuf {
     dir
 }
 
+/// The compile cache the checks' boxes are given (decision 0069): `$BRAMBLE_COMPILE_CACHE` (a
+/// directory, or `off`), or the tree's `target/compile-cache/`, which the scenarios use too.
+pub fn compile_cache() -> OsString {
+    match std::env::var_os("BRAMBLE_COMPILE_CACHE") {
+        Some(v) if !v.is_empty() => v,
+        _ => PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join("../compile-cache")
+            .into(),
+    }
+}
+
+/// Writes a key file readable by its owner only, as the person is asked to keep it.
+pub fn write_key(path: &Path, text: &str) {
+    std::fs::write(path, text).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
+/// Every file under `dir`.
+pub fn list(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            list(&path, out);
+        } else {
+            out.push(path);
+        }
+    }
+}
+
 /// A fresh directory for one check under cargo's temporary directory for this crate's tests.
 pub fn fresh(name: &str) -> PathBuf {
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
@@ -126,7 +159,29 @@ impl Host {
     /// of its command line in its own place, as `nohup` does, so that the process id is still
     /// `brambled`'s.
     pub fn spawn_through(wrapper: Option<&str>, name: &str, args: &[OsString]) -> Host {
-        let program = env!("CARGO_BIN_EXE_brambled");
+        Host::spawn_program(
+            std::ffi::OsStr::new(env!("CARGO_BIN_EXE_brambled")),
+            wrapper,
+            name,
+            args,
+        )
+    }
+
+    /// [`Host::spawn_through`], of `program` in place of this tree's `brambled`: another
+    /// release's, as the crossing's fixtures were made by (`tests/cross.rs`).
+    pub fn spawn_program(
+        program: &std::ffi::OsStr,
+        wrapper: Option<&str>,
+        name: &str,
+        args: &[OsString],
+    ) -> Host {
+        // A box keeps what it compiles in the tree's cache, not the user's (decision 0069),
+        // unless the check names one.
+        let mut args = args.to_vec();
+        if args.iter().any(|a| a == "--dir") && !args.iter().any(|a| a == "--compile-cache") {
+            args.push("--compile-cache".into());
+            args.push(compile_cache());
+        }
         let mut command = match wrapper {
             Some(wrapper) => {
                 let mut c = Command::new(wrapper);
@@ -136,7 +191,7 @@ impl Host {
             None => Command::new(program),
         };
         let mut child = command
-            .args(args)
+            .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -323,8 +378,15 @@ impl Host {
         let deadline = Instant::now() + within;
         loop {
             if let Ok(Some(status)) = self.child.try_wait() {
-                while let Ok(line) = self.lines.recv_timeout(Duration::from_millis(200)) {
-                    self.keep(line);
+                // Everything it wrote, to the end of both pipes (the readers then hang up). A
+                // pause of 200 ms was once too short on a loaded machine: a tool's every line
+                // was lost after it exited. Bounded, for a pipe a process it started keeps open.
+                let drained = Instant::now() + Duration::from_secs(10);
+                while let Some(left) = drained.checked_duration_since(Instant::now()) {
+                    match self.lines.recv_timeout(left) {
+                        Ok(line) => self.keep(line),
+                        Err(_) => break,
+                    }
                 }
                 return Some(status.code().unwrap_or(-1));
             }
@@ -380,4 +442,39 @@ pub fn health(line: &str, node: &str, state: &str) -> bool {
     line.starts_with("health ")
         && field(line, "node") == Some(node)
         && field(line, "state") == Some(state)
+}
+
+/// The made-up owner secret the checks found their meshes with (never a real one): what
+/// `brambled key new` would have written, held by the check as the owner's tool holds a key file.
+pub const OWNER: [u8; 32] = [0x0f; 32];
+
+/// Founds a mesh, or adds to it, as the owner does (decision 0081): `host` (whose node is `node`,
+/// as its `booted` line says) is typed `enter` and the admission the owner's tool makes off the
+/// box from [`OWNER`] (`bramble_owner::admission_text`, what `ctl enter` types). Returns the mesh
+/// id the box answers with.
+pub fn enter(host: &mut Host, node: &str) -> String {
+    let secret = bramble_owner::OwnerSecret::from_bytes(&OWNER);
+    let mut key = [0u8; 32];
+    for (i, b) in key.iter_mut().enumerate() {
+        *b = u8::from_str_radix(&node[2 * i..2 * i + 2], 16).expect("a node id");
+    }
+    let text = bramble_owner::admission_text(&secret, key).expect("an admission");
+    let from = host.mark();
+    host.send(&format!("enter {text}"));
+    let reply = host.expect_after(from, STEP, "entered", |l| {
+        l.starts_with("reply command=enter")
+    });
+    field(&reply, "mesh")
+        .unwrap_or_else(|| panic!("not entered: {reply}"))
+        .to_owned()
+}
+
+/// The mesh id [`enter`] founds: that of [`OWNER`].
+pub fn owner_mesh() -> String {
+    let secret = bramble_owner::OwnerSecret::from_bytes(&OWNER);
+    bramble_owner::mesh(&secret)
+        .as_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }

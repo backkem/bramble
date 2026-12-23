@@ -1,5 +1,5 @@
-//! Several boxes on this machine, one `brambled` each, tunnelled to each other: three claim and
-//! join; a fourth without a token of its own is refused; one is killed and the others see it
+//! Several boxes on this machine, one `brambled` each, tunnelled to each other: one entered by the
+//! owner's admission, two join; a fourth without a token of its own is refused; one is killed and the others see it
 //! `down` within gossip's bound; it comes back from its files while the others serve, and
 //! catches up on what was written meanwhile.
 
@@ -8,7 +8,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use common::{BOOT, Host, STEP, booted_id, field, free_port, fresh, health};
+use common::{BOOT, Host, STEP, booted_id, enter, field, free_port, fresh, health};
 
 /// Gossip's `down` (15 s, `bramble-gossip`'s `Config::down`) and room for a beat's delay and
 /// the loop's steps.
@@ -26,7 +26,7 @@ fn start(n: u8, dir: &Path, ports: &[u16]) -> Host {
         .collect();
     let dials: Vec<String> = (1..=ports.len())
         .filter(|m| *m != usize::from(n))
-        .flat_map(|m| ["--dial".to_owned(), format!("10.0.0.{m}:7000")])
+        .flat_map(|m| ["--dial".to_owned(), format!("203.0.113.{m}:7000")])
         .collect();
     let extra: Vec<&str> = dials.iter().map(String::as_str).collect();
     Host::start(n, dir, ports[i], &peers, &extra)
@@ -70,8 +70,7 @@ fn boxes_join_one_is_refused_one_goes_down_and_comes_back_from_its_files() {
     let ids: Vec<String> = boxes.iter_mut().map(booted_id).collect();
 
     // Box 1 founds the mesh; boxes 2 and 3 join, each with an invite of its own.
-    boxes[0].send("claim");
-    boxes[0].expect(STEP, "claimed", |l| l.starts_with("reply command=claim"));
+    enter(&mut boxes[0], &ids[0]);
     let mut spent = String::new();
     for k in [1, 2] {
         let token = invite(&mut boxes[0]);

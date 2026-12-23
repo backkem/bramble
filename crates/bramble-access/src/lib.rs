@@ -2,6 +2,22 @@
 //! S3's Signature Version 4, by the mesh's owner key or by an app's key, and the rule that
 //! decides what each may do (decision 0052).
 //!
+//! **The access core, beside it** (`spec/`, decision 0080, rung W1). The model that replaces
+//! the rule, its evaluator, the records' bytes and their resolution, and its face, [`hook`] and
+//! [`hook::Core`], are being built here; until the points ask it (rung W3) only the tests do,
+//! and the rule below is what a box follows. [`hook::Core::ask`] reads who asks from the bytes
+//! that arrived (`spec/adapters.md`: Signature Version 4, RFC 9421's signatures, a link's
+//! proof, the port a device was started at), remembers what is taken once, and hands a
+//! signed context on to a replica, which a box of the same mesh takes back
+//! (`spec/credentials.md`).
+//!
+//! **Sealed values** (`spec/delivery.md`, section 4). [`hook::Core::seal`] seals a secret's
+//! [`SecretValue`] by HPKE (RFC 9180, base mode, X25519, HKDF-SHA256, ChaCha20Poly1305) to the
+//! sealing keys of the principals the evaluator lets `read` it, for a writer it lets `write`;
+//! [`hook::Core::open`] opens one only for a yes, through an [`hook::Agree`] that holds the
+//! private key, so the core holds none. [`DerivedSealingKey`] is the one copy of delivery's
+//! derivation, for a node or a device to keep.
+//!
 //! ```text
 //!  the owner's device ─ OwnerSecret ─┐                         ┌─ the seed's OwnerKey
 //!  an app's replica ── key id, secret ┼─▶ signed request ─▶ box ┼─ the keys it issued
@@ -14,9 +30,10 @@
 //! sign (algorithm, `x-amz-date`, scope, the canonical request's hash). An **app's key** signs
 //! it as Signature Version 4 does, `AWS4-HMAC-SHA256` with a secret the box that issued the key
 //! also holds, so an S3 client in an app signs as it always does. The **owner** signs the same
-//! string with the owner key, Ed25519, under the algorithm name [`OWNER_ALGORITHM`]: the
+//! string with the owner key, Ed25519, under the algorithm name `BRAMBLE1-ED25519`: the
 //! secret never leaves the owner's devices, and every box checks it against the key the mesh's
 //! seed names, with no one to ask and while cut off from every other box.
+//! The signing is `bramble-sigv4`'s, which a client signs with alone; the checking is here.
 //!
 //! **What a signature binds.** `host`, `x-amz-date` and `x-amz-content-sha256` are always
 //! signed, so a signature holds for one request to one address, within [`SKEW`] of the box's
@@ -39,6 +56,11 @@
 //! of an app `a` therefore also reaches the places and pointer of an app named `a-b`. A request
 //! without a signature may read from the LAN, and do nothing else.
 //!
+//! **An app grant** ([`AppGrant`], decision 0077, a shortcut): the owner's statement, given to a
+//! box at its start, that one app may apply apps of its own, within bounds. [`allows`] leaves
+//! desired state to the owner all the same: a box that holds a grant asks [`AppGrant::admits`]
+//! of an app's desire, and holds what it asks to the grant's bounds itself.
+//!
 //! **What it guards.** The store's HTTP interface, and apply over it: nothing else. A member box
 //! writes the shared map and the store directly, a box's console and its `ctl` take any command,
 //! and the links between boxes have no integrity yet; none of those asks for a signature.
@@ -49,8 +71,9 @@
 //! # Example
 //!
 //! ```
-//! use bramble_access::{Act, Reach, Request, Signer, Who, allows, sign_as_owner, signer};
-//! use bramble_membership::OwnerSecret;
+//! use bramble_access::{Act, Reach, Request, Signer, Who, allows, signer};
+//! use bramble_keys::OwnerSecret;
+//! use bramble_sigv4::sign_as_owner;
 //!
 //! let owner = OwnerSecret::from_bytes(&[7; 32]);
 //! let now = 1_767_225_600_000; // the owner's device's clock, ms since the epoch
@@ -85,21 +108,70 @@
 
 extern crate alloc;
 
-mod canon;
+/// Whether a mutation (`mutation::Mutation`) is on: never, unless the test-only feature
+/// `mutation` is.
+macro_rules! mutated {
+    ($m:ident) => {{
+        #[cfg(feature = "mutation")]
+        let on = crate::mutation::on(crate::mutation::Mutation::$m);
+        #[cfg(not(feature = "mutation"))]
+        let on = false;
+        on
+    }};
+}
+
+mod access;
+mod b64;
+#[cfg_attr(not(test), allow(dead_code))]
+mod cbor;
+mod evidence;
+mod grant;
+mod handed;
+mod hpke;
+mod kept;
+mod local;
+#[cfg_attr(not(test), allow(dead_code))]
+mod make;
+#[cfg(feature = "mutation")]
+pub mod mutation;
+mod once;
+mod reconcile;
+#[cfg_attr(not(test), allow(dead_code))]
+mod record;
+#[cfg_attr(not(test), allow(dead_code))]
+mod resolve;
 mod rule;
+mod sealed;
 mod seen;
+#[cfg_attr(not(test), allow(dead_code))]
+mod set;
 mod sign;
-mod time;
+mod text;
+
+// The access core, beside the rule it replaces (`spec/`, rung W1a): the model, the resolved
+// view, the evaluator and the hook's face. Only the hook is public. Until the core that holds a
+// box's records calls the evaluator (with the records' bytes), only the tests do.
+#[cfg_attr(not(test), allow(dead_code))]
+mod eval;
+pub mod hook;
+#[cfg_attr(not(test), allow(dead_code))]
+mod line;
+#[cfg_attr(not(test), allow(dead_code))]
+mod model;
+#[cfg_attr(not(test), allow(dead_code))]
+mod view;
+
+#[cfg(test)]
+mod tests;
 
 use core::fmt;
 
-pub use canon::Request;
+pub use bramble_sigv4::Request;
+pub use grant::{AppGrant, GRANT_VERSION, GrantError, MAX_COUNT, MAX_GRANT, MAX_GRANT_REPLICAS};
 pub use rule::{Act, PLACES, Reach, Who, allows};
+pub use sealed::{DerivedSealingKey, Outcome, SecretValue, ToSeal};
 pub use seen::Seen;
-pub use sign::{
-    APP_ALGORITHM, OWNER_ALGORITHM, REGION, SERVICE, SIGNED, SKEW, Signature, Signer,
-    UNSIGNED_PAYLOAD, sign_as_owner, sign_with_key, signer,
-};
+pub use sign::{SKEW, Signer, signer};
 
 /// Why a signature was not taken. Each has S3's status and error code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -150,6 +222,19 @@ impl Refusal {
             Refusal::Replayed | Refusal::BeforeStart => "AccessDenied",
             Refusal::Busy => "SlowDown",
         }
+    }
+}
+
+/// What the canonical request could not be made of, in the core's words.
+impl From<bramble_sigv4::Error> for Refusal {
+    fn from(e: bramble_sigv4::Error) -> Self {
+        Self::Malformed(match e {
+            bramble_sigv4::Error::FieldTwice => "a signed field is sent twice",
+            bramble_sigv4::Error::FieldMissing => "a signed field is missing",
+            bramble_sigv4::Error::PathEscape => "the path has a bad percent escape",
+            bramble_sigv4::Error::QueryEscape => "the query has a bad percent escape",
+            _ => "what the signature covers cannot be read",
+        })
     }
 }
 

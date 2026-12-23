@@ -5,12 +5,17 @@
 // all three are the same, byte for byte as `bramble-owner` has it (its vectors, test/owner.mjs).
 //
 // What the secret never reaches: the run (the page types `enter BRAMBLE-ADMISSION:…`, which is no
-// secret), the page's DOM, its console, `window.bramble`, or storage. Its text leaves the tab only
-// by a person's own act: Copy (the clipboard) or Download (a file), never on screen (`tail`).
+// secret), the page's DOM, its console, `window.bramble`, storage, or the admission component.
+// Its text leaves the tab only by a person's own act: Copy (the clipboard) or Download (a file),
+// never on screen (`tail`).
 //
-// WebCrypto does it all: SHA-256, HKDF, Ed25519 (RFC 8032, deterministic, so the page's
+// WebCrypto holds the key and signs: HKDF, Ed25519 (RFC 8032, deterministic, so the page's
 // signatures are `bramble-owner`'s). The secret is held as a non-extractable signing key and, for
-// the derivations and the export, as bytes in this module's closure only.
+// the derivations and the export, as bytes in this module's closure only. Membership's bytes are
+// not written here (decision 0081, "The page"): the mesh of the owner key, what it signs to admit a
+// box and the admission made from the signatures are the access core's, through `bramble-owner`, in
+// the admission component (`components/bramble-admission`), which this module asks with public
+// values only: the owner key, a box's id, what to sign and the signatures.
 
 /** Where a tab's owner secret came from. */
 export type KeySource = 'random' | 'imported' | 'passkey';
@@ -38,7 +43,6 @@ const cat = (...parts: Uint8Array[]) => {
 };
 const hex = (b: Uint8Array) => [...b].map((x) => x.toString(16).padStart(2, '0')).join('');
 const unhex = (s: string) => Uint8Array.from(s.match(/../g) ?? [], (h) => parseInt(h, 16));
-const u32 = (n: number) => Uint8Array.of(n >>> 24, (n >>> 16) & 255, (n >>> 8) & 255, n & 255);
 const buf = (b: Uint8Array) => b as Uint8Array<ArrayBuffer>;
 
 async function sha256(...parts: Uint8Array[]): Promise<Uint8Array> {
@@ -166,10 +170,83 @@ async function keyPair(secret: Uint8Array): Promise<{ sign: CryptoKey; owner: Ui
   }
 }
 
-const GRANT_SIGNATURE = utf8('bramble-membership grant signature\0');
-const GRANT_ID = utf8('bramble-membership grant id\0');
-const NONCE = utf8('bramble-owner mesh nonce\0');
 const SALT = utf8('bramble-owner-v1');
+
+// ---- the admission component (decision 0081, "The page") ----
+
+/** What the owner key signs to admit a box: the mesh, and the seed's and the grant's `ToBeSigned`. */
+export interface Signing {
+  mesh: Uint8Array;
+  seed: Uint8Array;
+  grant: Uint8Array;
+}
+
+/**
+ * The admission component's calls (`bramble:admission/owner`), each with public values only. A
+ * refusal throws `AdmissionRefused` with the component's word.
+ */
+export interface AdmissionCalls {
+  mesh(ownerKey: Uint8Array): Uint8Array;
+  toSign(ownerKey: Uint8Array, node: Uint8Array): Signing;
+  admission(ownerKey: Uint8Array, node: Uint8Array, seedSignature: Uint8Array, grantSignature: Uint8Array): string;
+}
+
+/** A refusal of the admission component, in its word (`record`, `owner-as-node`, `length`, `bad-key`, …). */
+export class AdmissionRefused extends Error {
+  constructor(readonly word: string) {
+    super(`the admission was refused: ${word}`);
+    this.name = 'AdmissionRefused';
+  }
+}
+
+/** A translated component's module, as the host kit writes it: jco's `instantiate`. */
+interface Translated {
+  instantiate(getCoreModule: (path: string) => Promise<WebAssembly.Module>, imports: Record<string, unknown>): Promise<Record<string, unknown>>;
+}
+
+/**
+ * The admission component instantiated from its translated module at `url` and its compiled core
+ * modules by file name: on the page's main thread, with nothing imported (it imports nothing).
+ * A call's `result` error, which jco throws, becomes an `AdmissionRefused`.
+ */
+export async function admissionComponent(url: string, modules: Record<string, WebAssembly.Module>): Promise<AdmissionCalls> {
+  const mod = (await import(/* @vite-ignore */ url)) as Translated;
+  const exports = await mod.instantiate((path) => {
+    const m = modules[path];
+    return m ? Promise.resolve(m) : Promise.reject(new Error(`the admission component has no core module ${path}`));
+  }, {});
+  const owner = (exports['owner'] ?? exports['bramble:admission/owner@0.1.0']) as Record<string, (...args: unknown[]) => unknown> | undefined;
+  if (!owner || typeof owner['mesh'] !== 'function' || typeof owner['toSign'] !== 'function' || typeof owner['admission'] !== 'function') {
+    throw new Error('the admission component does not export bramble:admission/owner');
+  }
+  const call = <T>(f: () => unknown): T => {
+    try {
+      return f() as T;
+    } catch (e) {
+      const word = (e as { payload?: unknown }).payload;
+      if (typeof word === 'string') throw new AdmissionRefused(word);
+      throw e;
+    }
+  };
+  const bytes = (x: unknown) => (x instanceof Uint8Array ? x : Uint8Array.from(x as ArrayLike<number>));
+  return {
+    mesh: (ownerKey) => bytes(call(() => owner['mesh']!(ownerKey))),
+    toSign: (ownerKey, node) => {
+      const s = call<{ mesh: unknown; seed: unknown; grant: unknown }>(() => owner['toSign']!(ownerKey, node));
+      return { mesh: bytes(s.mesh), seed: bytes(s.seed), grant: bytes(s.grant) };
+    },
+    admission: (ownerKey, node, seed, grant) => call<string>(() => owner['admission']!(ownerKey, node, seed, grant)),
+  };
+}
+
+let calls: Promise<AdmissionCalls> | null = null;
+/** Gives this module the admission component, once per page, before any `Owner` is made. */
+export function useAdmission(component: Promise<AdmissionCalls>): void {
+  calls = component;
+}
+function admissionCalls(): Promise<AdmissionCalls> {
+  return calls ?? Promise.reject(new Error('the admission component is not loaded'));
+}
 
 /** An owner secret, as a tab holds it. Its bytes are reachable only through `exportText`. */
 /**
@@ -316,10 +393,9 @@ export class Owner {
     private readonly sign: CryptoKey,
     /** The owner key, 32 bytes. */
     readonly ownerKey: Uint8Array,
-    /** The rooted seed's body (68 bytes) and its signature. */
-    private readonly seed: { body: Uint8Array; signature: Uint8Array },
-    /** The mesh id, 32 bytes. */
+    /** The mesh id, 32 bytes: the admission component's, the id of the key's seed. */
     readonly mesh: Uint8Array,
+    private readonly calls: AdmissionCalls,
   ) {}
 
   /** The mesh mark: the mesh id's first 8 hex digits, the same in every tab, device and box of the key. */
@@ -334,13 +410,10 @@ export class Owner {
   /** An owner from 32 secret bytes (copied; the caller wipes its own). */
   static async of(source: KeySource, bytes: Uint8Array): Promise<Owner> {
     if (bytes.length !== 32) throw new RangeError('an owner secret is 32 bytes');
+    const calls = await admissionCalls();
     const secret = bytes.slice();
     const { sign, owner } = await keyPair(secret);
-    const nonce = await sha256(NONCE, owner);
-    const body = cat(Uint8Array.of(1, 4), owner, Uint8Array.of(0, 0), nonce);
-    const signature = new Uint8Array(await crypto.subtle.sign('Ed25519', sign, buf(cat(GRANT_SIGNATURE, body))));
-    const mesh = await sha256(GRANT_ID, body);
-    return new Owner(source, secret, sign, owner, { body, signature }, mesh);
+    return new Owner(source, secret, sign, owner, calls.mesh(owner), calls);
   }
   /** A random owner secret, the tab's default. */
   static random(): Promise<Owner> {
@@ -373,17 +446,17 @@ export class Owner {
   }
 
   /**
-   * The admission of the node `nodeHex` (64 hex digits) as its `enter` line takes it: the rooted
-   * seed and one owner add whose one parent is the seed, as a grant set's text. Not a secret.
+   * The admission of the node `nodeHex` (64 hex digits) as its `enter` line takes it: the access
+   * core's seed and the owner's membership grant of the node, made by the admission component in
+   * two calls around WebCrypto's two signatures (decision 0081, "The page"). Not a secret. A
+   * refusal throws `AdmissionRefused` in the core's word.
    */
   async admission(nodeHex: string): Promise<string> {
     if (!/^[0-9a-f]{64}$/.test(nodeHex)) throw new Error('not a node id');
     const node = unhex(nodeHex);
-    const add = cat(Uint8Array.of(1, 5), this.mesh, this.ownerKey, Uint8Array.of(0, 1), this.mesh, node);
-    const addSig = new Uint8Array(await crypto.subtle.sign('Ed25519', this.sign, buf(cat(GRANT_SIGNATURE, add))));
-    const seed = cat(this.seed.body, this.seed.signature);
-    const set = cat(Uint8Array.of(1), u32(2), u32(seed.length), seed, u32(add.length + 64), add, addSig);
-    return `BRAMBLE-ADMISSION:${base32(set)}`;
+    const asked = this.calls.toSign(this.ownerKey, node);
+    const [seed, grant] = await Promise.all([asked.seed, asked.grant].map(async (tbs) => new Uint8Array(await crypto.subtle.sign('Ed25519', this.sign, buf(tbs)))));
+    return this.calls.admission(this.ownerKey, node, seed!, grant!);
   }
 
   /** The owner secret's text: for Copy and Download only, never for the screen. */

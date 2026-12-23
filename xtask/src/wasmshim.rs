@@ -1,9 +1,10 @@
 //! wasmshim's part of the build: the root filesystem image a component asks for, and wasmshim's
 //! image provider with that image compiled in, for the compositions (decision 0039).
 //!
-//! **Which image** is said by the component's manifest: `[package.metadata.wasmshim] image =
-//! "<recipe>.toml"`, a path relative to the manifest. At most one workspace member may ask (the
-//! compositions name one provider, `wasmshim:linux-image`).
+//! **Which images** are said by the components' manifests: `[package.metadata.wasmshim] image =
+//! "<recipe>.toml"`, a path relative to the manifest. Each image gets a provider of its own,
+//! named in compositions `wasmshim:<recipe>-image` (`wasmshim:terminal-image`); no two members
+//! may name recipes of one name.
 //!
 //! **How wasmshim is found**, as wasmnet is: the root `Cargo.toml` names wasmshim's crates as
 //! git dependencies at one revision, and `cargo metadata` says where cargo checked it out. The
@@ -12,7 +13,8 @@
 //! its SHA-256 before every use), the image to `<target>/wasmshim-images/<name>.tar`, written
 //! only when its bytes change. The provider (`wasmshim-linux-image`) is built in the checkout,
 //! as wasmshim's own workspace (`--locked`), into a directory per revision,
-//! `<target>/wasmshim-<commit>/`, as wasmnet's crates are (`wasmnet_target`).
+//! `<target>/wasmshim-<commit>/<recipe>/`, one per image (the provider embeds its image when it is
+//! compiled), as wasmnet's crates are (`wasmnet_target`).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -20,6 +22,7 @@ use std::process::Command;
 
 use wasmshim_image_pack::{NoExtension, Packer};
 
+use crate::paths::Places;
 use crate::{Result, TARGET, cargo, run};
 
 /// The dependency through which wasmshim is found.
@@ -28,8 +31,9 @@ const WASMSHIM_PACKAGE: &str = "wasmshim-linux-node";
 /// wasmshim's image provider: its package, and the stem of the artifact cargo writes.
 const PROVIDER: (&str, &str) = ("wasmshim-linux-image", "wasmshim_linux_image");
 
-/// The provider's name in compositions: `wasmshim:linux-image`, at `<deps>/wasmshim/linux-image.wasm`.
-pub(crate) const PROVIDER_WAC: (&str, &str) = ("wasmshim", "linux-image");
+/// The providers' package namespace in compositions: `wasmshim:<recipe>-image`, at
+/// `<deps>/wasmshim/<recipe>-image.wasm`.
+pub(crate) const PROVIDER_NAMESPACE: &str = "wasmshim";
 
 /// The image a workspace member asks for, and where wasmshim is.
 pub(crate) struct Image {
@@ -37,14 +41,17 @@ pub(crate) struct Image {
     pub(crate) package: String,
     /// Its recipe.
     recipe: PathBuf,
+    /// Its provider's name in compositions, after `wasmshim:`: `<recipe>-image`.
+    pub(crate) wac_name: String,
     /// The root of the wasmshim repository cargo checked out (or the local override).
-    wasmshim: PathBuf,
+    pub(crate) wasmshim: PathBuf,
     /// Where it came from: `git+https://...?rev=...#<commit>`, or a local path.
     pub(crate) source: String,
 }
 
-/// The image a workspace member asks for, if one does; `meta` is `cargo metadata`'s output.
-pub(crate) fn image(meta: &serde_json::Value) -> Result<Option<Image>> {
+/// The images workspace members ask for, in the order of their packages; `meta` is `cargo
+/// metadata`'s output.
+pub(crate) fn images(meta: &serde_json::Value) -> Result<Vec<Image>> {
     let packages = meta["packages"].as_array().map_or(&[][..], Vec::as_slice);
     let members: Vec<&str> = meta["workspace_members"]
         .as_array()
@@ -66,28 +73,15 @@ pub(crate) fn image(meta: &serde_json::Value) -> Result<Option<Image>> {
             asked.push((name, dir.join(recipe)));
         }
     }
-    let (package, recipe) = match asked.len() {
-        0 => return Ok(None),
-        1 => asked.remove(0),
-        _ => {
-            return Err(format!(
-                "more than one member asks for a wasmshim image ({}); the compositions name one \
-                 provider",
-                asked
-                    .iter()
-                    .map(|(n, _)| n.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            )
-            .into());
-        }
+    let Some((first, _)) = asked.first() else {
+        return Ok(Vec::new());
     };
     let node = packages
         .iter()
         .find(|p| p["name"] == WASMSHIM_PACKAGE)
         .ok_or_else(|| {
             format!(
-                "{package} asks for a wasmshim image, but `cargo metadata` lists no \
+                "{first} asks for a wasmshim image, but `cargo metadata` lists no \
                  `{WASMSHIM_PACKAGE}` (root Cargo.toml, \"wasmshim\")"
             )
         })?;
@@ -98,12 +92,40 @@ pub(crate) fn image(meta: &serde_json::Value) -> Result<Option<Image>> {
         .as_str()
         .map_or_else(|| format!("local path {manifest}"), str::to_owned);
     let wasmshim = crate::workspace_root_of(Path::new(manifest))?;
-    Ok(Some(Image {
-        package,
-        recipe,
-        wasmshim,
-        source,
-    }))
+    let mut images: Vec<Image> = Vec::new();
+    for (package, recipe) in asked {
+        let stem = recipe
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| {
+                !s.is_empty()
+                    && s.bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            })
+            .ok_or_else(|| {
+                format!(
+                    "{package}: the recipe {} is not named in lower case, digits and `-`",
+                    recipe.display()
+                )
+            })?;
+        let wac_name = format!("{stem}-image");
+        if let Some(other) = images.iter().find(|i| i.wac_name == wac_name) {
+            return Err(format!(
+                "{package} and {} both ask for an image named {stem}: its provider would be \
+                 one name in the compositions",
+                other.package
+            )
+            .into());
+        }
+        images.push(Image {
+            package,
+            recipe,
+            wac_name,
+            wasmshim: wasmshim.clone(),
+            source: source.clone(),
+        });
+    }
+    Ok(images)
 }
 
 /// Where wasmshim's own crates are built: a directory per wasmshim source.
@@ -124,8 +146,13 @@ fn wasmshim_target(target: &Path, source: &str) -> PathBuf {
 }
 
 /// Packs `image`'s recipe and builds wasmshim's provider with it compiled in, into `deps` (wac's
-/// `--deps-dir`) as `wasmshim:linux-image`; answers the image's path and size.
-pub(crate) fn provide(image: &Image, target: &Path, deps: &Path) -> Result<(PathBuf, u64)> {
+/// `--deps-dir`) as `wasmshim:<recipe>-image`; answers the image's path and size.
+pub(crate) fn provide(
+    image: &Image,
+    target: &Path,
+    deps: &Path,
+    places: &Places,
+) -> Result<(PathBuf, u64)> {
     let name = image
         .recipe
         .file_stem()
@@ -149,24 +176,26 @@ pub(crate) fn provide(image: &Image, target: &Path, deps: &Path) -> Result<(Path
         fs::write(&tar, &bytes)?;
     }
 
-    let out = wasmshim_target(target, &image.source);
+    let out = wasmshim_target(target, &image.source).join(name);
     run(
-        Command::new(cargo())
-            .current_dir(&image.wasmshim)
-            .env_remove("CARGO_TARGET_DIR")
-            .env("LINUX_IMAGE", &tar)
-            .args(["build", "--release", "--locked", "--target", TARGET])
-            .args(["-p", PROVIDER.0, "--target-dir"])
-            .arg(&out),
+        places.name(
+            Command::new(cargo())
+                .current_dir(&image.wasmshim)
+                .env_remove("CARGO_TARGET_DIR")
+                .env("LINUX_IMAGE", &tar)
+                .args(["build", "--release", "--locked", "--target", TARGET])
+                .args(["-p", PROVIDER.0, "--target-dir"])
+                .arg(&out),
+        ),
         "building wasmshim's image provider",
     )?;
     let from = out
         .join(TARGET)
         .join("release")
         .join(format!("{}.wasm", PROVIDER.1));
-    let dir = deps.join(PROVIDER_WAC.0);
+    let dir = deps.join(PROVIDER_NAMESPACE);
     fs::create_dir_all(&dir)?;
-    crate::copy(&from, &dir.join(format!("{}.wasm", PROVIDER_WAC.1)))?;
+    crate::copy(&from, &dir.join(format!("{}.wasm", image.wac_name)))?;
     Ok((tar, bytes.len() as u64))
 }
 

@@ -1,0 +1,19 @@
+object web/index.html hash=01497b521e7e1c3d80689e70882618373f678a7e2fe31d3202ec77b3f26b94ed size=1000
+object web/big hash=b9b4293e1fa69a943249a0e13831cc7a1c7603d4847f6fa1548b60ab44be4a13 size=70000
+box 1 node=597c7b24e150a74bffcb49b317156e545c88f49d2929c5ad65aa12264e9bbb4f mesh=9294e91b663859c5a80f454f0b8bb38cbf6c2dfdfa4c0b3623d9dd7d3528cb3f
+appnet 1 subnet=fd03:8118:98a5:50ed:e71d:f771::/96 transit=fd00:1a::1:1 routes=6 endpoints=2 live=2
+map 1 digest=c890b00b2be2150036c7b8198a58c5dcbd9d574dc240545dd568aa4876197197 count=15 member=yes
+replica 1 true
+box 2 node=05931f19b08b0ddd546ce163bced2c128516dca1dd706bb8a31f7c4ad08489de mesh=9294e91b663859c5a80f454f0b8bb38cbf6c2dfdfa4c0b3623d9dd7d3528cb3f
+appnet 2 subnet=fd03:8118:98a5:46d:e880:b498::/96 transit=fd00:1a::1:2 routes=6 endpoints=2 live=2
+map 2 digest=c890b00b2be2150036c7b8198a58c5dcbd9d574dc240545dd568aa4876197197 count=15 member=yes
+replica 2 false
+box 3 node=5a798bcb0d3e76948929254a4799ea7c98f87f02a003216dfd0f2c31aa49e663 mesh=9294e91b663859c5a80f454f0b8bb38cbf6c2dfdfa4c0b3623d9dd7d3528cb3f
+appnet 3 subnet=fd03:8118:98a5:5c3a:3de0:cde2::/96 transit=fd00:1a::1:3 routes=6 endpoints=2 live=2
+map 3 digest=c890b00b2be2150036c7b8198a58c5dcbd9d574dc240545dd568aa4876197197 count=15 member=yes
+replica 3 false
+box 4 node=19d26d5021f9f685d6a0cbbac4ca35a40964cf8c84a327363ac462482c7c4181 mesh=9294e91b663859c5a80f454f0b8bb38cbf6c2dfdfa4c0b3623d9dd7d3528cb3f
+appnet 4 subnet=fd03:8118:98a5:c09e:e0a2:b028::/96 transit=fd00:1a::1:4 routes=6 endpoints=2 live=2
+map 4 digest=c890b00b2be2150036c7b8198a58c5dcbd9d574dc240545dd568aa4876197197 count=15 member=yes
+replica 4 true
+manifest none

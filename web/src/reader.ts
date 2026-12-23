@@ -29,6 +29,8 @@ export interface BoxView {
   cable: boolean;
   /** Printed `booted` since it last started. */
   booted: boolean;
+  /** Why its last start was refused (`could not start: …`), until it starts. */
+  refused: string | null;
   /** Times it booted. */
   boots: number;
   node: string | null;
@@ -180,6 +182,12 @@ export interface View {
   trips: Trip[];
   /** The boxes' `incarnation-raised` lines, the last 16: not told, kept for whoever looks into a run. */
   incarnations: { at: number; box: number; from: string; to: string }[];
+  /**
+   * The peers a box heard speak the older membership, version 2 (`gossip-older`, decision 0081,
+   * "Two versions"): a box or a tab not updated, which is no member of this mesh until it is. By
+   * node id, at most 16.
+   */
+  older: string[];
   /** The view's last change by a line, for redraws. */
   version: number;
 }
@@ -196,6 +204,7 @@ export function emptyView(world: World): View {
       cable: true,
       booted: false,
       boots: 0,
+      refused: null,
       node: null,
       member: false,
       members: new Set(),
@@ -231,10 +240,23 @@ export function emptyView(world: World): View {
     trips: [],
     version: 0,
     incarnations: [],
+    older: [],
   };
 }
 
 export const T = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+
+/**
+ * What the dialog says of the peers this tab's boxes heard speak the older membership (the view's
+ * `older`, decision 0081, "Two versions"): a box or a tab of this key not yet updated, which met
+ * this one and is no member of its mesh until it is. Nothing when there is none.
+ */
+export function olderWords(n: number): string {
+  if (n === 0) return '';
+  return n === 1
+    ? ' A box or tab of this key runs an older release (membership version 2): it cannot join this mesh until it is updated.'
+    : ` ${n} boxes or tabs of this key run an older release (membership version 2): they cannot join this mesh until they are updated.`;
+}
 const list = (names: string[]) => (names.length <= 1 ? names.join('') : `${names.slice(0, -1).join(', ')} and ${names[names.length - 1]}`);
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 const NUMBERS = ['no', 'one', 'two', 'three', 'four', 'five', 'six'];
@@ -276,9 +298,8 @@ export class Reader {
   private serving = false;
   private firstServed = false;
   private originalReplicas: number[] = [];
-  private claimer = -1;
-  /** Whether the first box was entered by the owner key (decision 0064) rather than claimed. */
-  private entered = false;
+  /** The box entered by the tab's owner key (decision 0064), which invites the others. */
+  private first = -1;
   /** The boxes the person asked an invite for, in order, until each joins. */
   private inviting: number[] = [];
   /** Note ids by the hash of their bytes, from the boxes' `stored` lines; bounded. */
@@ -475,6 +496,7 @@ export class Reader {
       if (l.kind === 'device-stopped') this.stopped(b, l);
       else if (l.kind === 'device-started') {
         b.power = 'on';
+        b.refused = null;
         this.offSince.delete(b.site);
         b.booted = false;
         // What it reported before it stopped is gone with its memory; it reports again as it boots.
@@ -530,6 +552,8 @@ export class Reader {
     const cause = `${l.device} ${l.kind}`;
     const inc = v.incident;
     const gone = inc ? this.gone(inc) : [];
+    // A replica of another app (an image the images check applies, decision 0071) is not the board's.
+    if (l.kind.startsWith('replica-') && f.app !== undefined && f.app !== this.world.app.name) return;
     switch (l.kind) {
       case 'booted': {
         b.booted = true;
@@ -558,12 +582,8 @@ export class Reader {
         break;
       case 'reply':
         if (f.command === 'map') b.mapDigest = f.digest ?? null;
-        if (f.command === 'claim' && !f.refused) this.claimer = b.index;
         // Entered by the tab's owner key (decision 0064): the box the others are invited by.
-        if (f.command === 'enter' && f.mesh && this.claimer < 0) {
-          this.claimer = b.index;
-          this.entered = true;
-        }
+        if (f.command === 'enter' && f.mesh && this.first < 0) this.first = b.index;
         break;
       case 'path': {
         const who = this.byNode(f.peer);
@@ -642,6 +662,9 @@ export class Reader {
         break;
       case 'app-stand-in':
         b.standIn = true;
+        break;
+      case 'gossip-older':
+        if (f.peer && !v.older.includes(f.peer) && v.older.length < 16) v.older.push(f.peer);
         break;
       case 'incarnation-raised':
         // Not for the story (a box saw an older life of itself still talked of, and moved past it),
@@ -758,7 +781,8 @@ export class Reader {
   private visitorLine(l: Line): void {
     const v = this.view;
     const f = l.f;
-    if (l.kind !== 'response' || !f.id) return;
+    // An app's page asked by `visit` (ids `i…`, decision 0071) is not a visit to the board.
+    if (l.kind !== 'response' || !f.id || f.id.startsWith('i')) return;
     const site = this.world.visitors.find((c) => c.device === l.device)!.site;
     const entry = v.way[site] ?? null;
     const seg = /^a(\d+)-/.exec(f.instance ?? '');
@@ -909,9 +933,10 @@ export class Reader {
     const n = here.length;
     if (!this.formed && this.world.boxes.every((b, i) => b.added || (v.boxes[i]!.member && v.boxes[i]!.node !== null))) {
       this.formed = true;
-      const joined = list(here.filter((b) => b.index !== this.claimer).map((b) => this.name(b.index)));
+      const joined = list(here.filter((b) => b.index !== this.first).map((b) => this.name(b.index)));
       const places = new Set(here.map((b) => b.site)).size;
-      this.say(l.at, `${T(count(n))} boxes ${places > 1 ? `at ${count(places)} places ` : ''}formed one mesh.`, this.entered ? `The page entered ${this.name(this.claimer)} with this tab’s owner key, which no box holds, and ${this.name(this.claimer)} invited ${joined}. No box is in charge.` : `${this.name(this.claimer)} claimed it and invited ${joined}. No box is in charge.`, cause);
+      const how = this.first >= 0 ? `The page entered ${this.name(this.first)} with this tab’s owner key, which no box holds, and ${this.name(this.first)} invited ${joined}.` : `${T(joined)} joined by invites.`;
+      this.say(l.at, `${T(count(n))} boxes ${places > 1 ? `at ${count(places)} places ` : ''}formed one mesh.`, `${how} No box is in charge.`, cause);
     }
     // A box the person added is listed by every box there is.
     for (const b of v.boxes) {
@@ -939,10 +964,17 @@ export class Reader {
     return b.every((x) => b.every((o) => o === x || (x.health.get(o.node!) ?? 'up') === 'up'));
   }
 
+  /** A start of box `i` that the simulator refused: it stays off, and its card says `words`. */
+  refused(i: number, words: string): void {
+    this.view.boxes[i]!.refused = words;
+    this.view.version += 1;
+  }
+
   /** The status line a box's card shows. */
   status(b: BoxView): string {
     if (b.power === 'absent') return 'not plugged in';
     if (b.power === 'off') {
+      if (b.refused) return `off · ${b.refused}`;
       if (!b.member && b.boots === 0) return 'off';
       const seen = this.on().map((o) => (b.node ? o.health.get(b.node) : undefined));
       return seen.includes('down') ? 'off · marked down' : seen.includes('suspect') ? 'off · suspected' : 'off · not noticed yet';

@@ -4,7 +4,7 @@
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 
-use bramble_membership::NodeId;
+use bramble_keys::NodeId;
 
 use crate::codec::{PLACE, sha256};
 
@@ -95,7 +95,7 @@ mod tests {
 
     use super::*;
     use alloc::vec;
-    use bramble_membership::SecretKey;
+    use bramble_keys::SecretKey;
     use proptest::prelude::*;
 
     fn ids(n: u8) -> Vec<NodeId> {

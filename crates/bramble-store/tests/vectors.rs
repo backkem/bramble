@@ -92,6 +92,67 @@ fn messages_match_their_vectors_and_the_document() {
     }
 }
 
+/// An object of three chunks (decision 0072): `vector` = 2 MiB + 1 bytes of `object("vector")`,
+/// put through node 0 of two, node 1's disk full. `chunk-list.hex` is its list (the root: three
+/// hashes), `index-value-v3.hex` its index entry, `refusals.hex` the message node 1 sends when
+/// its disk does not take the copy. Each is also checked against the hand encoder.
+#[test]
+fn a_large_object_matches_its_vectors_and_the_document() {
+    let mut net = Net::new(2);
+    net.slots[1].quota = Some(1_000);
+    net.connect_all();
+    let bytes = object("vector", (2 << 20) + 1);
+    let hash = ObjectHash::of(&bytes);
+    net.put(0, "vector", bytes.clone());
+    net.settle();
+    let (files, root) = files_of(&bytes);
+    let root = root.unwrap();
+    let list = files[&root].clone();
+    assert_eq!(list.len(), 96);
+    let value = net.slots[0].map.values().next().unwrap().1.clone().unwrap();
+    assert_eq!(
+        value,
+        index_value_v3(
+            hash.as_bytes(),
+            bytes.len() as u64,
+            root.as_bytes(),
+            "application/octet-stream"
+        )
+    );
+    let refused = net
+        .log
+        .iter()
+        .find(|(i, b)| *i == 1 && b[1] == 5)
+        .map(|(_, b)| b.clone())
+        .expect("node 1 refused");
+    assert_eq!(refused, refusals(&[(*hash.as_bytes(), true)]));
+    let made = [
+        (
+            "chunk-list.hex",
+            list,
+            include_str!("vectors/chunk-list.hex"),
+        ),
+        (
+            "index-value-v3.hex",
+            value,
+            include_str!("vectors/index-value-v3.hex"),
+        ),
+        (
+            "refusals.hex",
+            refused,
+            include_str!("vectors/refusals.hex"),
+        ),
+    ];
+    for (name, bytes, golden) in made {
+        let hex = to_hex(&bytes);
+        if regenerate() {
+            write(name, &hex);
+        } else {
+            assert_eq!(&hex, golden, "{name} drifted");
+        }
+    }
+}
+
 /// A longer run, pinned by one hash over every message sent and every disk at the end: five
 /// nodes, sixty puts of up to 90 KiB, overwrites and deletes, a link cut and healed, a crash, a
 /// grace period. Native and 32-bit wasm must agree.

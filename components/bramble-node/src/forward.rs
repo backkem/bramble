@@ -11,20 +11,47 @@
 //! - **Who may ask.** It listens on the node's address on its system segment, in the IPv4
 //!   link-local range (RFC 3927), which no router forwards and the box's router does not carry:
 //!   only a device on that segment reaches it. A connection from any other address is refused.
+//! - **An app** (decision 0075). While some out rule names an app (`from=app:<name>`), it also
+//!   listens on the node's LAN address, [`PORT`], where only this box's app subnet is taken (and
+//!   its replicas are told it, `app.bramble.out`). A request there must carry its replica's
+//!   signature (0052's key, Signature Version 4's shape, the target's origin signed as `host`,
+//!   the body's SHA-256 signed and checked), each taken once; it is refused `403` in words before
+//!   any rule is read otherwise. The app it proves is the requester the rules are read for, and
+//!   the signature's fields never go on. The meeting device's endpoints are not served there.
 //! - **One request per connection**, in absolute form (`GET https://relay.example/v1/info
 //!   HTTP/1.1`), or a WebSocket's handshake in absolute form. It is held to the rules: an
 //!   allow-list of a requesting device (by its address), a scheme, a host and port and a path
 //!   prefix. A request no rule names is answered `403` with `bramble-refused: not allowed`.
+//! - **The owner's out rules** (decision 0074, `bramble-out-rules`) come after the meeting's: the
+//!   first that matches decides. Under any of them every field named `bramble-*` is dropped; under
+//!   one that names a secret, also the fields that carry a credential and the rule's own, and the
+//!   node adds `bramble-secret: <name> <header>`, for the edge device to put the value on. The
+//!   node never holds the value. One that names a lease (decision 0078) is the same, the node
+//!   adding `bramble-lease: <name> <header>` instead: it never sees the lease's value or how the
+//!   edge gets it. A rule with a cap lets at most that many through an hour, then answers `429`
+//!   with `retry-after`. A WebSocket under a secret's or a lease's rule is refused. The edge's
+//!   refusals (`bramble-edge: <word>`) come back as `403` (`502` for an echo or a lease not
+//!   answered) with `bramble-refused` in words: for a lease, the kind's words when the edge gives
+//!   them (`bramble-edge-words`), and its `retry-after` when it has one.
 //! - **Allowed**, it goes to the box's HTTP edge device, still in absolute form, with the fields
 //!   that belong to one connection left out; a box with no edge device answers `502`. The answer
 //!   is read whole and passed back with its framing written anew, the fields that belong to one
-//!   connection and **every `bramble-refused` left out**: that field is the box's own, and no
-//!   answer from outside can forge it.
+//!   connection and **every field named `bramble-*` left out**: `bramble-refused` is the box's
+//!   own, and no answer from outside can forge it.
 //! - **A WebSocket** is opened hop by hop: its handshake goes on with a key of the node's, the
 //!   edge's `101` is checked, and the device gets a `101` for its own key. Then the messages are
 //!   relayed both ways one at a time, each read only once the last is written: the device's
 //!   unmasked, the edge's masked anew. Pings are answered on their hop; a close is passed on and
 //!   ends both.
+//! - **A tunnel** (decision 0091): a `CONNECT` in authority form from a device on the system
+//!   segment, to a host and port a **tunnel rule** (`out-rule 4 from=<device>
+//!   to=tunnel://<host>:<port> cap=<n>`) names for that device, exactly (the name in lower case).
+//!   It counts against the rule's cap when it opens. The edge device is sent the node's own
+//!   `CONNECT` to the rule's host and port with `bramble-tunnel: <host>:<port>`, nothing of the
+//!   device's request; on its `2xx` the device gets `200 Connection established` and the bytes
+//!   are relayed both ways as they come, each end read once what was read from the other is
+//!   written. Anything else the edge answers comes back as a refusal in the box's words. An app
+//!   opens no tunnel; a `CONNECT` no rule names is `403`.
 //! - **Its three endpoints for the meeting device** (decision 0067, sections 12.2 and 11.12;
 //!   `docs/protocol.md`): a request for the out side itself, in origin form or with its own
 //!   address as the authority. `GET /contact` answers the node's contact (`200`, text), or `404`
@@ -41,29 +68,42 @@
 //! |---|---|---|
 //! | exchanges at once, WebSockets included | [`MAX_AT_ONCE`] | `503`, closed |
 //! | a request head | 8 KiB, 64 fields | `400`, closed |
-//! | a request body (`Content-Length`) | 64 KiB | `413` before it is read |
+//! | a request body (`Content-Length`) | 64 KiB, or its out rule's `body` (at most 1 MiB) | `413` before it is read |
 //! | an answer's head; body | 8 KiB, 64 fields; 1 MiB, read whole | `502` |
 //! | a WebSocket message, either way | 64 KiB | closed both ways with `1009` |
-//! | a request, from its first byte; an answer, from the request's end | [`HEAD_TIME`]; [`ANSWER_TIME`] | `408`; `504` |
+//! | a request, from its first byte; an answer, from the request's end | [`HEAD_TIME`]; [`ANSWER_TIME`], or its out rule's `wait` (told to the edge in `bramble-wait`) | `408`; `504` |
 //! | a WebSocket with nothing either way | [`SOCKET_IDLE`] | closed both ways with `1001` |
+//! | a tunnel's `CONNECT` answered by the edge | [`ANSWER_TIME`] | `504` |
+//! | a tunnel with nothing either way; a tunnel at all | [`SOCKET_IDLE`]; [`TUNNEL_LIFE`] | both ends closed |
 //!
 //! # Lines (13.5)
 //!
 //! One per request out on the node's journal; never a path, a query, a field or a body:
 //! `http-out device=<a> method=<m> target=<scheme>://<host>:<port> status=<n> bytes=<in>/<out>
-//! ms=<n>`, or `refused=<words>` in place of the status and what follows; `ws-out device=<a>
-//! target=... status=<n>` when a WebSocket's handshake is answered, and `ws-out device=<a>
-//! closed=<code> messages=<in>/<out>` when it ends. The two endpoints print `node-contact
-//! device=<a> asked=<read|write> status=<n>`.
+//! ms=<n>`, or `refused=<words>` in place of the status and what follows; under an out rule,
+//! `secret=<name>` (or `lease=<name>`, 0078) and `dropped=<fields>` after the target when it
+//! names a secret or a lease or drops a field (0074); `ws-out device=<a> target=... status=<n>`
+//! when a WebSocket's handshake is answered, and `ws-out device=<a> closed=<code> messages=<in>/<out>` when it ends. The two
+//! endpoints print `node-contact device=<a> asked=<read|write> status=<n>`. A tunnel prints
+//! `tunnel-out device=<a> target=<host>:<port> status=200 bytes=<in>/<out> ms=<n>
+//! closed=<ended|idle|life>` when it ends, `refused=<words>` or `status=<n> reason=<words>` when it
+//! does not open. An app's request is
+//! named `app=<name>` in place of `device=<a>`, and `from=<a>` until its signature is checked.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4};
 
+use bramble_access::{self as access, Seen, Signer};
+use bramble_appnet::Prefix;
 use bramble_gossip::Time;
 use bramble_http_wire::{
-    self as wire, Answer, Asked, Received, Receiver, RequestTarget, Scheme, Target, bounds,
+    self as wire, Answer, Asked, Form, Received, Receiver, RequestTarget, Scheme, Target, bounds,
 };
+use bramble_out_rules::{
+    self as rules, AppName, Count, EdgeRefusal, LeaseUse, Requester, SecretUse,
+};
+use sha2::{Digest, Sha256};
 
 use bramble_store::ObjectHash;
 
@@ -82,8 +122,14 @@ pub const HEAD_TIME: u64 = 10_000;
 /// How long an answer may take from the end of its request, in ms; also how long a connection
 /// that is being closed waits for its last writes.
 pub const ANSWER_TIME: u64 = 30_000;
-/// How long a WebSocket may carry nothing either way, in ms.
+/// How long a WebSocket or a tunnel may carry nothing either way, in ms.
 pub const SOCKET_IDLE: u64 = 120_000;
+/// How long a tunnel may stay open at all, in ms (decision 0091): a sign-in's exchange and a
+/// refresh take seconds, and a sign-in device's tool ends each run, so five minutes is far past
+/// what one needs and still ends a tunnel held open on purpose.
+pub const TUNNEL_LIFE: u64 = 300_000;
+/// What one read of a tunnel's either end asks for.
+const TUNNEL_READ: usize = 16 * 1024;
 /// The largest contact text taken.
 pub const CONTACT_BODY: usize = 512;
 /// The most hashes `GET /held` answers: what a door's `held` line carries (`bramble-door`'s
@@ -91,6 +137,10 @@ pub const CONTACT_BODY: usize = 512;
 pub const MAX_HELD: usize = 1_000;
 /// The field of a refusal by the box's rules.
 pub const REFUSED: &str = "bramble-refused";
+/// The most signatures of apps' requests remembered at once, to take each once ([`Seen`]).
+pub const MAX_SEEN: usize = 4_096;
+/// The fields of an app's signature (decision 0075): read by the node, never sent on.
+const SIGNATURE_FIELDS: [&str; 3] = ["authorization", "x-amz-date", "x-amz-content-sha256"];
 
 /// Fields of an answer that belong to its connection or its framing: never passed back.
 const ANSWER_OWN: [&str; 9] = [
@@ -195,6 +245,42 @@ pub struct Setup {
     pub edge: Option<SocketAddr>,
     /// The allow-list.
     pub rules: Vec<Rule>,
+    /// The owner's out rules, held to after `rules` (decision 0074).
+    pub out_rules: Vec<rules::Rule>,
+    /// Where it listens for this box's apps, if some out rule names an app (decision 0075): the
+    /// node's address on its LAN, [`PORT`].
+    pub apps: Option<SocketAddr>,
+}
+
+/// Which of its listeners a connection came in on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Listener {
+    /// The node's address on its system segment: the box's devices.
+    System,
+    /// The node's address on its LAN, from this box's app subnet only: its apps' replicas.
+    Apps,
+}
+
+/// Who asks on a connection, as far as the out side knows.
+#[derive(Clone, Copy, Debug)]
+enum Who {
+    /// A device on the system segment, by its address.
+    Device(IpAddr),
+    /// A connection at the apps' listener before its signature is checked, by its address.
+    Unproven(IpAddr),
+    /// A replica of this app, proven by its key's signature.
+    App(AppName),
+}
+
+impl Who {
+    /// How a line names it.
+    fn field(&self) -> (&'static str, String) {
+        match self {
+            Who::Device(a) => ("device", a.to_string()),
+            Who::Unproven(a) => ("from", a.to_string()),
+            Who::App(name) => ("app", name.as_str().to_owned()),
+        }
+    }
 }
 
 /// What the out side asks of the host in one call.
@@ -210,6 +296,12 @@ pub(crate) struct Ctx<'a> {
     pub(crate) effects: Vec<Effect>,
     /// Command lines for the host to run as the owner's: only `contact <text>`.
     pub(crate) commands: Vec<String>,
+    /// The box's wall clock, in ms since the Unix epoch: what an app's signature is dated against.
+    pub(crate) wall: u64,
+    /// This box's app subnet, once it knows its mesh: the only sources the apps' listener takes.
+    pub(crate) subnet: Option<Prefix>,
+    /// The keys of the replicas this box runs, by id: each one's secret and app (decision 0052).
+    pub(crate) keys: &'a BTreeMap<String, (String, String)>,
 }
 
 impl Ctx<'_> {
@@ -237,9 +329,40 @@ struct Out {
     /// For a WebSocket: the device's key as sent, the subprotocols offered, the node's own key
     /// for the next hop.
     socket: Option<(String, Vec<String>, [u8; 16])>,
+    /// The secret the edge device is asked to put on, under an out rule that names one.
+    secret: Option<SecretUse>,
+    /// The lease the edge device is asked to put on, under an out rule that names one (decision
+    /// 0078); never with a secret.
+    lease: Option<LeaseUse>,
+    /// The device's fields dropped, in lower case, in the order they came.
+    dropped: Vec<String>,
+    /// How long the answer may take from the end of the request, in ms: the rule's wait.
+    wait: u64,
+    /// For an app's request, the SHA-256 its signature names for the body.
+    signed_body: Option<[u8; 32]>,
 }
 
 impl Out {
+    /// A line's fields: who asked, the method and target, then its secret or lease and what was
+    /// dropped.
+    fn noted(&self, who: Who) -> Vec<(&'static str, String)> {
+        let mut fields = vec![
+            who.field(),
+            ("method", self.method.clone()),
+            ("target", self.shown()),
+        ];
+        if let Some(s) = &self.secret {
+            fields.push(("secret", s.name().to_owned()));
+        }
+        if let Some(l) = &self.lease {
+            fields.push(("lease", l.name().to_owned()));
+        }
+        if !self.dropped.is_empty() {
+            fields.push(("dropped", self.dropped.join(",")));
+        }
+        fields
+    }
+
     /// `scheme://host:port`, for the lines.
     fn shown(&self) -> String {
         format!(
@@ -248,6 +371,17 @@ impl Out {
             self.target.host(),
             self.target.port()
         )
+    }
+}
+
+impl Tunnel {
+    fn new(shown: String, opened: u64) -> Tunnel {
+        Tunnel {
+            shown,
+            into: 0,
+            out: 0,
+            opened,
+        }
     }
 }
 
@@ -271,12 +405,30 @@ enum Phase {
     Waiting(Out, Vec<u8>),
     /// A WebSocket, relayed.
     Socket(Socket),
+    /// A tunnel's `CONNECT` allowed: connecting to the edge device (decision 0091).
+    TunnelConnecting(Tunnel),
+    /// Its `CONNECT` written to the edge; reading the edge's answer.
+    TunnelWaiting(Tunnel, Vec<u8>),
+    /// A tunnel open: bytes relayed both ways as they come.
+    Tunnel(Tunnel),
     /// Last writes, then both ends closed.
     Closing,
 }
 
+/// A tunnel (decision 0091): what the node writes to its edge, and what it has relayed.
+struct Tunnel {
+    /// `host:port`, as its rule names them: for the lines and the edge's `CONNECT`.
+    shown: String,
+    /// Bytes to the device, and from it.
+    into: u64,
+    out: u64,
+    /// When it opened, in ms: the start of its life ([`TUNNEL_LIFE`]).
+    opened: u64,
+}
+
 struct Exchange {
-    device: IpAddr,
+    who: Who,
+    listener: Listener,
     buf: Vec<u8>,
     phase: Phase,
     /// When the phase's clock started: the request's first byte, its end, the last message.
@@ -295,12 +447,20 @@ pub(crate) struct Forward {
     exchanges: BTreeMap<ClientId, Exchange>,
     /// The edge's connections, by the device's.
     ups: BTreeMap<ClientId, ClientId>,
+    /// What each out rule let through in the last hour, by its index: for its cap.
+    counts: Vec<Count>,
+    /// The apps' signatures taken, each once.
+    seen: Seen,
     next: u64,
 }
 
 impl Forward {
-    pub(crate) fn new(setup: Setup) -> Forward {
+    /// The out side of a node started at `wall`, in ms since the Unix epoch: no app's signature
+    /// dated before it is taken.
+    pub(crate) fn new(setup: Setup, wall: u64) -> Forward {
         Forward {
+            counts: vec![Count::default(); setup.out_rules.len()],
+            seen: Seen::new(wall, MAX_SEEN),
             setup,
             exchanges: BTreeMap::new(),
             ups: BTreeMap::new(),
@@ -318,14 +478,30 @@ impl Forward {
         FORWARD_BIT | self.next
     }
 
-    /// A device connected from `remote`. Returns the node's name for the connection.
-    pub(crate) fn accepted(&mut self, cx: &mut Ctx<'_>, remote: SocketAddr) -> ClientId {
+    /// Whether it listens for this box's apps (decision 0075).
+    pub(crate) fn takes_apps(&self) -> bool {
+        self.setup.apps.is_some()
+    }
+
+    /// A device, or an app's replica, connected from `remote` on `listener`. Returns the node's
+    /// name for the connection.
+    pub(crate) fn accepted(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        remote: SocketAddr,
+        listener: Listener,
+    ) -> ClientId {
         let id = self.id();
         let ms = cx.ms();
+        let who = match listener {
+            Listener::System => Who::Device(remote.ip()),
+            Listener::Apps => Who::Unproven(remote.ip()),
+        };
         self.exchanges.insert(
             id,
             Exchange {
-                device: remote.ip(),
+                who,
+                listener,
                 buf: Vec::new(),
                 phase: Phase::Head,
                 since: ms,
@@ -337,15 +513,18 @@ impl Forward {
                 reading_up: false,
             },
         );
-        if !on_system_segment(remote.ip()) {
-            cx.print(
-                "http-out",
-                &[
-                    ("device", remote.ip().to_string()),
-                    ("refused", "not on the system segment".to_owned()),
-                ],
-            );
-            self.answer(cx, id, 403, Some("not on the system segment"), b"");
+        let refused = match listener {
+            Listener::System if !on_system_segment(remote.ip()) => {
+                Some("not on the system segment")
+            }
+            Listener::Apps if !self.takes_apps() || !ours(cx.subnet, remote.ip()) => {
+                Some("not this box's apps")
+            }
+            _ => None,
+        };
+        if let Some(why) = refused {
+            cx.print("http-out", &[who.field(), ("refused", why.to_owned())]);
+            self.answer(cx, id, 403, Some(why), b"", &[]);
         } else if self.exchanges.len() > MAX_AT_ONCE {
             self.local(cx, id, 503, "too many at once");
         } else {
@@ -370,6 +549,19 @@ impl Forward {
                     s.from_edge.push(bytes);
                     self.relay(cx, down);
                 }
+                Phase::TunnelWaiting(_, buf) => {
+                    buf.extend_from_slice(bytes);
+                    self.tunnel_answered(cx, down, false);
+                }
+                Phase::Tunnel(t) => {
+                    t.into = t.into.saturating_add(bytes.len() as u64);
+                    x.since = cx.ms();
+                    x.down_writes += 1;
+                    cx.effects.push(Effect::ClientWrite {
+                        client: down,
+                        bytes: bytes.to_vec(),
+                    });
+                }
                 _ => {}
             }
         } else if let Some(x) = self.exchanges.get_mut(&id) {
@@ -382,6 +574,17 @@ impl Forward {
                 Phase::Socket(s) => {
                     s.from_device.push(bytes);
                     self.relay(cx, id);
+                }
+                Phase::Tunnel(t) => {
+                    t.out = t.out.saturating_add(bytes.len() as u64);
+                    x.since = cx.ms();
+                    if let Some(up) = x.up {
+                        x.up_writes += 1;
+                        cx.effects.push(Effect::ClientWrite {
+                            client: up,
+                            bytes: bytes.to_vec(),
+                        });
+                    }
                 }
                 _ => {}
             }
@@ -398,6 +601,8 @@ impl Forward {
             match &x.phase {
                 Phase::Waiting(..) => self.answered(cx, down, true),
                 Phase::Socket(_) => self.socket_ended(cx, down, 1006),
+                Phase::TunnelWaiting(..) => self.tunnel_answered(cx, down, true),
+                Phase::Tunnel(_) => self.tunnel_ended(cx, down, "ended"),
                 _ => {}
             }
         } else if let Some(x) = self.exchanges.get_mut(&id) {
@@ -405,6 +610,10 @@ impl Forward {
             match &x.phase {
                 Phase::Head | Phase::Body(..) => self.drop_exchange(cx, id),
                 Phase::Socket(_) => self.socket_ended(cx, id, 1006),
+                Phase::Tunnel(_) => self.tunnel_ended(cx, id, "ended"),
+                Phase::TunnelConnecting(_) | Phase::TunnelWaiting(..) => {
+                    self.drop_exchange(cx, id);
+                }
                 // A device may end its side once its request is sent: its answer still comes.
                 _ => {}
             }
@@ -430,6 +639,7 @@ impl Forward {
                 self.close_exchange(cx, down);
             }
             Phase::Socket(_) => self.relay(cx, down),
+            Phase::Tunnel(_) => self.pump(cx, down),
             _ => {}
         }
     }
@@ -450,6 +660,9 @@ impl Forward {
         let Some(x) = self.exchanges.get_mut(&down) else {
             return;
         };
+        if let Phase::TunnelConnecting(_) = x.phase {
+            return self.tunnel_connected(cx, down, id);
+        }
         let Phase::Connecting(out) = std::mem::replace(&mut x.phase, Phase::Closing) else {
             return;
         };
@@ -457,7 +670,14 @@ impl Forward {
             Some((_, protocols, key)) => {
                 wire::upgrade_head(&out.target, &out.fields, protocols, key)
             }
-            None => wire::request_head(&out.method, &out.target, &out.fields, out.body.len()),
+            None => wire::request_head_within(
+                Form::Absolute,
+                &out.method,
+                &out.target,
+                &out.fields,
+                out.body.len(),
+                bounds::LARGE_BODY,
+            ),
         };
         let Ok(mut bytes) = head else {
             // The device's fields cannot be written on: its request is malformed.
@@ -482,7 +702,15 @@ impl Forward {
     pub(crate) fn connect_failed(&mut self, cx: &mut Ctx<'_>, id: ClientId) {
         if let Some(down) = self.ups.get(&id).copied() {
             self.drop_up(cx, down);
-            self.fail_out(cx, down, 502, "the edge device was not reached");
+            let tunnel = self
+                .exchanges
+                .get(&down)
+                .is_some_and(|x| matches!(x.phase, Phase::TunnelConnecting(_)));
+            if tunnel {
+                self.tunnel_failed(cx, down, 502, "the edge device was not reached");
+            } else {
+                self.fail_out(cx, down, 502, "the edge device was not reached");
+            }
         }
     }
 
@@ -504,7 +732,7 @@ impl Forward {
                     cx.print(
                         "http-out",
                         &[
-                            ("device", x.device.to_string()),
+                            x.who.field(),
                             ("status", "408".to_owned()),
                             ("reason", "the request took too long".to_owned()),
                         ],
@@ -516,6 +744,18 @@ impl Forward {
                     self.fail_out(cx, id, 504, "no answer");
                 }
                 Phase::Socket(_) => self.close_socket(cx, id, 1001, "idle"),
+                Phase::TunnelConnecting(_) | Phase::TunnelWaiting(..) => {
+                    self.drop_up(cx, id);
+                    self.tunnel_failed(cx, id, 504, "no answer");
+                }
+                Phase::Tunnel(ref t) => {
+                    let why = if ms >= t.opened + TUNNEL_LIFE {
+                        "life"
+                    } else {
+                        "idle"
+                    };
+                    self.tunnel_ended(cx, id, why);
+                }
                 Phase::Closing => self.drop_exchange(cx, id),
             }
         }
@@ -550,6 +790,7 @@ impl Forward {
         let max = match &x.phase {
             Phase::Body(_, n) => n.saturating_sub(x.buf.len()).max(1),
             Phase::Socket(_) => bounds::MESSAGE + 14,
+            Phase::Tunnel(_) => TUNNEL_READ,
             _ => bounds::HEAD,
         };
         x.reading_down = true;
@@ -588,21 +829,30 @@ impl Forward {
                     return;
                 };
                 out.body = x.buf.get(..n).unwrap_or_default().to_vec();
+                // An app's body must be the one its signature names.
+                if out
+                    .signed_body
+                    .is_some_and(|h| h != <[u8; 32]>::from(Sha256::digest(&out.body)))
+                {
+                    return self.refuse(cx, id, &out, 403, "the body is not the one signed", &[]);
+                }
                 self.send_out(cx, id, out);
             } else {
                 self.read_down(cx, id);
             }
             return;
         }
-        let device = x.device;
-        let (request, used) = match wire::request(&x.buf) {
+        let (who, listener) = (x.who, x.listener);
+        // Read up to the most a rule may let through; the rule's own bound is held below, before
+        // the body is read.
+        let (request, used) = match wire::request_or_tunnel(&x.buf, bounds::LARGE_BODY) {
             Ok(None) => return self.read_down(cx, id),
             Ok(Some(r)) => r,
             Err(refusal) => {
                 cx.print(
                     "http-out",
                     &[
-                        ("device", device.to_string()),
+                        who.field(),
                         ("status", refusal.status.to_string()),
                         ("reason", refusal.why.to_owned()),
                     ],
@@ -610,6 +860,12 @@ impl Forward {
                 return self.local(cx, id, refusal.status, refusal.why);
             }
         };
+        if let RequestTarget::Tunnel { host, port } = &request.target {
+            let (host, port) = (host.clone(), *port);
+            // What the device sends after its `CONNECT` waits for the tunnel.
+            x.buf.drain(..used);
+            return self.open_tunnel(cx, id, who, listener, &host, port);
+        }
         let own = match &request.target {
             RequestTarget::Origin(path) => Some(path.clone()),
             RequestTarget::Absolute(t) if t.authority == self.setup.listen.to_string() => {
@@ -619,6 +875,10 @@ impl Forward {
             _ => return self.local(cx, id, 400, "a bad target"),
         };
         if let Some(path) = own {
+            // The meeting device's endpoints are the system segment's alone.
+            let Who::Device(device) = who else {
+                return self.local(cx, id, 400, "a request out names its destination in full");
+            };
             if request.length > CONTACT_BODY {
                 return self.local(cx, id, 413, "a body too long");
             }
@@ -644,34 +904,118 @@ impl Forward {
             }
             None => None,
         };
-        let out = Out {
+        let mut out = Out {
             method: request.method.clone(),
             target,
             fields: request.end_to_end(),
             body: Vec::new(),
             socket,
+            secret: None,
+            lease: None,
+            dropped: Vec::new(),
+            wait: ANSWER_TIME,
+            signed_body: None,
         };
-        if !self
-            .setup
-            .rules
-            .iter()
-            .any(|r| r.allows(device, &out.target))
-        {
-            let kind = if out.socket.is_some() {
-                "ws-out"
-            } else {
-                "http-out"
+        // An app proves itself by its replica's signature before any rule is read.
+        let requester = match (who, listener) {
+            (Who::Device(IpAddr::V4(a)), Listener::System) => Some(Requester::Device(a)),
+            (_, Listener::Apps) => match self.prove(cx, &out) {
+                Ok((app, body)) => {
+                    out.signed_body = Some(body);
+                    if let Some(x) = self.exchanges.get_mut(&id) {
+                        x.who = Who::App(app);
+                    }
+                    Some(Requester::App(app))
+                }
+                Err(why) => return self.refuse(cx, id, &out, 403, &why, &[]),
+            },
+            _ => None,
+        };
+        let held = match (who, requester) {
+            (Who::Device(device), _)
+                if self
+                    .setup
+                    .rules
+                    .iter()
+                    .any(|r| r.allows(device, &out.target)) =>
+            {
+                Some(None)
+            }
+            (_, Some(requester)) => self.out_rule(requester, &out).map(Some),
+            _ => None,
+        };
+        let Some(rule) = held else {
+            return self.refuse(cx, id, &out, 403, "not allowed", &[]);
+        };
+        let mut body_bound = bounds::REQUEST_BODY;
+        if let Some(i) = rule {
+            let Some(r) = self.setup.out_rules.get(i) else {
+                return;
             };
-            cx.print(
-                kind,
-                &[
-                    ("device", device.to_string()),
-                    ("method", out.method.clone()),
-                    ("target", out.shown()),
-                    ("refused", "not allowed".to_owned()),
-                ],
-            );
-            return self.answer(cx, id, 403, Some("not allowed"), b"");
+            out.secret = r.secret().cloned();
+            out.lease = r.lease().cloned();
+            let filled = r.filled().map(str::to_owned);
+            out.wait = r.wait_ms();
+            body_bound = usize::try_from(r.body_bytes()).unwrap_or(bounds::REQUEST_BODY);
+            let cap = r.cap();
+            if out.secret.is_some() && out.socket.is_some() {
+                return self.refuse(cx, id, &out, 403, "a secret goes on requests only", &[]);
+            }
+            if out.lease.is_some() && out.socket.is_some() {
+                return self.refuse(cx, id, &out, 403, "a lease goes on requests only", &[]);
+            }
+            if request.length > body_bound {
+                let why = format!("a body larger than this rule's {} KiB", body_bound / 1024);
+                return self.refuse(cx, id, &out, 413, &why, &[]);
+            }
+            if let (Some(cap), Some(count)) = (cap, self.counts.get_mut(i))
+                && let Err(wait_ms) = count.take(cap, cx.ms())
+            {
+                let seconds = wait_ms.div_ceil(1_000).to_string();
+                let why = format!("over the cap of {cap} an hour");
+                let after = [("retry-after".to_owned(), seconds.into_bytes())];
+                return self.refuse(cx, id, &out, 429, &why, &after);
+            }
+            let fields = std::mem::take(&mut out.fields);
+            for (name, value) in fields {
+                // An app's signature is the node's to read, never the destination's.
+                if out.signed_body.is_some()
+                    && SIGNATURE_FIELDS
+                        .iter()
+                        .any(|f| name.eq_ignore_ascii_case(f))
+                {
+                    continue;
+                }
+                if rules::keep_field(&name, filled.as_deref()) {
+                    out.fields.push((name, value));
+                } else {
+                    out.dropped.push(name.to_ascii_lowercase());
+                }
+            }
+            if let Some(s) = &out.secret {
+                out.fields.push((
+                    rules::SECRET_FIELD.to_owned(),
+                    rules::ask_secret(s).into_bytes(),
+                ));
+            }
+            if let Some(l) = &out.lease {
+                out.fields.push((
+                    rules::LEASE_FIELD.to_owned(),
+                    rules::ask_lease(l).into_bytes(),
+                ));
+            }
+            if out.wait != ANSWER_TIME {
+                out.fields.push((
+                    rules::WAIT_FIELD.to_owned(),
+                    rules::ask_wait(out.wait).into_bytes(),
+                ));
+            }
+        } else {
+            if request.length > body_bound {
+                return self.local(cx, id, 413, "a body too large");
+            }
+            // The meeting's rule: no field of the box's goes on from a device either.
+            out.fields.retain(|(name, _)| rules::keep_field(name, None));
         }
         if request.length > 0 {
             let Some(x) = self.exchanges.get_mut(&id) else {
@@ -680,7 +1024,68 @@ impl Forward {
             x.phase = Phase::Body(out, request.length);
             return self.advance(cx, id);
         }
+        if out
+            .signed_body
+            .is_some_and(|h| h != <[u8; 32]>::from(Sha256::digest(b"")))
+        {
+            return self.refuse(cx, id, &out, 403, "the body is not the one signed", &[]);
+        }
         self.send_out(cx, id, out);
+    }
+
+    /// Which app signed `out` at the apps' listener, and the body's SHA-256 its signature names
+    /// (decision 0075, section 2): its replica's key, one this box made, over the method, the
+    /// path and query, the origin as `host`, the body's hash and the date; each signature taken
+    /// once. Refused in words.
+    fn prove(&mut self, cx: &Ctx<'_>, out: &Out) -> Result<(AppName, [u8; 32]), String> {
+        let host = origin(&out.target);
+        let mut fields: Vec<(&str, &[u8])> = out
+            .fields
+            .iter()
+            .filter(|(n, _)| !n.eq_ignore_ascii_case("host"))
+            .map(|(n, v)| (n.as_str(), v.as_slice()))
+            .collect();
+        fields.push(("host", host.as_bytes()));
+        let signed = access::Request {
+            method: &out.method,
+            target: &out.target.path_and_query,
+            fields: &fields,
+        };
+        let keys = cx.keys;
+        let secret = |id: &str| keys.get(id).map(|(secret, _)| secret.as_str());
+        let not_ours = "this signature is not one this box made";
+        let id = match access::signer(&signed, cx.wall, None, secret) {
+            Ok(None) => {
+                return Err("a request out from an app must carry its replica's signature".into());
+            }
+            Ok(Some(Signer::Key(id))) => id,
+            Ok(Some(_)) => return Err(not_ours.into()),
+            Err(access::Refusal::UnknownKey | access::Refusal::BadSignature) => {
+                return Err(not_ours.into());
+            }
+            Err(access::Refusal::Skewed) => {
+                return Err("this signature's date is too far from this box's clock".into());
+            }
+            Err(other) => return Err(format!("a signature this box does not take: {other}")),
+        };
+        let app = keys
+            .get(&id)
+            .and_then(|(_, app)| AppName::new(app))
+            .ok_or_else(|| not_ours.to_owned())?;
+        let body = signed
+            .fields
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case("x-amz-content-sha256"))
+            .and_then(|(_, v)| unhex32(v))
+            .ok_or("a request out from an app must sign its body's SHA-256")?;
+        match self.seen.take(&signed, cx.wall) {
+            Ok(()) => Ok((app, body)),
+            Err(access::Refusal::Replayed) => Err("this signature was used before".into()),
+            Err(access::Refusal::BeforeStart) => {
+                Err("this signature is dated before this box's node started".into())
+            }
+            Err(other) => Err(format!("a signature this box does not take: {other}")),
+        }
     }
 
     /// An allowed request, whole: to the edge device, or `502`.
@@ -731,7 +1136,7 @@ impl Forward {
             ("GET", "/contact") => match cx.contact.clone() {
                 Some(text) => {
                     note(cx, "read", 200);
-                    self.answer(cx, id, 200, None, text.as_bytes());
+                    self.answer(cx, id, 200, None, text.as_bytes(), &[]);
                 }
                 None => {
                     note(cx, "read", 404);
@@ -743,7 +1148,7 @@ impl Forward {
                 if crate::config::Contact::parse(text).is_some() {
                     note(cx, "write", 202);
                     cx.commands.push(format!("contact {text}"));
-                    self.answer(cx, id, 202, None, b"");
+                    self.answer(cx, id, 202, None, b"", &[]);
                 } else {
                     note(cx, "write", 400);
                     self.local(cx, id, 400, "not a contact");
@@ -756,7 +1161,7 @@ impl Forward {
                     body.push_str(&hash.to_string());
                     body.push('\n');
                 }
-                self.answer(cx, id, 200, None, body.as_bytes());
+                self.answer(cx, id, 200, None, body.as_bytes(), &[]);
             }
             _ => self.local(cx, id, 404, "nothing here"),
         }
@@ -804,17 +1209,46 @@ impl Forward {
         let Some(x) = self.exchanges.get(&id) else {
             return;
         };
-        cx.print(
-            "http-out",
-            &[
-                ("device", x.device.to_string()),
-                ("method", out.method.clone()),
-                ("target", out.shown()),
-                ("status", answer.status.to_string()),
-                ("bytes", format!("{}/{}", answer.body.len(), out.body.len())),
-                ("ms", cx.ms().saturating_sub(x.started).to_string()),
-            ],
-        );
+        // The edge device's own refusal: in the box's words, never passed on as it came.
+        if let Some(word) = answer
+            .fields
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(rules::EDGE_FIELD))
+            .map(|(_, v)| v.as_slice())
+        {
+            let (status, why) = match (EdgeRefusal::from_word(word), &out.lease) {
+                (Some(r), Some(lease)) => {
+                    // A lease's kind may say better than the word (decision 0078).
+                    let said = answer
+                        .text(rules::EDGE_WORDS_FIELD)
+                        .map(edge_words)
+                        .filter(|w| !w.is_empty());
+                    (
+                        r.status(),
+                        said.unwrap_or_else(|| r.lease_words(lease.name())),
+                    )
+                }
+                (Some(r), None) => {
+                    let name = out.secret.as_ref().map_or("", SecretUse::name);
+                    (r.status(), r.words(name))
+                }
+                (None, _) => (502, "the edge device refused".to_owned()),
+            };
+            // While a lease waits, the device is told when to ask again.
+            let after: Vec<(String, Vec<u8>)> = answer
+                .text("retry-after")
+                .filter(|s| !s.is_empty() && s.len() <= 9 && s.bytes().all(|b| b.is_ascii_digit()))
+                .map(|s| vec![("retry-after".to_owned(), s.as_bytes().to_vec())])
+                .unwrap_or_default();
+            return self.refuse(cx, id, out, status, &why, &after);
+        }
+        let mut fields = out.noted(x.who);
+        fields.extend([
+            ("status", answer.status.to_string()),
+            ("bytes", format!("{}/{}", answer.body.len(), out.body.len())),
+            ("ms", cx.ms().saturating_sub(x.started).to_string()),
+        ]);
+        cx.print("http-out", &fields);
         let fields = passed_back(&answer);
         let mut bytes = wire::answer_head(answer.status, &fields, answer.body.len());
         if out.method != "HEAD" {
@@ -835,13 +1269,14 @@ impl Forward {
         let Some((key, protocols, ours)) = out.socket.clone() else {
             return;
         };
-        let device = self.exchanges.get(&id).map(|x| x.device);
-        let device = device.map(|d| d.to_string()).unwrap_or_default();
+        let Some(who) = self.exchanges.get(&id).map(|x| x.who) else {
+            return;
+        };
         if answer.status != 101 {
             cx.print(
                 "ws-out",
                 &[
-                    ("device", device),
+                    who.field(),
                     ("target", out.shown()),
                     ("status", answer.status.to_string()),
                 ],
@@ -858,7 +1293,7 @@ impl Forward {
         cx.print(
             "ws-out",
             &[
-                ("device", device),
+                who.field(),
                 ("target", out.shown()),
                 ("status", "101".to_owned()),
             ],
@@ -998,11 +1433,11 @@ impl Forward {
                 bytes: wire::close_frame(sent, why, mask),
             });
         }
-        let device = x.device.to_string();
+        let who = x.who.field();
         cx.print(
             "ws-out",
             &[
-                ("device", device),
+                who,
                 ("target", s.shown),
                 ("closed", code.to_string()),
                 ("messages", format!("{}/{}", s.into, s.out)),
@@ -1019,7 +1454,7 @@ impl Forward {
             cx.print(
                 "ws-out",
                 &[
-                    ("device", x.device.to_string()),
+                    x.who.field(),
                     ("target", s.shown.clone()),
                     ("closed", code.to_string()),
                     ("messages", format!("{}/{}", s.into, s.out)),
@@ -1029,6 +1464,243 @@ impl Forward {
         self.close_exchange(cx, id);
     }
 
+    // ---- A tunnel (decision 0091). ----
+
+    /// A `CONNECT` to `host` and `port`, read whole: held to the tunnel rules, counted against
+    /// its rule's cap, then on to the edge device, or refused.
+    fn open_tunnel(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        id: ClientId,
+        who: Who,
+        listener: Listener,
+        host: &str,
+        port: u16,
+    ) {
+        let shown = format!("{host}:{port}");
+        let refused = |cx: &mut Ctx<'_>, why: &str| {
+            cx.print(
+                "tunnel-out",
+                &[
+                    who.field(),
+                    ("target", shown.clone()),
+                    ("refused", why.to_owned()),
+                ],
+            );
+        };
+        // A device on the system segment alone: an app opens no tunnel.
+        let device = match (who, listener) {
+            (Who::Device(IpAddr::V4(a)), Listener::System) => a,
+            _ => {
+                let why = "a tunnel is a device's alone";
+                refused(cx, why);
+                return self.answer(cx, id, 403, Some(why), b"", &[]);
+            }
+        };
+        let requester = Requester::Device(device);
+        let Some(i) = self
+            .setup
+            .out_rules
+            .iter()
+            .position(|r| r.tunnels(requester, host, port))
+        else {
+            let why = "no tunnel rule names this device, host and port";
+            refused(cx, why);
+            return self.answer(cx, id, 403, Some(why), b"", &[]);
+        };
+        let Some(rule) = self.setup.out_rules.get(i) else {
+            return;
+        };
+        let (cap, field) = (rule.cap(), rules::ask_tunnel(rule).unwrap_or_default());
+        // Counted when it opens: a tunnel is one of its rule's cap.
+        if let (Some(cap), Some(count)) = (cap, self.counts.get_mut(i))
+            && let Err(wait_ms) = count.take(cap, cx.ms())
+        {
+            let why = format!("over the cap of {cap} an hour");
+            refused(cx, &why);
+            let after = [(
+                "retry-after".to_owned(),
+                wait_ms.div_ceil(1_000).to_string().into_bytes(),
+            )];
+            return self.answer(cx, id, 429, Some(&why), b"", &after);
+        }
+        let Some(edge) = self.setup.edge else {
+            let Some(x) = self.exchanges.get_mut(&id) else {
+                return;
+            };
+            x.phase = Phase::TunnelWaiting(Tunnel::new(field, 0), Vec::new());
+            return self.tunnel_failed(cx, id, 502, "no way out");
+        };
+        let up = self.id();
+        let ms = cx.ms();
+        let Some(x) = self.exchanges.get_mut(&id) else {
+            return;
+        };
+        x.up = Some(up);
+        x.since = ms;
+        x.phase = Phase::TunnelConnecting(Tunnel::new(field, ms));
+        self.ups.insert(up, id);
+        cx.effects.push(Effect::ClientConnect {
+            client: up,
+            to: edge,
+            from: None,
+        });
+    }
+
+    /// The connection to the edge is up: the node's own `CONNECT`, to the rule's host and port and
+    /// naming them in [`rules::TUNNEL_FIELD`]; nothing of the device's request goes on.
+    fn tunnel_connected(&mut self, cx: &mut Ctx<'_>, down: ClientId, up: ClientId) {
+        let Some(x) = self.exchanges.get_mut(&down) else {
+            return;
+        };
+        let Phase::TunnelConnecting(t) = std::mem::replace(&mut x.phase, Phase::Closing) else {
+            return;
+        };
+        let head = format!(
+            "CONNECT {s} HTTP/1.1\r\nHost: {s}\r\n{}: {s}\r\n\r\n",
+            rules::TUNNEL_FIELD,
+            s = t.shown
+        );
+        x.since = cx.ms();
+        x.phase = Phase::TunnelWaiting(t, Vec::new());
+        x.up_writes += 1;
+        cx.effects.push(Effect::ClientWrite {
+            client: up,
+            bytes: head.into_bytes(),
+        });
+        x.reading_up = true;
+        cx.effects.push(Effect::ClientRead {
+            client: up,
+            max: bounds::HEAD as u32,
+        });
+    }
+
+    /// More of the edge's answer to a tunnel's `CONNECT` (`ended`: all of it): a `2xx` opens the
+    /// tunnel; anything else is passed back as a refusal, never as it came.
+    fn tunnel_answered(&mut self, cx: &mut Ctx<'_>, id: ClientId, ended: bool) {
+        let Some(x) = self.exchanges.get_mut(&id) else {
+            return;
+        };
+        let Phase::TunnelWaiting(_, buf) = &x.phase else {
+            return;
+        };
+        let (answer, used) = match wire::answer(buf, ended, Asked::Tunnel) {
+            Ok(None) => return self.read_up(cx, id),
+            Ok(Some(a)) => a,
+            Err(_) => {
+                self.drop_up(cx, id);
+                return self.tunnel_failed(cx, id, 502, "a bad answer");
+            }
+        };
+        if !(200..300).contains(&answer.status) {
+            self.drop_up(cx, id);
+            let (status, why) = match answer
+                .fields
+                .iter()
+                .find(|(n, _)| n.eq_ignore_ascii_case(rules::EDGE_FIELD))
+                .and_then(|(_, v)| EdgeRefusal::from_word(v))
+            {
+                Some(r) => (r.status(), r.words("")),
+                None => (502, "the edge device did not open the tunnel".to_owned()),
+            };
+            let Some(x) = self.exchanges.get(&id) else {
+                return;
+            };
+            let mut fields = vec![x.who.field()];
+            if let Phase::TunnelWaiting(t, _) = &x.phase {
+                fields.push(("target", t.shown.clone()));
+            }
+            fields.push(("refused", why.clone()));
+            cx.print("tunnel-out", &fields);
+            return self.answer(cx, id, status, Some(&why), b"", &[]);
+        }
+        let Phase::TunnelWaiting(mut t, buf) = std::mem::replace(&mut x.phase, Phase::Closing)
+        else {
+            return;
+        };
+        let ms = cx.ms();
+        // The edge's first bytes of the far end, after its head, go with the device's `200`.
+        let early = buf.get(used..).unwrap_or_default();
+        t.into = early.len() as u64;
+        t.opened = ms;
+        let mut to_device = b"HTTP/1.1 200 Connection established\r\n\r\n".to_vec();
+        to_device.extend_from_slice(early);
+        x.since = ms;
+        x.down_writes += 1;
+        cx.effects.push(Effect::ClientWrite {
+            client: id,
+            bytes: to_device,
+        });
+        // What the device sent after its `CONNECT`, held until now.
+        let held = std::mem::take(&mut x.buf);
+        if !held.is_empty()
+            && let Some(up) = x.up
+        {
+            t.out = held.len() as u64;
+            x.up_writes += 1;
+            cx.effects.push(Effect::ClientWrite {
+                client: up,
+                bytes: held,
+            });
+        }
+        x.phase = Phase::Tunnel(t);
+        self.pump(cx, id);
+    }
+
+    /// Reads each end of a tunnel once all that was read from the other is written to it.
+    fn pump(&mut self, cx: &mut Ctx<'_>, id: ClientId) {
+        let Some(x) = self.exchanges.get(&id) else {
+            return;
+        };
+        let (down_free, up_free) = (x.down_writes == 0, x.up_writes == 0);
+        if up_free {
+            self.read_down(cx, id);
+        }
+        if down_free {
+            self.read_up(cx, id);
+        }
+    }
+
+    /// A tunnel ends (`why`: `ended`, `idle` or `life`): its line, then both ends closed once
+    /// written.
+    fn tunnel_ended(&mut self, cx: &mut Ctx<'_>, id: ClientId, why: &str) {
+        let Some(x) = self.exchanges.get(&id) else {
+            return;
+        };
+        if let Phase::Tunnel(t) = &x.phase {
+            cx.print(
+                "tunnel-out",
+                &[
+                    x.who.field(),
+                    ("target", t.shown.clone()),
+                    ("status", "200".to_owned()),
+                    ("bytes", format!("{}/{}", t.into, t.out)),
+                    ("ms", cx.ms().saturating_sub(x.started).to_string()),
+                    ("closed", why.to_owned()),
+                ],
+            );
+        }
+        self.close_exchange(cx, id);
+    }
+
+    /// A tunnel that was allowed and did not open: `status`, journalled.
+    fn tunnel_failed(&mut self, cx: &mut Ctx<'_>, id: ClientId, status: u16, why: &'static str) {
+        let Some(x) = self.exchanges.get(&id) else {
+            return;
+        };
+        let mut fields = vec![x.who.field()];
+        if let Phase::TunnelConnecting(t) | Phase::TunnelWaiting(t, _) = &x.phase {
+            fields.push(("target", t.shown.clone()));
+        }
+        fields.extend([
+            ("status", status.to_string()),
+            ("reason", why.to_owned()),
+            ("ms", cx.ms().saturating_sub(x.started).to_string()),
+        ]);
+        cx.print("tunnel-out", &fields);
+        self.local(cx, id, status, why);
+    }
+
     // ---- Answers of the out side's own, and the end of an exchange. ----
 
     /// A request that went out failed: `status`, journalled.
@@ -1036,40 +1708,85 @@ impl Forward {
         let Some(x) = self.exchanges.get(&id) else {
             return;
         };
-        let (method, shown, kind) = match &x.phase {
+        let (mut fields, kind) = match &x.phase {
             Phase::Waiting(out, _) | Phase::Connecting(out) | Phase::Body(out, _) => (
-                out.method.clone(),
-                out.shown(),
+                out.noted(x.who),
                 if out.socket.is_some() {
                     "ws-out"
                 } else {
                     "http-out"
                 },
             ),
-            _ => (String::new(), String::new(), "http-out"),
+            _ => (
+                vec![
+                    x.who.field(),
+                    ("method", String::new()),
+                    ("target", String::new()),
+                ],
+                "http-out",
+            ),
         };
-        cx.print(
-            kind,
-            &[
-                ("device", x.device.to_string()),
-                ("method", method),
-                ("target", shown),
-                ("status", status.to_string()),
-                ("reason", why.to_owned()),
-                ("ms", cx.ms().saturating_sub(x.started).to_string()),
-            ],
-        );
+        fields.extend([
+            ("status", status.to_string()),
+            ("reason", why.to_owned()),
+            ("ms", cx.ms().saturating_sub(x.started).to_string()),
+        ]);
+        cx.print(kind, &fields);
         self.local(cx, id, status, why);
+    }
+
+    /// The first of the owner's out rules that lets `out` from `requester` through, by its index.
+    fn out_rule(&self, requester: Requester, out: &Out) -> Option<usize> {
+        let host = out.target.host();
+        let scheme = match out.target.scheme {
+            Scheme::Http => rules::Scheme::Http,
+            Scheme::Https => rules::Scheme::Https,
+            _ => return None,
+        };
+        let asked = rules::Asked {
+            requester,
+            method: &out.method,
+            scheme,
+            host: &host,
+            port: out.target.port(),
+            path_and_query: &out.target.path_and_query,
+        };
+        self.setup.out_rules.iter().position(|r| r.matches(&asked))
+    }
+
+    /// A request refused under an out rule, by the box: `status` with `bramble-refused: <why>` and
+    /// `more` fields, journalled with the rule's secret.
+    fn refuse(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        id: ClientId,
+        out: &Out,
+        status: u16,
+        why: &str,
+        more: &[(String, Vec<u8>)],
+    ) {
+        let Some(x) = self.exchanges.get(&id) else {
+            return;
+        };
+        let kind = if out.socket.is_some() {
+            "ws-out"
+        } else {
+            "http-out"
+        };
+        let mut fields = out.noted(x.who);
+        fields.push(("refused", why.to_owned()));
+        cx.print(kind, &fields);
+        self.answer(cx, id, status, Some(why), b"", more);
     }
 
     /// An answer of the out side's own, without a refusal: then the connection closes.
     fn local(&mut self, cx: &mut Ctx<'_>, id: ClientId, status: u16, why: &str) {
         let body = format!("{why}\n");
-        self.answer(cx, id, status, None, body.as_bytes());
+        self.answer(cx, id, status, None, body.as_bytes(), &[]);
     }
 
     /// An answer of the out side's own; `refused`: a refusal by the box's rules, which carries
-    /// `bramble-refused`.
+    /// `bramble-refused`; `more`: fields beside it (`retry-after`).
     fn answer(
         &mut self,
         cx: &mut Ctx<'_>,
@@ -1077,11 +1794,13 @@ impl Forward {
         status: u16,
         refused: Option<&str>,
         body: &[u8],
+        more: &[(String, Vec<u8>)],
     ) {
         let mut fields = vec![("Content-Type".to_owned(), b"text/plain".to_vec())];
         if let Some(why) = refused {
             fields.push((REFUSED.to_owned(), why.as_bytes().to_vec()));
         }
+        fields.extend_from_slice(more);
         let mut bytes = wire::answer_head(status, &fields, body.len());
         bytes.extend_from_slice(body);
         self.write_down_and_close(cx, id, bytes);
@@ -1132,12 +1851,53 @@ impl Forward {
     }
 }
 
+/// Whether `ip` is in this box's app subnet `subnet`.
+fn ours(subnet: Option<Prefix>, ip: IpAddr) -> bool {
+    match (subnet, ip) {
+        (Some(s), IpAddr::V6(v6)) => s.contains(v6),
+        _ => false,
+    }
+}
+
+/// The origin an app signs as its request's `host` (decision 0075, section 2): its scheme and
+/// authority, the port only when it is not the scheme's own.
+fn origin(target: &Target) -> String {
+    let own = match target.scheme {
+        Scheme::Http => 80,
+        _ => 443,
+    };
+    let port = target.port();
+    if port == own {
+        format!("{}://{}", target.scheme.as_str(), target.host())
+    } else {
+        format!("{}://{}:{port}", target.scheme.as_str(), target.host())
+    }
+}
+
+/// 64 hex digits as 32 bytes.
+fn unhex32(text: &[u8]) -> Option<[u8; 32]> {
+    let digit = |c: u8| (c as char).to_digit(16).and_then(|d| u8::try_from(d).ok());
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (o, pair) in out.iter_mut().zip(text.chunks(2)) {
+        let (hi, lo) = (pair.first().copied()?, pair.get(1).copied()?);
+        *o = digit(hi)? * 16 + digit(lo)?;
+    }
+    Some(out)
+}
+
 /// When an exchange's phase runs out, if it can.
 fn deadline(x: &Exchange) -> Option<u64> {
-    let limit = match x.phase {
+    let limit = match &x.phase {
         Phase::Head | Phase::Body(..) => HEAD_TIME,
-        Phase::Connecting(_) | Phase::Waiting(..) | Phase::Closing => ANSWER_TIME,
+        Phase::Connecting(out) | Phase::Waiting(out, _) => out.wait,
+        Phase::Closing | Phase::TunnelConnecting(_) | Phase::TunnelWaiting(..) => ANSWER_TIME,
         Phase::Socket(_) => SOCKET_IDLE,
+        Phase::Tunnel(t) => {
+            return Some((x.since + SOCKET_IDLE).min(t.opened + TUNNEL_LIFE));
+        }
     };
     let from = match x.phase {
         Phase::Head | Phase::Body(..) => x.started,
@@ -1147,14 +1907,30 @@ fn deadline(x: &Exchange) -> Option<u64> {
 }
 
 /// The fields of an answer that are passed back: without its framing, its connection's and any
-/// `bramble-refused`.
+/// named `bramble-*` (the box's own, `bramble-refused` and the edge's `bramble-edge` among them).
 fn passed_back(answer: &Answer) -> Vec<(String, Vec<u8>)> {
     answer
         .fields
         .iter()
-        .filter(|(n, _)| !ANSWER_OWN.iter().any(|o| n.eq_ignore_ascii_case(o)))
+        .filter(|(n, _)| {
+            !ANSWER_OWN.iter().any(|o| n.eq_ignore_ascii_case(o))
+                && !n
+                    .get(..8)
+                    .is_some_and(|p| p.eq_ignore_ascii_case("bramble-"))
+        })
         .cloned()
         .collect()
+}
+
+/// A lease kind's words from the edge (`bramble-edge-words`), fit for `bramble-refused` and a
+/// line: printable ASCII alone, at most 200 bytes.
+fn edge_words(said: &str) -> String {
+    said.chars()
+        .filter(|c| matches!(c, ' '..='~'))
+        .take(200)
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 #[cfg(test)]

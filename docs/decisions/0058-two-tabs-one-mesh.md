@@ -76,7 +76,9 @@ T4's tabs that find each other would want a check at the meeting.
 crate's vector (0057, way (a), rung T1) for the page without a ground. The ground's values are
 the ones `bramble-box` fixes from a box's index (`system_address`) or leaves to the host (the home
 router's outside address): when the controller component (0057, (c)) runs `wiring` in the page,
-`Place` would take a drawn system address as well as an index. No crate changes here.
+`Place` would take a drawn system address as well as an index. No crate changes here. (Done by
+decision 0089, 2026-12-23: `Place::drawn`, in this form, drawn by the native host when a box's
+directory is new and kept there.)
 
 ## 2. Where the other tab attaches, and why there
 

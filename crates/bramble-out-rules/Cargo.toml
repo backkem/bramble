@@ -1,0 +1,16 @@
+[package]
+name = "bramble-out-rules"
+version = "0.0.0"
+description = "The rules of a box's layer 7 way out: which device or app may ask for what, which secret or lease goes on its request and how often, the texts a box keeps for them, and the seam a lease's kind sits behind."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

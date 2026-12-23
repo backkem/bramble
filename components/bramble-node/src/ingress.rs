@@ -9,11 +9,14 @@
 //!         ◀── answer head, then its bytes as they come, until the replica closes ◀──
 //! ```
 //!
-//! - **The app** is the first label of the `Host` field (`web` for `Host: web.example:80`),
-//!   which must be an app name ([`Name`]). A `Host` of one label and `.local` is a **LAN name**
-//!   (decision 0030): the app whose desired state gives that name, or whose name this box's front
-//!   holds for it on the LAN (`noticeboard-2.local` after a conflict); a LAN name no app has is
-//!   `404`. An app no box publishes is `404`; one with no live replica now is `503`.
+//! - **The app** is what the `Host` field names: `web`, `web.localhost` and `web.home.arpa`
+//!   (RFC 8375) are the app `web`, which must be an app name ([`Name`]). A `Host` of one label and
+//!   `.local` is a **LAN name** (decision 0030): the app whose desired state gives that name, or
+//!   whose name this box's front holds for it on the LAN (`noticeboard-2.local` after a conflict);
+//!   a LAN name no app has is `404`. Case, port and the root's dot make no difference. Any other
+//!   host, an IP address too, is `421`: a web site may point a name of its own at a box
+//!   (DNS rebinding; decision 0015, addendum of 2026-12-21). An app no box publishes is `404`; one
+//!   with no live replica now is `503`.
 //! - **The replica** is the next in turn of the app's live replicas (`Net::pick`): round
 //!   robin per app on each box, over the replicas in key order, so a run replays and the shares
 //!   are equal within one request; only those at this box's site while any of them is live and
@@ -57,7 +60,8 @@ use std::net::SocketAddr;
 
 use bramble_appnet::Name;
 use bramble_gossip::Time;
-use bramble_membership::NodeId;
+use bramble_http_wire::{Ending, Host, Picked};
+use bramble_keys::NodeId;
 
 use crate::clients::ClientId;
 use crate::consumer::Request;
@@ -87,6 +91,18 @@ pub const RELAY_IDLE: u64 = 30_000;
 pub const MAX_TRIES: usize = 3;
 /// The most bytes read from a replica at a time while relaying.
 pub const RELAY_CHUNK: u32 = 64 * 1024;
+
+/// A LAN name (`noticeboard.local`, decision 0030): the app that has it.
+const LAN: Ending = Ending::Under("local");
+/// The names it takes, and no other: a LAN name, and the app's own name alone, on the device
+/// itself (RFC 6761, section 6.3) or in a home's domain (RFC 8375). None is a name a stranger can
+/// have resolved to a box's address.
+const NAMES: [Ending; 4] = [
+    LAN,
+    Ending::Bare,
+    Ending::Under("localhost"),
+    Ending::Under("home.arpa"),
+];
 
 /// Fields that belong to one connection, never sent on.
 const HOP_BY_HOP: [&str; 6] = [
@@ -806,26 +822,14 @@ fn read_request(
             "Transfer-Encoding is not supported; send Content-Length",
         ));
     }
-    let host = match h.one("host") {
-        Ok(Some(host)) => host,
-        _ => return Err((400, "one Host field names the app")),
+    let Ok(host) = Host::read(h.all("host")) else {
+        return Err((400, "one Host field names the app"));
     };
-    let host = std::str::from_utf8(host)
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase();
-    let name = host.split(':').next().unwrap_or("");
-    let label = name.split('.').next().unwrap_or("");
-    // A LAN name (`noticeboard.local`, decision 0030) names the app that has it; any other host
-    // names an app by its first label.
-    let app = match name.strip_suffix(".local") {
-        Some(lan_name) if !lan_name.is_empty() && !lan_name.contains('.') => {
-            Some(lan(lan_name).ok_or((404, "no app has this LAN name"))?)
-        }
-        _ => Name::new(label),
-    };
-    let Some(app) = app else {
-        return Err((400, "the Host field names no app"));
+    let host = host.without_root();
+    let app = match host.pick(&NAMES) {
+        Picked::Label(name, LAN) => lan(name).ok_or((404, "no app has this LAN name"))?,
+        Picked::Label(name, _) => Name::new(name).ok_or((400, "the Host field names no app"))?,
+        _ => return Err((421, "not a name this box serves")),
     };
     let length = match h.one("content-length") {
         Ok(None) => 0,
@@ -900,3 +904,6 @@ fn request_line(
     }
     event_line("ingress", &fields)
 }
+
+#[cfg(test)]
+mod tests;

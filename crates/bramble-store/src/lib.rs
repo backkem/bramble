@@ -1,25 +1,24 @@
-//! Whole objects, addressed by content, kept on at least two boxes of a Bramble mesh and
+//! Objects of any size, addressed by content, kept on at least two boxes of a Bramble mesh and
 //! readable from any of them: one sans-IO state machine per node.
 //!
 //! ```text
-//!  put(key, bytes) / get(key) / delete(key) ──┐                      ┌─▶ reply: stored · found · not found · unavailable
+//!  put(key, bytes) / get(key) / delete(key) ──┐                      ┌─▶ reply: stored · found · head, parts, end · not found
 //!  index changed (from the shared map) ───────┤                      ├─▶ write the index (to the shared map)
 //!  members, reserve, health (from gossip) ────┼─▶ handle(now, in) ───┼─▶ keep / read / drop object bytes (the host's disk)
 //!  peer-up / peer-down, message(peer, bytes) ─┤   next_deadline()    ├─▶ send(peer, bytes)
-//!  object bytes read back, time passing ──────┘                      └─▶ event: safe · replicated · dropped · unavailable
+//!  files read back, kept, time passing ───────┘                      └─▶ event: safe · replicated · dropped · refused · short
 //! ```
 //!
 //! A [`Store`] is one node's part of the object store. It never does I/O, reads a clock or draws
 //! randomness, and it never holds the set of objects in memory: it asks the host to keep, read
-//! back or drop an object's bytes ([`Output::Keep`], [`Output::Read`], [`Output::Drop`]). It is
+//! back or drop files of object bytes ([`Output::Keep`], [`Output::Read`], [`Output::Drop`]). It is
 //! a consumer of the clustering basics, not one of them: the host hands it the members and
 //! their health from gossip, and the index from the shared map (`bramble-state`), and carries
 //! its index writes back to the map. It has its own channel on the links. The byte formats are
 //! specified in the repository's `docs/protocol.md` ("Store").
 //!
-//! This is a first cut: whole objects up to [`Config::max_object`] (1 MiB by default), a fixed
-//! number of copies, and last-writer-wins on the index. What it guarantees, and what it does
-//! not, is below.
+//! Objects of any size (decision 0072), a fixed number of copies, and last-writer-wins on the
+//! index. What it guarantees, and what it does not, is below.
 //!
 //! # Objects and the index
 //!
@@ -32,6 +31,18 @@
 //! grace period. The content type is part of the entry, so it is settled with the bytes it came
 //! with: the same bytes put again with another type is a new version of the key, one object on
 //! disk, and moves no bytes.
+//!
+//! # Chunks
+//!
+//! An object of at most [`CHUNK`] (1 MiB) is one file on the disk, under its hash. A larger one
+//! is cut into chunks of [`CHUNK`] bytes, each a file under its own SHA-256, and a **chunk
+//! list** of their hashes (cut the same way when it is over a chunk), whose top is the object's
+//! **root**: its index entry names the whole object's hash, its size and the root. A box holds
+//! such an object only when it holds every file of it; placement, copies and `safe` are per
+//! object, by its whole hash. A put is taken a piece at a time ([`Input::PutStart`],
+//! [`Input::PutBytes`]) and a get handed out a chunk at a time ([`Reply::Head`],
+//! [`Output::Part`], [`Input::GetMore`]), so a box holds a few chunks in memory, whatever the
+//! object's size ([`Store::buffered`]). Two objects that share chunks share their files.
 //!
 //! # Listing
 //!
@@ -91,6 +102,14 @@
 //! shorter than gossip's `down` interval copies no bytes, and a longer one copies each object
 //! the box was chosen for once.
 //!
+//! **A box that cannot hold** (decision 0072). A keep the disk does not take
+//! ([`Input::KeepFailed`]) is no stop: a put this box was taking is refused, and a copy it was
+//! taking is **refused for room** ([`Event::Refused`]). It tells the members it is linked to,
+//! and each passes it over in that object's placement, so the next member takes the copy. It
+//! withdraws the refusal once it has freed as many bytes as it was short by. A put that
+//! cannot reach `copies` boxes because the rest refuse it is said to be **short**
+//! ([`Event::Short`]).
+//!
 //! # Replication is pulled
 //!
 //! A holder that lacks an object fetches it, from (in order) peers that said they hold it, the
@@ -139,22 +158,23 @@
 //!
 //! # What is on disk
 //!
-//! The object disk holds whole objects by hash, nothing else: no journal. [`Store::boot`] takes
-//! the list of objects held (hash and size); the index and the members follow as inputs, and
-//! everything the node owes follows from them.
+//! The object disk holds files by hash, nothing else: no journal. [`Store::boot`] takes the
+//! list of files held (hash and size); the index and the members follow as inputs, the lists
+//! of the objects held are read back, and everything the node owes follows from them. Every
+//! keep is answered ([`Input::Kept`]) before anything that depends on it.
 //!
 //! # What it does not guarantee
 //!
 //! A put is not acknowledged only once it is safe; between [`Reply::Stored`] and
 //! [`Event::Safe`] the object lives on one box. Writes do not need agreement: concurrent puts to
 //! one key keep one. A box whose copies are confirmed and that loses its disk in the moment
-//! before another lets its copy go can leave fewer copies than wanted, until repair. Objects
-//! larger than the cap are refused.
+//! before another lets its copy go can leave fewer copies than wanted, until repair. An object
+//! larger than a box's free disk is refused by that box.
 //!
 //! # Outputs and bounds
 //!
-//! One call's outputs come in a fixed order: keeps and drops, reads, index writes, replies,
-//! sends, events. A keep must be durable before what follows it. Collections are ordered and
+//! One call's outputs come in a fixed order: keeps and drops, reads, index writes, replies and
+//! parts, sends, events. A keep must be durable before what follows it. Collections are ordered and
 //! nothing depends on the platform's word size, so the same inputs give the same output bytes
 //! on every platform. A message is at most 64 KiB; every allocation a peer's bytes can drive is
 //! bounded by the message size, the objects the index names, or a fixed bound.
@@ -168,7 +188,7 @@
 //! ```
 //! use std::collections::{BTreeMap, VecDeque};
 //!
-//! use bramble_membership::SecretKey;
+//! use bramble_keys::SecretKey;
 //! use bramble_state::Time;
 //! use bramble_store::{Config, ContentType, Event, Health, IndexRecord, Input, Output, Reply, Store};
 //!
@@ -193,7 +213,10 @@
 //! while let Some((i, input)) = queue.pop_front() {
 //!     for output in stores[i].handle(now, input) {
 //!         match output {
-//!             Output::Keep { hash, bytes } => drop(disks[i].insert(hash, bytes)),
+//!             Output::Keep { hash, bytes } => {
+//!                 disks[i].insert(hash, bytes);
+//!                 queue.push_back((i, Input::Kept(hash)));
+//!             }
 //!             Output::Drop(hash) => drop(disks[i].remove(&hash)),
 //!             Output::Read { read, hash, offset, len } => {
 //!                 let bytes = disks[i].get(&hash).map(|b: &Vec<u8>| {
@@ -256,11 +279,11 @@ mod list;
 mod message;
 mod place;
 mod store;
+mod tree;
 
 pub use content_type::{ContentType, MAX_CONTENT_TYPE};
 pub use index::{INDEX_PREFIX, MAX_KEY, index_key};
-pub use io::{
-    Config, Error, Event, Health, IndexRecord, Input, MAX_OBJECT, Named, ObjectHash, Output, Reply,
-};
+pub use io::{Config, Error, Event, Health, IndexRecord, Input, Named, ObjectHash, Output, Reply};
 pub use list::{List, Listed, Listing, MAX_DELIMITER, MAX_PAGE};
-pub use store::Store;
+pub use store::{MAX_PUTS, Store};
+pub use tree::CHUNK;

@@ -32,7 +32,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bramble_membership::NodeId;
+use bramble_keys::NodeId;
 use karyon_core::async_runtime::Executor;
 use karyon_core::async_util::{Either, select};
 use karyon_net::{Addr, Endpoint};

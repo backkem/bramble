@@ -1,5 +1,5 @@
 use super::*;
-use bramble_membership::SecretKey;
+use bramble_keys::SecretKey;
 
 fn id(n: u8) -> NodeId {
     SecretKey::from_bytes(&[n; 32]).node_id()

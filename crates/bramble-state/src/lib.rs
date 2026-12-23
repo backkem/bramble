@@ -11,7 +11,7 @@
 //!
 //! A [`Replica`] holds one node's copy of the map. It never does I/O, reads a clock or draws
 //! randomness. The host boots it from the records of the node's keyed store, tells it who the
-//! members are (from the grant set), hands it each [`Input`] with the current [`Time`],
+//! members are (the access core's), hands it each [`Input`] with the current [`Time`],
 //! carries out the [`Output`]s in order, and calls again at [`Replica::next_deadline`]. It
 //! rides the same links as gossip, on a channel of its own. The byte formats are specified in
 //! the repository's `docs/protocol.md` ("State").
@@ -145,7 +145,7 @@
 //! ```
 //! use std::collections::VecDeque;
 //!
-//! use bramble_membership::SecretKey;
+//! use bramble_keys::SecretKey;
 //! use bramble_state::{Change, Config, Input, Output, Replica, Time, Wall};
 //!
 //! let (a, b) = (SecretKey::from_bytes(&[1; 32]).node_id(), SecretKey::from_bytes(&[2; 32]).node_id());

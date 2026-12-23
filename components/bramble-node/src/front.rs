@@ -41,6 +41,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddrV4};
 
+use bramble_access::hook::MeshId;
 use bramble_appnet::{
     Candidate, FrontClaim, ServiceAddress, claim_key, claim_owner, front_holder, front_key,
     front_mac, front_site,
@@ -48,7 +49,7 @@ use bramble_appnet::{
 use bramble_apps::{Deployment, Protocol};
 use bramble_facts::Facts;
 use bramble_gossip::Health;
-use bramble_membership::{MeshId, NodeId};
+use bramble_keys::NodeId;
 use bramble_state::Entry;
 
 use crate::consumer::Request;
@@ -386,7 +387,7 @@ impl Fronts {
         let holder = match (v.member, v.mesh) {
             (true, Some(mesh)) => {
                 let candidates = self.candidates(v);
-                Some(front_holder(mesh, &self.site, &candidates))
+                Some(front_holder(mesh.as_bytes(), &self.site, &candidates))
             }
             _ => None,
         };
@@ -438,7 +439,7 @@ impl Fronts {
                 Some(FrontPlan {
                     address: address.address(),
                     length: address.length(),
-                    mac: front_mac(mesh, &self.site),
+                    mac: front_mac(mesh.as_bytes(), &self.site),
                     relay,
                     names: self.names().into_keys().collect(),
                 })

@@ -5,6 +5,7 @@
 import type { ComponentSource, Keep } from './network.js';
 import type { EdgeDone, Injected } from './edge.js';
 import type { TabsInit } from './tabs.js';
+import type { Translated } from './supply.js';
 
 /** Something the person does, carried out by the run as an operator event or a client's request. */
 export type Action =
@@ -79,7 +80,24 @@ export type Action =
    * box of the tab that is on, each to its own node, so that the other places cover for them at
    * once rather than 15 s later.
    */
-  | { kind: 'leave' };
+  | { kind: 'leave' }
+  /**
+   * The owner puts objects through box 0's node, typed as the page types the owner's other
+   * commands: an app's image as one object `_images/<hex>` (decisions 0070 and 0072), a site's
+   * files. One of at most `OWNER_PUT_MAX` bytes is one `object-put`; a larger one, which must
+   * name its SHA-256 (`sha256`, 64 lower-case hex), is `object-put-start` and its bytes in
+   * `object-put-more` lines of `OWNER_PUT_MAX`. Keys printable ASCII. Nothing on the page asks for
+   * it yet; the images check does (test/images.mjs, decision 0071).
+   */
+  | { kind: 'put'; objects: { key: string; bytes: Uint8Array; type?: string; sha256?: string }[] }
+  /** The owner applies a Deployment (its JSON text) through box 0's node, as the page applies the noticeboard. */
+  | { kind: 'apply'; text: string }
+  /**
+   * The visitor where the person stands asks app `app` for `path` at the way in of a box of its
+   * place, by name (the layer 7 router's `Host`); its answer is the visitor's `response id=<id>`
+   * line. The id starts with `i`, apart from the page's own visits.
+   */
+  | { kind: 'visit'; id: string; app: string; path: string };
 
 /** An action and the step at whose end the run carried it out. */
 export interface Applied {
@@ -237,14 +255,20 @@ export type FromRun =
    * ran too long or printed too much (`stopped`), or the laptop crashed (`crashed`, with why).
    */
   | { type: 'laptop'; site: number; at: number; what: 'stopped' | 'crashed' | 'restarted'; why: string }
+  /** A start of a box (`box`) or a laptop (`site`) that the simulator refused, in its words: it is off. */
+  | { type: 'start-failed'; box: number | null; site: number | null; at: number; why: string }
   /** A linked tab (decision 0058): the frames its network sent towards the other tab in the step so far, for the link. */
   | { type: 'edge'; frames: Uint8Array[] }
   /** A linked tab's host: its box 0's contact and the invites the joining tab asked for, for the link. */
   | { type: 'mesh'; contact: string; invites: string[] }
   /** Box `box` booted as `node` and is to be entered by the tab's owner key (decision 0064): the page answers with `enter`. */
   | { type: 'node'; box: number; node: string }
+  /** The join room's lines on the meeting device's disk (`join-said`), when they changed (decision 0090). */
+  | { type: 'join-said'; text: string }
   /** The meeting device asks for peer connection `id` (decision 0067, `meet.ts`): the page carries it out with its own `RTCPeerConnection` (`peers.ts`). */
-  | { type: 'peer'; id: number; op: PeerOp };
+  | { type: 'peer'; id: number; op: PeerOp }
+  /** An image the boxes' nodes supplied, translated (or not) for the run (decision 0071, supply.ts). */
+  | { type: 'translated'; translated: Translated };
 
 /**
  * What the meeting device asks of one peer connection (`bramble:meeting/peers`, decision 0067,
@@ -290,7 +314,9 @@ export type ToRun =
   /** What peer connection `id` did, for the meeting device; null: it failed or closed. */
   | { type: 'peer'; id: number; event: PeerEvent | null }
   /** What this tab's boxes hold, for the meeting device's disk (`mark.ts`'s `heldText`): it tells the linked places. */
-  | { type: 'held'; text: string }
+    /** The join room (decision 0090): keys for the meeting device's disk (`join`, `join-answer`), put between steps. */
+  | { type: 'join'; put: Record<string, string> }
+| { type: 'held'; text: string }
   | { type: 'stop' };
 
 /** The run's value when it ends (stopped, or a replay at its last step). */
@@ -319,9 +345,15 @@ export interface Done {
  * the page tells.
  */
 export const READ_COMMANDS = ['map', 'get', 'objects', 'object-list', 'object-get', 'appnet', 'front', 'app-status', 'stats', 'memory'] as const;
-export const OWNER_COMMANDS = ['claim', 'invite', 'join', 'enter', 'put', 'delete', 'fill', 'object-put', 'object-make', 'object-delete', 'endpoint-put', 'endpoint-delete', 'front-set', 'front-delete', 'app-apply', 'app-delete'] as const;
+export const OWNER_COMMANDS = ['invite', 'join', 'enter', 'remove', 'records', 'put', 'delete', 'fill', 'object-put', 'object-put-start', 'object-put-more', 'object-make', 'object-delete', 'endpoint-put', 'endpoint-delete', 'front-set', 'front-delete', 'app-apply', 'app-delete'] as const;
 /** The longest line the console takes. */
 export const TYPED_MAX = 200;
+/**
+ * The largest object the owner puts through box 0's node in one line (`put`), and the bytes of
+ * each `object-put-more` of a larger one: a line to the node is at most 64 KiB, and a byte takes
+ * up to three characters in the node's text (`%XX`).
+ */
+export const OWNER_PUT_MAX = 16 * 1024;
 /** A typed line as the run takes it (one line of printable ASCII, trimmed), or why it is not taken. */
 export function typable(line: string): { line: string } | { refused: string } {
   const t = line.trim();

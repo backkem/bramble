@@ -16,6 +16,10 @@
 //! answers with [`answer_head`] or, for a WebSocket, [`switch_head`], writes its frames unmasked
 //! ([`server`]) and reads the client's, masked, with [`Receiver::from_client`].
 //!
+//! **A router** (the node's layer 7 router, `bramble-localhost`) asks a request's [`Host`] which of
+//! the names it takes it is for ([`Host::pick`]). One that passes a request on and reads nothing of
+//! its body reads its head with [`request_to_relay`] and writes it on with [`Request::relayed`].
+//!
 //! Nothing here does I/O, reads a clock or draws randomness: the caller gives bytes, WebSocket
 //! keys and masks. Untrusted bytes never panic; they give a [`Failure`], a [`Refusal`] or a
 //! [`Fault`].
@@ -26,10 +30,15 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+mod host;
 mod server_side;
 mod sha1;
 
-pub use server_side::{Refusal, Request, RequestTarget, answer_head, request, server, switch_head};
+pub use host::{Ending, Host, HostFault, Picked};
+pub use server_side::{
+    Refusal, Request, RequestTarget, answer_head, request, request_or_tunnel, request_to_relay,
+    request_within, server, switch_head,
+};
 
 use alloc::borrow::ToOwned;
 use alloc::format;
@@ -45,6 +54,10 @@ pub mod bounds {
     pub const FIELDS: usize = 64;
     /// The largest body of a request.
     pub const REQUEST_BODY: usize = 64 * 1024;
+    /// The largest body of a request an out rule may let through (decision 0075, `body=1024`):
+    /// read only where the node's traffic alone arrives (its out side, under a rule that says so;
+    /// the HTTP edge device; the edge's client), never by default.
+    pub const LARGE_BODY: usize = 1024 * 1024;
     /// The largest body of an answer, read whole.
     pub const ANSWER_BODY: usize = 1024 * 1024;
     /// The largest WebSocket message, either way.
@@ -395,11 +408,24 @@ pub fn request_head_as(
     fields: &[(String, Vec<u8>)],
     body: usize,
 ) -> Result<Vec<u8>, Failure> {
+    request_head_within(form, method, target, fields, body, bounds::REQUEST_BODY)
+}
+
+/// [`request_head_as`] held to a body bound of the caller's, `max` (at most
+/// [`bounds::LARGE_BODY`]): for a request whose rule lets a larger body through (decision 0075).
+pub fn request_head_within(
+    form: Form,
+    method: &str,
+    target: &Target,
+    fields: &[(String, Vec<u8>)],
+    body: usize,
+    max: usize,
+) -> Result<Vec<u8>, Failure> {
     if !is_token(method) || method.eq_ignore_ascii_case("CONNECT") {
         return Err(Failure::BadMethod);
     }
     check_fields(fields, false)?;
-    if body > bounds::REQUEST_BODY {
+    if body > max.min(bounds::LARGE_BODY) {
         return Err(Failure::BodyTooLarge);
     }
     let mut out = format!("{method} {} HTTP/1.1\r\n", target.in_form(form)).into_bytes();
@@ -488,6 +514,9 @@ pub enum Asked {
     Head,
     /// A WebSocket's upgrade: a `101` answer ends at its head; what follows is frames.
     Upgrade,
+    /// A `CONNECT` (decision 0091): a `2xx` answer ends at its head; what follows is the tunnel's
+    /// bytes. Any other answer is read as a request's.
+    Tunnel,
 }
 
 /// Reads the answer at the start of `buf`. `ended`: the connection is closed, so nothing more
@@ -542,7 +571,12 @@ fn read_body(
     ended: bool,
     asked: Asked,
 ) -> Result<Option<(Answer, usize)>, Failure> {
-    if asked == Asked::Head || matches!(answer.status, 204 | 304) || asked == Asked::Upgrade {
+    let tunnel = asked == Asked::Tunnel && (200..300).contains(&answer.status);
+    if asked == Asked::Head
+        || matches!(answer.status, 204 | 304)
+        || asked == Asked::Upgrade
+        || tunnel
+    {
         // A refused upgrade's body is not read: the connection is closed after it.
         return Ok(Some((answer, at)));
     }

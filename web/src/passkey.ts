@@ -104,6 +104,12 @@ export interface LoginState {
   started: number;
 }
 
+/**
+ * What the page gives a door beyond the door's own hooks: what the other tabs' boxes say, and what
+ * the dialog says of peers of the older membership (decision 0081), each a sentence or nothing.
+ */
+export type LoginHooks = DoorHooks & { others(): string; older(): string };
+
 /** A tab's door, opened by its key (decision 0064). Draws the dialog's line and the replication mark. */
 export class Login {
   readonly state: LoginState;
@@ -114,7 +120,7 @@ export class Login {
     owner: Owner,
     root: PasskeyRoot,
     private readonly view: { line: HTMLElement; note: HTMLElement; mark: HTMLElement },
-    private readonly hooks: DoorHooks & { others(): string },
+    private readonly hooks: LoginHooks,
     started: number,
   ) {
     this.state = { fingerprint: owner.mark, source: owner.source, started };
@@ -122,7 +128,7 @@ export class Login {
   }
 
   /** Opens the door of `owner`'s rooms and goes to it. */
-  static async open(owner: Owner, view: { line: HTMLElement; note: HTMLElement; mark: HTMLElement }, hooks: DoorHooks & { others(): string }, started: number): Promise<Login> {
+  static async open(owner: Owner, view: { line: HTMLElement; note: HTMLElement; mark: HTMLElement }, hooks: LoginHooks, started: number): Promise<Login> {
     const bytes = await owner.signallerRoot();
     const root = PasskeyRoot.fromBytes(bytes);
     bytes.fill(0);
@@ -201,7 +207,7 @@ export class Login {
     const sent = open.reduce((n, l) => n + l.sent, 0);
     const received = open.reduce((n, l) => n + l.received, 0);
     const others = this.hooks.others();
-    this.view.line.textContent = `This tab is ${d.tab} and ${doing(d)}; ${open.length} other ${open.length === 1 ? 'tab' : 'tabs'} linked${d.pairs.length ? `, meeting ${d.pairs.length} more` : ''}${d.mesh ? `; its boxes ${d.mesh === 'founder' ? 'were the first here' : 'joined the tabs here'}${d.demoted ? ' (another tab was found keeping the door: this one joined it)' : ''}` : ''}; frames out ${sent}, in ${received}${others ? `; ${others}` : ''}.${closing(d)}${d.door?.problem ? ` ${d.door.problem}` : ''}`;
+    this.view.line.textContent = `This tab is ${d.tab} and ${doing(d)}; ${open.length} other ${open.length === 1 ? 'tab' : 'tabs'} linked${d.pairs.length ? `, meeting ${d.pairs.length} more` : ''}${d.mesh ? `; its boxes ${d.mesh === 'founder' ? 'were the first here' : 'joined the tabs here'}${d.demoted ? ' (another tab was found keeping the door: this one joined it)' : ''}` : ''}; frames out ${sent}, in ${received}${others ? `; ${others}` : ''}.${closing(d)}${d.door?.problem ? ` ${d.door.problem}` : ''}${this.hooks.older()}`;
     this.view.note.textContent = `The tabs meet through the relay at ${this.door.relay}, sealed end to end, and leave it once linked. Its operator sees the same door each time a tab of this key expands, from whichever address and on whichever day, so it can tell that those tabs belong together; each pair of tabs meets in a room new each time. It never learns the key or anything the tabs say.`;
   }
 }

@@ -3,9 +3,9 @@
 // starts through the fabric (`start-device edge`) on a box that has a way out.
 //
 // The netstack takes the device's address and MAC from its config and serves the edge's TCP
-// listener. The edge's two imports, `wasi:http/client` (with `wasi:http/types`) and
-// `bramble:http/websocket`, are left to the host with `...`: the page's binding serves them in a
-// tab; in `brambled` a later image plugs `bramble-http-client` into them. Every other import is
+// listener. The edge's three imports, `wasi:http/client` (with `wasi:http/types`),
+// `bramble:http/websocket` and `bramble:http/tunnel` (decision 0091), are left to the host with
+// `...`: the images that run plug them (`-page`, `-client`, `-trial`). Every other import is
 // forwarded to the host too. The device exports the netstack's device side and the edge's
 // `wasi:cli/run`, renamed `app-bramble-http-edge`.
 package bramble:node-bramble-http-edge;

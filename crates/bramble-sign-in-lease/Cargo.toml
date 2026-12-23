@@ -1,0 +1,18 @@
+[package]
+name = "bramble-sign-in-lease"
+version = "0.0.0"
+description = "The lease of kind sign-in: a token a box's sign-in device holds for its owner, asked for by the HTTP edge device and put on a request, sans-IO."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The lease's text and the seam its kind sits behind (decision 0078).
+bramble-out-rules.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

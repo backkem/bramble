@@ -4,8 +4,8 @@ use alloc::collections::{BTreeMap, BTreeSet};
 
 use sha2::{Digest as _, Sha256};
 
-use crate::canon::Request;
-use crate::{Refusal, SKEW, time};
+use crate::{Refusal, SKEW};
+use bramble_sigv4::Request;
 
 /// The signatures a box took within the window, so that none is taken again: a request seen on
 /// the LAN and sent again to the same box is refused ([`Refusal::Replayed`]).
@@ -63,7 +63,7 @@ impl Seen {
             return Ok(());
         };
         let date = request.one("x-amz-date")?.ok_or(Refusal::NoDate)?;
-        let at = time::parse(date).ok_or(Refusal::NoDate)?;
+        let at = bramble_sigv4::date::parse(date).ok_or(Refusal::NoDate)?;
         if at <= self.started {
             return Err(Refusal::BeforeStart);
         }

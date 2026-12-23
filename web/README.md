@@ -122,6 +122,21 @@ says `starved`, closing the tab asks the browser to confirm, and starting over o
 key asks in the page's own words. A tab that never expands fetches nothing of the signaller, the
 door or the link, and closes without a question.
 
+A tab runs an app's image it was not built with (decisions 0070 and 0071), as a box does: the
+page grants each box's node `supply`, so the node states that it runs images; the simulator admits
+a supplied component by an ordinary device's imports (`DEVICE_IMPORTS`, wasmnet's
+`ImportPolicy::devices()`); and when a replica is first made from an image the node read from the
+store, the simulator asks the run's `supply` hook, which checks the bytes against their digest and
+translates them in a Worker of its own (`src/translator.ts`), ended after each translation and past
+5 s. The glue is loaded from a `blob:` URL, revoked when the simulator lets the component go
+(`component-dropped`). The translator is jco's code generator, the WASI shim it runs on and the
+kit's patches, copied by the build to `dist/tx/` (8.8 MB) and listed in `assets.json` as
+`translator`, on demand: a tab no image is asked of fetches none of it. A translation that fails
+(the translator not fetched, a component the generator refuses, one too slow) fails that replica,
+in the node's line, and the tab runs on. Nothing on the page asks for an image yet: the owner's
+puts, a Deployment and a visitor's request by app name are actions of the run (`put`, `apply`,
+`visit`) that the images check sends.
+
 | Path | What |
 |---|---|
 | `src/world.ts` | the network and the app as data, and every address and config key derived from them |
@@ -135,12 +150,14 @@ door or the link, and closes without a question.
 | `src/term.ts` | the Terminal's screen: a laptop's console bytes turned into lines (CR, LF, backspace, tabs, erasing a line; other escapes dropped); bounded |
 | `src/ground.ts`, `src/edge.ts`, `src/tabs.ts` | two tabs linked, only with `?tabs=host` or `?tabs=join` (decision 0058), fetched only then: a tab's ground (its seed, outside addresses, system addresses, labels), the run's edge at its Internet, and the page's link (the meeting, the `RTCPeerConnection`, the owners' lines) |
 | `src/signaller.ts`, `signaller.json`, `scripts/signaller.mjs`, `scripts/policy.mjs` | two tabs through the signaller (decision 0060), fetched only with `meet=signaller`: the room, the invitation, the SDK's driver and what the line says of it; the pinned revision; the tarball packed from it (and with `--relay` the relay for the check); the settings and the content security policy the build writes |
-| `src/owner.ts`, `src/expand.ts` | the tab's owner key (decision 0064): its text, the mesh, the signaller root, a passkey's key and each box's admission, with WebCrypto, byte for byte as `bramble-owner`; the header's control and its dialog (sources, Copy, Download, import), what storage remembers |
+| `src/owner.ts`, `src/expand.ts` | the tab's owner key (decision 0064): its text, the mesh, the signaller root, a passkey's key and each box's admission, with WebCrypto, byte for byte as `bramble-owner`; the header's control and its dialog (sources, Copy, Download, import, "Add a phone" first: decision 0090, section 8), what storage remembers |
+| `src/qr.ts` | a join code's QR code (decision 0090, section 8): `bramble-qr-modules` instantiated on the main thread, which imports nothing, and its modules drawn as one SVG, dark on white with a quiet zone of 4 in both themes |
 | `src/passkey.ts`, `src/door.ts` | the door a key opens (decisions 0061 and 0064), fetched only when the tab expands: the passkey's ceremony under Bramble's own PRF input, the door's line and the replication mark, the confirmation while starved; the door, the roster, the pair rooms, the links and which frame goes over which |
 | `src/meet.ts`, `src/peers.ts`, `src/mark.ts` | a tab that meets through its own node (decision 0067, section 13.4), only on a page built with `BRAMBLE_MEETING=device`: in the run, what the page serves the two devices box 0's node starts through its fabric (the HTTP edge device's `fetch` and its WebSockets by number, the meeting device's peers, real wall clock and random bytes) and the meeting disk's images (the signaller root, and what the tab's boxes hold); the replication mark weighed from the meeting device's lines (`mark.ts`, whose words the page's own door uses too); on the main thread, the meeting device's peer connections, the browser's own `RTCPeerConnection` with the three channels |
+| `src/supply.ts`, `src/translator.ts`, `scripts/translator.mjs` | an image the boxes' nodes supply (decision 0071): the run's `supply` hook, which starts a translator Worker for each translation, ends it, compiles the core modules and loads the glue from `blob:`; the Worker, which imports the generator from `tx/` the first time and translates with the options the kit's `transpile` gives jco; the build's copier of the generator's modules into `dist/tx/` |
 | `src/main.ts`, `page/` | loading, the visitor's pane, the controls, the tail, `window.bramble` for tests |
 | `src/home.ts`, `page/index.html` (`#home`) | "Take it home" (decision 0066, "As built"; decision 0067, section 11.14), first under the playground, in three steps: `brambled`'s install line for the visitor's system as the README has it, chosen from the user agent (both on a phone), the other behind the card's switch; on a page built with a relay, the line that starts a box meeting at that relay and the line that enters it with the tab's downloaded key file (`chmod 600` first on macOS and Linux), the relay and the key's mark filled in; a Copy beside each; fetches nothing |
-| `scripts/build.mjs` | `dist/`: tsc, the kit's browser modules, the simulator, each component transpiled with the kit |
+| `scripts/build.mjs` | `dist/`: tsc, the kit's browser modules, the translator's modules (`tx/`, on demand), the simulator, each component transpiled with the kit |
 | `scripts/serve.mjs` | a static server for `dist/` under `/bramble/`; also the test's |
 | `test/run.mjs` | the check, in headless Chromium: the page used as a person would; it never opens the Terminal, and checks that nothing of it was fetched |
 | `test/terminal.mjs` | the Terminal's check: its fetch (and a failed one), lines typed and answered, a delete from the laptop refused, the cabin's laptop, the guard, memory, a replay |
@@ -152,6 +169,7 @@ door or the link, and closes without a question.
 | `test/tabs.mjs` | two tabs, one mesh (decision 0058): two pages of one browser linked through a `BroadcastChannel` (the link, one mesh, every box up, one map, the app in both, notes across, a box added in the joining tab, a replay of the joining tab, the joining tab closed and another in its place, a page without the switch untouched), then two browser contexts met by hand, and "Start over" in a linked tab |
 | `test/meeting.mjs` | a tab that meets through its own node (decision 0067, section 13.4), against a standalone relay on loopback, on a page built with `BRAMBLE_MEETING=device`: tab a copies its key and expands, its meeting device reads its root, reaches the relay through its node, its edge device and the page's `fetch` and `WebSocket`, and keeps the door; tab b, in a context that shares nothing, imports the key and links; one mesh of both tabs' boxes, one map, a note written in each read in the other; both marks replicated, tab a closed without a question, tab b starved asks on close and stays; a tab 10 minutes ahead and one 10 minutes behind told so in the dialog, in the meeting's words; the time from a key to the door, to linked and to one mesh, what the page fetched on expanding |
 | `test/meeting-box.mjs` | a tab and a `brambled` box of one key, one mesh (decision 0067, section 11.12), on the same build: the relay with a TLS front for the boxes (the made-up authority of `components/bramble-http-client/tests/tls`), a key from `brambled key new`; box A entered by `ctl enter` keeps the door, box O of another key keeps its own; tab a imports the key and links to box A (the box offers its loopback as `127.0.0.1`); one mesh of four, one map, a note written in the tab in the box's store, a value put on the box read in the tab; the tab's mark replicated and its close without a question; box A alone keeps both; tab b, opened after, gets the note back from the box; box A stopped, tab b starved (alone) asks on close; box O never linked; the time from the key to linked and to one mesh. Needs `cargo build -p brambled` and `cargo run -p xtask -- build` (`BRAMBLED`, `BRAMBLE_COMPONENTS` to point elsewhere) |
+| `test/images.mjs` | a tab runs an image it was not built with (decision 0071), on the build with `BRAMBLE_MEETING=device`: the build holds no Pages and fetches nothing of the translator until an image is asked for; the owner puts a site and two images through box 0 (each one object, in pieces, in one helper), wrong bytes under a name refused by the store; the translator taken from the server, a replica fails in the node's words and the tab runs on; Pages by its hash, supplied by the node, translated by the hook, a replica ready and a visitor answered with the site's page; the first image running once the translator is back; the name of those bytes `image-absent`; the tab's translation of the client equal to the build's, byte for byte; the translations' times and the renderer's memory. Needs `cargo run -p xtask -- build` (`BRAMBLE_COMPONENTS`) |
 
 `network.ts` and `codec.ts` (wasmnet's TypeScript binding) and the host kit's tarball are not
 in this tree: `cargo run -p xtask -- web` copies them from the pinned wasmnet revision, with the
@@ -184,7 +202,13 @@ pnpm run test:passkey
 BRAMBLE_MEETING=device BRAMBLE_RELAY=http://127.0.0.1:47843 pnpm run build && pnpm run test:meeting
 # A tab and a brambled box of one key (decision 0067, section 11.12), on the same build: after
 # `cargo build -p brambled` and `cargo run -p xtask -- build` in the tree. About 2 minutes.
+# BRAMBLED_V2 and BRAMBLE_COMPONENTS_V2, a brambled and its components of membership version 2
+# (decision 0081): a box of that release meets a tab of its key, and the dialog says why they are
+# not one mesh (a screenshot in shots/).
 pnpm run test:meeting-box
+# A tab runs an image it was not built with (decision 0071), on the same build: Pages from
+# target/components (`cargo run -p xtask -- build`; BRAMBLE_COMPONENTS to point elsewhere).
+pnpm run test:images
 ```
 
 `xtask web` writes `inputs/` (the simulator, the six components by the page's key, their
@@ -193,6 +217,7 @@ composed ones were made from, and each key's file name; in `inputs/on-demand/` t
 terminal, stripped, with its import names, interface, composition and the wasmshim commit it
 was built from; and in `inputs/vectors/` `bramble-box`'s golden vectors, which `test/box.mjs`
 reads, and in `inputs/vectors/owner/` `bramble-owner`'s, which `test/owner.mjs` reads; and in
-`inputs/public/` the public README and its two installers, which `test/home.mjs` reads),
+`inputs/public/` the public README and its two installers, which `test/home.mjs` reads; and the
+two library components the main thread instantiates, `inputs/admission/` and `inputs/qr/`),
 `src/network.ts`, `src/codec.ts` and `vendor/codelib-web-*.tgz`, all ignored. If
 the Node step runs on another machine, copy `web/` without `node_modules/` and `dist/`.

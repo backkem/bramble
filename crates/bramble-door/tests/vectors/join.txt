@@ -1,0 +1,4 @@
+join-pixel {"join":{"node":"0909090909090909090909090909090909090909090909090909090909090909","name":"Pixel 10a"}}
+join-unicode {"join":{"node":"abababababababababababababababababababababababababababababababab","name":"Téléphone de Zoë 📱"}}
+admitted {"admitted":{"enter":"BRAMBLE-ADMISSION:AABABQ4ELATKEAJSARMC","meet":"meet BRAMBLE-SIGNALLER-ROOT:AHMR4CGGPLXJJBCD relay=https://siggy.example"}}
+declined {"declined":true}

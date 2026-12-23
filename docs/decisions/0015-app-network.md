@@ -125,7 +125,8 @@ carries: app replicas reach no node's link port.
 store interface, sharing its glue: client connections and connections to replicas are the same
 byte pipes, told apart by a bit in their ids.
 
-- **Naming.** The app is the first label of `Host` (`web`, `web.home.arpa`, `web:80`). Not a path
+- **Naming.** *(2026-12-21: under a few endings only, see the addendum.)* The app is the first
+  label of `Host` (`web`, `web.home.arpa`, `web:80`). Not a path
   prefix: rewriting paths breaks an app's absolute links, and `Host` is how a browser names a
   site. A name the map has no endpoint for is `404`.
 - **Liveness.** An endpoint is live while its owner is this node, or a member this node sees `up`
@@ -383,3 +384,40 @@ the same.
 **Not chosen, for now.** A shorter answer timeout for every request: a slow replica would be
 asked twice, and a request that is not idempotent cannot be. A retry after a fixed bound below
 the visitor's patience: it guesses that patience, and repeats work a slow replica is still doing.
+
+## Addendum (2026-12-21): the router takes the names it knows, and no other
+
+Status: accepted; the owner's decision. It replaces "The app is the first label of `Host`" above.
+
+**The gap.** Any host was taken by its first label, so `web.evil.example` was the app `web`. A web
+site can have a name of its own resolved to a box's address (DNS rebinding). Its page, open in a
+visitor's browser, then reached the app through that browser as a page of the site's own origin,
+and could read every answer: whatever the visitor's LAN can reach, the site could.
+
+**The rule.** Case, port and the root's dot make no difference.
+
+| `Host` | answer |
+|---|---|
+| `web`, `web.localhost`, `web.home.arpa` | the app `web` |
+| `board.local`, a LAN name (0030) | the app that has it, or `404` |
+| one of those whose label is no app name (`not_a_name`) | `400` |
+| any other host, an IP address too | `421` (RFC 9110, section 15.5.20) |
+| none, or several | `400` |
+
+A site cannot have any of the four resolved to a box: `localhost` is the device's own (RFC 6761,
+section 6.3), `local` is Multicast DNS's (RFC 6762), `home.arpa` is a home's (RFC 8375), and a
+single label is no name of the public DNS a site could hold. The names are the list `NAMES` in
+`ingress.rs`; reading them is `bramble-http-wire`'s, shared with `bramble-localhost` (0085).
+
+**What changes for a visitor.** `board.local.`, with the root's dot, is now the LAN name it says,
+where it was the app `board`. A box asked by its address alone answers `421`, where it was `404`
+or `400`. Nothing in the tree asked by another host.
+
+**What it is not.** It says where a request goes, not who may ask. A client that is no browser
+sends the `Host` it likes, and a web site can still make a browser send a request to
+`http://web.local/` without reading the answer.
+
+**Not chosen.** A domain of the owner's own (`web.example.org`): a setting of the node's, when
+someone needs it; it adds an ending to the list. An IP address, for a mesh of one app: a site's
+name cannot be told from it once the address is what the visitor typed, and no address names an
+app.

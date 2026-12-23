@@ -26,8 +26,15 @@
 //   7. Box D, granted a LAN that is not this machine's, cannot hear the browser: its links never
 //      open, it says so in words (`peers-unlinked`), and its meeting device survives the links it
 //      gives up.
+//   8. With `BRAMBLED_V2` and `BRAMBLE_COMPONENTS_V2` (a `brambled` and its components built from a
+//      release of membership version 2; skipped, and said so, without them): tab e, at a phone's
+//      width, makes its key and keeps the door; box V of that release, entered with the tab's
+//      downloaded key by its own `ctl enter`, calls and links. They are not one mesh (decision
+//      0081, "Two versions"): the tab's box hears the box speak version 2 (`gossip-older`), never
+//      counts it a member, and the dialog says so in one line. A screenshot of the dialog.
 //
 //   node test/meeting-box.mjs   CHROMIUM=<path>  SIGGY_RELAY  BRAMBLED  BRAMBLE_COMPONENTS
+//                               [BRAMBLED_V2  BRAMBLE_COMPONENTS_V2]  SHOTS (default: shots/)
 //
 // `BRAMBLED` defaults to the tree's `target/debug/brambled` (`cargo build -p brambled`), and
 // `BRAMBLE_COMPONENTS` to `target/components` (`cargo run -p xtask -- build`). It contacts no STUN
@@ -115,11 +122,14 @@ execFileSync(BRAMBLED, ['key', 'new', keyFile]);
 execFileSync(BRAMBLED, ['key', 'new', otherKey]);
 const keyText = fs.readFileSync(keyFile, 'utf8').trim();
 
-/** A `brambled` process that meets at the relay through its TLS front, granted `wayOut`: its lines kept, its console on stdin. */
-function startBox(n, name, wayOut = 'loopback') {
+/**
+ * A `brambled` process that meets at the relay through its TLS front, granted `wayOut`: its lines
+ * kept, its console on stdin. `release`: another `brambled` and its components (step 8's).
+ */
+function startBox(n, name, wayOut = 'loopback', release = { program: BRAMBLED, components: COMPONENTS }) {
   const dir = path.join(tmp, name);
-  const args = ['--components', COMPONENTS, '--dir', dir, '--box', String(n), '--listen', '127.0.0.1:0', '--hello', 'off', '--discovery', 'off', '--meet', boxRelay, '--way-out', wayOut, '--roots', path.join(TLS, 'ca.pem')];
-  const p = keep(spawn(BRAMBLED, args, { stdio: ['pipe', 'pipe', 'pipe'] }));
+  const args = ['--components', release.components, '--dir', dir, '--box', String(n), '--listen', '127.0.0.1:0', '--hello', 'off', '--discovery', 'off', '--meet', boxRelay, '--way-out', wayOut, '--roots', path.join(TLS, 'ca.pem')];
+  const p = keep(spawn(release.program, args, { stdio: ['pipe', 'pipe', 'pipe'] }));
   const box = { name, dir, p, lines: [], at: [], exited: null };
   let rest = '';
   p.stdout.on('data', (d) => {
@@ -148,7 +158,7 @@ async function typeOn(box, line, re, ms = 10_000) {
   return boxSays(box, re, ms, from);
 }
 const field = (line, k) => new RegExp(`(?:^| )${k}=(\\S+)`).exec(line ?? '')?.[1] ?? null;
-const enter = (box, key) => execFileSync(BRAMBLED, ['ctl', box.dir, 'enter', key], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+const enter = (box, key, program = BRAMBLED) => execFileSync(program, ['ctl', box.dir, 'enter', key], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
 
 // ---- the page and the browser ----
 const server = await serve(site, { port: 0 });
@@ -200,8 +210,8 @@ async function finish() {
   process.exit(failed ? 1 : 0);
 }
 
-async function tab(name) {
-  const ctx = await browser.newContext();
+async function tab(name, options = {}) {
+  const ctx = await browser.newContext(options);
   const page = await ctx.newPage();
   errors[name] = [];
   consoled[name] = [];
@@ -473,5 +483,44 @@ await check(!!dUnlinked, 'box D, granted a LAN that is not this machine’s: its
 await new Promise((r) => setTimeout(r, 5_000));
 const dCrashed = d.lines.find((l) => / device-crashed |^host failed /.test(l));
 await check(!dCrashed && !d.exited && !(await said(td, /^door keeping .*links=(?!none)/)), 'box D: its meeting device survives the links it gave up, the box runs on, the tab never linked', dCrashed ?? JSON.stringify(d.exited));
+
+// ---- 8. a box of membership version 2 meets a tab of its key, and the dialog says why they are not one mesh ----
+const V2 = process.env.BRAMBLED_V2 && process.env.BRAMBLE_COMPONENTS_V2 ? { program: process.env.BRAMBLED_V2, components: process.env.BRAMBLE_COMPONENTS_V2 } : null;
+if (!V2) {
+  console.log('[skip] 8. a box of membership version 2: BRAMBLED_V2 and BRAMBLE_COMPONENTS_V2 are not set');
+} else {
+  const SHOTS = process.env.SHOTS ?? path.join(web, 'shots');
+  fs.mkdirSync(SHOTS, { recursive: true });
+  const te = await tab('e', { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
+  await te.click('#expand');
+  await te.waitForFunction(() => document.getElementById('mesh-dialog')?.open === true, null, { timeout: 10_000 });
+  const [eDownload] = await Promise.all([te.waitForEvent('download', { timeout: 20_000 }), te.click('#key-download')]);
+  const eKey = path.join(tmp, 'downloaded-e.key');
+  await eDownload.saveAs(eKey);
+  fs.chmodSync(eKey, 0o600);
+  await te.keyboard.press('Escape');
+  const eDoor = await until(() => said(te, /^door keeping/), 90_000);
+  await check(!!eDoor, 'tab e: its key made and downloaded, it keeps the door', eDoor ? eDoor.f.words : '');
+  const v = startBox(5, 'v', 'any,loopback', V2);
+  boxes.push(v);
+  await check(!!(await boxSays(v, /^host ready/, 120_000)), 'box V, of a release of membership version 2, starts with --meet');
+  const vId = field(await boxSays(v, /^booted /, 60_000), 'node');
+  enter(v, eKey, V2.program);
+  const vCalled = await boxSays(v, /^host m4 meeting-say words=door in .*Called/, 90_000);
+  await check(!!vCalled, 'box V, entered by its own `ctl enter` with the tab’s key: it calls at the tab’s door and links', vCalled ?? '');
+  const older = await until(async () => ((await view(te))?.older ?? []).includes(vId) ? (await view(te)).older : null, 90_000);
+  await check(!!older, 'tab e: its boxes hear box V speak membership version 2 (`gossip-older`)', JSON.stringify(older));
+  const members = ((await tabBoxes(te)).flatMap((x) => x.members));
+  await check(!members.includes(vId), 'tab e: no box of the tab counts box V a member', `(${new Set(members).size} members)`);
+  await te.click('#expand');
+  await te.waitForFunction(() => document.getElementById('mesh-dialog')?.open === true, null, { timeout: 10_000 });
+  const line = await until(async () => {
+    const t = await te.evaluate(() => document.getElementById('mesh-linked')?.textContent ?? '');
+    return /runs an older release \(membership version 2\): it cannot join this mesh until it is updated\./.test(t) ? t : null;
+  }, 15_000);
+  await check(!!line, 'tab e: the dialog says, in one line, that a box or tab of this key runs an older release and cannot join until it is updated', line ?? '');
+  await (await te.$('#mesh-dialog')).screenshot({ path: path.join(SHOTS, 'phone-5-older.png') });
+  console.log(`  screenshot: ${path.join(SHOTS, 'phone-5-older.png')}`);
+}
 
 await finish();

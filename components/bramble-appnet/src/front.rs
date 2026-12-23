@@ -56,7 +56,7 @@
 use alloc::vec::Vec;
 use core::net::Ipv4Addr;
 
-use bramble_membership::{MeshId, NodeId};
+use bramble_keys::NodeId;
 use sha2::{Digest, Sha256};
 
 use crate::Malformed;
@@ -162,11 +162,11 @@ impl ServiceAddress {
 }
 
 /// The hash of a domain, the mesh, the site (with its length) and `more`.
-fn site_hash(domain: &[u8], mesh: &MeshId, site: &[u8], more: &[u8]) -> [u8; 32] {
+fn site_hash(domain: &[u8], mesh: &[u8; 32], site: &[u8], more: &[u8]) -> [u8; 32] {
     let len = u8::try_from(site.len()).unwrap_or(u8::MAX);
     Sha256::new()
         .chain_update(domain)
-        .chain_update(mesh.as_bytes())
+        .chain_update(mesh)
         .chain_update([len])
         .chain_update(site)
         .chain_update(more)
@@ -176,14 +176,14 @@ fn site_hash(domain: &[u8], mesh: &MeshId, site: &[u8], more: &[u8]) -> [u8; 32]
 
 /// The MAC of `site`'s front in `mesh`: `02` and 40 bits of SHA-256, the same whichever box
 /// holds it.
-pub fn front_mac(mesh: &MeshId, site: &[u8]) -> [u8; 6] {
+pub fn front_mac(mesh: &[u8; 32], site: &[u8]) -> [u8; 6] {
     let h = site_hash(MAC_DOMAIN, mesh, site, &[]);
     let [a, b, c, d, e, ..] = h;
     [0x02, a, b, c, d, e]
 }
 
 /// `node`'s place in the ranking of `site`'s boxes for its front: lower comes first.
-pub fn front_rank(mesh: &MeshId, site: &[u8], node: &NodeId) -> [u8; 32] {
+pub fn front_rank(mesh: &[u8; 32], site: &[u8], node: &NodeId) -> [u8; 32] {
     site_hash(RANK_DOMAIN, mesh, site, node.as_bytes())
 }
 
@@ -260,7 +260,7 @@ pub struct Candidate {
 
 /// The ranking of `candidates` for `site`'s front, first first: those that are not
 /// in reserve, then those that are, each by [`front_rank`]. Health plays no part.
-pub fn front_ranking(mesh: &MeshId, site: &[u8], candidates: &[Candidate]) -> Vec<Candidate> {
+pub fn front_ranking(mesh: &[u8; 32], site: &[u8], candidates: &[Candidate]) -> Vec<Candidate> {
     let mut ranked: Vec<([u8; 32], Candidate)> = candidates
         .iter()
         .map(|c| (front_rank(mesh, site, &c.node), *c))
@@ -274,7 +274,7 @@ pub fn front_ranking(mesh: &MeshId, site: &[u8], candidates: &[Candidate]) -> Ve
 /// not in reserve if any is up, else those in reserve); in the tier, the one with the oldest
 /// claim, ties going to the first in [`front_ranking`]; if none in the tier has a claim, the
 /// first in the ranking. `None` if none is up.
-pub fn front_holder(mesh: &MeshId, site: &[u8], candidates: &[Candidate]) -> Option<NodeId> {
+pub fn front_holder(mesh: &[u8; 32], site: &[u8], candidates: &[Candidate]) -> Option<NodeId> {
     let up: Vec<Candidate> = front_ranking(mesh, site, candidates)
         .into_iter()
         .filter(|c| c.up)
@@ -299,15 +299,15 @@ mod tests {
 
     use super::*;
     use alloc::vec;
-    use bramble_membership::SecretKey;
+    use bramble_keys::SecretKey;
     use proptest::prelude::*;
 
     fn node(n: u8) -> NodeId {
         SecretKey::from_bytes(&[n; 32]).node_id()
     }
 
-    fn mesh() -> MeshId {
-        MeshId::from_bytes([7; 32])
+    fn mesh() -> [u8; 32] {
+        [7; 32]
     }
 
     #[test]

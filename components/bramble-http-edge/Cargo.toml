@@ -13,7 +13,10 @@ publish.workspace = true
 # imports `wasi:http/client` 0.3.0 and `bramble:http/websocket`; what serves them is the image's:
 # `compositions/bramble-http-edge.wac` leaves them to the host (the page's binding),
 # `compositions/bramble-http-edge-trial.wac` plugs `bramble-http-out` towards a stand-in for the
-# scenarios. Its one setting is `app.bramble-http-edge.listen`. `src/lib.rs` is what it decides,
+# scenarios. Its settings are `app.bramble-http-edge.listen` and, where it serves its node alone,
+# `app.bramble-http-edge.node`; it reads its secrets from its disk `secrets` (`wasi:keyvalue`,
+# decision 0074), and its leases from its disk `leases` (decision 0078); a host that keeps none does
+# not serve it either. `src/lib.rs` and `src/lease.rs` are what it decides,
 # tested natively and inside wasmtime; `src/component.rs` the glue, compiled for wasm only.
 
 [lib]
@@ -28,6 +31,19 @@ package = "bramble:http-edge"
 [dependencies]
 # Requests, answers and frames as bytes: the codec the node's out side speaks to it.
 bramble-http-wire.workspace = true
+# The secret or lease the node asks for by name, their texts on the edge's disks, the lease
+# kinds' seam, the edge's words (decisions 0074 and 0078).
+bramble-out-rules.workspace = true
+# The lease of kind `federation`: the box's own assertion exchanged for the provider's token
+# (decision 0078).
+bramble-federation.workspace = true
+# The lease of kind `sign-in`: the token the box's sign-in device holds, asked for on the system
+# segment (decision 0091).
+bramble-sign-in-lease.workspace = true
+
+[dev-dependencies]
+# The laws of the lease table (decision 0078), as for every protocol crate.
+proptest.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # The bindings of world `wasmnet:app/app` (wasi:config, wasmnet:link/log), from the same wasmnet

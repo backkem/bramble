@@ -1,33 +1,47 @@
 //! The node's two text channels (`PLAN.md`, D14): commands arrive as lines on stdin, events
 //! leave as lines on stdout. A command line goes to the consumer that answers its first word.
 
-use bramble_membership::{GrantSet, Invite};
-
-use crate::{admission_text, invite_text};
+use bramble_access::hook::{Admission, Invite, Records};
+use bramble_keys::NodeId;
 
 /// The longest command line the node reads: room for `app-apply` with a Deployment of the
 /// shared map's 16 KiB, every byte written as `%XX`. A longer line is refused whole.
 pub const MAX_LINE: usize = 64 * 1024;
 
-/// A command from the owner, as typed.
+/// A command from the owner, as typed, for the box's membership (decision 0081, section 6). Its
+/// texts are the access core's: an invite, an admission and records.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Command {
-    /// `claim`: found a new mesh with this node as its first member.
-    Claim,
     /// `invite`: issue an invite to this node's mesh.
     Invite,
     /// `join <invite as text>`: join the invite's mesh.
     Join(Invite),
-    /// `enter <admission as text>`: become a member of the mesh of grants that count this node
-    /// one, typically an admission the owner's device made for it (decision 0059).
-    Enter(GrantSet),
+    /// `enter <admission as text>`: hold the admission's records, and be a member of its mesh if
+    /// they count this node one: the admission the owner's tool made for it (decision 0081).
+    Enter(Admission),
     /// `id`: this node's id, and its mesh if it is in one. What the owner's tool needs to make
     /// the node's admission off the box (`brambled ctl <dir> enter <file>`, decision 0064).
     Id,
     /// `leave`: say to every linked member that this node is about to stop, and go quiet
     /// (decision 0063).
     Leave,
+    /// `leave for-good`: take this node's own membership back, a record it makes and gossips; it
+    /// is never a member of the mesh again.
+    LeaveForGood,
+    /// `remove <node id>`: take back the records that bind that node's key, a record this node
+    /// makes; the core admits it only from one who may.
+    Remove(NodeId),
+    /// `records <records as text>`: records the owner's tool made off the box (its taking back of
+    /// a box, say), each inserted and gossiped as a record made on the box.
+    Records(Records),
+    /// `membership <node id>`: the records that bind that node's key, and the set's heads: what
+    /// the owner's tool signs a taking back on.
+    Membership(NodeId),
+    /// `old-members`: what the box read of its membership of version 2, for the owner's tool
+    /// that crosses it (decision 0081, section 4): the old mesh, its owner key, the mesh it
+    /// crosses to and the members the old grant set counted.
+    OldMembers,
 }
 
 /// The words a box answers to an owner secret typed to it, which it never takes (decision
@@ -43,12 +57,15 @@ impl Command {
     /// The command's word.
     pub fn word(&self) -> &'static str {
         match self {
-            Command::Claim => "claim",
             Command::Invite => "invite",
             Command::Join(_) => "join",
             Command::Enter(_) => "enter",
             Command::Id => "id",
-            Command::Leave => "leave",
+            Command::Leave | Command::LeaveForGood => "leave",
+            Command::Remove(_) => "remove",
+            Command::Records(_) => "records",
+            Command::Membership(_) => "membership",
+            Command::OldMembers => "old-members",
         }
     }
 
@@ -58,31 +75,60 @@ impl Command {
         Command::parse_words(&words(line)?)
     }
 
-    /// Reads a line already split into words ([`words`]).
+    /// Reads a line already split into words ([`words`]). A text the core does not read is
+    /// refused in its words.
     pub fn parse_words(words: &[&str]) -> Result<Command, String> {
         if words.iter().any(|w| is_owner_secret(w)) {
             return Err(NEVER_TYPED.to_owned());
         }
         match words {
-            ["claim"] => Ok(Command::Claim),
             ["invite"] => Ok(Command::Invite),
-            ["join", text] => invite_text::decode(text)
+            ["join", text] => Invite::from_text(text)
                 .map(Command::Join)
-                .map_err(|e| format!("join: the invite {e}")),
+                .map_err(|e| format!("join: the invite is {e}")),
             ["join"] => Err("join: expected `join <invite>`".to_owned()),
             ["id"] => Ok(Command::Id),
-            ["enter", text] => admission_text::decode(text)
+            ["enter", text] => Admission::from_text(text)
                 .map(Command::Enter)
-                .map_err(|e| format!("enter: the admission {e}")),
+                .map_err(|e| format!("enter: the admission is {e}")),
             ["enter"] => Err("enter: expected `enter <admission>`".to_owned()),
             ["leave"] => Ok(Command::Leave),
+            ["leave", "for-good"] => Ok(Command::LeaveForGood),
+            ["remove", node] => node_id(node)
+                .map(Command::Remove)
+                .ok_or_else(|| "remove: expected `remove <node id>`, 64 hex digits".to_owned()),
+            ["records", text] => Records::from_text(text)
+                .map(Command::Records)
+                .map_err(|e| format!("records: the text is {e}")),
+            ["membership", node] => node_id(node).map(Command::Membership).ok_or_else(|| {
+                "membership: expected `membership <node id>`, 64 hex digits".to_owned()
+            }),
+            ["old-members"] => Ok(Command::OldMembers),
             [] => Err("empty line".to_owned()),
             _ => Err(
-                "expected `claim`, `invite`, `join <invite>`, `enter <admission>`, `id` or `leave`"
+                "expected `invite`, `join <invite>`, `enter <admission>`, `id`, `leave`, \
+                 `leave for-good`, `remove <node id>`, `records <text>`, `membership <node id>` \
+                 or `old-members`"
                     .to_owned(),
             ),
         }
     }
+}
+
+/// A node id written as 64 lowercase hex digits, as lines print it.
+fn node_id(text: &str) -> Option<NodeId> {
+    if text.len() != 64 {
+        return None;
+    }
+    let mut bytes = [0u8; 32];
+    for (i, b) in bytes.iter_mut().enumerate() {
+        let pair = text.get(2 * i..2 * i + 2)?;
+        if pair.bytes().any(|c| c.is_ascii_uppercase()) {
+            return None;
+        }
+        *b = u8::from_str_radix(pair, 16).ok()?;
+    }
+    NodeId::from_bytes(bytes).ok()
 }
 
 /// A command line's words: separated by spaces, spaces at either end ignored. Fails for a line
@@ -124,41 +170,73 @@ pub fn event_line(kind: &str, fields: &[(&str, String)]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bramble_membership::{GrantSet, SecretKey};
+    use bramble_access::hook::{Issuer, Sign};
+    use bramble_keys::SecretKey;
     use proptest::prelude::*;
+
+    struct Key(SecretKey);
+
+    impl Sign for Key {
+        fn public(&self) -> [u8; 32] {
+            *self.0.node_id().as_bytes()
+        }
+        fn sign(&self, tbs: &[u8]) -> [u8; 64] {
+            self.0.sign_record(tbs)
+        }
+    }
 
     #[test]
     fn commands() {
-        let key = SecretKey::from_bytes(&[1; 32]);
-        let invite = GrantSet::claim(&key, [7; 32])
-            .invite(&key, [9; 16])
-            .unwrap();
-        let text = invite_text::encode(&invite);
-        assert_eq!(Command::parse("claim"), Ok(Command::Claim));
+        // The owner's tool's texts: an admission of node 1, records of a taking back by it.
+        let owner = Key(SecretKey::from_bytes(&[0x0e; 32]));
+        let node = SecretKey::from_bytes(&[1; 32]);
+        let (mesh, seed) = bramble_access::hook::seed(&owner, [7; 32]);
+        let grant = Issuer::owner(mesh, &owner).membership(
+            *node.node_id().as_bytes(),
+            None,
+            &[bramble_access::hook::record_id(mesh, &seed).unwrap()],
+        );
+        let admission = Admission::new(vec![seed, grant.clone()]).unwrap();
+        let text = admission.text();
         assert_eq!(Command::parse("  invite "), Ok(Command::Invite));
         assert_eq!(Command::parse("leave"), Ok(Command::Leave));
-        assert_eq!(
-            Command::parse(&format!("join {text}")),
-            Ok(Command::Join(invite))
-        );
-        let owner = bramble_membership::OwnerSecret::from_bytes(&[0x0e; 32]);
-        let admission = GrantSet::admission(&owner, [7; 32], key.node_id()).unwrap();
-        let text = admission_text::encode(&admission);
+        assert_eq!(Command::parse("leave for-good"), Ok(Command::LeaveForGood));
         assert_eq!(
             Command::parse(&format!("enter {text}")),
             Ok(Command::Enter(admission))
         );
+        let id = node.node_id();
+        assert_eq!(
+            Command::parse(&format!("remove {id}")),
+            Ok(Command::Remove(id))
+        );
+        assert_eq!(
+            Command::parse(&format!("membership {id}")),
+            Ok(Command::Membership(id))
+        );
+        let gid = bramble_access::hook::record_id(mesh, &grant).unwrap();
+        let back = Issuer::owner(mesh, &owner).taking_back(&[gid], &[gid]);
+        let records = Records::new(mesh, vec![back]).unwrap();
+        assert_eq!(
+            Command::parse(&format!("records {}", records.text())),
+            Ok(Command::Records(records))
+        );
+        let upper = id.to_string().to_uppercase();
         for bad in [
             "",
-            "Claim",
-            "claim now",
+            "claim",
+            "Invite",
+            "invite now",
             "leave now",
+            "leave for-good now",
             "join",
             "join BRAMBLE-INVITE:AAAA",
             "enter",
             "enter BRAMBLE-ADMISSION:AAAA",
             &format!("enter {text} {text}"),
             "remove x",
+            &format!("remove {upper}"),
+            "records BRAMBLE-RECORDS:AAAA",
             &"x".repeat(MAX_LINE + 1),
         ] {
             assert!(Command::parse(bad).is_err(), "{bad:?}");
@@ -170,14 +248,13 @@ mod tests {
     /// the line is made (decision 0064).
     #[test]
     fn an_owner_secret_is_refused_without_an_echo() {
-        let secret =
-            bramble_owner::encode(&bramble_membership::OwnerSecret::from_bytes(&[0x42; 32]));
+        let secret = bramble_owner::encode(&bramble_keys::OwnerSecret::from_bytes(&[0x42; 32]));
         let body = &secret[bramble_owner::PREFIX.len()..];
         for line in [
             format!("enter {secret}"),
             format!("enter {secret} again"),
             format!("join {secret}"),
-            format!("claim {secret}"),
+            format!("records {secret}"),
             format!("enter BRAMBLE-OWNER-SECRET-LOCKED:{body}"),
         ] {
             let reason = Command::parse(&line).unwrap_err();

@@ -5,7 +5,7 @@
 
 mod common;
 
-use common::{BOOT, Host, STEP, field, fresh};
+use common::{BOOT, Host, STEP, enter, field, fresh};
 
 #[test]
 fn a_box_comes_back_from_its_files_as_the_same_node() {
@@ -16,9 +16,7 @@ fn a_box_comes_back_from_its_files_as_the_same_node() {
     let booted = first.expect(STEP, "booted", |l| l.starts_with("booted "));
     assert_eq!(field(&booted, "stored"), Some("no"), "a new box: {booted}");
     let id = field(&booted, "node").expect("node=").to_owned();
-    first.send("claim");
-    let claimed = first.expect(STEP, "claimed", |l| l.starts_with("reply command=claim"));
-    let mesh = field(&claimed, "mesh").expect("mesh=").to_owned();
+    let mesh = enter(&mut first, &id);
     assert!(first.stop(STEP), "the first run stops when told");
     let left = first.expect(STEP, "the leave", |l| l.starts_with("reply command=leave "));
     let before: u64 = field(&left, "incarnation")

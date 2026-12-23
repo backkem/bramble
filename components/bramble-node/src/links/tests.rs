@@ -8,7 +8,7 @@ use std::sync::Mutex as StdMutex;
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use bramble_membership::SecretKey;
+use bramble_keys::SecretKey;
 use karyon_core::async_runtime::Executor;
 use karyon_net::transport::{Transport, TransportListener};
 use karyon_net::{ByteStream, Error, Result as NetResult};

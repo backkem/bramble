@@ -12,13 +12,14 @@
 
 mod common;
 
-use bramble_apps::Deployment;
+use bramble_apps::{Deployment, ImageRef};
 use common::{id, ranked};
 use sha2::{Digest as _, Sha256};
 
 const TEMPLATE: &str = include_str!("vectors/template.hex");
 const TEMPLATE_ID: &str = include_str!("vectors/template-id.hex");
 const PLACEMENT: &str = include_str!("vectors/placement.txt");
+const IMAGE: &str = include_str!("vectors/image.txt");
 
 /// A Deployment with every field of the subset that the template covers.
 const DEPLOYMENT: &str = r#"{
@@ -117,4 +118,18 @@ fn placement_matches_its_vector() {
         order.join(" ")
     );
     check("placement.txt", PLACEMENT, &got);
+}
+
+/// An image by its hash (decision 0070): the reference of three bytes and its one object key
+/// (decision 0072).
+#[test]
+fn an_image_matches_its_vector_and_the_document() {
+    let image = ImageRef::of(b"abc");
+    let got = format!(
+        "# The image reference of the bytes \"abc\" and its object key in the store\n\
+         # (decisions 0070 and 0072).\n{}\n{}",
+        image,
+        String::from_utf8(image.key()).unwrap(),
+    );
+    check("image.txt", IMAGE, &got);
 }

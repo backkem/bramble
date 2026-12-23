@@ -19,7 +19,11 @@
 //! | `http-out` | where the layer 7 router's **out side** listens for the box's own devices (`crate::forward`, decision 0067): the node's address on its system segment, in the IPv4 link-local range that no router forwards, and a port (`169.254.1.1:3128`) | none: no out side |
 //! | `http-edge` | the box's **HTTP edge device** on its system segment (`169.254.1.3:3128`), which the node asks its fabric to start at its boot (`start-device edge`): the box's way out, to which allowed requests go; needs `http-out` | none: every allowed request is answered `502` |
 //! | `meeting` | the meeting device's address on the system segment and its relay's base URL (`169.254.1.2 https://relay.example`; plain `http:` only at a loopback host, a check's relay reached by a tab's `fetch`): the out side's one rule, that device to that scheme, host and port, every path; needs `http-out` | none: the out side refuses every request |
+//! | `sign-in` | the box's **sign-in device** (decision 0091): its image by reference and the host and port of its tunnel (`sha256:<hex> api.example:443`). The node writes the device's one out rule itself, `out-rule 4 from=169.254.1.5 to=tunnel://<host>:<port> cap=60`, after the owner's; reads the image from its store (`crate::apphost`) and then asks its fabric to start it (`start-device sign-in`); and takes the owner's `sign-in` command (`crate::signin`); needs `http-out` and `http-edge` | none: no sign-in device, and `sign-in` is refused |
 //! | `meet` | `on`: this node meets for its place (decision 0067, section 12.2): at its boot it asks its fabric to start the place's meeting device and then its home router (`start-device meeting`, `start-device home`), as its embedder declared them; needs `meeting` and `outer` (the home router's outer address) | `off` |
+//! | `memory` | the most linear memory the box's embedder lets the node grow to, in bytes, if it sets a limit: an image read for a replica that would not fit in what is left of it is refused in words before any part is read, never a fault (decision 0072) | none: only what the node's address space holds |
+//! | `out-rule.<n>` | the owner's out rules (decision 0074), `n` from 1 with none missing, at most 16: each the whole text of one (`out-rule 1 from=169.254.1.4 to=https://api.example/v1/messages methods=POST secret=provider header=x-api-key cap=60`, `bramble-out-rules`), held to after the meeting's rule, the first that matches deciding; needs `http-out` | none
+//! | `app-grant` | the owner's app grant (decision 0077, a shortcut): its whole text (`app-grant 1 app=agent prefix=agent-made- count=3 replicas=2 image=sha256:<hex>`, `bramble-access`). The app it names may apply, change and delete apps of its own under the prefix, within its bounds (`crate::made`); refused if its prefix covers an app an out rule names | none: desired state is the owner's alone
 //!
 //! A key the node does not know is an error, so a typo is never silently ignored.
 //!
@@ -34,7 +38,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
-use bramble_membership::NodeId;
+use bramble_keys::NodeId;
 
 /// A reachable box as a newcomer is told of it, beside its invite: its node id, where its node
 /// takes links on the system network, and its outer address.
@@ -106,6 +110,9 @@ pub struct NodeConfig {
     /// The box comes and goes, and may come back without what it held: the ephemeral label in
     /// its node facts (decision 0031).
     pub ephemeral: bool,
+    /// The box's fabric may supply images by reference (decision 0070): the runs images fact
+    /// in its node facts. Not a key: the glue asks the fabric at boot; `false` from the config.
+    pub runs_images: bool,
     /// The site the box says it is at, in its node facts.
     pub site: Option<bramble_facts::Site>,
     /// Where the store interface listens, if it is on.
@@ -129,6 +136,8 @@ pub struct NodeConfig {
     pub own: Vec<IpAddr>,
     /// The box says itself on its LAN and hears the others (`discovery=mdns`, decision 0054).
     pub discovery: bool,
+    /// The most linear memory the node may grow to, if its embedder sets a limit (`memory`).
+    pub memory: Option<u64>,
     /// Where the layer 7 router's out side listens for the box's own devices: the node's address
     /// on its system segment (decision 0067, section 13.4).
     pub http_out: Option<std::net::SocketAddrV4>,
@@ -136,12 +145,32 @@ pub struct NodeConfig {
     pub http_edge: Option<SocketAddr>,
     /// The meeting device and its relay: the out side's one rule (decision 0067, section 13.5).
     pub meeting: Option<crate::forward::Rule>,
+    /// The owner's out rules, in their order (decision 0074): after the meeting's.
+    pub out_rules: Vec<bramble_out_rules::Rule>,
+    /// The box's sign-in device (decision 0091): its image, and its one out rule, the tunnel.
+    pub sign_in: Option<crate::signin::Device>,
+    /// The owner's app grant, if the box was given one (decision 0077, a shortcut).
+    pub app_grant: Option<bramble_access::AppGrant>,
     /// This node meets for its place (decision 0067, section 12.2): it starts the place's
     /// meeting device and home router through its fabric at its boot.
     pub meet: bool,
 }
 
 impl NodeConfig {
+    /// Where the out side listens for this box's apps (decision 0075, section 2): the address its
+    /// replicas reach its store interface at, port [`crate::forward::PORT`]; only when the out
+    /// side is on and some out rule names an app.
+    pub fn out_for_apps(&self) -> Option<SocketAddr> {
+        let names_an_app = self
+            .out_rules
+            .iter()
+            .any(|r| matches!(r.requester(), bramble_out_rules::Requester::App(_)));
+        let store = self
+            .apps_store
+            .filter(|_| self.http_out.is_some() && names_an_app)?;
+        Some(SocketAddr::new(store.ip(), crate::forward::PORT))
+    }
+
     /// The pairs under `app.<APP>.` from a device's whole config, parsed.
     pub fn from_config(all: Vec<(String, String)>) -> Result<NodeConfig, ConfigError> {
         let prefix = format!("app.{APP}.");
@@ -181,6 +210,13 @@ impl NodeConfig {
             None | Some("off") => false,
             Some("mdns") => true,
             Some(v) => return Err(ConfigError::invalid("discovery", v, "mdns or off")),
+        };
+        let memory = match keys.remove("memory") {
+            None => None,
+            Some(v) => Some(
+                v.parse::<u64>()
+                    .map_err(|_| ConfigError::invalid("memory", &v, "a number of bytes"))?,
+            ),
         };
         let site = match keys.remove("site") {
             None => None,
@@ -431,17 +467,78 @@ impl NodeConfig {
             }
             Some(v) => return Err(ConfigError::invalid("meet", v, "`on` or `off`")),
         };
+        let mut out_rules = Vec::new();
+        for n in 1..=bramble_out_rules::MAX_RULES + 1 {
+            let key = format!("out-rule.{n}");
+            let Some(v) = keys.remove(&key) else {
+                break;
+            };
+            if n > bramble_out_rules::MAX_RULES {
+                return Err(ConfigError::invalid(&key, &v, "at most 16 out rules"));
+            }
+            let rule = bramble_out_rules::Rule::decode(&v)
+                .map_err(|e| ConfigError::invalid(&key, &v, &e.to_string()))?;
+            if http_out.is_none() {
+                return Err(ConfigError::invalid(
+                    &key,
+                    &v,
+                    "an out side: set `http-out`",
+                ));
+            }
+            out_rules.push(rule);
+        }
+        let sign_in = match keys.remove("sign-in") {
+            None => None,
+            Some(v) => {
+                let device = crate::signin::Device::parse(&v)
+                    .map_err(|why| ConfigError::invalid("sign-in", &v, &why))?;
+                if http_out.is_none() || http_edge.is_none() {
+                    return Err(ConfigError::invalid(
+                        "sign-in",
+                        &v,
+                        "an out side and an edge: set `http-out` and `http-edge`",
+                    ));
+                }
+                Some(device)
+            }
+        };
+        let app_grant = match keys.remove("app-grant") {
+            None => None,
+            Some(v) => {
+                let grant = bramble_access::AppGrant::decode(&v)
+                    .map_err(|e| ConfigError::invalid("app-grant", &v, &e.to_string()))?;
+                // A grant never widens what a rule gives: no made app may be named as a rule's.
+                if let Some(rule) = out_rules.iter().find(|r| {
+                    matches!(r.requester(), bramble_out_rules::Requester::App(a)
+                        if grant.covers(a.as_str()))
+                }) {
+                    return Err(ConfigError::invalid(
+                        "app-grant",
+                        &v,
+                        &format!(
+                            "a prefix that covers no app an out rule names; it covers `{}`",
+                            rule.encode()
+                        ),
+                    ));
+                }
+                Some(grant)
+            }
+        };
         match keys.into_keys().next() {
             Some(key) => Err(ConfigError(format!("{key}: not a key of the node"))),
             None => Ok(NodeConfig {
                 http_out,
                 http_edge,
                 meeting,
+                out_rules,
+                sign_in,
+                app_grant,
                 meet,
                 listen,
                 peers,
                 low_power,
                 ephemeral,
+                runs_images: false,
                 site,
                 http,
                 ingress,
@@ -453,6 +550,7 @@ impl NodeConfig {
                 contact,
                 own,
                 discovery,
+                memory,
             }),
         }
     }
@@ -530,6 +628,7 @@ mod tests {
                 peers: vec![],
                 low_power: false,
                 ephemeral: false,
+                runs_images: false,
                 site: None,
                 http: None,
                 ingress: None,
@@ -541,9 +640,13 @@ mod tests {
                 contact: None,
                 own: vec!["10.0.0.1".parse().unwrap()],
                 discovery: false,
+                memory: None,
                 http_out: None,
                 http_edge: None,
                 meeting: None,
+                sign_in: None,
+                out_rules: vec![],
+                app_grant: None,
                 meet: false,
             })
         );
@@ -566,6 +669,7 @@ mod tests {
                 peers: vec!["10.0.0.1:9".parse().unwrap(), "10.0.0.2:9".parse().unwrap()],
                 low_power: true,
                 ephemeral: false,
+                runs_images: false,
                 site: bramble_facts::Site::new("cabin-2"),
                 http: Some("0.0.0.0:8080".parse().unwrap()),
                 ingress: Some("0.0.0.0:80".parse().unwrap()),
@@ -577,9 +681,13 @@ mod tests {
                 contact: None,
                 own: vec![],
                 discovery: false,
+                memory: None,
                 http_out: None,
                 http_edge: None,
                 meeting: None,
+                sign_in: None,
+                out_rules: vec![],
+                app_grant: None,
                 meet: false,
             })
         );
@@ -606,7 +714,7 @@ mod tests {
     }
 
     fn node_hex() -> String {
-        bramble_membership::SecretKey::from_bytes(&[3; 32])
+        bramble_keys::SecretKey::from_bytes(&[3; 32])
             .node_id()
             .to_string()
     }
@@ -647,6 +755,83 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn out_rules_in_their_order_and_none_missing() {
+        const A: &str = "out-rule 1 from=169.254.1.4 to=https://provider.example/v1/messages \
+                         methods=POST secret=provider header=x-api-key cap=3";
+        const B: &str = "out-rule 1 from=169.254.1.4 to=https://elsewhere.example/";
+        let out = ("app.bramble-node.http-out", "169.254.1.1:3128");
+        let c = NodeConfig::from_config(pairs(&[
+            out,
+            ("app.bramble-node.out-rule.2", B),
+            ("app.bramble-node.out-rule.1", A),
+        ]))
+        .unwrap();
+        let texts: Vec<String> = c.out_rules.iter().map(|r| r.encode()).collect();
+        assert_eq!(texts, [A, B]);
+        // A gap leaves the rest unread: a key the node does not know.
+        let gap = NodeConfig::from_config(pairs(&[out, ("app.bramble-node.out-rule.2", B)]));
+        assert!(gap.unwrap_err().to_string().contains("out-rule.2"));
+        // Without an out side; a rule that does not decode, saying which field.
+        assert!(NodeConfig::from_config(pairs(&[("app.bramble-node.out-rule.1", B)])).is_err());
+        let bad = NodeConfig::from_config(pairs(&[
+            out,
+            (
+                "app.bramble-node.out-rule.1",
+                "out-rule 1 from=10.0.0.1 to=https://a.example/",
+            ),
+        ]));
+        assert!(bad.unwrap_err().to_string().contains("from: "));
+        // Seventeen.
+        let keys: Vec<String> = (1..=17)
+            .map(|n| format!("app.bramble-node.out-rule.{n}"))
+            .collect();
+        let mut all = vec![out];
+        all.extend(keys.iter().map(|k| (k.as_str(), B)));
+        let many = NodeConfig::from_config(pairs(&all));
+        assert!(many.unwrap_err().to_string().contains("at most 16"));
+    }
+
+    #[test]
+    fn an_app_grant_that_widens_no_rule() {
+        const GRANT: &str =
+            "app-grant 1 app=agent prefix=agent-made- count=3 replicas=2 image=script:1";
+        let c = NodeConfig::from_config(pairs(&[("app.bramble-node.app-grant", GRANT)])).unwrap();
+        assert_eq!(c.app_grant.map(|g| g.encode()).as_deref(), Some(GRANT));
+        let none = NodeConfig::from_config(pairs(&[])).unwrap();
+        assert_eq!(none.app_grant, None);
+        // A text that does not decode, naming its field.
+        let bad = NodeConfig::from_config(pairs(&[(
+            "app.bramble-node.app-grant",
+            "app-grant 1 app=agent prefix=agent- count=3 replicas=2 image=script:1",
+        )]));
+        assert!(bad.unwrap_err().to_string().contains("prefix: "));
+        // A prefix that covers an app a rule names: refused, naming the rule. The rule's own
+        // app beside it is fine.
+        let out = ("app.bramble-node.http-out", "169.254.1.1:3128");
+        let rule = |app: &str| {
+            format!("out-rule 2 from=app:{app} to=https://provider.example/v1/messages")
+        };
+        let covered = rule("agent-made-x");
+        let wide = NodeConfig::from_config(pairs(&[
+            out,
+            ("app.bramble-node.out-rule.1", covered.as_str()),
+            ("app.bramble-node.app-grant", GRANT),
+        ]));
+        let words = wide.unwrap_err().to_string();
+        assert!(
+            words.contains("covers `out-rule 2 from=app:agent-made-x"),
+            "{words}"
+        );
+        let agent = rule("agent");
+        let fine = NodeConfig::from_config(pairs(&[
+            out,
+            ("app.bramble-node.out-rule.1", agent.as_str()),
+            ("app.bramble-node.app-grant", GRANT),
+        ]));
+        assert!(fine.is_ok(), "{fine:?}");
     }
 
     #[test]

@@ -1,14 +1,23 @@
 [package]
 name = "bramble-gossip"
 version = "0.0.0"
-description = "How grants spread and who is alive in a Bramble mesh: one sans-IO state machine per node."
+description = "How a mesh's records spread and who is alive in it: one sans-IO state machine per node."
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
 [dependencies]
-bramble-membership.workspace = true
+# The access core, whose records it carries and whose face decides who is a member (decision
+# 0081); and the node keys.
+bramble-access.workspace = true
+bramble-keys.workspace = true
+# The crossing's reader: an old grant's id, and so the old mesh's, is a SHA-256.
+sha2.workspace = true
+
+[features]
+# Deliberately wrong machines for the simulator's mutation checks (`mutation`); tests only.
+mutation = []
 
 [dev-dependencies]
 proptest.workspace = true

@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use bramble_membership::{NodeId, SecretKey};
+use bramble_keys::{NodeId, SecretKey};
 use bramble_state::Time;
 use bramble_store::{
     Config, ContentType, Event, Health, IndexRecord, Input, List, ObjectHash, Output, Reply, Store,
@@ -86,6 +86,8 @@ pub(crate) struct Slot {
     pub(crate) disk: BTreeMap<ObjectHash, Vec<u8>>,
     pub(crate) map: BTreeMap<Vec<u8>, (Version, Option<Vec<u8>>)>,
     pub(crate) clock: u64,
+    /// How many bytes the object disk takes in all; a keep past it fails.
+    pub(crate) quota: Option<u64>,
 }
 
 /// A network of stores with a controllable clock and links that can be cut.
@@ -102,6 +104,13 @@ pub(crate) struct Net {
     queues: BTreeMap<(usize, usize), VecDeque<Msg>>,
     local: BTreeMap<usize, VecDeque<Input>>,
     pub(crate) replies: BTreeMap<u64, (usize, Reply)>,
+    /// The parts each get of a large object was handed, in order.
+    pub(crate) parts: BTreeMap<u64, Vec<u8>>,
+    /// Gets whose consumer does not ask for the next part by itself.
+    pub(crate) held_back: BTreeSet<u64>,
+    /// Whether the disk answers a keep in the call that made it (as the node's does), or later,
+    /// in an order the noise picks (so a crash can come between a keep and its answer).
+    pub(crate) keep_later: bool,
     pub(crate) events: Vec<(usize, Event)>,
     /// Bytes sent on the store channel, and object bytes in data items.
     pub(crate) sent: u64,
@@ -132,6 +141,9 @@ impl Net {
             queues: BTreeMap::new(),
             local: BTreeMap::new(),
             replies: BTreeMap::new(),
+            parts: BTreeMap::new(),
+            held_back: BTreeSet::new(),
+            keep_later: false,
             events: Vec::new(),
             sent: 0,
             messages: 0,
@@ -148,6 +160,7 @@ impl Net {
                 disk: BTreeMap::new(),
                 map: BTreeMap::new(),
                 clock: 0,
+                quota: None,
             });
         }
         for i in 0..n {
@@ -244,6 +257,7 @@ impl Net {
     }
 
     fn route(&mut self, i: usize, outputs: Vec<Output>) {
+        let mut answers = Vec::new();
         for output in outputs {
             match output {
                 Output::Keep { hash, bytes } => {
@@ -252,7 +266,21 @@ impl Net {
                         hash,
                         "kept wrong bytes"
                     );
-                    self.slots[i].disk.insert(hash, bytes);
+                    let used: u64 = self.slots[i].disk.values().map(|b| b.len() as u64).sum();
+                    let fits = self.slots[i]
+                        .quota
+                        .is_none_or(|q| used + bytes.len() as u64 <= q);
+                    let answer = if fits {
+                        self.slots[i].disk.insert(hash, bytes);
+                        Input::Kept(hash)
+                    } else {
+                        Input::KeepFailed(hash)
+                    };
+                    if self.keep_later {
+                        self.local.entry(i).or_default().push_back(answer);
+                    } else {
+                        answers.push(answer);
+                    }
                 }
                 Output::Drop(hash) => {
                     self.slots[i].disk.remove(&hash);
@@ -315,9 +343,24 @@ impl Net {
                 Output::Reply { request, reply } => {
                     self.replies.insert(request, (i, reply));
                 }
+                Output::Part { request, bytes } => {
+                    self.parts
+                        .entry(request)
+                        .or_default()
+                        .extend_from_slice(&bytes);
+                    if !self.held_back.contains(&request) {
+                        self.local
+                            .entry(i)
+                            .or_default()
+                            .push_back(Input::GetMore { request });
+                    }
+                }
                 Output::Event(event) => self.events.push((i, event)),
                 _ => unreachable!("an output this harness does not know"),
             }
+        }
+        for answer in answers {
+            self.apply(i, answer);
         }
     }
 
@@ -578,6 +621,27 @@ impl Net {
         self.replies.remove(&request).expect("a get is answered").1
     }
 
+    /// A get at node `i` carried to its end: the last reply, and the bytes it gave (a
+    /// `Found`'s, or the parts of a large object).
+    pub(crate) fn read_all(&mut self, i: usize, key: &str) -> (Reply, Vec<u8>) {
+        let request = self.get(i, key);
+        self.settle();
+        let reply = self.replies.remove(&request).expect("a get is answered").1;
+        let bytes = match &reply {
+            Reply::Found { bytes, .. } => bytes.clone(),
+            _ => self.parts.remove(&request).unwrap_or_default(),
+        };
+        (reply, bytes)
+    }
+
+    /// The nodes whose disks hold every file of an object with these bytes.
+    pub(crate) fn whole_on(&self, bytes: &[u8]) -> BTreeSet<usize> {
+        let (files, _) = files_of(bytes);
+        (0..self.len())
+            .filter(|i| files.keys().all(|f| self.slots[*i].disk.contains_key(f)))
+            .collect()
+    }
+
     pub(crate) fn reply(&self, request: u64) -> Option<&Reply> {
         self.replies.get(&request).map(|(_, r)| r)
     }
@@ -587,18 +651,18 @@ impl Net {
         let map_key = index_key(key.as_bytes()).unwrap();
         let (_, value) = self.slots[i].map.get(&map_key)?;
         let value = value.as_ref()?;
-        read_index_value(value, self.config.max_object).map(|(h, _, _)| ObjectHash::from_bytes(h))
+        read_index_value(value).map(|(h, _, _)| ObjectHash::from_bytes(h))
     }
 
     /// Every current object under node `i`'s index as the stand-in map holds it, read by the
     /// document's rules: key, hash, size and content type, in key order.
-    pub(crate) fn entries(&self, i: usize) -> Vec<(Vec<u8>, ObjectHash, u32, String)> {
+    pub(crate) fn entries(&self, i: usize) -> Vec<(Vec<u8>, ObjectHash, u64, String)> {
         self.slots[i]
             .map
             .iter()
             .filter_map(|(k, (_, v))| {
                 let key = k.strip_prefix(b"store/".as_slice())?.to_vec();
-                let (h, size, kind) = read_index_value(v.as_ref()?, self.config.max_object)?;
+                let (h, size, kind) = read_index_value(v.as_ref()?)?;
                 Some((key, ObjectHash::from_bytes(h), size, kind))
             })
             .collect()
@@ -786,20 +850,85 @@ pub(crate) fn valid_content_type(kind: &[u8]) -> bool {
     true
 }
 
-/// An index value read by the document's rules: the hash, size and content type, or `None`
-/// for a value that is no entry (`max`: the largest object).
-pub(crate) fn read_index_value(v: &[u8], max: u32) -> Option<([u8; 32], u32, String)> {
-    if *v.first()? != 2 {
-        return None;
+/// An index value, version 3: hash, size, root, content type, no fields.
+pub(crate) fn index_value_v3(hash: &[u8; 32], size: u64, root: &[u8; 32], kind: &str) -> Vec<u8> {
+    let mut out = vec![3];
+    out.extend_from_slice(hash);
+    out.extend_from_slice(&size.to_be_bytes());
+    out.extend_from_slice(root);
+    out.push(kind.len() as u8);
+    out.extend_from_slice(kind.as_bytes());
+    out.push(0);
+    out
+}
+
+pub(crate) fn refusals(items: &[([u8; 32], bool)]) -> Vec<u8> {
+    let mut out = status(items);
+    out[1] = 5;
+    out
+}
+
+/// A chunk: 1 MiB.
+pub(crate) const CHUNK: usize = 1 << 20;
+
+/// The files an object is kept as, by the document's rules: an object of at most one chunk is
+/// its own file; a larger one is its chunks and its lists of 32-byte hashes, 32,768 to a list,
+/// up to one list, the root. Each file once, with its bytes; and the root.
+pub(crate) fn files_of(bytes: &[u8]) -> (BTreeMap<ObjectHash, Vec<u8>>, Option<ObjectHash>) {
+    let mut files = BTreeMap::new();
+    if bytes.len() <= CHUNK {
+        files.insert(ObjectHash::from_bytes(sha256(bytes)), bytes.to_vec());
+        return (files, None);
     }
+    let mut level: Vec<[u8; 32]> = Vec::new();
+    for chunk in bytes.chunks(CHUNK) {
+        let h = sha256(chunk);
+        files.insert(ObjectHash::from_bytes(h), chunk.to_vec());
+        level.push(h);
+    }
+    loop {
+        let mut up = Vec::new();
+        for group in level.chunks(32_768) {
+            let list: Vec<u8> = group.concat();
+            let h = sha256(&list);
+            files.insert(ObjectHash::from_bytes(h), list);
+            up.push(h);
+        }
+        if up.len() == 1 {
+            return (files, Some(ObjectHash::from_bytes(up[0])));
+        }
+        level = up;
+    }
+}
+
+/// An index value read by the document's rules: the hash, size and content type, or `None`
+/// for a value that is no entry.
+pub(crate) fn read_index_value(v: &[u8]) -> Option<([u8; 32], u64, String)> {
     let hash: [u8; 32] = v.get(1..33)?.try_into().ok()?;
-    let size = u32::from_be_bytes(v.get(33..37)?.try_into().ok()?);
-    let len = usize::from(*v.get(37)?);
-    let kind = v.get(38..38 + len)?;
+    let (size, at) = match *v.first()? {
+        2 => {
+            let size = u32::from_be_bytes(v.get(33..37)?.try_into().ok()?);
+            if size as usize > CHUNK {
+                return None;
+            }
+            (u64::from(size), 37)
+        }
+        3 => {
+            let size = u64::from_be_bytes(v.get(33..41)?.try_into().ok()?);
+            if size <= CHUNK as u64 {
+                return None;
+            }
+            v.get(41..73)?;
+            (size, 73)
+        }
+        _ => return None,
+    };
+    let len = usize::from(*v.get(at)?);
+    let kind = v.get(at + 1..at + 1 + len)?;
     if !valid_content_type(kind) {
         return None;
     }
-    let mut at = 38 + len;
+    let mut at = at + 1 + len;
     let count = *v.get(at)?;
     at += 1;
     let mut last: Option<u8> = None;
@@ -813,7 +942,7 @@ pub(crate) fn read_index_value(v: &[u8], max: u32) -> Option<([u8; 32], u32, Str
         v.get(at + 3..at + 3 + len)?;
         at += 3 + len;
     }
-    if at != v.len() || size > max {
+    if at != v.len() {
         return None;
     }
     Some((hash, size, String::from_utf8(kind.to_vec()).ok()?))
@@ -840,7 +969,7 @@ pub(crate) fn valid(bytes: &[u8]) -> bool {
         let mut at = 4;
         let mut last: Option<&[u8]> = None;
         match kind {
-            1 | 2 => {
+            1 | 2 | 5 => {
                 for _ in 0..count {
                     let h = bytes.get(at..at + 32)?;
                     if last.is_some_and(|l| l >= h) {
@@ -848,7 +977,7 @@ pub(crate) fn valid(bytes: &[u8]) -> bool {
                     }
                     last = Some(h);
                     at += 32;
-                    if kind == 2 {
+                    if kind != 1 {
                         if *bytes.get(at)? > 1 {
                             return Some(false);
                         }

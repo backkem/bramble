@@ -8,7 +8,7 @@ mod common;
 use std::collections::BTreeSet;
 
 use bramble_apps::{Config, Deployment, Event, Health, Input, Reconciler, Record, desired_key};
-use bramble_membership::NodeId;
+use bramble_keys::NodeId;
 use bramble_state::Time;
 use common::{World, deployment, id, ranked, ranked_reserve_last};
 use proptest::prelude::*;
@@ -437,4 +437,24 @@ fn health_never_moves_the_chosen_boxes() {
     }
     r.handle(Time::from_millis(90_000), Input::Tick);
     assert_eq!(r.status("web").unwrap().placed, chosen);
+}
+
+proptest! {
+    /// An image's one object key (decision 0072): the key of any digest names that digest's
+    /// reference back, and any bytes name a reference only if they are exactly its key, never a
+    /// panic.
+    #[test]
+    fn an_image_key_names_its_reference_and_nothing_else(
+        digest in any::<[u8; 32]>(),
+        noise in proptest::collection::vec(any::<u8>(), 0..90),
+    ) {
+        let image = bramble_apps::ImageRef::of_digest(&digest);
+        prop_assert_eq!(bramble_apps::ImageRef::from_key(&image.key()), Some(image.clone()));
+        let mut longer = image.key();
+        longer.push(b'0');
+        prop_assert_eq!(bramble_apps::ImageRef::from_key(&longer), None);
+        if let Some(r) = bramble_apps::ImageRef::from_key(&noise) {
+            prop_assert_eq!(r.key(), noise);
+        }
+    }
 }

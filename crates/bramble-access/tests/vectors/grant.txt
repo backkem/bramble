@@ -1,0 +1,37 @@
+# App grants (decision 0077, a shortcut). `ok <text>`: a grant's text, canonical, which decodes and
+# encodes to itself. `no <field> <text>`: a text refused, and the field the refusal names.
+ok app-grant 1 app=agent prefix=agent-made- count=3 replicas=2 image=sha256:5247a1d3c0f1e2b3a4958677f8e9d0c1b2a3948576f8e9d0c1b2a3948576f8e9
+ok app-grant 1 app=agent prefix=agent-made- count=2 replicas=2 image=script:1
+ok app-grant 1 app=a prefix=a-b- count=1 replicas=1 image=x
+ok app-grant 1 app=agent prefix=agent-0- count=1000 replicas=16 image=script:1
+ok app-grant 1 app=agent prefix=agent-made-by-it- count=7 replicas=3 image=script:1
+no grant app-grant1 app=agent prefix=agent-made- count=3 replicas=2 image=script:1
+no grant out-rule 1 app=agent prefix=agent-made- count=3 replicas=2 image=script:1
+no version app-grant 2 app=agent prefix=agent-made- count=3 replicas=2 image=script:1
+no version app-grant 1
+no app app-grant 1 prefix=agent-made- app=agent count=3 replicas=2 image=script:1
+no app app-grant 1 app=Agent prefix=Agent-made- count=3 replicas=2 image=script:1
+no app app-grant 1 app=-agent prefix=-agent-made- count=3 replicas=2 image=script:1
+no app app-grant 1 app= prefix=agent-made- count=3 replicas=2 image=script:1
+no prefix app-grant 1 app=agent prefix=agent- count=3 replicas=2 image=script:1
+no prefix app-grant 1 app=agent prefix=agent--made- count=3 replicas=2 image=script:1
+no prefix app-grant 1 app=agent prefix=agent-made count=3 replicas=2 image=script:1
+no prefix app-grant 1 app=agent prefix=other-made- count=3 replicas=2 image=script:1
+no prefix app-grant 1 app=agent prefix=agentmade- count=3 replicas=2 image=script:1
+no prefix app-grant 1 app=agent prefix=agent-Made- count=3 replicas=2 image=script:1
+no prefix app-grant 1 app=agent prefix=agent-made-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa- count=3 replicas=2 image=script:1
+no count app-grant 1 app=agent prefix=agent-made- count=0 replicas=2 image=script:1
+no count app-grant 1 app=agent prefix=agent-made- count=03 replicas=2 image=script:1
+no count app-grant 1 app=agent prefix=agent-made- count=1001 replicas=2 image=script:1
+no count app-grant 1 app=agent prefix=agent-made- count=+3 replicas=2 image=script:1
+no count app-grant 1 app=agent prefix=agent-made- replicas=2 image=script:1
+no replicas app-grant 1 app=agent prefix=agent-made- count=3 replicas=0 image=script:1
+no replicas app-grant 1 app=agent prefix=agent-made- count=3 replicas=17 image=script:1
+no replicas app-grant 1 app=agent prefix=agent-made- count=3 replicas=02 image=script:1
+no image app-grant 1 app=agent prefix=agent-made- count=3 replicas=2 image=
+no image app-grant 1 app=agent prefix=agent-made- count=3 replicas=2 image=sha256:5247
+no image app-grant 1 app=agent prefix=agent-made- count=3 replicas=2 image=sha256:5247A1D3C0F1E2B3A4958677F8E9D0C1B2A3948576F8E9D0C1B2A3948576F8E9
+no image app-grant 1 app=agent prefix=agent-made- count=3 replicas=2
+no grant app-grant 1 app=agent prefix=agent-made- count=3 replicas=2 image=script:1 more=1
+no grant app-grant 1 app=agent prefix=agent-made- count=3 replicas=2 image=script:1 image=x
+no app app-grant 1  app=agent prefix=agent-made- count=3 replicas=2 image=script:1

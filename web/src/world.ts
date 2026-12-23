@@ -160,6 +160,12 @@ export const WALL_EPOCH_MS = Date.UTC(2026, 0, 1);
  */
 export const STATE_QUOTA = 64 << 20;
 export const OBJECTS_QUOTA = 256 << 20;
+/**
+ * What an image a node supplies may import (decision 0070, section 4): what an ordinary device
+ * imports, wasmnet's `ImportPolicy::devices()`, which the scenarios and `brambled` give the
+ * simulator; the page binding has no name for it, so its patterns are copied here.
+ */
+export const DEVICE_IMPORTS = ['wasi:clocks/*', 'wasi:random/*', 'wasi:cli/*', 'wasi:io/*', 'wasi:config/store', 'wasmnet:link/*'] as const;
 
 const hex2 = (n: number) => n.toString(16).padStart(2, '0');
 

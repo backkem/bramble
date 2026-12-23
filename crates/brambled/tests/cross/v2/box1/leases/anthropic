@@ -1,0 +1,7 @@
+bramble-lease 1 federation
+issuer=https://bramble.invalid/owner/0a0b0c0d
+subject=bramble-box:d24z9Kwb7ozVGeJ21J3pSMzBlPukYJQ0-7GAv4vee-Y
+organization=00000000-0000-4000-8000-000000000000
+rule=fdrl_01standin
+token-url=https://198.51.100.1:9/v1/oauth/token
+key=dNUBaOnkigopCnnmQb2-76cx2FWtV5luhRQLp2WFW-4

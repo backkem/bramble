@@ -12,7 +12,7 @@ package bramble:node-bramble-terminal;
 
 let net = new wasmnet:netstack { ... };
 
-let image = new wasmshim:linux-image { ... };
+let image = new wasmshim:terminal-image { ... };
 
 let terminal = new bramble:terminal {
     "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],

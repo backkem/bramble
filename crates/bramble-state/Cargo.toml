@@ -8,7 +8,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-bramble-membership.workspace = true
+bramble-keys.workspace = true
 # Key hashes and entry hashes.
 sha2.workspace = true
 

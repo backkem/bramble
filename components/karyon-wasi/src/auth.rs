@@ -57,7 +57,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bramble_membership::{NodeId, SecretKey};
+use bramble_keys::{NodeId, SecretKey};
 use karyon_core::async_runtime::{Executor, Task};
 use karyon_core::crypto::{KeyPair, KeyPairType, PublicKey};
 use karyon_net::transport::{Transport, TransportListener};

@@ -1,0 +1,150 @@
+# The ledger of what has not moved: every place outside the access core that still decides who
+# may do what, as `cargo test -p xtask --test access_rule` finds it (spec/enforcement.md,
+# section 7; AGENTS.md, "Access is decided in one place"). The test passes when the tree's
+# findings equal these lines exactly.
+#
+# - A finding not here is a new decision outside the core: ask the core instead. It is never
+#   added here to make the test pass, unless spec/ says why that part keeps it for now.
+# - A line the tree no longer has is a place that moved: the rung that moves a part deletes its
+#   lines in the same commit (or writes the marks still left). So this file only shrinks.
+#
+# check | where | item | marks | rungs that move it | the place (PLAN.md's table of nine places)
+#
+# Checks (section 7): 1, the crate graph (an old crate, a dependent the section does not list);
+# 2, a part of the core that is not the hook; 3, an answer or a permit a point could make;
+# 4, the old rule and its words: its items, the names and literals of `scan.rs`'s `MARKS`.
+# Rungs: the access ladder's W3 to W8 (PLAN.md); `kept`, a place spec/ says is not an
+# enforcement point (the shared map between members, model.md, section 9). The node's membership
+# moved onto the record set in decision 0081's slice 5, and its rung `move` with it.
+# `cargo test -p xtask --test access_rule -- --ignored --nocapture print` prints the tree's
+# findings in this form.
+
+1 | bramble-federation -> bramble-out-rules | (crate) | depends | W7 | out rules
+1 | bramble-http-edge -> bramble-out-rules | (crate) | depends | W7 | out rules
+1 | bramble-node -> bramble-out-rules | (crate) | depends | W7 | out rules
+1 | bramble-out-rules | (crate) | old-crate | W7 | out rules
+1 | bramble-scenarios -> bramble-out-rules | (crate) | depends | W7 | out rules
+1 | bramble-sign-in-lease -> bramble-out-rules | (crate) | depends | W7 | out rules
+1 | brambled -> bramble-out-rules | (crate) | depends | W7 | out rules
+4 | components/bramble-fabric/src/component.rs | Fabric::add_tunnel | AnyTo TcpTo | W8 | tunnels
+4 | components/bramble-fabric/src/lib.rs | way_out | "way-out.allow" | W8 | uplink
+4 | components/bramble-fabric/src/tunnel.rs | Allow | AnyTo TcpTo | W8 | tunnels
+4 | components/bramble-fabric/src/tunnel.rs | Tunnel::rules | AnyTo TcpTo | W8 | tunnels
+4 | components/bramble-http-edge/src/component.rs | ask_device | ASK_ANSWER Ask | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/component.rs | give | Answered | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/component.rs | lease_event | LeaseUse | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/component.rs | leased | EDGE_FIELD EdgeRefusal LeaseUse Leased MAX_ASK_WAIT | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/component.rs | make_ask | ASK_ANSWER Ask AskTo LeaseUse | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/component.rs | read_lease | Refusal | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/component.rs | read_secret | Refusal | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/component.rs | refused | EdgeRefusal | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/component.rs | serve | EdgeRefusal | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/component.rs | tunnel_to | EdgeRefusal | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/component.rs | with_the_lease | EdgeRefusal LeaseUse | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/component.rs | with_the_secret | EdgeRefusal SecretUse | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/lease.rs | Held | LeaseKind | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/lease.rs | Kinds | LeaseKind LeaseText | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/lease.rs | Leases::answered | Answered | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/lease.rs | Leases::next | EdgeRefusal LeaseRefusal LeaseText LeaseUse MAX_ASK_WAIT Refusal Step | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/lease.rs | Next | Ask Leased | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/lease.rs | ask_target | Ask AskTo MAX_ASK_WAIT | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/lease.rs | lease_refusal | EDGE_FIELD EDGE_WORDS_FIELD EdgeRefusal LeaseRefusal | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/lib.rs | Asked | EdgeRefusal LeaseUse SecretUse | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/lib.rs | DiskSource | Refusal Source | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/lib.rs | DiskSource::credential | Credential Refusal decode_secret | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/lib.rs | Put | Credential | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/lib.rs | asked | EdgeRefusal LEASE_FIELD SECRET_FIELD TUNNEL_FIELD WAIT_FIELD asked_lease asked_secret asked_tunnel asked_wait | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/lib.rs | checked_answer | EdgeRefusal carries | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/lib.rs | kinds | LeaseKind LeaseText | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/lib.rs | refusal | EDGE_FIELD EdgeRefusal | W7 | edge secret and lease
+4 | components/bramble-http-edge/src/lib.rs | with_secret | EdgeRefusal SecretUse Source | W7 | edge secret and lease
+4 | components/bramble-node/src/apps.rs | Apps | AppGrant | W4 | app grant
+4 | components/bramble-node/src/apps.rs | Apps::desire | "app-grant" | W4 | app grant
+4 | components/bramble-node/src/apps.rs | Apps::with_grant | AppGrant | W4 | app grant
+4 | components/bramble-node/src/clients.rs | Client | Reach | W3 | store and apply
+4 | components/bramble-node/src/clients.rs | Clients | AppGrant Seen | W3 W4 | app grant, store and apply
+4 | components/bramble-node/src/clients.rs | Clients::accepted | Reach | W3 | store and apply
+4 | components/bramble-node/src/clients.rs | Clients::authorize | Act Reach Refusal Request Signer Who allows signer | W3 | store and apply
+4 | components/bramble-node/src/clients.rs | Clients::granted | AppGrant | W4 | app grant
+4 | components/bramble-node/src/clients.rs | Clients::new | Seen | W3 | store and apply
+4 | components/bramble-node/src/component.rs | Glue::apply | AnyTo TcpTo | W8 | tunnels
+4 | components/bramble-node/src/config.rs | NodeConfig | AppGrant Rule | W4 W7 | app grant, out rules
+4 | components/bramble-node/src/config.rs | NodeConfig::from_config | "app-grant" "sign-in" AppGrant MAX_RULES Requester Rule | W4 W7 W8 | app grant, image and disk, out rules
+4 | components/bramble-node/src/config.rs | NodeConfig::out_for_apps | Requester | W7 | out rules
+4 | components/bramble-node/src/forward.rs | Forward | Count Seen | W7 | out rules
+4 | components/bramble-node/src/forward.rs | Forward::advance | LEASE_FIELD Requester SECRET_FIELD WAIT_FIELD ask_lease ask_secret ask_wait keep_field | W7 | out rules
+4 | components/bramble-node/src/forward.rs | Forward::new | Count Seen | W7 | out rules
+4 | components/bramble-node/src/forward.rs | Forward::open_tunnel | Requester ask_tunnel | W7 | out rules
+4 | components/bramble-node/src/forward.rs | Forward::out_rule | Asked Requester Scheme | W7 | out rules
+4 | components/bramble-node/src/forward.rs | Forward::pass_back | EDGE_FIELD EDGE_WORDS_FIELD EdgeRefusal SecretUse | W7 | out rules
+4 | components/bramble-node/src/forward.rs | Forward::prove | "x-amz-content-sha256" AppName Refusal Request Signer signer | W7 | out rules
+4 | components/bramble-node/src/forward.rs | Forward::tunnel_answered | EDGE_FIELD EdgeRefusal | W7 | out rules
+4 | components/bramble-node/src/forward.rs | Forward::tunnel_connected | TUNNEL_FIELD | W7 | out rules
+4 | components/bramble-node/src/forward.rs | Out | LeaseUse SecretUse | W7 | out rules
+4 | components/bramble-node/src/forward.rs | SIGNATURE_FIELDS | "authorization" "x-amz-content-sha256" "x-amz-date" | W7 | out rules
+4 | components/bramble-node/src/forward.rs | Setup | Rule | W7 | out rules
+4 | components/bramble-node/src/forward.rs | Who | AppName | W7 | out rules
+4 | components/bramble-node/src/host.rs | Host::line | "sign-in" | W8 | image and disk
+4 | components/bramble-node/src/host.rs | reach | Reach | W3 | store and apply
+4 | components/bramble-node/src/made.rs | apply | AppGrant | W4 | app grant
+4 | components/bramble-node/src/made.rs | change | AppGrant | W4 | app grant
+4 | components/bramble-node/src/made.rs | not_made | AppGrant | W4 | app grant
+4 | components/bramble-node/src/s3.rs | request | "x-amz-content-sha256" | W3 | store and apply
+4 | components/bramble-node/src/signin.rs | Device | Rule | W7 | out rules
+4 | components/bramble-node/src/signin.rs | Device::parse | Rule | W7 | out rules
+4 | components/bramble-node/src/signin.rs | reply | "sign-in" | W8 | image and disk
+4 | components/bramble-node/src/tunnels.rs | Allow | AnyTo TcpTo | W8 | tunnels
+4 | components/bramble-node/src/tunnels.rs | Tunnels::pair_specs | AnyTo TcpTo | W8 | tunnels
+4 | components/bramble-node/src/tunnels.rs | Tunnels::wanted | TcpTo | W8 | tunnels
+4 | components/bramble-node/src/tunnels.rs | add_line | AnyTo TcpTo | W8 | tunnels
+4 | components/karyon-wasi/src/auth.rs | exchange | verify_link_proof | W8 | link admission
+4 | crates/bramble-box/src/lib.rs | SIGN_IN_DISK | "sign-in" | W8 | image and disk
+4 | crates/bramble-box/src/lib.rs | UPLINK_RULES | UPLINK_RULES | W8 | uplink
+4 | crates/bramble-box/src/lib.rs | wiring | "app-grant" "sign-in" "way-out.allow" UPLINK_RULES | W4 W8 | app grant, image and disk, uplink
+4 | crates/bramble-federation/src/kind.rs | FIELD | "authorization" | W7 | edge secret and lease
+4 | crates/bramble-federation/src/kind.rs | Federation | LeaseKind | W7 | edge secret and lease
+4 | crates/bramble-federation/src/kind.rs | Federation::answered | Answered | W7 | edge secret and lease
+4 | crates/bramble-federation/src/kind.rs | Federation::ask | Ask AskTo | W7 | edge secret and lease
+4 | crates/bramble-federation/src/kind.rs | Federation::from_text | LeaseText | W7 | edge secret and lease
+4 | crates/bramble-federation/src/kind.rs | Federation::step | EdgeRefusal LeaseRefusal Step | W7 | edge secret and lease
+4 | crates/bramble-federation/src/kind.rs | Federation::use_held | Leased | W7 | edge secret and lease
+4 | crates/bramble-federation/src/token.rs | Settings::from_text | LeaseText | W7 | edge secret and lease
+4 | crates/bramble-federation/src/token.rs | Settings::lease_text | LeaseText | W7 | edge secret and lease
+4 | crates/bramble-keys/src/lib.rs | NodeId::verify | verify_strict | W8 | link admission
+4 | crates/bramble-keys/src/lib.rs | NodeId::verify_link_proof | verify_link_proof | W8 | link admission
+4 | crates/bramble-keys/src/lib.rs | OwnerKey::verify_request | verify_request | W3 | store and apply
+4 | crates/bramble-sign-in-lease/src/calls.rs | valid_profile | valid_name | W7 | edge secret and lease
+4 | crates/bramble-sign-in-lease/src/kind.rs | FIELD | "authorization" | W7 | edge secret and lease
+4 | crates/bramble-sign-in-lease/src/kind.rs | Refused::word | EdgeRefusal | W7 | edge secret and lease
+4 | crates/bramble-sign-in-lease/src/kind.rs | SignIn | LeaseKind | W7 | edge secret and lease
+4 | crates/bramble-sign-in-lease/src/kind.rs | SignIn::answered | Answered | W7 | edge secret and lease
+4 | crates/bramble-sign-in-lease/src/kind.rs | SignIn::ask | Ask AskTo | W7 | edge secret and lease
+4 | crates/bramble-sign-in-lease/src/kind.rs | SignIn::from_text | LeaseText | W7 | edge secret and lease
+4 | crates/bramble-sign-in-lease/src/kind.rs | SignIn::refusal | LeaseRefusal Step | W7 | edge secret and lease
+4 | crates/bramble-sign-in-lease/src/kind.rs | SignIn::step | Step | W7 | edge secret and lease
+4 | crates/bramble-sign-in-lease/src/kind.rs | SignIn::use_held | Leased | W7 | edge secret and lease
+4 | crates/bramble-sign-in-lease/src/settings.rs | Settings::from_text | LeaseText | W7 | edge secret and lease
+4 | crates/bramble-sign-in-lease/src/settings.rs | Settings::lease_text | LeaseText | W7 | edge secret and lease
+4 | crates/bramble-sign-in-lease/src/settings.rs | Settings::new | valid_name | W7 | edge secret and lease
+4 | crates/bramble-sign-in-lease/src/settings.rs | SettingsError | LeaseTextError | W7 | edge secret and lease
+4 | crates/bramble-state/src/io.rs | Error | NotOwner | kept | shared map
+4 | crates/bramble-state/src/io.rs | Error::fmt | NotOwner | kept | shared map
+4 | crates/bramble-state/src/replica.rs | Replica::try_write | NotOwner | kept | shared map
+4 | crates/bramble-native-host/src/fabric.rs | admission | ImportPolicy | W8 | image and disk
+4 | crates/bramble-native-host/src/fabric.rs | build | set_supply_admission | W8 | image and disk
+4 | crates/brambled/src/grant.rs | check | AppGrant Requester Rule | W4 W7 | app grant, out rules
+4 | crates/brambled/src/grant.rs | line | AppGrant | W4 | app grant
+4 | crates/brambled/src/grant.rs | parse | AppGrant | W4 | app grant
+4 | crates/brambled/src/leases.rs | jwks | LeaseText valid_name | W7 | edge secret and lease
+4 | crates/brambled/src/leases.rs | lease | valid_name | W7 | edge secret and lease
+4 | crates/brambled/src/leases.rs | read | LeaseText | W7 | edge secret and lease
+4 | crates/brambled/src/leases.rs | write_text | LeaseText | W7 | edge secret and lease
+4 | crates/brambled/src/main.rs | args | "--allow" "--grant" "--sign-in" "--way-out" | W4 W7 W8 | app grant, image and disk, out rules, uplink
+4 | crates/brambled/src/secrets.rs | INPUT_MAX | MAX_VALUE | W7 | edge secret and lease
+4 | crates/brambled/src/secrets.rs | allow | Rule Scheme | W7 | edge secret and lease
+4 | crates/brambled/src/secrets.rs | secret | encode_secret valid_name value_from_input | W7 | edge secret and lease
+4 | crates/brambled/src/sign_in.rs | host | Rule | W7 | out rules
+4 | scenarios/src/meeting.rs | WayOut::parts | Rule | W7 | out rules
+4 | scenarios/src/script.rs | run_with | set_supply_admission | W8 | image and disk
+4 | scenarios/src/script.rs | supply_admission | ImportPolicy | W8 | image and disk
+4 | scenarios/src/wan.rs | run | encode_secret set_supply_admission | W7 W8 | image and disk, out rules

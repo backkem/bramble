@@ -28,12 +28,24 @@ package = "bramble:meeting-probe"
 [dependencies]
 # The `Sec-WebSocket-Accept` of a switch: the codec of the box's way out (decision 0067).
 bramble-http-wire.workspace = true
+# The provider's token endpoint, stood in (decision 0078).
+bramble-provider-standin.workspace = true
+# The sign-in device's answers, which its stand-in writes (decision 0091).
+bramble-sign-in-lease.workspace = true
+# The tunnel's TLS server, as the provider's sign-in stood in (decision 0091): rustls with RustCrypto's
+# provider, as `bramble-http-client`'s client.
+rustls.workspace = true
+rustls-rustcrypto.workspace = true
 # The bindings of world `wasmnet:app/app` (wasi:config, wasmnet:link/log), from the same wasmnet
 # revision as the host.
 wasmnet-app-kit.workspace = true
-wit-bindgen = { workspace = true, features = ["macros", "realloc", "async"] }
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async", "async-spawn"] }
 # The standard WASI 0.3 bindings: sockets, `wasi:cli/run`.
 wasip3 = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+# A box's assertion, for the stand-in's example.
+bramble-federation.workspace = true
 
 # The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
 # wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module

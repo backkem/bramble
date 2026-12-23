@@ -56,6 +56,79 @@ fn run(n: usize, ops: &[Op], noise: Vec<u32>) -> Net {
     net
 }
 
+/// The law below's shortest failing input, found once by a merge's checks: the same key and bytes
+/// put through boxes 1 and 3, box 3's own put keeping the bytes while its fetch from box 1 was
+/// under way, after it had told box 1 it lacked them. Box 1 kept a copy it is not chosen for,
+/// through any grace. This store's keeps are answered, so the same noise picks another order
+/// here; `examples.rs` pins the order that failed
+/// (`a_holder_that_said_it_lacked_an_object_says_it_holds_it_once_its_own_put_keeps_it`).
+#[test]
+fn the_same_bytes_put_through_two_boxes_end_on_their_chosen_boxes() {
+    use Op::Put;
+    let ops = [
+        Put(0, 1, 1),
+        Put(0, 0, 1),
+        Put(0, 0, 1),
+        Put(1, 6, 2693),
+        Put(0, 0, 230),
+        Put(0, 0, 167),
+        Put(1, 4, 1379),
+        Put(0, 0, 1),
+        Put(3, 4, 1379),
+    ];
+    let noise: Vec<u32> = include_str!("cases/two-puts-noise.txt")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .flat_map(str::split_whitespace)
+        .map(|n| n.parse().unwrap())
+        .collect();
+    assert_eq!(noise.len(), 1_698);
+    let net = run(4, &ops, noise);
+    let expected: BTreeMap<ObjectHash, BTreeSet<usize>> = net
+        .current_objects()
+        .iter()
+        .map(|h| (*h, net.chosen(h)))
+        .collect();
+    assert_eq!(net.placement(), expected);
+}
+
+/// A second failing input of the same law, found while fixing the first, with every pick of
+/// delivery the first: box 0 puts the bytes and offers them to their holders, boxes 1 and 2, which
+/// lack them and say so; the key is overwritten (the holders forget the object, and what they
+/// told box 0 with it, while box 0 keeps its copy through the grace period), then put again with
+/// the same bytes through box 1. Box 0 counted both holders as lacking it for ever.
+#[test]
+fn bytes_put_again_after_an_overwrite_end_on_their_chosen_boxes() {
+    use Op::Put;
+    let ops = [
+        Put(1, 0, 1),
+        Put(0, 0, 978),
+        Put(0, 0, 1),
+        Put(0, 0, 1),
+        Put(0, 0, 1161),
+        Put(0, 0, 3),
+        Put(0, 0, 1),
+        Put(0, 0, 153),
+        Put(0, 0, 1),
+        Put(0, 7, 98),
+        Put(0, 0, 2),
+        Put(0, 0, 28),
+        Put(0, 0, 2266),
+        Put(0, 0, 4),
+        Put(0, 0, 710),
+        Put(0, 0, 1),
+        Put(0, 0, 1),
+        Put(1, 0, 710),
+    ];
+    let net = run(4, &ops, Vec::new());
+    let expected: BTreeMap<ObjectHash, BTreeSet<usize>> = net
+        .current_objects()
+        .iter()
+        .map(|h| (*h, net.chosen(h)))
+        .collect();
+    assert_eq!(net.placement(), expected);
+}
+
 proptest! {
     #![proptest_config(config(48))]
 
@@ -336,7 +409,7 @@ fn indexed(records: Vec<(Vec<u8>, Vec<u8>)>) -> Store {
 }
 
 /// What `store` names under `key`: hash, size and content type.
-fn stat(store: &mut Store, key: &[u8]) -> Option<([u8; 32], u32, String)> {
+fn stat(store: &mut Store, key: &[u8]) -> Option<([u8; 32], u64, String)> {
     let t = bramble_state::Time::from_millis(0);
     let out = store.handle(
         t,
@@ -434,6 +507,8 @@ proptest! {
     fn an_index_entry_round_trips(
         hash in any::<[u8; 32]>(),
         size in 0..=(1u32 << 20),
+        big in (1u64 << 20) + 1..=u64::MAX,
+        root in any::<[u8; 32]>(),
         kind in content_type(),
         fields in fields(),
         bytes in proptest::collection::vec(any::<u8>(), 0..64),
@@ -441,7 +516,10 @@ proptest! {
         let refs: Vec<(u8, &[u8])> = fields.iter().map(|(t, b)| (*t, b.as_slice())).collect();
         let value = index_value_with(&hash, size, &kind, &refs);
         let mut store = indexed(vec![(b"store/k".to_vec(), value)]);
-        prop_assert_eq!(stat(&mut store, b"k"), Some((hash, size, kind.clone())));
+        prop_assert_eq!(stat(&mut store, b"k"), Some((hash, u64::from(size), kind.clone())));
+        let value = index_value_v3(&hash, big, &root, &kind);
+        let mut store = indexed(vec![(b"store/k".to_vec(), value)]);
+        prop_assert_eq!(stat(&mut store, b"k"), Some((hash, big, kind.clone())));
 
         let mut net = Net::new(1);
         net.put_typed(0, "k", bytes.clone(), &kind);
@@ -450,7 +528,7 @@ proptest! {
         let h = sha256(&bytes);
         prop_assert_eq!(&written, &index_value(&h, bytes.len() as u32, &kind));
         let mut other = indexed(vec![(b"store/k".to_vec(), written)]);
-        prop_assert_eq!(stat(&mut other, b"k"), Some((h, bytes.len() as u32, kind)));
+        prop_assert_eq!(stat(&mut other, b"k"), Some((h, bytes.len() as u64, kind)));
     }
 
     /// Strict decoding: any bytes, and any change, cut or extension of a valid value, are read
@@ -463,18 +541,22 @@ proptest! {
         flip in (any::<u16>(), 1..=255u8),
         cut in any::<u16>(),
         junk in proptest::collection::vec(any::<u8>(), 0..120),
+        chunked in any::<bool>(),
     ) {
         let refs: Vec<(u8, &[u8])> = fields.iter().map(|(t, b)| (*t, b.as_slice())).collect();
-        let valid = index_value_with(&hash, 100, &kind, &refs);
+        let valid = if chunked {
+            index_value_v3(&hash, (1 << 20) + 100, &hash, &kind)
+        } else {
+            index_value_with(&hash, 100, &kind, &refs)
+        };
         let mut flipped = valid.clone();
         let at = usize::from(flip.0) % flipped.len();
         flipped[at] ^= flip.1;
         let short = valid[..usize::from(cut) % valid.len()].to_vec();
         let mut long = valid.clone();
         long.push(0);
-        let max = bramble_store::Config::default().max_object;
         for value in [valid, flipped, short, long, junk] {
-            let expected = read_index_value(&value, max);
+            let expected = read_index_value(&value);
             let mut store = indexed(vec![(b"store/k".to_vec(), value)]);
             prop_assert_eq!(stat(&mut store, b"k"), expected);
         }
@@ -516,7 +598,7 @@ proptest! {
                 if let Listed::Object { key, named } = entry {
                     let n = keys.iter().position(|k| k.as_bytes() == key.as_slice()).unwrap();
                     prop_assert_eq!(named.hash.as_bytes(), &sha256(key));
-                    prop_assert_eq!(named.size, n as u32);
+                    prop_assert_eq!(named.size, n as u64);
                     prop_assert_eq!(named.content_type.as_str(), kind_of(n));
                 }
                 seen.push(entry.key().to_vec());

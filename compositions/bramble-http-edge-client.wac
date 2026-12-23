@@ -1,4 +1,4 @@
-// node-bramble-http-edge-client = node-bramble-http-edge with its two imports served by
+// node-bramble-http-edge-client = node-bramble-http-edge with its imports served by
 // `bramble-http-client` over the same netstack: the HTTP edge device of a box whose router has a
 // way out (`brambled --way-out`; decision 0067, sections 10.3 and 13.4). Each request and
 // WebSocket the edge makes goes to the server itself, its name looked up through the netstack
@@ -19,6 +19,7 @@ let edge = new bramble:http-edge {
     "wasi:http/types@0.3.0": client["wasi:http/types@0.3.0"],
     "wasi:http/client@0.3.0": client["wasi:http/client@0.3.0"],
     "bramble:http/websocket@0.1.0": client["bramble:http/websocket@0.1.0"],
+    "bramble:http/tunnel@0.1.0": client["bramble:http/tunnel@0.1.0"],
     ...
 };
 

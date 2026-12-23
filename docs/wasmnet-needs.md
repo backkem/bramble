@@ -147,7 +147,7 @@ are.
 | 1 | Change a router's routes while it runs | Every route change recreates the box's router today. Tunnels between sites will change routes far more often than boxes join. |
 | 2 | `wasmnet:infra` usable in a multi-site network | The app network and the app host cannot be simulated across two sites at all. |
 | 3 | An address-translation device, and a tunnel between two fabrics | Boxes at different sites: the next rung has nothing to stand on. |
-| 4 | Create a device from component bytes, not only a catalog name | An app's component cannot come from the store, so an author cannot ship an app. |
+| 4 | Create a device from component bytes, not only a catalog name | *Met at the pinned revision (decision 0070):* `wasmnet:infra/components`, used from S10 on. |
 | 5 | Links with a rate, loss and jitter | Virtual time says nothing about moving real bytes, so the store cannot be judged for speed. |
 
 ## 1. Blocks the next rungs
@@ -158,7 +158,7 @@ are.
 | 2 | **`wasmnet:infra` in multi-site networks.** Every mutation is denied once a network has a remote device. | Splits are simulated as a partition on one site. | Allow mutations of devices on the caller's own site. | 0015, gap 22; 0017, gap 31 |
 | 3a | **An address-translation device.** There is none in the public library. | Not attempted. | A NAT device (or the router with a NAT mode), with the usual mapping and filtering behaviours selectable, so that hole punching can be tested against each. | 0015, "Toward other sites" |
 | 3b | **A tunnel between two fabrics.** `wan-port` bridges two segments at layer 2, and site sync runs one network in lockstep; neither is a box-to-box tunnel over UDP or WebRTC. | Not attempted. | A carrier device for packets between two fabrics, whose outer traffic is ordinary UDP on the simulated network, so it can cross the NAT devices. | 0015, "Toward other sites" |
-| 4 | **A device from bytes.** A device is created from a catalog name only; a controller cannot supply a component it fetched. | Images are names the embedder declares. | A spec `component` given as a content digest for which the controller supplies bytes: checked by the host, compiled once, cached per digest. | 0017, gap 26 |
+| 4 | **A device from bytes.** *Met at the pinned revision* (`ac5ac23`): `wasmnet:infra/components` (0.1.2) `supply`, `release` and `list`; a spec's `component` may be `sha256:<hex>`, made from the caller's own bytes; the grant `DeviceOptions::infra_supply(SupplyLimits)` (16 MiB a component, 8, 64 MiB by default); the embedder's judge `Network::set_supply_admission` (`ImportPolicy::devices()` admits what an ordinary device imports); compiled once per digest through the runtime, with its compile cache; journalled `infra-supply {digest, size}`, `infra-release {digest}`, `component-dropped`, never the bytes. | Images by reference from the store (decision 0070). | Left: a way for a controller to ask whether it is granted `supply` (the node asks by `release` of a digest nobody holds, which is `denied` without the grant); a tab ran a supplied component only if its page was built with it translated, met in the page by translating there (0071; asks 72 and 73). | 0017, gap 26; 0070 |
 | 5a | **A rate on links.** A link has latency and an MTU; a frame of any size crosses in the same virtual time. | Virtual times count round trips only. Queue behaviour under load is tested on an in-memory network of our own. | Bandwidth per link: a serialisation delay per byte and a bounded transmit queue with drops. | 0010, gap 8 |
 | 5b | **Seeded loss and jitter on links.** | The scenario harness drops frames in the transmit hook. | Loss and jitter per link, seeded. | `PLAN.md` |
 | 6 | **Wire and unwire a cable, and change a running device, through `wasmnet:infra`.** Both are recreations. | Recreation. | `wire`, `unwire` and an in-place config change as verbs. | 0015, gap 23 |
@@ -521,6 +521,69 @@ another pair, 66 is in a pull request.
   not a hole today). Ask: `DeviceSetup` says which component (its catalog name, or the resolved
   component's identity) the device is made from, so that an embedder grants "the device named
   `r0` of `router-uplink`" and nothing else.
+
+**2026-12-11, decision 0071 (a tab runs an image it was not built with; the page binding at the
+pinned revision).** The page grants its boxes' nodes `infraSupply`, sets the supply admission to
+`ImportPolicy::devices()`'s patterns (copied: the binding has no name for them), and passes
+`NetworkOptions.supply`, which translates in the tab. Nothing in the binding had to change. Two
+asks, small:
+
+- **72. A supplied component's source let go with it.** The binding keeps what `supply` answered
+  under its digest for the page's life (`this.sources[digest]` is never deleted), so the compiled
+  core modules outlive `components.release` and `component-dropped`, and the page cannot tell
+  when to revoke the glue's `blob:` URL but by reading the journal: it counts the controllers that
+  journalled `infra-supply` of a digest and revokes when the last `component-dropped` of it comes.
+  Ask: drop the source when the simulator drops the component, and tell the embedder (an optional
+  `NetworkOptions.released(digest)`).
+- **73. The supply hook in wasmnet's own page test.** Its page test covers a controller's supply
+  reaching `js_compile` answered from a source the page translated at build time under that
+  digest, not through `NetworkOptions.supply`. Bramble's `web/test/images.mjs` is the first check
+  of the hook. Ask: a step of the page test that answers through the hook, so it is covered where
+  it is defined.
+
+**2026-12-22, the pin moves to `e3b9a1f`** (from `ac5ac23`, nothing asked of it by name): the
+uplink's ways in (`uplink.forwards`), `http-get` reading chunked bodies, and three TCP mends met
+behind the Android app's names (decision 0085's router on a phone): the uplink acknowledges a
+flow's last segment before the flow goes, a `send` closed with bytes never acknowledged fails, and
+an established connection with bytes or its FIN unacknowledged that hears nothing for 5 minutes is
+aborted (RFC 9293's user timeout; smoltcp patch 8). No WIT changed; every component composed with
+the netstack or the uplink has new bytes.
+
+**2026-12-22, the native host as a library (`bramble-native-host`, rung E1 of the phone's app).**
+Two asks, for a host that is given its components' machine code and may not compile:
+
+- **74. Supply asks the embedder for the component.** What a node supplies (an app's image from
+  the store, decision 0070) wasmnet compiles itself, through the compile cache the host was given
+  (`Host::with_compile_cache`), while every component the host reads is compiled by the embedder's
+  own `Machine`. So the library hands wasmnet a cache directory beside its `Machine`, a stopgap with
+  two ways to machine code; on a phone that loads precompiled code only, a supplied image fails
+  to compile, which stops that device and not the box. Ask: a supply hook on the native host as
+  the page binding has one (`NetworkOptions.supply`): the embedder turns the supplied bytes into a
+  `Component`, or refuses in words that reach the node.
+- **75. Cranelift a feature of `wasmnet-host`.** Its workspace turns on wasmtime's `cranelift`
+  whatever its embedder wants, so an app that only loads precompiled code carries the compiler:
+  the Android app's library is 19.5 MB with it, 7.1 MB loading only (wasmapp's two builds). Ask: a
+  default feature that a loading-only embedder turns off.
+- **76. The wall clock moved forward at run time** (rung E1, 2026-12-22, from the box on a phone;
+  met at `7429d5e`, on wasmnet's `main`).
+  `bramble-native-host` paces virtual time by `Instant` and set the wall epoch once, at the start
+  (decision 0051). `Instant` does not count a sleep on Linux, Android and macOS
+  (`CLOCK_MONOTONIC`, `CLOCK_UPTIME_RAW`), so after one every `brambled` there, a laptop's as
+  much as the phone's, kept its wall clock behind by the sleep: a `fresh` grant honoured when it
+  should lapse, an `until` honoured late, the meeting's requests signed with an old time. On
+  Windows `Instant` (`QueryPerformanceCounter`) counts the sleep, so the wall clock stayed right
+  and virtual time jumped instead: the first step after a wake ran the whole sleep's virtual time
+  in one `run_until`, every timer due in it firing in order at its own instant, every device doing
+  the sleep's work at once (heartbeats, retries, idle bounds), and that is as before. Met by
+  `Op::WallStep { by }` (wasmnet's `docs/design/wall-step.md`): the epoch moved forward,
+  journalled, never back, refused past the year 2554, queued on every site of a split network.
+  The host's half is `bramble-native-host`'s `wall`: at each step, before the devices get
+  anything, the machine's wall clock against the box's, a step placed at the instant after now
+  when the box is more than 2 s behind (`host clock-stepped by-ms=<ms> wall-ms=<ms>`), and a line
+  when it is more than 2 s ahead (`host clock-ahead ...`, once per change; `host clock-in-step`
+  at its end). The page has the same fault: `performance.now()` stops in a sleep on every
+  platform but Windows (MDN, "Ticking during sleep"), so its half, `Date.now()` against the
+  binding's `wall_now_ns` and the same op, is a small piece for later.
 
 ## What worked without change
 

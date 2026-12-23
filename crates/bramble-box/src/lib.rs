@@ -5,7 +5,7 @@
 //!            the box's LAN (a site's switch; on `brambled`, the box's own switch)
 //!   ───────────┬──────────────────────────────┬──────────────────────────── ...
 //!              │ port 0                       │ port 0 (made by the node, through bramble-fabric)
-//!   node n<i> ─┤ 10.0.0.<h>, fd00:1a::<h>      router r<i>  fd00:1a::1:<h> (transit)
+//!   node n<i> ─┤ <lan>.<h>, fd00:1a::<h>       router r<i>  fd00:1a::1:<h> (transit)
 //!              │ port 1: fd62:7261:6d00::<i+1>  │ port 1            │ port 2: fe80::1
 //!              └──────── system segment s<i> ───┼───────────────────┘
 //!                                               │
@@ -24,11 +24,13 @@
 //! [`Parts`] a box has. A box's addresses come from two numbers its host gives it:
 //!
 //! - its **index** `i` (from 0): its devices' names (`n<i>`, `a<i>`, `s<i>`, `r<i>`, `f<i>`, `x<i>`,
-//!   `m<i>`, `h<i>`)
+//!   `m<i>`, `h<i>`, `i<i>`)
 //!   and the low byte `i + 1` of its MACs and its system address, unique among every box that
 //!   can share a LAN or the system network;
-//! - its **host number** `h` (from 1) on its LAN: its node at `10.0.0.<h>` and `fd00:1a::<h>`,
-//!   its router's transit address `fd00:1a::1:<h>`. Two sites' LANs use the same ranges.
+//! - its **host number** `h` (from 1) on its LAN: its node at `<lan>.<h>` and `fd00:1a::<h>`,
+//!   its router's transit address `fd00:1a::1:<h>`. Two sites' LANs use the same ranges: the
+//!   place's [`Inner`] ranges, `10.0.0.0/24` in the scenarios and the page, `203.0.113.0/24` on a
+//!   native host, whose boxes' peers are machines of a home (decision 0089).
 //!
 //! On `brambled` both come from `--box N`: index `N - 1`, host `N`, every box on one LAN.
 
@@ -67,6 +69,13 @@ pub const MEETING_ON_SEGMENT: &str = "169.254.1.2";
 /// The HTTP edge device's address on the system segment.
 pub const EDGE_ON_SEGMENT: &str = "169.254.1.3";
 
+/// The sign-in device's address on the system segment (decision 0091).
+pub const SIGN_IN_ON_SEGMENT: &str = "169.254.1.5";
+
+/// The port the sign-in device takes its two callers on: the edge, for a lease, and the node, for
+/// a sign-in.
+pub const SIGN_IN_PORT: u16 = 8080;
+
 /// The port of the layer 7 router's out side, and of the HTTP edge device: the forward proxy's
 /// customary port.
 pub const OUT_PORT: u16 = 3128;
@@ -100,8 +109,58 @@ pub const MAX_HOST: u8 = 99;
 /// router (`10.0.0.<200 + h>`).
 pub const MAX_HOST_ROUTED: u8 = 54;
 
-/// The home router's address on a site's LAN: the box router's IPv4 gateway.
-const HOME_ROUTER: &str = "10.0.0.254";
+/// The IPv4 ranges a box routes as its own, inside it (decision 0089): its LAN, a `/24` where its
+/// node is `<lan>.<h>`, its router `<lan>.<200 + h>` and its home router `<lan>.254`; and its
+/// router's transit to its uplink, a `/30` whose first address is the router's and second the
+/// uplink's. A datagram to an address in either never leaves the box, so where a box's peers are
+/// real machines (a host on a home's network, on a phone), neither may be a range a home uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Inner {
+    /// The LAN's first three octets.
+    pub lan: [u8; 3],
+    /// The router's address on its uplink's port: the first of the transit `/30`.
+    pub transit: [u8; 4],
+}
+
+impl Inner {
+    /// Where one host makes every box of a mesh on networks of its own (the scenarios, the page):
+    /// `10.0.0.0/24` and the uplink at `10.255.255.2` ([`UPLINK_ADDRESS`]), as ever.
+    pub const SHARED: Inner = Inner {
+        lan: [10, 0, 0],
+        transit: [10, 255, 255, 1],
+    };
+    /// Where a box's peers are machines of a home (`brambled`, the phone): `203.0.113.0/24` and
+    /// the uplink at `192.0.2.254`, ranges for documentation (RFC 5737) that no machine has, apart
+    /// from [`HOST_LOOPBACK`] and the home routers' [`SHARED_INTERNET`].
+    pub const NATIVE: Inner = Inner {
+        lan: [203, 0, 113],
+        transit: [192, 0, 2, 253],
+    };
+
+    /// The address of host `h` on the LAN.
+    pub fn host(&self, h: u16) -> String {
+        let [a, b, c] = self.lan;
+        format!("{a}.{b}.{c}.{h}")
+    }
+
+    /// The home router's address on the LAN: the box router's IPv4 gateway.
+    pub fn home_router(&self) -> String {
+        self.host(254)
+    }
+
+    /// The uplink's address: the next hop of the router's IPv4 default route, the name service
+    /// and the STUN server of the box's devices.
+    pub fn uplink(&self) -> String {
+        let [a, b, c, d] = self.transit;
+        format!("{a}.{b}.{c}.{}", d.wrapping_add(1))
+    }
+
+    /// The router's address on its uplink's port.
+    pub fn router_transit(&self) -> String {
+        let [a, b, c, d] = self.transit;
+        format!("{a}.{b}.{c}.{d}")
+    }
+}
 
 /// Where a box is.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,6 +183,15 @@ pub struct Place {
     pub home_port: Option<u32>,
     /// The one-way latency of every cable the box's fabric makes, in ns.
     pub latency: u64,
+    /// The drawn part of its system address (decision 0058): three groups after the system prefix,
+    /// each from `1000` to `ffff`, then `1:<index + 1>` ([`drawn_system_address`]), so that the
+    /// boxes of one mesh at many places have addresses of their own. `None`: `::<index + 1>`
+    /// ([`system_address`]), which holds only where one host makes all of a mesh's boxes.
+    pub drawn: Option<[u16; 3]>,
+    /// The IPv4 ranges it routes as its own inside ([`Inner`]): [`Inner::SHARED`] where one host
+    /// makes every box on networks of its own, [`Inner::NATIVE`] where its peers are a home's
+    /// machines (decision 0089).
+    pub inner: Inner,
 }
 
 /// What a box has beyond its node, its segments and its router.
@@ -243,7 +311,7 @@ impl fmt::Display for Stun {
 /// ask the uplink's name service (and nothing more than [`UPLINK_RULES`] otherwise).
 pub const MEETING_NAMES_RULE: &str = "dns from 169.254.1.2/32";
 
-/// The UDP port of the uplink's STUN answers, at [`UPLINK_ADDRESS`]: the meeting device's STUN
+/// The UDP port of the uplink's STUN answers, at [`Inner::uplink`]: the meeting device's STUN
 /// server on a box with an uplink.
 pub const UPLINK_STUN_PORT: u16 = 3478;
 
@@ -251,8 +319,9 @@ pub const UPLINK_STUN_PORT: u16 = 3478;
 /// the box's own devices there.
 pub const ROUTER_ON_SEGMENT: &str = "169.254.1.254";
 
-/// The uplink's address (wasmnet's `router-uplink` behind router port 3, `10.255.255.1/30`): the
-/// next hop of the router's IPv4 default route, and the name service of the box's devices.
+/// The uplink's address in [`Inner::SHARED`] (wasmnet's `router-uplink` behind router port 3,
+/// `10.255.255.1/30`): the next hop of the router's IPv4 default route, and the name service of
+/// the box's devices. A place's own is [`Inner::uplink`].
 pub const UPLINK_ADDRESS: &str = "10.255.255.2";
 
 /// The inside address that stands for the host's own loopback, when the host lets the box reach
@@ -281,6 +350,35 @@ pub struct WayOut {
     /// The meeting device's relay, its base URL (`https://relay.example`): the out side's one
     /// rule, the meeting device at [`MEETING_ON_SEGMENT`] to that relay. `None`: no rule.
     pub relay: Option<String>,
+    /// The owner's out rules (decisions 0074, 0075 and 0078), each the whole text of one, in the
+    /// lowest version that can say it (`out-rule 1 ...`, `out-rule 2 ...` with a wait or a body,
+    /// `out-rule 3 ...` with a lease), held to after the relay's, in this order: the node's
+    /// `out-rule.<n>`.
+    pub rules: Vec<String>,
+    /// The host keeps the box's secrets and leases (decisions 0074 and 0078): the edge device
+    /// declares the disks [`SECRETS_DISK`] and [`LEASES_DISK`] and serves the node alone
+    /// ([`NODE_ON_SEGMENT`]). A tab keeps neither.
+    pub keeps_secrets: bool,
+    /// The box's sign-in device, if its owner asked for one (`brambled --sign-in`).
+    pub sign_in: Option<SignIn>,
+}
+
+/// The box's sign-in device (decision 0091), `i<i>` at [`SIGN_IN_ON_SEGMENT`], which the node
+/// starts through its fabric once it has read the device's image from the store by its hash, and
+/// whose one out rule, a tunnel to [`SignIn::host`], the node writes itself. It keeps its sign-in on
+/// its own disk, [`SIGN_IN_DISK`]. Needs a way out with an HTTP edge device that keeps secrets:
+/// the edge asks it for the lease.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SignIn {
+    /// The device's image by reference, `sha256:<hex>`: one object of the store, which the owner
+    /// put there.
+    pub image: String,
+    /// The host and port of its one tunnel, which its owner names (`brambled --sign-in-host`):
+    /// none is assumed. The device is told it too (`app.bramble-sign-in.host`).
+    pub host: String,
+    /// Its settings beyond its addresses, its proxy and its host: `app.bramble-sign-in.roots` for
+    /// roots it trusts beside its image's.
+    pub settings: Vec<(String, String)>,
 }
 
 /// The place's two outsides (decision 0067, section 12.2), which the node that meets starts
@@ -312,6 +410,18 @@ pub const MEETING_DISK: &str = "meeting";
 
 /// The key of the signaller root's text on [`MEETING_DISK`].
 pub const MEETING_ROOT_KEY: &str = "signaller-root";
+
+/// The HTTP edge device's own disk, which holds the box's secrets, a key per secret's name
+/// (decision 0074); never the node's.
+pub const SECRETS_DISK: &str = "secrets";
+
+/// The sign-in device's own disk, which holds its tool's files (decision 0091, section 5); never
+/// the node's.
+pub const SIGN_IN_DISK: &str = "sign-in";
+
+/// The HTTP edge device's own disk of leases, a key per lease's name, its value the lease's text
+/// (decision 0078); never the node's.
+pub const LEASES_DISK: &str = "leases";
 
 /// The shared Internet of an owner's places (decision 0058): every outer address of a place
 /// that meets is in it.
@@ -460,8 +570,8 @@ impl Ground {
     }
 }
 
-/// The MAC of the box's own device number `n` (2: the meeting device, 3: the edge device) on
-/// the system segment of the box of index `index`.
+/// The MAC of the box's own device number `n` (2: the meeting device, 3: the edge device, 5: the
+/// sign-in device) on the system segment of the box of index `index`.
 pub fn device_mac(index: u8, n: u8) -> String {
     format!("02:00:00:03:{:02x}:{n:02x}", u16::from(index) + 1)
 }
@@ -474,6 +584,9 @@ pub struct Apps {
     pub images: Vec<(String, String)>,
     /// The fuel each replica may spend in one virtual instant; `None`: wasmnet's default.
     pub replica_fuel: Option<u64>,
+    /// The owner's app grant, its whole text (`app-grant 1 app=... prefix=...`, decision 0077, a
+    /// shortcut): the node's `app-grant`. `None`: desired state is the owner's alone.
+    pub grant: Option<String>,
 }
 
 /// How a box is reached from other sites.
@@ -546,6 +659,12 @@ pub enum Refused {
     FrontWithoutApps,
     /// A box that meets needs what [`Meet`] says.
     Meet(&'static str),
+    /// A sign-in device needs an HTTP edge device that keeps secrets: the edge asks it.
+    SignInWithoutEdge,
+    /// A drawn group of the system address is below `1000` (decision 0058: four hex digits, never 0).
+    System(u16),
+    /// The inner transit's first address is not the first host of a `/30` ([`Inner`]).
+    Transit([u8; 4]),
 }
 
 impl fmt::Display for Refused {
@@ -558,6 +677,13 @@ impl fmt::Display for Refused {
             ),
             Refused::FrontWithoutApps => f.write_str("a front needs the app space"),
             Refused::Meet(why) => write!(f, "a box that meets needs {why}"),
+            Refused::SignInWithoutEdge => {
+                f.write_str("a sign-in device needs a way out whose edge keeps secrets")
+            }
+            Refused::System(g) => write!(f, "system address group {g:x}: 1000 to ffff"),
+            Refused::Transit([a, b, c, d]) => {
+                write!(f, "inner transit {a}.{b}.{c}.{d}: the first host of a /30")
+            }
         }
     }
 }
@@ -568,6 +694,51 @@ impl core::error::Error for Refused {}
 /// `index + 1`.
 pub fn system_address(index: u8) -> String {
     format!("fd62:7261:6d00::{:x}", u16::from(index) + 1)
+}
+
+/// The system address of the box of index `index` whose host drew `drawn`: the system prefix, the
+/// three drawn groups, `1` and `index + 1`, as the page draws a tab's (decision 0058).
+pub fn drawn_system_address(drawn: [u16; 3], index: u8) -> String {
+    let [a, b, c] = drawn;
+    format!(
+        "fd62:7261:6d00:{a:x}:{b:x}:{c:x}:1:{:x}",
+        u16::from(index) + 1
+    )
+}
+
+/// The drawn part of a system address from six random bytes the caller gives (sans-IO): each pair
+/// of bytes, big-endian, as `1000 + w mod f000`, the page's form (`web/src/ground.ts`), so never a
+/// group of fewer than four hex digits. Drawn once, when a host makes a new box, and kept.
+pub fn draw_system(random: [u8; 6]) -> [u16; 3] {
+    let [a, b, c, d, e, f] = random;
+    [[a, b], [c, d], [e, f]].map(|w| 0x1000 + u16::from_be_bytes(w) % 0xf000)
+}
+
+/// The first line of a drawn system address's text: its format and version.
+pub const SYSTEM_HEADER: &str = "bramble-system 1";
+
+/// The text a host keeps the drawn part of its box's system address in: [`SYSTEM_HEADER`], then
+/// `drawn=<a>:<b>:<c>`, each group four lowercase hex digits, one line each.
+pub fn system_text(drawn: [u16; 3]) -> String {
+    let [a, b, c] = drawn;
+    format!("{SYSTEM_HEADER}\ndrawn={a:04x}:{b:04x}:{c:04x}\n")
+}
+
+/// The drawn part read back from [`system_text`]'s form, and only from it: `None` for anything
+/// else (another header, a group of other digits, one below `1000`, a line more or less).
+pub fn system_from_text(text: &str) -> Option<[u16; 3]> {
+    let rest = text.strip_prefix(SYSTEM_HEADER)?.strip_prefix("\ndrawn=")?;
+    let groups = rest.strip_suffix('\n')?;
+    let mut out = [0u16; 3];
+    let mut parts = groups.split(':');
+    for slot in &mut out {
+        let g = parts.next()?;
+        if g.len() != 4 || !g.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f')) {
+            return None;
+        }
+        *slot = u16::from_str_radix(g, 16).ok().filter(|&v| v >= 0x1000)?;
+    }
+    parts.next().is_none().then_some(out)
 }
 
 /// Box `place`, with `parts`.
@@ -600,8 +771,20 @@ pub fn wiring(place: &Place, parts: &Parts) -> Result<Wiring, Refused> {
             return Err(Refused::Meet("no outer address but its home router's"));
         }
     }
+    let inner = place.inner;
+    if inner.transit[3] % 4 != 1 {
+        return Err(Refused::Transit(inner.transit));
+    }
     let low = u16::from(i) + 1;
-    let system = system_address(i);
+    let system = match place.drawn {
+        Some(drawn) => {
+            if let Some(&g) = drawn.iter().find(|&&g| g < 0x1000) {
+                return Err(Refused::System(g));
+            }
+            drawn_system_address(drawn, i)
+        }
+        None => system_address(i),
+    };
     let transit = format!("fd00:1a::1:{h:x}");
     let (node, segment, system_segment, router) = (
         format!("n{i}"),
@@ -618,7 +801,7 @@ pub fn wiring(place: &Place, parts: &Parts) -> Result<Wiring, Refused> {
     };
     // The netstack: port 0 on the LAN, port 1 the system interface (decision 0019).
     set("mac".into(), format!("02:00:00:00:00:{low:02x}"));
-    set("ipv4".into(), format!("10.0.0.{h}/24"));
+    set("ipv4".into(), format!("{}/24", inner.host(u16::from(h))));
     set("ipv6".into(), format!("fd00:1a::{h:x}/64"));
     set("ipv6-gateway".into(), transit.clone());
     set("port1.mac".into(), format!("02:00:00:00:01:{low:02x}"));
@@ -685,9 +868,9 @@ pub fn wiring(place: &Place, parts: &Parts) -> Result<Wiring, Refused> {
     if parts.home_router {
         set(
             fabric_key("ipv4"),
-            format!("10.0.0.{}/24", 200 + u16::from(h)),
+            format!("{}/24", inner.host(200 + u16::from(h))),
         );
-        set(fabric_key("ipv4-gateway"), HOME_ROUTER.into());
+        set(fabric_key("ipv4-gateway"), inner.home_router());
         // With an uplink the router's default route is the uplink's: the home router carries
         // only the key's shared Internet, where the place's other places are (decision 0067,
         // section 11.9).
@@ -700,12 +883,18 @@ pub fn wiring(place: &Place, parts: &Parts) -> Result<Wiring, Refused> {
         if let Some(fuel) = apps.replica_fuel {
             set(fabric_key("replica-fuel"), fuel.to_string());
         }
+        if let Some(grant) = &apps.grant {
+            set(node_key("app-grant"), grant.clone());
+        }
         for (image, value) in &apps.images {
             set(fabric_key(&format!("image.{image}")), value.clone());
         }
         if let Some(uplink) = &parts.front {
             let name = format!("f{i}");
-            set(node_key("front"), format!("10.0.0.{h}:{INGRESS_PORT}"));
+            set(
+                node_key("front"),
+                format!("{}:{INGRESS_PORT}", inner.host(u16::from(h))),
+            );
             set(fabric_key("front"), name.clone());
             set(fabric_key("front-uplink"), uplink.clone());
             front = Some(name);
@@ -723,6 +912,9 @@ pub fn wiring(place: &Place, parts: &Parts) -> Result<Wiring, Refused> {
         if let Some(relay) = &out.relay {
             set(node_key("meeting"), format!("{MEETING_ON_SEGMENT} {relay}"));
         }
+        for (n, rule) in out.rules.iter().enumerate() {
+            set(node_key(&format!("out-rule.{}", n + 1)), rule.clone());
+        }
         if let Some((component, settings)) = &out.edge {
             let name = format!("x{i}");
             set(
@@ -734,14 +926,42 @@ pub fn wiring(place: &Place, parts: &Parts) -> Result<Wiring, Refused> {
                  app.bramble-http-edge.listen={EDGE_ON_SEGMENT}:{OUT_PORT}",
                 device_mac(i, 3)
             );
+            if out.keeps_secrets {
+                value.push_str(&format!(
+                    " @disk={SECRETS_DISK} @disk={LEASES_DISK} \
+                     app.bramble-http-edge.node={NODE_ON_SEGMENT}"
+                ));
+            }
             if parts.uplink.is_some() {
                 value.push_str(&format!(
-                    " ipv4-gateway={ROUTER_ON_SEGMENT} dns={UPLINK_ADDRESS}"
+                    " ipv4-gateway={ROUTER_ON_SEGMENT} dns={}",
+                    inner.uplink()
                 ));
             }
             push_settings(&mut value, settings);
             set(fabric_key("device.edge"), value);
             edge = Some(name);
+        }
+        // The sign-in device (decision 0091): its image by reference, which the node reads from the
+        // store before it starts it, and its tunnel's host, for the rule the node writes itself.
+        if let Some(s) = &out.sign_in {
+            if out.edge.is_none() || !out.keeps_secrets {
+                return Err(Refused::SignInWithoutEdge);
+            }
+            set(node_key("sign-in"), format!("{} {}", s.image, s.host));
+            let mut value = format!(
+                "i{i} {} mac={} ipv4={SIGN_IN_ON_SEGMENT}/24 \
+                 app.bramble-sign-in.listen={SIGN_IN_ON_SEGMENT}:{SIGN_IN_PORT} \
+                 app.bramble-sign-in.lease-from={EDGE_ON_SEGMENT} \
+                 app.bramble-sign-in.sign-in-from={NODE_ON_SEGMENT} \
+                 app.bramble-sign-in.proxy=http://{NODE_ON_SEGMENT}:{OUT_PORT} \
+                 app.bramble-sign-in.host={} @disk={SIGN_IN_DISK}",
+                s.image,
+                device_mac(i, 5),
+                s.host
+            );
+            push_settings(&mut value, &s.settings);
+            set(fabric_key("device.sign-in"), value);
         }
     }
 
@@ -758,6 +978,9 @@ pub fn wiring(place: &Place, parts: &Parts) -> Result<Wiring, Refused> {
             rules.push(MEETING_NAMES_RULE);
         }
         set(fabric_key("way-out.allow"), rules.join(","));
+        if inner.transit != Inner::SHARED.transit {
+            set(fabric_key("way-out.transit"), inner.router_transit());
+        }
         if uplink.host_loopback {
             set(fabric_key("way-out.loopback"), HOST_LOOPBACK.into());
             if uplink.peers_at_loopback {
@@ -788,14 +1011,14 @@ pub fn wiring(place: &Place, parts: &Parts) -> Result<Wiring, Refused> {
         if let Some(uplink) = &parts.uplink {
             value.push_str(&format!(" ipv4-gateway={ROUTER_ON_SEGMENT}"));
             if matches!(uplink.stun, Some(Stun::Named(..))) {
-                value.push_str(&format!(" dns={UPLINK_ADDRESS}"));
+                value.push_str(&format!(" dns={}", inner.uplink()));
             }
             value.push_str(" app.bramble-peers.stun=");
             if let Some(server) = &uplink.stun {
                 value.push_str(&server.inside());
                 value.push(',');
             }
-            value.push_str(&format!("{UPLINK_ADDRESS}:{UPLINK_STUN_PORT}"));
+            value.push_str(&format!("{}:{UPLINK_STUN_PORT}", inner.uplink()));
             // Where the machine's loopback is from inside, so that its peers offer it, and take
             // a peer's, as the machine names it (`127.0.0.1`; decision 0067, section 11.12).
             if uplink.host_loopback {
@@ -807,7 +1030,7 @@ pub fn wiring(place: &Place, parts: &Parts) -> Result<Wiring, Refused> {
         let mut value = format!("{home} router");
         push_settings(
             &mut value,
-            &home_router(&m.mac, &format!("{}/15", m.outer), Some(h)),
+            &home_router_in(&inner, &m.mac, &format!("{}/15", m.outer), Some(h)),
         );
         let lan = match place.home_port {
             Some(port) => format!("{}:{port}", escape(&place.lan)),
@@ -846,12 +1069,26 @@ pub fn wiring(place: &Place, parts: &Parts) -> Result<Wiring, Refused> {
 /// translating with wasmnet's defaults (endpoint-independent mapping, address-and-port-dependent
 /// filtering), and, if `forward_to` names the host number of a box on the LAN, [`TUNNEL_PORT`]
 /// forwarded to that box's router (`10.0.0.<200 + h>`): the box is reachable at the outer
-/// address (decision 0019). The scenarios' home routers and a meeting place's `h<i>` alike.
+/// address (decision 0019). The scenarios' home routers and a meeting place's `h<i>` alike, on
+/// [`Inner::SHARED`]'s LAN; [`home_router_in`] for another.
 pub fn home_router(mac: &str, outer: &str, forward_to: Option<u8>) -> Vec<(String, String)> {
+    home_router_in(&Inner::SHARED, mac, outer, forward_to)
+}
+
+/// [`home_router`] on the LAN of `inner`.
+pub fn home_router_in(
+    inner: &Inner,
+    mac: &str,
+    outer: &str,
+    forward_to: Option<u8>,
+) -> Vec<(String, String)> {
     let mut config = Vec::from([
         ("ports".to_owned(), "2".to_owned()),
         ("mac".to_owned(), mac.to_owned()),
-        ("port0.ipv4".to_owned(), format!("{HOME_ROUTER}/24")),
+        (
+            "port0.ipv4".to_owned(),
+            format!("{}/24", inner.home_router()),
+        ),
         ("port1.ipv4".to_owned(), outer.to_owned()),
         ("port1.nat".to_owned(), "masquerade".to_owned()),
     ]);
@@ -859,8 +1096,8 @@ pub fn home_router(mac: &str, outer: &str, forward_to: Option<u8>) -> Vec<(Strin
         config.push((
             "nat.forwards".to_owned(),
             format!(
-                "udp {TUNNEL_PORT} to 10.0.0.{}:{TUNNEL_PORT} port 1",
-                200 + u16::from(h)
+                "udp {TUNNEL_PORT} to {}:{TUNNEL_PORT} port 1",
+                inner.host(200 + u16::from(h))
             ),
         ));
     }
@@ -958,6 +1195,9 @@ pub fn catalog(config: &BTreeMap<String, String>) -> Vec<String> {
     for (key, value) in config {
         if key.starts_with("app.bramble-fabric.device.")
             && let Some(component) = value.split(' ').nth(1)
+            // A device by reference (the sign-in device) is no file of the box's: its node
+            // supplies it from the store.
+            && !component.starts_with("sha256:")
         {
             add(component);
         }
@@ -979,6 +1219,8 @@ mod tests {
             router_port: Some(1),
             home_port: Some(2),
             latency: 1_000,
+            drawn: None,
+            inner: Inner::SHARED,
         }
     }
 
@@ -1050,6 +1292,7 @@ mod tests {
             apps: Some(Apps {
                 images: images(),
                 replica_fuel: None,
+                grant: None,
             }),
             front: Some("lan0".into()),
             ..Parts::default()
@@ -1067,6 +1310,31 @@ mod tests {
     }
 
     #[test]
+    fn an_app_grant_reaches_the_node_alone() {
+        let grant = "app-grant 1 app=agent prefix=agent-made- count=3 replicas=2 image=script:1";
+        let parts = |grant: Option<&str>| Parts {
+            apps: Some(Apps {
+                images: images(),
+                replica_fuel: None,
+                grant: grant.map(str::to_owned),
+            }),
+            ..Parts::default()
+        };
+        let w = wiring(&place(0, 1), &parts(Some(grant))).unwrap();
+        let with: Vec<(&String, &String)> = w
+            .config
+            .iter()
+            .filter(|(_, v)| v.contains("app-grant"))
+            .collect();
+        assert_eq!(
+            with,
+            [(&"app.bramble-node.app-grant".to_owned(), &grant.to_owned())]
+        );
+        let w = wiring(&place(0, 1), &parts(None)).unwrap();
+        assert!(!w.config.keys().any(|k| k.contains("app-grant")));
+    }
+
+    #[test]
     fn a_way_out_is_the_out_side_its_rule_and_its_edge_device() {
         let parts = Parts {
             out: Some(WayOut {
@@ -1075,6 +1343,7 @@ mod tests {
                     vec![("app.x.y".into(), "1".into())],
                 )),
                 relay: Some("https://relay.example".into()),
+                ..WayOut::default()
             }),
             ..Parts::default()
         };
@@ -1112,11 +1381,110 @@ mod tests {
     }
 
     #[test]
+    fn the_owners_out_rules_and_an_edge_that_keeps_secrets() {
+        let rules = vec![
+            "out-rule 1 from=169.254.1.4 to=https://provider.example/v1/messages methods=POST \
+             secret=provider header=x-api-key cap=3"
+                .to_owned(),
+            "out-rule 1 from=169.254.1.4 to=https://elsewhere.example/".to_owned(),
+            "out-rule 2 from=app:agent to=https://api.anthropic.com/v1/messages methods=POST \
+             secret=anthropic header=x-api-key cap=60 wait=300 body=256"
+                .to_owned(),
+        ];
+        let parts = Parts {
+            out: Some(WayOut {
+                edge: Some(("bramble-http-edge".into(), Vec::new())),
+                rules: rules.clone(),
+                keeps_secrets: true,
+                ..WayOut::default()
+            }),
+            ..Parts::default()
+        };
+        let w = wiring(&place(1, 2), &parts).unwrap();
+        let get = |k: &str| w.config.get(k).map(String::as_str);
+        assert_eq!(get("app.bramble-node.out-rule.1"), Some(rules[0].as_str()));
+        assert_eq!(get("app.bramble-node.out-rule.2"), Some(rules[1].as_str()));
+        assert_eq!(get("app.bramble-node.out-rule.3"), Some(rules[2].as_str()));
+        assert_eq!(get("app.bramble-node.out-rule.4"), None);
+        assert_eq!(
+            get("app.bramble-fabric.device.edge"),
+            Some(
+                "x1 bramble-http-edge mac=02:00:00:03:02:03 ipv4=169.254.1.3/24 \
+                 app.bramble-http-edge.listen=169.254.1.3:3128 @disk=secrets @disk=leases \
+                 app.bramble-http-edge.node=169.254.1.1"
+            )
+        );
+        // A host that keeps none (a tab): the edge as before, no disk, no node's address.
+        let tab = Parts {
+            out: Some(WayOut {
+                edge: Some(("bramble-http-edge".into(), Vec::new())),
+                ..WayOut::default()
+            }),
+            ..Parts::default()
+        };
+        let w = wiring(&place(1, 2), &tab).unwrap();
+        assert!(!w.config["app.bramble-fabric.device.edge"].contains("@disk"));
+        assert!(!w.config["app.bramble-fabric.device.edge"].contains(".node="));
+    }
+
+    #[test]
+    fn a_sign_in_device_by_reference_beside_an_edge_that_keeps_secrets() {
+        let image = format!("sha256:{}", "ab".repeat(32));
+        let sign_in = SignIn {
+            image: image.clone(),
+            host: "relay.test:8443".into(),
+            settings: vec![("app.bramble-sign-in.roots".into(), "AAAA".into())],
+        };
+        let parts = Parts {
+            out: Some(WayOut {
+                edge: Some(("bramble-http-edge".into(), Vec::new())),
+                keeps_secrets: true,
+                sign_in: Some(sign_in.clone()),
+                ..WayOut::default()
+            }),
+            ..Parts::default()
+        };
+        let w = wiring(&place(1, 2), &parts).unwrap();
+        assert_eq!(
+            w.config["app.bramble-node.sign-in"],
+            format!("{image} relay.test:8443")
+        );
+        assert_eq!(
+            w.config["app.bramble-fabric.device.sign-in"],
+            format!(
+                "i1 {image} mac=02:00:00:03:02:05 ipv4=169.254.1.5/24 \
+                 app.bramble-sign-in.listen=169.254.1.5:8080 \
+                 app.bramble-sign-in.lease-from=169.254.1.3 \
+                 app.bramble-sign-in.sign-in-from=169.254.1.1 \
+                 app.bramble-sign-in.proxy=http://169.254.1.1:3128 \
+                 app.bramble-sign-in.host=relay.test:8443 @disk=sign-in \
+                 app.bramble-sign-in.roots=AAAA"
+            )
+        );
+        // No file of the box's: the node supplies it from the store.
+        assert!(!catalog(&w.config).iter().any(|n| n.starts_with("sha256:")));
+        // An edge that keeps no secrets (a tab's) cannot ask it.
+        let tab = Parts {
+            out: Some(WayOut {
+                edge: Some(("bramble-http-edge".into(), Vec::new())),
+                sign_in: Some(sign_in),
+                ..WayOut::default()
+            }),
+            ..Parts::default()
+        };
+        assert_eq!(
+            wiring(&place(1, 2), &tab).err(),
+            Some(Refused::SignInWithoutEdge)
+        );
+    }
+
+    #[test]
     fn an_uplink_is_the_routers_image_its_rules_and_the_edges_gateway() {
         let parts = Parts {
             out: Some(WayOut {
                 edge: Some(("bramble-http-edge-client".into(), Vec::new())),
                 relay: None,
+                ..WayOut::default()
             }),
             uplink: Some(Uplink {
                 host_loopback: true,
@@ -1383,6 +1751,7 @@ mod tests {
             out: Some(WayOut {
                 edge: None,
                 relay: Some("https://relay.example".into()),
+                ..WayOut::default()
             }),
             meet: Some(Meet {
                 image: (

@@ -10,7 +10,7 @@ use bramble_apps::{
     Config, Endpoint, Event, Health, Input, Output, Reconciler, Record, ReplicaEvent, ReplicaId,
     TemplateId,
 };
-use bramble_membership::{NodeId, SecretKey};
+use bramble_keys::{NodeId, SecretKey};
 use bramble_state::Time;
 use sha2::{Digest as _, Sha256};
 

@@ -4,7 +4,7 @@
 //! keeper's contact; when the keeper goes, the first of the roster keeps the door at once, and a
 //! place that comes after is linked to every place left. No place is special.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use bramble_door::{Door, Input, Line, MeetingId, Mesh, Name, Output, Phase};
 use proptest::prelude::*;
@@ -21,6 +21,8 @@ struct Sim {
     links: BTreeMap<(usize, MeetingId), (usize, MeetingId)>,
     /// What each place was told to enter.
     entered: BTreeMap<usize, Vec<String>>,
+    /// Places cut off from the signaller: their links closed, their meetings matched with none.
+    cut: BTreeSet<usize>,
 }
 
 impl Sim {
@@ -55,6 +57,29 @@ impl Sim {
             self.links.remove(&b);
             self.input(b.0, Input::Closed(b.1));
         }
+    }
+
+    /// Cuts `p` off, as a lost network does: each of its links closes at both ends, and the
+    /// signaller matches none of its meetings until [`Sim::heal`].
+    fn cut(&mut self, p: usize) {
+        self.cut.insert(p);
+        let ends: Vec<_> = (self.links.iter())
+            .filter(|((q, _), _)| *q == p)
+            .map(|(a, b)| (*a, *b))
+            .collect();
+        // Every link goes at once: nothing a cut place says reaches anyone, nor the reverse.
+        for (a, b) in &ends {
+            self.links.remove(a);
+            self.links.remove(b);
+        }
+        for (a, b) in ends {
+            self.input(b.0, Input::Closed(b.1));
+            self.input(a.0, Input::Closed(a.1));
+        }
+    }
+
+    fn heal(&mut self, p: usize) {
+        self.cut.remove(&p);
     }
 
     fn input(&mut self, p: usize, input: Input) {
@@ -95,12 +120,17 @@ impl Sim {
     fn meet(&mut self) {
         let waiting: Vec<_> = self.waiting.iter().map(|(k, v)| (*k, v.clone())).collect();
         for (a, (label, init)) in &waiting {
-            if !init || !self.waiting.contains_key(a) {
+            if !init || !self.waiting.contains_key(a) || self.cut.contains(&a.0) {
                 continue;
             }
             let b = waiting
                 .iter()
-                .find(|(b, (l, i))| !i && l == label && b.0 != a.0 && self.waiting.contains_key(b))
+                .find(|(b, (l, i))| {
+                    !i && l == label
+                        && b.0 != a.0
+                        && self.waiting.contains_key(b)
+                        && !self.cut.contains(&b.0)
+                })
                 .map(|(b, _)| *b);
             if let Some(b) = b {
                 self.waiting.remove(a);
@@ -145,7 +175,8 @@ impl Sim {
     fn keepers(&self) -> Vec<usize> {
         self.alive()
             .into_iter()
-            .filter(|p| self.door(*p).phase() == Phase::Keeping)
+            // A keeper alone that calls in for a moment to check keeps its door all the same.
+            .filter(|p| matches!(self.door(*p).phase(), Phase::Keeping | Phase::Checking))
             .collect()
     }
 
@@ -212,6 +243,35 @@ proptest! {
         prop_assert_eq!(sim.keepers(), vec![next]);
         prop_assert!(sim.all_linked());
         prop_assert_eq!(sim.entered.get(&late).cloned(), Some(vec![Sim::contact(next)]));
+    }
+
+    /// A place cut off a while (a phone whose Wi-Fi went) keeps a door of its own, and so do the
+    /// others if it kept theirs; once it is back, a check of a keeper alone brings the two doors
+    /// together: one keeper, each linked to each, within 6 minutes (decision 0089).
+    #[test]
+    fn a_split_is_mended_by_the_checks(n in 2usize..5, seed in any::<u64>(), which in 0usize..4, gap in 10_000u64..180_000) {
+        let mut sim = Sim::default();
+        for k in 0..n {
+            sim.start(seed.wrapping_add(k as u64));
+            sim.run(21_000);
+        }
+        sim.run(10_000);
+        prop_assert!(sim.all_linked());
+        let p = which % n;
+        sim.cut(p);
+        sim.run(gap);
+        prop_assert!(
+            matches!(sim.door(p).phase(), Phase::Keeping | Phase::Checking),
+            "the place cut off keeps a door of its own"
+        );
+        sim.heal(p);
+        let mut waited = 0;
+        while !(sim.keepers().len() == 1 && sim.all_linked()) && waited < 360_000 {
+            sim.run(1_000);
+            waited += 1_000;
+        }
+        prop_assert_eq!(sim.keepers().len(), 1, "keepers after {} ms", waited);
+        prop_assert!(sim.all_linked(), "not each linked to each after {} ms", waited);
     }
 }
 

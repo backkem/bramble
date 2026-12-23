@@ -33,24 +33,50 @@
 //!   `app.bramble.node` (this box's node id), if the node's config names it,
 //!   `app.bramble.store` (where it reaches this box's store interface), and if the box states
 //!   one, `app.bramble.site` (its site label, decision 0026; the noticeboard records it, 0028),
+//!   if the out side takes this box's apps' requests out, `app.bramble.out` (where; decision
+//!   0075),
 //!   and its **key** (decision 0052): `app.bramble.access-key-id` (its name) and
 //!   `app.bramble.secret-access-key` (32 bytes of the box's random source, in hex), which this
 //!   box's store interface takes for the bucket named as the app, to read and write, while the
 //!   replica runs, and from no one else. A template whose
 //!   environment sets a key under [`FACTS`] is refused: the facts are the host's to tell.
+//! - **Images by reference** (decision 0070). A replica whose image is an image reference
+//!   (`sha256:<hex>`) waits for its image: unless the fabric keeps it for this box already, the
+//!   host reads the image, one object at `_images/<hex>` (decision 0072), through this node's own
+//!   store as a client of the store interface would read it in parts (under tokens with
+//!   [`FETCH_BIT`]): its size first, then its parts in order, hashed as they come. No constant
+//!   bounds an image: the host gathers it whole to hand it over, and reserves its size first, so
+//!   that a size this node cannot hold (past its address space or its memory limit) is refused
+//!   in words before any part is read, the node running on. The whole is checked against the
+//!   name and handed to the fabric (`image-fetch`, then
+//!   `image-supplied`); every replica waiting for it is then asked of the fabric as any other.
+//!   One read serves every replica of the image that waits. A read that fails fails those
+//!   replicas, by a reason the reconciler's backoff answers: `image-absent` (the store names no
+//!   such object), `image-unavailable` (named, but no reachable box gives the bytes, or they
+//!   stopped half way), `image-mismatch` (bytes that are not those of the name) or
+//!   `image-refused` (more than this node can hold, or the fabric's host would not take them,
+//!   `why` the words). The
+//!   host releases an image once no replica of this box names it.
 //! - **Bounds.** At most [`MAX_REPLICAS`] replicas at once; a start past that is `failed`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv6Addr, SocketAddr};
 
 use bramble_appnet::{Kind, Prefix};
-use bramble_apps::{Protocol, ReplicaEvent, Template};
+use bramble_apps::{ImageRef, Protocol, ReplicaEvent, Template};
 use bramble_gossip::Time;
-use bramble_membership::NodeId;
+use bramble_keys::NodeId;
+use sha2::{Digest as _, Sha256};
 
 use crate::clients::ClientId;
 use crate::host::Effect;
 use crate::lines::event_line;
+use crate::objects::ClientOp;
+use crate::s3::Answer;
+
+/// The bit that marks the app host's own reads of the store (images by reference, decision 0070)
+/// among the tokens of the store's clients.
+pub const FETCH_BIT: u64 = 1 << 63;
 
 /// The bit that marks the probes' connection ids apart from the store interface's and the
 /// layer 7 router's.
@@ -115,6 +141,8 @@ pub(crate) struct Ctx {
     pub(crate) subnet: Option<Prefix>,
     pub(crate) effects: Vec<Effect>,
     pub(crate) reports: Vec<(u64, ReplicaEvent)>,
+    /// Reads of the store, each answered by [`AppHost::read`] with its token.
+    pub(crate) reads: Vec<(u64, ClientOp)>,
 }
 
 impl Ctx {
@@ -124,6 +152,7 @@ impl Ctx {
             subnet,
             effects: Vec::new(),
             reports: Vec::new(),
+            reads: Vec::new(),
         }
     }
 
@@ -136,6 +165,8 @@ impl Ctx {
 enum State {
     /// Waiting for the box's first answer from the fabric, before which nothing is started.
     Held,
+    /// Waiting for its image by reference to be read and handed to the fabric.
+    Image,
     /// Asked of the fabric, not answered yet.
     Asked,
     /// The fabric took it; probed until it serves.
@@ -181,7 +212,61 @@ pub(crate) struct AppHost {
     node: NodeId,
     /// The site label this box states, if it states one.
     site: Option<String>,
+    /// The most linear memory the node may grow to, if its embedder sets a limit.
+    memory: Option<u64>,
+    /// Where the out side takes the replicas' requests out, if it does (decision 0075).
+    out: Option<SocketAddr>,
+    /// Images by reference being read from the store, for the replicas that wait for them.
+    fetches: BTreeMap<ImageRef, Fetch>,
+    /// Images by reference the fabric keeps for this box.
+    supplied: BTreeSet<ImageRef>,
+    /// The box's own devices whose image is a reference (decision 0091: the sign-in device).
+    devices: Vec<Device>,
+    next_read: u64,
 }
+
+/// An image by reference being read: its size, then its parts in order.
+struct Fetch {
+    /// The read in flight; `None` while the fabric is handed the bytes.
+    read: Option<u64>,
+    /// The image's size, once the store said it.
+    size: Option<u64>,
+    bytes: Vec<u8>,
+    /// The SHA-256 of the bytes so far, a part at a time: no one instant hashes it all.
+    hash: Sha256,
+    /// When to ask the store for the next part, in ms: a millisecond after the last came, so
+    /// that each part is read, checked and hashed in an instant of its own (a part read from the
+    /// box's own disk comes back in the same instant it is asked for).
+    more_at: Option<u64>,
+    /// When the read began, in ms.
+    since: u64,
+}
+
+/// A device of the box's own whose image is a reference (decision 0091: the sign-in device): read
+/// from the store and handed to the fabric as a replica's image is, then started by its role.
+struct Device {
+    role: String,
+    image: ImageRef,
+    state: DeviceState,
+    /// How long to wait after the next failure, in ms.
+    backoff: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DeviceState {
+    /// Its image is read, or the device started, at this time (ms), once the fabric answered.
+    Waiting(u64),
+    /// Its image is being read and handed over.
+    Image,
+    /// The fabric was asked to start it.
+    Started,
+}
+
+/// How long a device whose image could not be read waits first, and at most, in ms.
+const DEVICE_BACKOFF: (u64, u64) = (10_000, 300_000);
+
+/// Why reading an image failed: the reason, and the words that go with it.
+type Failed = (&'static str, Option<String>);
 
 impl AppHost {
     /// The app host of a box; `on` if the box has an app network. One that is on asks the
@@ -191,6 +276,8 @@ impl AppHost {
             store,
             node,
             site: None,
+            memory: None,
+            out: None,
             on,
             cleared: !on,
             replicas: BTreeMap::new(),
@@ -198,12 +285,49 @@ impl AppHost {
             next_probe: 0,
             poll_at: on.then_some(now.as_millis()),
             polling: false,
+            fetches: BTreeMap::new(),
+            supplied: BTreeSet::new(),
+            next_read: 0,
+            devices: Vec::new(),
         }
+    }
+
+    /// Whether `token` is one of the app host's reads of the store.
+    pub(crate) fn reads(token: u64) -> bool {
+        token & FETCH_BIT != 0
+    }
+
+    /// An image it reads must fit in what is left of `memory`, if its embedder sets a limit.
+    pub(crate) fn with_memory(mut self, memory: Option<u64>) -> AppHost {
+        self.memory = memory;
+        self
     }
 
     /// Its replicas are also told the site label this box states, if it states one.
     pub(crate) fn with_site(mut self, site: Option<String>) -> AppHost {
         self.site = site;
+        self
+    }
+
+    /// Its replicas are also told where the out side takes their requests out, if it takes
+    /// them (decision 0075): `app.bramble.out`.
+    pub(crate) fn with_out(mut self, out: Option<SocketAddr>) -> AppHost {
+        self.out = out;
+        self
+    }
+
+    /// The box's device of `role` whose image is the reference `image`, if it has one (decision
+    /// 0091): once the fabric has answered, the image is read from the store and handed over as a
+    /// replica's is, and the device is started (`Effect::StartDevice`). A read that fails is said
+    /// (`device-image-failed`) and tried again, after 10 s and then twice as long each time, up
+    /// to 5 min.
+    pub(crate) fn with_device(mut self, device: Option<(String, ImageRef)>) -> AppHost {
+        self.devices.extend(device.map(|(role, image)| Device {
+            role,
+            image,
+            state: DeviceState::Waiting(0),
+            backoff: DEVICE_BACKOFF.0,
+        }));
         self
     }
 
@@ -306,8 +430,21 @@ impl AppHost {
         None
     }
 
-    /// Asks the fabric for replica `id`.
+    /// Asks the fabric for replica `id`; first, if its image is a reference the fabric does not
+    /// keep, reads the image (or waits for the read under way).
     fn ask(&mut self, cx: &mut Ctx, id: u64) {
+        let Some(image) = self.replicas.get(&id).map(|r| r.template.image_ref()) else {
+            return;
+        };
+        if let Some(image) = image
+            && !self.supplied.contains(&image)
+        {
+            if let Some(r) = self.replicas.get_mut(&id) {
+                r.state = State::Image;
+            }
+            self.fetch(cx, image);
+            return;
+        }
         let Some(r) = self.replicas.get_mut(&id) else {
             return;
         };
@@ -324,6 +461,9 @@ impl AppHost {
         }
         if let Some(site) = &self.site {
             env.push((format!("{FACTS}site"), site.clone()));
+        }
+        if let Some(out) = self.out {
+            env.push((format!("{FACTS}out"), out.to_string()));
         }
         env.push((format!("{FACTS}access-key-id"), r.name.clone()));
         env.push((format!("{FACTS}secret-access-key"), r.secret.clone()));
@@ -353,6 +493,69 @@ impl AppHost {
         }
     }
 
+    /// Reads `image` from the store, unless a read of it is under way.
+    fn fetch(&mut self, cx: &mut Ctx, image: ImageRef) {
+        if self.fetches.contains_key(&image) {
+            return;
+        }
+        let token = self.read_token();
+        cx.reads.push((token, ClientOp::Stream(image.key())));
+        let fetch = Fetch {
+            read: Some(token),
+            size: None,
+            bytes: Vec::new(),
+            hash: Sha256::new(),
+            more_at: None,
+            since: cx.now.as_millis(),
+        };
+        self.fetches.insert(image, fetch);
+    }
+
+    /// Whether a device of the box's own waits for `image` to be read.
+    fn device_waits(&self, image: &ImageRef) -> bool {
+        self.devices
+            .iter()
+            .any(|d| d.state == DeviceState::Image && d.image == *image)
+    }
+
+    /// The devices that wait for `image` are started, now that the fabric keeps it.
+    fn start_devices(&mut self, cx: &mut Ctx, image: &ImageRef) {
+        for d in self
+            .devices
+            .iter_mut()
+            .filter(|d| d.state == DeviceState::Image && d.image == *image)
+        {
+            d.state = DeviceState::Started;
+            d.backoff = DEVICE_BACKOFF.0;
+            cx.effects.push(Effect::StartDevice(d.role.clone()));
+        }
+    }
+
+    /// The devices that wait for `image` could not have it: each says so and waits to try again.
+    fn devices_failed(&mut self, cx: &mut Ctx, image: &ImageRef, reason: &str, why: Option<&str>) {
+        let now = cx.now.as_millis();
+        let mut lines = Vec::new();
+        for d in self
+            .devices
+            .iter_mut()
+            .filter(|d| d.state == DeviceState::Image && d.image == *image)
+        {
+            d.state = DeviceState::Waiting(now.saturating_add(d.backoff));
+            let mut fields = vec![
+                ("role", d.role.clone()),
+                ("image", d.image.to_string()),
+                ("reason", reason.to_owned()),
+            ];
+            fields.extend(why.map(|w| ("why", w.to_owned())));
+            fields.push(("again-ms", d.backoff.to_string()));
+            d.backoff = d.backoff.saturating_mul(2).min(DEVICE_BACKOFF.1);
+            lines.push(fields);
+        }
+        for fields in lines {
+            cx.line("device-image-failed", &fields);
+        }
+    }
+
     /// Stops replica `id`: the fabric removes it after [`DRAIN`].
     pub(crate) fn stop(&mut self, cx: &mut Ctx, id: u64) {
         let Some(r) = self.replicas.remove(&id) else {
@@ -369,12 +572,140 @@ impl AppHost {
             "replica-stop",
             &[("app", r.app.clone()), ("replica", r.name.clone())],
         );
-        if r.state != State::Held {
+        if !matches!(r.state, State::Held | State::Image) {
             cx.effects.push(Effect::ReplicaStop {
                 name: r.name,
                 grace: DRAIN,
             });
         }
+        self.let_go(cx, r.template.image_ref());
+    }
+
+    /// The store answered one of the app host's reads: the next part is asked for, or the image
+    /// is whole, checked and handed to the fabric, or the replicas waiting for it fail.
+    pub(crate) fn read(&mut self, cx: &mut Ctx, token: u64, answer: Answer) {
+        let Some(image) = self
+            .fetches
+            .iter()
+            .find(|(_, f)| f.read == Some(token))
+            .map(|(image, _)| image.clone())
+        else {
+            return;
+        };
+        let streaming = matches!(answer, Answer::Head { .. } | Answer::Part(_));
+        if self.waiting(&image).is_empty() && !self.device_waits(&image) {
+            // Nothing waits for it any more: the read ends here.
+            self.fetches.remove(&image);
+            if streaming {
+                cx.reads.push((token, ClientOp::GetAbort));
+            }
+            return;
+        }
+        let next = match self.fetches.get_mut(&image) {
+            Some(fetch) => step(fetch, &image, answer, self.memory),
+            None => return,
+        };
+        match next {
+            Ok(step @ (Step::Size(_) | Step::More)) => {
+                if let Step::Size(size) = step {
+                    cx.line(
+                        "image-fetch",
+                        &[("image", image.to_string()), ("size", size.to_string())],
+                    );
+                }
+                if let Some(fetch) = self.fetches.get_mut(&image) {
+                    fetch.more_at = Some(cx.now.as_millis().saturating_add(1));
+                }
+            }
+            Ok(Step::Whole(bytes)) => cx.effects.push(Effect::ImageSupply {
+                image: image.to_string(),
+                bytes,
+            }),
+            Err((reason, why)) => {
+                self.fetches.remove(&image);
+                if streaming {
+                    // A stream begun: the store lets it go.
+                    cx.reads.push((token, ClientOp::GetAbort));
+                }
+                self.fail_waiting(cx, &image, reason, why.as_deref());
+                self.devices_failed(cx, &image, reason, why.as_deref());
+            }
+        }
+    }
+
+    /// The fabric answered the hand-over of `image`: the replicas waiting for it are asked of
+    /// the fabric, or fail with its words.
+    pub(crate) fn supplied(&mut self, cx: &mut Ctx, image: &str, result: Result<(), String>) {
+        let Some(image) = ImageRef::parse(image) else {
+            return;
+        };
+        let Some(fetch) = self.fetches.remove(&image) else {
+            return;
+        };
+        match result {
+            Ok(()) => {
+                let size = fetch.size.unwrap_or(0);
+                let took = cx.now.as_millis().saturating_sub(fetch.since);
+                cx.line(
+                    "image-supplied",
+                    &[
+                        ("image", image.to_string()),
+                        ("size", size.to_string()),
+                        ("after-ms", took.to_string()),
+                    ],
+                );
+                self.supplied.insert(image.clone());
+                let waiting = self.waiting(&image);
+                for id in &waiting {
+                    self.ask(cx, *id);
+                }
+                self.start_devices(cx, &image);
+                if waiting.is_empty() {
+                    self.let_go(cx, Some(image));
+                }
+            }
+            Err(why) => {
+                self.fail_waiting(cx, &image, "image-refused", Some(&why));
+                self.devices_failed(cx, &image, "image-refused", Some(&why));
+            }
+        }
+    }
+
+    /// The replicas that wait for `image`.
+    fn waiting(&self, image: &ImageRef) -> Vec<u64> {
+        self.replicas
+            .iter()
+            .filter(|(_, r)| r.state == State::Image)
+            .filter(|(_, r)| r.template.image_ref().as_ref() == Some(image))
+            .map(|(id, _)| *id)
+            .collect()
+    }
+
+    /// Every replica waiting for `image` fails, for `reason`.
+    fn fail_waiting(&mut self, cx: &mut Ctx, image: &ImageRef, reason: &str, why: Option<&str>) {
+        for id in self.waiting(image) {
+            self.fail_why(cx, id, reason, why, false);
+        }
+    }
+
+    /// The fabric need no longer keep `image` if no replica of this box names it.
+    fn let_go(&mut self, cx: &mut Ctx, image: Option<ImageRef>) {
+        let Some(image) = image else {
+            return;
+        };
+        let named = self
+            .replicas
+            .values()
+            .any(|r| r.template.image_ref().as_ref() == Some(&image))
+            || self.devices.iter().any(|d| d.image == image);
+        if !named && self.supplied.remove(&image) {
+            cx.effects.push(Effect::ImageRelease(image.to_string()));
+        }
+    }
+
+    fn read_token(&mut self) -> u64 {
+        self.next_read = self.next_read.wrapping_add(1);
+        FETCH_BIT | (self.next_read & (FETCH_BIT - 1))
     }
 
     /// The fabric answered a start.
@@ -435,7 +766,7 @@ impl AppHost {
             let Some(r) = self.replicas.get_mut(&id) else {
                 continue;
             };
-            if matches!(r.state, State::Held | State::Asked) {
+            if matches!(r.state, State::Held | State::Image | State::Asked) {
                 continue;
             }
             let phase = listed.iter().find(|(n, _)| *n == r.name).map(|(_, p)| p);
@@ -561,6 +892,55 @@ impl AppHost {
             self.polling = true;
             cx.effects.push(Effect::ReplicaPoll);
         }
+        // The box's own devices by reference, once the fabric answered: each image read, or the
+        // device started if the fabric keeps it already.
+        if self.cleared {
+            for i in 0..self.devices.len() {
+                let Some(d) = self.devices.get_mut(i) else {
+                    continue;
+                };
+                let DeviceState::Waiting(at) = d.state else {
+                    continue;
+                };
+                if now < at {
+                    continue;
+                }
+                d.state = DeviceState::Image;
+                let image = d.image.clone();
+                if self.supplied.contains(&image) {
+                    self.start_devices(cx, &image);
+                } else {
+                    cx.line(
+                        "device-image",
+                        &[("role", d.role.clone()), ("image", image.to_string())],
+                    );
+                    self.fetch(cx, image);
+                }
+            }
+        }
+        // Images being read: the next part of each, or the read let go if nothing waits for it.
+        let due: Vec<ImageRef> = self
+            .fetches
+            .iter()
+            .filter(|(_, f)| f.more_at.is_some_and(|at| now >= at))
+            .map(|(image, _)| image.clone())
+            .collect();
+        for image in due {
+            let wanted = !self.waiting(&image).is_empty() || self.device_waits(&image);
+            let Some(fetch) = self.fetches.get_mut(&image) else {
+                continue;
+            };
+            fetch.more_at = None;
+            let Some(token) = fetch.read else {
+                continue;
+            };
+            if wanted {
+                cx.reads.push((token, ClientOp::GetMore));
+            } else {
+                self.fetches.remove(&image);
+                cx.reads.push((token, ClientOp::GetAbort));
+            }
+        }
     }
 
     /// When to call [`tick`](Self::tick).
@@ -573,11 +953,26 @@ impl AppHost {
             ),
             _ => None,
         });
-        replicas.chain(self.poll_at).min().map(Time::from_millis)
+        let fetches = self.fetches.values().filter_map(|f| f.more_at);
+        let devices = self.devices.iter().filter_map(|d| match d.state {
+            DeviceState::Waiting(at) if self.cleared => Some(at),
+            _ => None,
+        });
+        replicas
+            .chain(self.poll_at)
+            .chain(fetches)
+            .chain(devices)
+            .min()
+            .map(Time::from_millis)
     }
 
     /// Replica `id` failed: it is removed, and the reconciler told.
-    fn fail(&mut self, cx: &mut Ctx, id: u64, why: &str, remove: bool) {
+    fn fail(&mut self, cx: &mut Ctx, id: u64, reason: &str, remove: bool) {
+        self.fail_why(cx, id, reason, None, remove);
+    }
+
+    /// The same, with words that go with the reason (`why=`).
+    fn fail_why(&mut self, cx: &mut Ctx, id: u64, reason: &str, why: Option<&str>, remove: bool) {
         let Some(r) = self.replicas.remove(&id) else {
             return;
         };
@@ -588,14 +983,15 @@ impl AppHost {
         {
             cx.effects.push(Effect::ClientDrop { client: p });
         }
-        cx.line(
-            "replica-failed",
-            &[
-                ("app", r.app.clone()),
-                ("replica", r.name.clone()),
-                ("reason", why.to_owned()),
-            ],
-        );
+        let mut fields = vec![
+            ("app", r.app.clone()),
+            ("replica", r.name.clone()),
+            ("reason", reason.to_owned()),
+        ];
+        if let Some(why) = why {
+            fields.push(("why", why.to_owned()));
+        }
+        cx.line("replica-failed", &fields);
         if remove {
             cx.effects.push(Effect::ReplicaStop {
                 name: r.name,
@@ -603,7 +999,110 @@ impl AppHost {
             });
         }
         cx.reports.push((id, ReplicaEvent::Failed));
+        self.let_go(cx, r.template.image_ref());
     }
+}
+
+/// What one answer of the store gives a read of an image.
+enum Step {
+    /// The image's size, its room reserved: its first part is asked for next.
+    Size(u64),
+    /// A part: the next is asked for.
+    More,
+    /// The image, whole and checked against its name.
+    Whole(Vec<u8>),
+}
+
+/// The store's `answer` to `fetch`'s read of `image`: an object of one chunk comes whole
+/// (`Found`), a larger one as its head and then its parts, and `End` once they all came and the
+/// whole matched its hash.
+fn step(
+    fetch: &mut Fetch,
+    image: &ImageRef,
+    answer: Answer,
+    memory: Option<u64>,
+) -> Result<Step, Failed> {
+    match answer {
+        Answer::Found { bytes, .. } => {
+            fetch.size = Some(bytes.len() as u64);
+            fetch.hash.update(&bytes);
+            fetch.bytes = bytes;
+            whole(fetch, image)
+        }
+        Answer::Head { size, .. } if fetch.size.is_none() => {
+            fetch.bytes = room(size, memory)?;
+            fetch.size = Some(size);
+            Ok(Step::Size(size))
+        }
+        Answer::Part(bytes) if fetch.size.is_some() => {
+            let size = fetch.size.unwrap_or(0);
+            let have = (fetch.bytes.len() as u64).saturating_add(bytes.len() as u64);
+            if have > size {
+                return Err((
+                    "image-unavailable",
+                    Some("more bytes than its size".to_owned()),
+                ));
+            }
+            fetch.hash.update(&bytes);
+            fetch.bytes.extend_from_slice(&bytes);
+            Ok(Step::More)
+        }
+        Answer::End if fetch.size == Some(fetch.bytes.len() as u64) => whole(fetch, image),
+        Answer::NotFound => Err(("image-absent", None)),
+        Answer::Unavailable(_) | Answer::Cut => Err(("image-unavailable", None)),
+        Answer::Refused(refusal) => Err(("image-unavailable", Some(format!("{refusal:?}")))),
+        _ => Err(("image-unavailable", None)),
+    }
+}
+
+/// What an image's room leaves free of a memory limit, for the rest of the node's work while
+/// the image is read: its parts as they come, and what else it does meanwhile.
+const HEADROOM: u64 = 4 << 20;
+
+/// Room for an image of `size` bytes, reserved whole before its first part: a size this node
+/// cannot hold is refused in words, never a fault. Past its address space, or past what the
+/// allocator gets, `try_reserve` says so; past a memory limit its embedder sets (`memory`), which
+/// the fabric enforces by faulting the device, the node says so first, from its linear memory's
+/// size now.
+fn room(size: u64, memory: Option<u64>) -> Result<Vec<u8>, Failed> {
+    let refused = || {
+        Err((
+            "image-refused",
+            Some(format!("{size} bytes: more than this node can hold")),
+        ))
+    };
+    if let Some(limit) = memory
+        && size.saturating_add(HEADROOM) > limit.saturating_sub(linear_memory())
+    {
+        return refused();
+    }
+    let mut bytes = Vec::new();
+    match usize::try_from(size) {
+        Ok(n) if bytes.try_reserve_exact(n).is_ok() => Ok(bytes),
+        _ => refused(),
+    }
+}
+
+/// The node's linear memory now, in bytes.
+#[cfg(target_arch = "wasm32")]
+fn linear_memory() -> u64 {
+    (core::arch::wasm32::memory_size::<0>() as u64).saturating_mul(64 << 10)
+}
+
+/// The node's linear memory now: natively (the node's tests), nothing is counted.
+#[cfg(not(target_arch = "wasm32"))]
+fn linear_memory() -> u64 {
+    0
+}
+
+/// The image's bytes, all read: checked against its name and handed over.
+fn whole(fetch: &mut Fetch, image: &ImageRef) -> Result<Step, Failed> {
+    let hash: [u8; 32] = std::mem::take(&mut fetch.hash).finalize().into();
+    if ImageRef::of_digest(&hash) != *image {
+        return Err(("image-mismatch", None));
+    }
+    fetch.read = None;
+    Ok(Step::Whole(std::mem::take(&mut fetch.bytes)))
 }
 
 fn ready_line(cx: &mut Ctx, app: &str, name: &str, address: Ipv6Addr, port: u16, took: u64) {
@@ -642,4 +1141,149 @@ pub(crate) fn parse_address(bytes: &[u8]) -> Option<(Kind, Ipv6Addr, u16)> {
         _ => return None,
     };
     Some((kind, Ipv6Addr::from(*address), u16::from_be_bytes(port)))
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    /// A size this node cannot hold is refused in words before any part is read, whatever it is:
+    /// no constant of ours, only what memory can take.
+    #[test]
+    fn an_image_larger_than_this_node_can_hold_is_refused_in_words() {
+        let image = ImageRef::of(b"any");
+        let mut fetch = Fetch {
+            read: Some(1),
+            size: None,
+            bytes: Vec::new(),
+            hash: Sha256::new(),
+            more_at: None,
+            since: 0,
+        };
+        let head = |size| Answer::Head {
+            hash: bramble_store::ObjectHash::of(b"any"),
+            size,
+            content_type: bramble_store::ContentType::default(),
+        };
+        for size in [u64::MAX, 5 << 50] {
+            match step(&mut fetch, &image, head(size), None) {
+                Err((reason, Some(why))) => {
+                    assert_eq!(reason, "image-refused");
+                    assert_eq!(why, format!("{size} bytes: more than this node can hold"));
+                }
+                _ => panic!("{size} taken"),
+            }
+            assert!(fetch.size.is_none() && fetch.bytes.capacity() == 0);
+        }
+        // Past the old bound of 16 MiB: taken, its room reserved.
+        assert!(matches!(
+            step(&mut fetch, &image, head(17 << 20), None),
+            Ok(Step::Size(_))
+        ));
+        assert!(fetch.bytes.capacity() >= 17 << 20);
+        // Under a limit its embedder sets: what does not fit beside the headroom is refused.
+        let mut fetch = Fetch {
+            read: Some(1),
+            size: None,
+            bytes: Vec::new(),
+            hash: Sha256::new(),
+            more_at: None,
+            since: 0,
+        };
+        // 24 MiB beside what the node's memory is now (nothing, natively; the test's own, as wasm).
+        let limit = Some(linear_memory() + (24 << 20));
+        assert!(matches!(
+            step(&mut fetch, &image, head(21 << 20), limit),
+            Err(("image-refused", Some(_)))
+        ));
+        assert!(matches!(
+            step(&mut fetch, &image, head(19 << 20), limit),
+            Ok(Step::Size(_))
+        ));
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    fn node() -> NodeId {
+        bramble_keys::SecretKey::from_bytes(&[3; 32]).node_id()
+    }
+
+    /// A device of the box's own by reference (decision 0091): read once the fabric answered,
+    /// started once handed over, and a read that fails said and tried again later.
+    #[test]
+    fn a_device_by_reference_is_read_then_started_and_tried_again() {
+        let bytes = b"the sign-in device".to_vec();
+        let image = ImageRef::of(&bytes);
+        let at = |ms| Time::from_millis(ms);
+        let mut host = AppHost::new(true, None, node(), at(0))
+            .with_device(Some(("sign-in".to_owned(), image.clone())));
+        // Nothing before the fabric's first answer.
+        let mut cx = Ctx::new(at(0), None);
+        host.tick(&mut cx);
+        assert!(cx.reads.is_empty() && host.next_deadline().is_none());
+        host.polled(&mut cx, Ok(Vec::new()));
+        assert_eq!(host.next_deadline(), Some(at(0)));
+        // Read; the store has no such object yet: said, and tried again after 10 s.
+        let mut cx = Ctx::new(at(5), None);
+        host.tick(&mut cx);
+        let [(token, ClientOp::Stream(_))] = cx.reads[..] else {
+            panic!("one read: {:?}", cx.reads.len());
+        };
+        host.read(&mut cx, token, Answer::NotFound);
+        let said: Vec<String> = cx
+            .effects
+            .iter()
+            .filter_map(|e| match e {
+                Effect::Print(l) => Some(l.clone()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            said.iter()
+                .any(|l| l.starts_with("device-image role=sign-in"))
+        );
+        assert!(said.iter().any(|l| {
+            l.starts_with("device-image-failed role=sign-in")
+                && l.contains("reason=image-absent")
+                && l.contains("again-ms=10000")
+        }));
+        assert_eq!(host.next_deadline(), Some(at(10_005)));
+        // Then the object is there: handed over, and the device started.
+        let mut cx = Ctx::new(at(10_005), None);
+        host.tick(&mut cx);
+        let [(token, ClientOp::Stream(_))] = cx.reads[..] else {
+            panic!("a read again");
+        };
+        host.read(
+            &mut cx,
+            token,
+            Answer::Found {
+                hash: bramble_store::ObjectHash::of(&bytes),
+                content_type: bramble_store::ContentType::default(),
+                bytes: bytes.clone(),
+            },
+        );
+        assert!(
+            cx.effects.iter().any(
+                |e| matches!(e, Effect::ImageSupply { image: i, .. } if *i == image.to_string())
+            )
+        );
+        let mut cx = Ctx::new(at(10_006), None);
+        host.supplied(&mut cx, &image.to_string(), Ok(()));
+        assert!(
+            cx.effects
+                .iter()
+                .any(|e| matches!(e, Effect::StartDevice(r) if r == "sign-in"))
+        );
+        // Kept: no replica names it, but the device does.
+        assert!(
+            !cx.effects
+                .iter()
+                .any(|e| matches!(e, Effect::ImageRelease(_)))
+        );
+        assert!(host.next_deadline().is_none_or(|t| t > at(10_006)));
+    }
 }

@@ -26,7 +26,9 @@
 //! by its path, unless they ask for nothing (`null`, `{}`, `[]`): nobody is led to believe a
 //! rolling-update strategy or a resource limit is honoured. The JSON text is kept in the map as
 //! written, under [`desired_key`] (`apps/` and the name), within the map's 16 KiB value cap.
-//! An **image** is a name the host resolves to component bytes.
+//! An **image** is a name the host resolves to component bytes, or an **image reference**
+//! ([`ImageRef`], decision 0070): `sha256:` and the hash of the component's bytes, which the box
+//! reads from the store as one object, under the key [`ImageRef::key`] names (decision 0072).
 //!
 //! The map's rule applies to the whole object: **last writer wins**. Two owners editing one
 //! app on both sides of a split keep one edit, the same one on every box; the other is lost.
@@ -61,6 +63,12 @@
 //! A site whose boxes are all in reserve still gets its replica, after the sites that have
 //! another. With no member in reserve, placement is as above. A member in reserve is otherwise a
 //! box like any other: it runs the replicas placement gives it.
+//!
+//! **Images by reference** ([`Input::RunsImages`], decision 0070). An app whose image is a
+//! reference is ranked over the members that state they run images by reference, and no other;
+//! an app by catalog name over every member, as above. With no such member it is placed nowhere
+//! and every box says so once ([`Event::Unplaced`]). The fact is a hint, not a promise: a member
+//! that states it and cannot run the image fails as any replica does, and the others stand in.
 //!
 //! # Standing in, and stepping back
 //!
@@ -138,7 +146,7 @@
 //! use bramble_apps::{
 //!     Config, Endpoint, Event, Health, Input, Output, Reconciler, Record, Reply, ReplicaEvent,
 //! };
-//! use bramble_membership::{NodeId, SecretKey};
+//! use bramble_keys::{NodeId, SecretKey};
 //! use bramble_state::Time;
 //!
 //! /// Carries out every output at once. `running` holds (box, replica) pairs.
@@ -271,6 +279,7 @@ extern crate alloc;
 
 mod codec;
 mod deployment;
+mod image;
 mod io;
 mod json;
 mod place;
@@ -279,9 +288,10 @@ mod reconciler;
 use alloc::vec::Vec;
 
 pub use deployment::{
-    Deployment, Invalid, LAN_NAME, MAX_DESIRED, MAX_ENV, MAX_IMAGE, MAX_LABELS, MAX_NAME,
-    MAX_PORTS, MAX_REPLICAS, Port, Protocol, Template, TemplateId,
+    Deployment, Invalid, LAN_NAME, Labels, MADE_BY, MAX_DESIRED, MAX_ENV, MAX_IMAGE, MAX_LABELS,
+    MAX_NAME, MAX_PORTS, MAX_REPLICAS, Port, Protocol, Template, TemplateId,
 };
+pub use image::{IMAGES_SEGMENT, ImageRef, REFERENCE_PREFIX, is_reference};
 pub use io::{
     AppStatus, Config, Endpoint, Error, Event, Health, Input, Output, Record, ReplicaEvent,
     ReplicaId, Reply,

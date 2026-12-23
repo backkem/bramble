@@ -6,7 +6,8 @@
 //!
 //! ```text
 //!   idle ──first byte──▶ head ──head read──▶ (room) ──▶ body (a PUT) ──▶ asked ──▶ writing ─┐
-//!     ▲                                                     │            the store answers   │
+//!     ▲                                │                    │            the store answers   │
+//!     │                                └─▶ upload (a PUT over a chunk) ──┘  (a GET: streaming) │
 //!     └───────────────────── keep-alive: the next request ──┴────────────────────────────────┘
 //! ```
 //!
@@ -24,12 +25,12 @@
 //! |---|---|---|
 //! | connections at once | [`MAX_CLIENTS`] | `503 SlowDown`, closed |
 //! | a request head | [`MAX_HEAD`] bytes, [`http::MAX_HEADERS`] fields | `400 RequestHeaderSectionTooLarge`, closed |
-//! | a body | the store's cap, 1 MiB | `400 EntityTooLarge`, before the body is read; closed |
-//! | requests holding object bytes (a `PUT` until its body is handed to the store, a `GET` or a listing until its answer is written; a listing page is at most 1.5 MiB: 1,000 entries of the longest keys, escaped) | [`MAX_BODIES`] at once, so at most 6 MiB | the request waits, unread, up to [`ROOM_WAIT`]; then `503 SlowDown`, closed |
+//! | a body | none of its own (decision 0072): one over a chunk (1 MiB) is handed to the store 64 KiB at a time as it arrives, and must name its SHA-256 at its head | `400 InvalidRequest` without one, before the body is read; closed |
+//! | requests holding object bytes (a `PUT` until its body is handed to the store, a `GET` or a listing until its answer is written; a body over a chunk holds one read of 64 KiB at a time here, a `GET` one part of at most 1 MiB, a listing page at most 1.5 MiB: 1,000 entries of the longest keys, escaped) | [`MAX_BODIES`] at once, so at most 6 MiB | the request waits, unread, up to [`ROOM_WAIT`]; then `503 SlowDown`, closed |
 //! | an idle connection | [`IDLE`] | closed |
 //! | a head, from its first byte | [`HEAD_TIME`] | `400 RequestTimeout`, closed |
-//! | a body, from the end of its head | [`BODY_TIME`] | `400 RequestTimeout`, closed |
-//! | an answer being written | [`WRITE_TIME`] | dropped |
+//! | a body: silence, from the end of its head or its last byte | [`BODY_TIME`] | `400 RequestTimeout`, closed (a put in pieces is let go) |
+//! | an answer being written: silence, from its head or its last part | [`WRITE_TIME`] | dropped (a get in parts is let go) |
 //!
 //! A request with the store has no deadline of its own: the store answers every request once
 //! (a get with `Unavailable` once no source is left; a put that waits for `safe` when the wait
@@ -41,11 +42,13 @@ use std::net::{IpAddr, SocketAddr};
 
 use bramble_access::{self as access, Act, Reach, Seen, Signer, Who};
 use bramble_gossip::Time;
-use bramble_membership::OwnerKey;
+use bramble_keys::OwnerKey;
 
 use crate::host::Effect;
 use crate::http::{self, Head, MAX_HEAD, Parsed, Response};
 use crate::lines::event_line;
+use bramble_store::CHUNK;
+
 use crate::objects::ClientOp;
 use crate::s3::{self, Answer, Method, Request};
 
@@ -63,7 +66,7 @@ pub const MAX_BODIES: usize = 4;
 pub const IDLE: u64 = 15_000;
 /// How long a request head may take to arrive from its first byte, in ms.
 pub const HEAD_TIME: u64 = 10_000;
-/// How long a body may take to arrive from the end of its head, in ms.
+/// How long a body may be silent, from the end of its head or its last byte, in ms.
 pub const BODY_TIME: u64 = 30_000;
 /// How long a request waits for room among [`MAX_BODIES`], in ms.
 pub const ROOM_WAIT: u64 = 10_000;
@@ -80,6 +83,12 @@ enum Phase {
     Room(Request),
     /// Reading a `PUT`'s body.
     Body(Request, Vec<u8>),
+    /// Reading the body of a `PUT` of more than a chunk, handed to the store as it comes under
+    /// the token, and how much of it was.
+    Upload(Request, u64, u64),
+    /// Writing the parts of a `GET` as the store hands them out, under the token; whether the
+    /// next part is to be asked for once what was handed to the glue is written.
+    Streaming(u64, bool),
     /// The store has the request.
     Asked(Request),
     /// The answer is being written.
@@ -108,6 +117,8 @@ struct Client {
     eof: bool,
     /// The request line, for the `http` line.
     asked: (String, String),
+    /// The app whose key asked for desired state under the box's app grant (decision 0077).
+    by: Option<String>,
 }
 
 /// A request for desired state, for the apps consumer (decision 0052): what `app-apply`,
@@ -129,7 +140,9 @@ pub(crate) struct Out {
     pub(crate) effects: Vec<Effect>,
     pub(crate) asks: Vec<(u64, ClientOp)>,
     /// Requests for the apps consumer: desired state, by token.
-    pub(crate) desires: Vec<(u64, Desire)>,
+    /// Requests for the apps consumer: desired state, by token, and the app that asked under
+    /// the box's app grant, if not the owner (decision 0077).
+    pub(crate) desires: Vec<(u64, Desire, Option<String>)>,
 }
 
 /// Every client connection of the store interface.
@@ -141,7 +154,6 @@ pub(crate) struct Clients {
     next_token: u64,
     /// How many of [`MAX_BODIES`] are taken.
     rooms: usize,
-    max_object: u32,
     /// The box's wall clock, in ms since the Unix epoch: what a signature's date is held to.
     wall: fn() -> u64,
     /// The owner key the mesh's seed names, as the host last told it.
@@ -153,6 +165,8 @@ pub(crate) struct Clients {
     seen: Seen,
     /// The addresses a signed request may name: this box's.
     addressed: BTreeSet<IpAddr>,
+    /// The box's app grant, if it was given one (decision 0077, a shortcut).
+    grant: Option<access::AppGrant>,
 }
 
 /// The most signatures of writes the interface remembers at once ([`Seen`]): 4,096 of about
@@ -161,30 +175,37 @@ pub const MAX_SEEN: usize = 4_096;
 
 impl Clients {
     /// The interface of a box whose wall clock is `wall`, started now by that clock.
-    pub(crate) fn new(max_object: u32, wall: fn() -> u64) -> Clients {
+    pub(crate) fn new(wall: fn() -> u64) -> Clients {
         Clients {
             clients: BTreeMap::new(),
             next: 1,
             tokens: BTreeMap::new(),
             next_token: 1,
             rooms: 0,
-            max_object,
             wall,
             owner: None,
             keys: BTreeMap::new(),
             seen: Seen::new(wall(), MAX_SEEN),
             addressed: BTreeSet::new(),
+            grant: None,
         }
     }
 
-    /// The owner key the mesh's seed names now (none while unclaimed, or for a mesh without
-    /// an owner), and the keys of the replicas the box runs now.
     /// The addresses a signed request may name in its `Host`: this box's own.
     pub(crate) fn addressed(mut self, addressed: BTreeSet<IpAddr>) -> Clients {
         self.addressed = addressed;
         self
     }
 
+    /// The box's app grant (decision 0077, a shortcut): desired state from its app's key goes
+    /// on to the apps consumer, marked as that app's.
+    pub(crate) fn granted(mut self, grant: Option<access::AppGrant>) -> Clients {
+        self.grant = grant;
+        self
+    }
+
+    /// The owner key the mesh's seed names now (none while the box is in no mesh), and the
+    /// keys of the replicas the box runs now.
     pub(crate) fn set_keys(
         &mut self,
         owner: Option<OwnerKey>,
@@ -197,7 +218,12 @@ impl Clients {
     /// Who signed `head`, and whether they may do what `request` asks from `reach`
     /// (decision 0052): the answer that refuses it, if not. A write's signature, or one that
     /// changes desired state, is taken once.
-    fn authorize(&mut self, head: &Head, request: &Request, reach: Reach) -> Result<(), Response> {
+    fn authorize(
+        &mut self,
+        head: &Head,
+        request: &Request,
+        reach: Reach,
+    ) -> Result<Option<String>, Response> {
         let fields: Vec<(&str, &[u8])> = head
             .fields
             .iter()
@@ -246,7 +272,17 @@ impl Clients {
             Method::Put | Method::Delete => Act::Write { bucket, key },
             Method::Apply | Method::AppDelete | Method::AppStatus => Act::Desire,
         };
-        if !access::allows(who, reach, act) {
+        // Desired state from the key of the app the box's grant names: on to the grant's
+        // bounds, which the apps consumer holds it to (decision 0077, a shortcut).
+        let by = match (who, act) {
+            (Who::App { bucket }, Act::Desire)
+                if self.grant.as_ref().is_some_and(|g| g.admits(who)) =>
+            {
+                Some(bucket.to_owned())
+            }
+            _ => None,
+        };
+        if by.is_none() && !access::allows(who, reach, act) {
             let why = match (who, act) {
                 (Who::Anyone, Act::Desire) => "desired state is the owner's: sign as the owner",
                 (Who::Anyone, Act::Write { .. }) => {
@@ -261,7 +297,7 @@ impl Clients {
         if !matches!(act, Act::Read { .. }) {
             self.seen.take(&signed, now).map_err(refused)?;
         }
-        Ok(())
+        Ok(by)
     }
 
     /// A connection from `remote`, on the LAN or this box's app network (`reach`), was
@@ -305,6 +341,7 @@ impl Clients {
                 room: false,
                 eof: false,
                 asked: (String::new(), String::new()),
+                by: None,
             },
         );
         self.grant(id, out);
@@ -330,9 +367,9 @@ impl Clients {
         c.eof = true;
         c.reading = false;
         match c.phase {
-            Phase::Asked(_) | Phase::Writing => c.close = true,
+            Phase::Asked(_) | Phase::Writing | Phase::Streaming(..) => c.close = true,
             _ => {
-                self.forget(id);
+                self.forget(id, out);
                 out.effects.push(Effect::ClientClose { client: id });
                 self.wake(now, out);
             }
@@ -345,16 +382,36 @@ impl Clients {
             return;
         };
         c.writes = c.writes.saturating_sub(1);
-        if c.writes > 0 || !matches!(c.phase, Phase::Writing) {
+        c.since = now.as_millis();
+        if c.writes > 0 {
             return;
         }
+        if let Phase::Streaming(token, owed) = &mut c.phase {
+            // A part written: the next is asked for.
+            if *owed {
+                *owed = false;
+                out.asks.push((*token, ClientOp::GetMore));
+            }
+            return;
+        }
+        if !matches!(c.phase, Phase::Writing) {
+            return;
+        }
+        self.written_all(now, id, out);
+    }
+
+    /// Everything of `id`'s answer is written: closed, or ready for the next request.
+    fn written_all(&mut self, now: Time, id: ClientId, out: &mut Out) {
+        let Some(c) = self.clients.get_mut(&id) else {
+            return;
+        };
         let close = c.close;
         if c.room {
             c.room = false;
             self.rooms = self.rooms.saturating_sub(1);
         }
         if close {
-            self.forget(id);
+            self.forget(id, out);
             out.effects.push(Effect::ClientClose { client: id });
         } else if let Some(c) = self.clients.get_mut(&id) {
             c.phase = Phase::Idle;
@@ -367,7 +424,7 @@ impl Clients {
     /// Writing to `id` failed: it is gone.
     pub(crate) fn gone(&mut self, now: Time, id: ClientId, out: &mut Out) {
         if self.clients.contains_key(&id) {
-            self.forget(id);
+            self.forget(id, out);
             out.effects.push(Effect::ClientDrop { client: id });
             self.wake(now, out);
         }
@@ -375,17 +432,66 @@ impl Clients {
 
     /// The store answered the request with `token`.
     pub(crate) fn answered(&mut self, now: Time, token: u64, answer: Answer, out: &mut Out) {
-        let Some(id) = self.tokens.remove(&token) else {
+        let Some(&id) = self.tokens.get(&token) else {
             return;
         };
         let Some(c) = self.clients.get_mut(&id) else {
+            self.tokens.remove(&token);
             return;
         };
-        let Phase::Asked(request) = std::mem::replace(&mut c.phase, Phase::Writing) else {
+        // A get in parts: each part is written as it comes; its end ends the answer.
+        if let Phase::Streaming(_, owed) = &mut c.phase {
+            match answer {
+                Answer::Part(bytes) => {
+                    *owed = true;
+                    c.writes += 1;
+                    c.since = now.as_millis();
+                    out.effects.push(Effect::ClientWrite { client: id, bytes });
+                }
+                end => {
+                    // Cut short: the connection closes short of its length, which tells the
+                    // client the body is incomplete (decision 0072).
+                    c.close = c.close || !matches!(end, Answer::End);
+                    c.phase = Phase::Writing;
+                    self.tokens.remove(&token);
+                    if c.writes == 0 {
+                        self.written_all(now, id, out);
+                    }
+                }
+            }
             return;
+        }
+        self.tokens.remove(&token);
+        let request = match std::mem::replace(&mut c.phase, Phase::Writing) {
+            Phase::Asked(request) => request,
+            Phase::Upload(request, ..) => {
+                // Answered before its body was all read (the store refused it): what is left
+                // of the body is not read, so the connection closes.
+                c.close = true;
+                if c.room {
+                    c.room = false;
+                    self.rooms = self.rooms.saturating_sub(1);
+                }
+                request
+            }
+            other => {
+                c.phase = other;
+                return;
+            }
         };
+        let head = matches!(answer, Answer::Head { .. });
         let response = s3::respond(&request, answer);
+        let stream = head && request.method == Method::Get && response.status == 200;
+        if head && !stream {
+            // Not to be streamed (a condition did not hold): the store lets the get go.
+            out.asks.push((token, ClientOp::GetAbort));
+        }
         self.respond(now, id, response, out);
+        if stream && let Some(c) = self.clients.get_mut(&id) {
+            self.tokens.insert(token, id);
+            c.phase = Phase::Streaming(token, false);
+        }
+        self.wake(now, out);
     }
 
     /// Time passed: what waited too long is answered, closed or dropped.
@@ -401,10 +507,10 @@ impl Clients {
             }
             match c.phase {
                 Phase::Idle => {
-                    self.forget(id);
+                    self.forget(id, out);
                     out.effects.push(Effect::ClientClose { client: id });
                 }
-                Phase::Head | Phase::Body(..) => {
+                Phase::Head | Phase::Body(..) | Phase::Upload(..) => {
                     let why = "the request took too long to arrive";
                     self.fail(now, id, 400, "RequestTimeout", why, out);
                 }
@@ -412,8 +518,8 @@ impl Clients {
                     let why = "too many requests hold object bytes now";
                     self.fail(now, id, 503, "SlowDown", why, out);
                 }
-                Phase::Writing => {
-                    self.forget(id);
+                Phase::Writing | Phase::Streaming(..) => {
+                    self.forget(id, out);
                     out.effects.push(Effect::ClientDrop { client: id });
                 }
                 Phase::Asked(_) => {}
@@ -471,6 +577,10 @@ impl Clients {
                 let left = request.length.saturating_sub(body.len() as u64);
                 usize::try_from(left.min(u64::from(READ_CHUNK))).unwrap_or(0)
             }
+            Phase::Upload(request, _, got) => {
+                let left = request.length.saturating_sub(*got);
+                usize::try_from(left.min(u64::from(READ_CHUNK))).unwrap_or(0)
+            }
             _ => 0,
         };
         if max == 0 {
@@ -490,7 +600,7 @@ impl Clients {
             return;
         };
         match c.phase {
-            Phase::Body(..) => return self.feed(now, id, out),
+            Phase::Body(..) | Phase::Upload(..) => return self.feed(now, id, out),
             Phase::Idle | Phase::Head => {}
             _ => return,
         }
@@ -524,11 +634,16 @@ impl Clients {
         };
         c.asked = (head.method.clone(), head.target.clone());
         let reach = c.reach;
-        match s3::request(&head, self.max_object) {
+        match s3::request(&head) {
             Err(response) => self.respond(now, id, response, out),
             Ok(request) => match self.authorize(&head, &request, reach) {
                 Err(response) => self.respond(now, id, response, out),
-                Ok(()) => self.start(now, id, request, out),
+                Ok(by) => {
+                    if let Some(c) = self.clients.get_mut(&id) {
+                        c.by = by;
+                    }
+                    self.start(now, id, request, out);
+                }
             },
         }
     }
@@ -562,6 +677,44 @@ impl Clients {
         };
         let key = request.key.clone();
         match request.method {
+            Method::Put if request.length > u64::from(CHUNK) => {
+                let Some(hash) = s3::declared(&request) else {
+                    let why = "a body over 1 MiB must name its SHA-256, in hex, in \
+                               x-amz-content-sha256";
+                    return self.fail(now, id, 400, "InvalidRequest", why, out);
+                };
+                if request
+                    .checksum
+                    .as_ref()
+                    .is_some_and(|sent| *sent != s3::base64(hash.as_bytes()))
+                {
+                    let why = "x-amz-checksum-sha256 does not match x-amz-content-sha256";
+                    return self.fail(now, id, 400, "BadDigest", why, out);
+                }
+                if request.expect && request.length > c.buf.len() as u64 {
+                    c.writes += 1;
+                    out.effects.push(Effect::ClientWrite {
+                        client: id,
+                        bytes: http::CONTINUE.to_vec(),
+                    });
+                }
+                let token = self.next_token;
+                self.next_token += 1;
+                self.tokens.insert(token, id);
+                out.asks.push((
+                    token,
+                    ClientOp::PutStart {
+                        key,
+                        size: request.length,
+                        hash,
+                        content_type: request.content_type.clone(),
+                        wait: request.wait,
+                    },
+                ));
+                c.phase = Phase::Upload(request, token, 0);
+                c.since = now.as_millis();
+                self.feed(now, id, out);
+            }
             Method::Put | Method::Apply => {
                 if request.expect && request.length > c.buf.len() as u64 {
                     c.writes += 1;
@@ -575,7 +728,7 @@ impl Clients {
                 c.since = now.as_millis();
                 self.feed(now, id, out);
             }
-            Method::Get => self.ask(id, request, ClientOp::Get(key), out),
+            Method::Get => self.ask(id, request, ClientOp::Stream(key), out),
             Method::Head => self.ask(id, request, ClientOp::Head(key), out),
             Method::Delete => self.ask(id, request, ClientOp::Delete(key), out),
             Method::List => match request.list.as_ref().map(s3::ListRequest::store) {
@@ -602,7 +755,7 @@ impl Clients {
         self.next_token += 1;
         self.tokens.insert(token, id);
         c.phase = Phase::Asked(request);
-        out.desires.push((token, op));
+        out.desires.push((token, op, c.by.take()));
     }
 
     /// Moves body bytes from `id`'s buffer; a whole body is checked and handed to the store.
@@ -610,6 +763,31 @@ impl Clients {
         let Some(c) = self.clients.get_mut(&id) else {
             return;
         };
+        if let Phase::Upload(request, token, got) = &mut c.phase {
+            let want = usize::try_from(request.length.saturating_sub(*got)).unwrap_or(usize::MAX);
+            let take = want.min(c.buf.len());
+            if take > 0 {
+                let bytes: Vec<u8> = c.buf.drain(..take).collect();
+                *got += take as u64;
+                c.since = now.as_millis();
+                out.asks.push((*token, ClientOp::PutBytes(bytes)));
+            }
+            if *got < request.length {
+                self.grant(id, out);
+                return;
+            }
+            // The body is all with the store: its answer is awaited, and the room is free.
+            let Phase::Upload(request, ..) = std::mem::replace(&mut c.phase, Phase::Writing) else {
+                return;
+            };
+            c.phase = Phase::Asked(request);
+            if c.room {
+                c.room = false;
+                self.rooms = self.rooms.saturating_sub(1);
+            }
+            self.wake(now, out);
+            return;
+        }
         let Phase::Body(request, body) = &mut c.phase else {
             return;
         };
@@ -617,6 +795,9 @@ impl Clients {
             .unwrap_or(usize::MAX)
             .saturating_sub(body.len());
         let take = want.min(c.buf.len());
+        if take > 0 {
+            c.since = now.as_millis();
+        }
         body.extend(c.buf.drain(..take));
         if (body.len() as u64) < request.length {
             self.grant(id, out);
@@ -673,6 +854,10 @@ impl Clients {
         let mut r = s3::error(status, code, message, false);
         r.close = true;
         if let Some(c) = self.clients.get_mut(&id) {
+            if let Phase::Upload(_, token, _) = c.phase {
+                self.tokens.remove(&token);
+                out.asks.push((token, ClientOp::PutAbort));
+            }
             if c.room {
                 c.room = false;
                 self.rooms = self.rooms.saturating_sub(1);
@@ -723,14 +908,32 @@ impl Clients {
         }
     }
 
-    /// Forgets `id`, giving back its room and its token.
-    fn forget(&mut self, id: ClientId) {
-        if let Some(c) = self.clients.remove(&id)
-            && c.room
-        {
+    /// Forgets `id`, giving back its room and its token; a stream of it with the store (a put
+    /// in pieces, a get in parts, or a get not yet answered) is let go.
+    fn forget(&mut self, id: ClientId, out: &mut Out) {
+        let Some(c) = self.clients.remove(&id) else {
+            return;
+        };
+        if c.room {
             self.rooms = self.rooms.saturating_sub(1);
         }
-        self.tokens.retain(|_, c| *c != id);
+        let tokens: Vec<u64> = self
+            .tokens
+            .iter()
+            .filter(|(_, owner)| **owner == id)
+            .map(|(t, _)| *t)
+            .collect();
+        for token in tokens {
+            self.tokens.remove(&token);
+            match &c.phase {
+                Phase::Upload(..) => out.asks.push((token, ClientOp::PutAbort)),
+                Phase::Streaming(..) => out.asks.push((token, ClientOp::GetAbort)),
+                Phase::Asked(r) if r.method == Method::Get => {
+                    out.asks.push((token, ClientOp::GetAbort));
+                }
+                _ => {}
+            }
+        }
     }
 }
 
@@ -754,8 +957,8 @@ fn deadline(c: &Client) -> Option<u64> {
         Phase::Idle => IDLE,
         Phase::Head => HEAD_TIME,
         Phase::Room(_) => ROOM_WAIT,
-        Phase::Body(..) => BODY_TIME,
-        Phase::Writing => WRITE_TIME,
+        Phase::Body(..) | Phase::Upload(..) => BODY_TIME,
+        Phase::Writing | Phase::Streaming(..) => WRITE_TIME,
         Phase::Asked(_) => return None,
     };
     Some(c.since.saturating_add(limit))
@@ -779,6 +982,14 @@ fn log(
     ];
     if let Some((_, ack)) = r.fields.iter().find(|(n, _)| *n == "x-bramble-ack") {
         fields.push(("ack", ack.clone()));
+    }
+    // A refusal says why in the line, as it says why to the client: its error's message.
+    if r.status >= 400
+        && let Ok(body) = core::str::from_utf8(&r.body)
+        && let Some((_, rest)) = body.split_once("<Message>")
+        && let Some((why, _)) = rest.split_once("</Message>")
+    {
+        fields.push(("why", why.to_owned()));
     }
     if r.close {
         fields.push(("close", "yes".to_owned()));

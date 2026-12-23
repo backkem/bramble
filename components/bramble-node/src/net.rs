@@ -44,12 +44,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 
+use bramble_access::hook::MeshId;
 use bramble_appnet::{
     Endpoint, Kind, Name, Net as NetRecord, Prefix, Reach, SUBNET_LEN, box_subnet,
 };
 use bramble_apps::{DESIRED_PREFIX, Deployment, TemplateId};
 use bramble_gossip::{Health, Time};
-use bramble_membership::{MeshId, NodeId};
+use bramble_keys::NodeId;
 use bramble_state::{Change, Entry};
 
 use crate::consumer::{Consumer, Note, Request};
@@ -161,6 +162,10 @@ pub(crate) struct Net {
     tunnels: Tunnels,
     /// This box's side of its site's front (decision 0030).
     fronts: Fronts,
+    /// The box goes out through its router's uplink (an HTTP edge device, or a meeting device):
+    /// it has a router before it is a member, as a box in no mesh that joins by a code meets at
+    /// its relay through it (decision 0090).
+    way_out: bool,
     /// The names this box's front holds, by app, as last told to the other consumers.
     lan_told: BTreeMap<String, String>,
 }
@@ -197,6 +202,7 @@ impl Net {
             tunnels: Tunnels::new(id, None, None, None),
             fronts: Fronts::new(id, None, None),
             lan_told: BTreeMap::new(),
+            way_out: false,
         }
     }
 
@@ -222,6 +228,13 @@ impl Net {
         site: Option<&str>,
     ) -> Net {
         self.fronts = Fronts::new(self.id, relay, site);
+        self
+    }
+
+    /// The same consumer, for a box that goes out through its router's uplink: it wants its
+    /// router before it is a member, without its segment's address and routes.
+    pub(crate) fn with_way_out(mut self, way_out: bool) -> Net {
+        self.way_out = way_out;
         self
     }
 
@@ -335,12 +348,12 @@ impl Net {
 
     /// This box's subnet, once it knows its mesh.
     pub(crate) fn subnet(&self) -> Option<Prefix> {
-        Some(box_subnet(self.mesh.as_ref()?, &self.id))
+        Some(box_subnet(self.mesh.as_ref()?.as_bytes(), &self.id))
     }
 
     /// The mesh's prefix, which every box's subnet lies in, once it knows its mesh.
     pub(crate) fn mesh_prefix(&self) -> Option<Prefix> {
-        Some(bramble_appnet::mesh_prefix(self.mesh.as_ref()?))
+        Some(bramble_appnet::mesh_prefix(self.mesh.as_ref()?.as_bytes()))
     }
 
     /// Whether the map names any HTTP endpoint of `app` at all, live or not: one placed by hand,
@@ -473,11 +486,12 @@ impl Net {
     }
 
     /// What the router should be now; `None` before this node can say. A box that keeps a
-    /// tunnel has a router before it is a member, without its segment's address and routes.
+    /// tunnel, or goes out through its router's uplink, has a router before it is a member,
+    /// without its segment's address and routes.
     fn plan(&self) -> Option<(RouterPlan, Vec<NodeId>)> {
         let transit = self.transit?;
         let Some(subnet) = self.subnet().filter(|_| self.member) else {
-            return self.tunnels.wants_router().then(|| {
+            return (self.tunnels.wants_router() || self.way_out).then(|| {
                 let plan = RouterPlan {
                     transit,
                     segment: None,
@@ -1234,7 +1248,7 @@ impl Consumer for Net {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bramble_membership::SecretKey;
+    use bramble_keys::SecretKey;
 
     fn id(n: u8) -> NodeId {
         SecretKey::from_bytes(&[n; 32]).node_id()
@@ -1281,7 +1295,7 @@ mod tests {
     /// The map's entries for `n`'s network and its endpoints of `app`.
     fn net_entry(n: u8) -> Entry {
         let owner = id(n);
-        let record = NetRecord::new(box_subnet(&mesh(), &owner), transit(n)).unwrap();
+        let record = NetRecord::new(box_subnet(mesh().as_bytes(), &owner), transit(n)).unwrap();
         entry(
             bramble_appnet::net_key(&owner),
             Some(record.encode()),
@@ -1291,7 +1305,7 @@ mod tests {
 
     fn ep_entry(n: u8, app: &str, replica: &str, host: u32) -> Entry {
         let owner = id(n);
-        let address = box_subnet(&mesh(), &owner).host(host).unwrap();
+        let address = box_subnet(mesh().as_bytes(), &owner).host(host).unwrap();
         let e = Endpoint::new(Kind::Http, address, 80, 1).unwrap();
         let key = bramble_appnet::endpoint_key(
             &owner,
@@ -1304,7 +1318,9 @@ mod tests {
     /// Box `n`'s reconciler endpoint of `app`, naming `template`, written in `incarnation`.
     fn managed_entry(n: u8, app: &str, template: TemplateId, incarnation: u64) -> Entry {
         let owner = id(n);
-        let address = box_subnet(&mesh(), &owner).host(0x1_0000).unwrap();
+        let address = box_subnet(mesh().as_bytes(), &owner)
+            .host(0x1_0000)
+            .unwrap();
         let e = Endpoint::new(Kind::Http, address, 80, incarnation)
             .unwrap()
             .with_template(*template.as_bytes());
@@ -1368,6 +1384,21 @@ mod tests {
     }
 
     #[test]
+    fn a_box_with_a_way_out_has_its_router_before_it_is_a_member() {
+        // A box in no mesh has no router to program, unless it goes out through its uplink: a
+        // box that joins by a code meets at its relay before it is a member (decision 0090).
+        let alone = Net::new(id(1), Some((transit(1), 64)));
+        assert_eq!(alone.plan(), None);
+        let out = Net::new(id(1), Some((transit(1), 64))).with_way_out(true);
+        let (plan, owners) = out.plan().expect("a router");
+        assert_eq!(plan.transit, (transit(1), 64));
+        assert_eq!(plan.segment, None);
+        assert!(plan.routes.is_empty() && plan.tunnel_routes.is_empty() && owners.is_empty());
+        // Without the link between boxes it cannot say.
+        assert_eq!(Net::new(id(1), None).with_way_out(true).plan(), None);
+    }
+
+    #[test]
     fn a_member_publishes_its_network_once() {
         let mut net = Net::new(id(1), Some((transit(1), 64)));
         assert!(
@@ -1415,7 +1446,7 @@ mod tests {
         let plan = programs(&out).pop().expect("programmed");
         assert_eq!(plan.routes.len(), 2);
         assert_eq!(lines(&out, "route-added").len(), 2);
-        let own = box_subnet(&mesh(), &id(1));
+        let own = box_subnet(mesh().as_bytes(), &id(1));
         assert_eq!(plan.segment, Some((own.host(1).unwrap(), 96)));
         assert_eq!(plan.transit, (transit(1), 64));
         for (dst, via) in &plan.routes {
@@ -1428,7 +1459,10 @@ mod tests {
         assert_eq!(net.next_deadline(), Some(t(1_500)));
         let out = net.tick(t(1_500));
         let plan = programs(&out).pop().expect("programmed after the gap");
-        assert_eq!(plan.routes, vec![(box_subnet(&mesh(), &id(2)), transit(2))]);
+        assert_eq!(
+            plan.routes,
+            vec![(box_subnet(mesh().as_bytes(), &id(2)), transit(2))]
+        );
         assert_eq!(lines(&out, "route-removed").len(), 1);
         // Suspect is not down: still routed. Up again: back.
         let out = net.hear(t(2_000), &Note::Health(id(3), Health::Up));
@@ -1589,7 +1623,7 @@ mod tests {
         let mut net = three();
         // Box 2 publishes an address in box 3's subnet.
         let owner = id(2);
-        let address = box_subnet(&mesh(), &id(3)).host(5).unwrap();
+        let address = box_subnet(mesh().as_bytes(), &id(3)).host(5).unwrap();
         let e = Endpoint::new(Kind::Http, address, 80, 1).unwrap();
         let key = bramble_appnet::endpoint_key(
             &owner,
@@ -1683,7 +1717,7 @@ mod tests {
     #[test]
     fn endpoint_commands_are_checked_before_they_are_written() {
         let mut net = three();
-        let subnet = box_subnet(&mesh(), &id(1));
+        let subnet = box_subnet(mesh().as_bytes(), &id(1));
         let inside = subnet.host(0x100).unwrap();
         let mut random = |_: &mut [u8]| {};
         let out = net.command(

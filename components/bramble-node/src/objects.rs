@@ -18,13 +18,14 @@
 //! | `Indexed` (the index write is durable in the map) | the map's [`Note::Written`], answering this consumer's [`Note::Write`] |
 //! | `PeerUp`, `PeerDown`, `Message`, `Tick` | the host, as for every consumer |
 //!
-//! **The object disk** is this consumer's own ([`ObjectDisk`]), handed over at boot. Keeps and
-//! drops are made during the call that produced them, before any request of that call is
-//! returned, so a keep is durable before anything that follows it, as the machine requires.
-//! Reads are answered at once: the bytes go back to the machine as `Loaded` in the same call.
-//! A keep that fails (a full disk) stops the node ([`Request::Fail`]): the machine has no input
-//! for it, and a confirmation sent after a keep that did not happen would make `Safe` a lie.
-//! A read that fails is taken as "not on disk" (the machine fetches the object elsewhere); a
+//! **The object disk** is this consumer's own ([`ObjectDisk`]), handed over at boot: files (a
+//! small object, or a chunk or a list of a larger one, decision 0072). Keeps and drops are made
+//! during the call that produced them, before any request of that call is returned, and every
+//! keep is answered to the machine in the same call: `Kept` once it is durable, `KeepFailed`
+//! if the disk did not take it (a full disk, or any fault). A keep that fails is no stop: the
+//! machine refuses that put (`507` to a client) or that copy for room, and says so (`refused
+//! hash=… why=…`, the disk's words); a put that reaches fewer than `copies` members for want of
+//! room is said to be short (`short key=… hash=… why=room`). A read that fails is taken as "not on disk" (the machine fetches the object elsewhere); a
 //! drop that fails is reported and otherwise ignored (the object is listed again at boot).
 //!
 //! **Who takes part.** A node that does not count itself a member refuses the owner's object
@@ -37,17 +38,33 @@
 //! for `safe`: its answer is then held until the machine reports the object `Safe` (any
 //! `Safe` of the same hash will do: safety is the bytes'), or until the wait is over, when it
 //! is answered "stored, not yet safe". Waits are this consumer's own deadlines.
+//!
+//! **Objects of more than one chunk** go as streams (decision 0072): a client's put of more than
+//! a chunk is begun with its size and hash ([`ClientOp::PutStart`]) and fed as its body arrives;
+//! a client's [`ClientOp::Stream`] is answered with the object's head, then a part at a time,
+//! each after the client asks for the next ([`ClientOp::GetMore`]). The owner's `object-get` of a
+//! large object takes every part at once and counts them. `object-make` of more than a chunk
+//! streams the bytes it makes.
+//!
+//! **The owner's put in pieces** (decision 0072, part B): `object-put-start <key> <size> <sha256
+//! hex> [<content type>]` begins a put of `size` bytes whose SHA-256 the owner states, and each
+//! `object-put-more <bytes>` gives its next bytes, as a client's put past a chunk is fed; once
+//! `size` bytes came the store answers as for `object-put`. It is how a console whose lines are
+//! short (the page's, decision 0071) puts an object of any size. One at a time on a node: another
+//! start while one is under way is refused. One that gets no bytes for [`OWNER_PUT_SILENCE`] is
+//! given up, its chunks dropped, as a silent client's is.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use bramble_facts::Facts;
 use bramble_gossip::Time;
-use bramble_membership::NodeId;
+use bramble_keys::NodeId;
 use bramble_state::Entry;
 use bramble_store::{
-    Config, ContentType, Event, Health, INDEX_PREFIX, IndexRecord, Input, List, Listed, Listing,
-    ObjectHash, Output, Reply, Store,
+    CHUNK, Config, ContentType, Event, Health, INDEX_PREFIX, IndexRecord, Input, List, Listed,
+    Listing, Named, ObjectHash, Output, Reply, Store,
 };
+use sha2::{Digest as _, Sha256};
 
 use crate::consumer::{Consumer, Note, Request};
 use crate::lines::event_line;
@@ -64,6 +81,10 @@ pub(crate) const PREFIX: &[u8] = b"store/";
 /// and the machine itself refuses more than 64 of those.
 const MAX_ASKED: usize = 1024;
 
+/// How long the owner's put in pieces waits for its next bytes before it is given up, in ms: a
+/// client's silence bound (decision 0072).
+pub(crate) const OWNER_PUT_SILENCE: u64 = 30_000;
+
 /// The object store as a consumer: the machine, its object disk, and what the owner asked.
 pub(crate) struct Objects<D> {
     store: Store,
@@ -79,14 +100,58 @@ pub(crate) struct Objects<D> {
     next: u64,
     /// Clients' puts stored and waiting for `safe`, by token.
     waiting: BTreeMap<u64, Waiter>,
+    /// The machine's request of each client request that is a stream (a put in pieces, a get
+    /// in parts), by token.
+    streams: BTreeMap<u64, u64>,
+    /// What the disk said when it last did not take a keep: the reason a refusal gives.
+    keep_error: Option<String>,
+    /// The owner's `object-make`s of more than a chunk under way, a MiB of work at a time.
+    making: Vec<Making>,
+    /// When the next MiB of work on them is due, in ms.
+    making_at: u64,
+    /// The owner's put in pieces under way, if one is.
+    owner_put: Option<OwnerPut>,
+}
+
+/// The owner's put in pieces (`object-put-start`): its request, the bytes still to come, and
+/// when its last bytes came, in ms.
+struct OwnerPut {
+    request: u64,
+    left: u64,
+    at: u64,
+}
+
+/// An `object-make` of more than a chunk, made across instants: first hashed, then put, a MiB
+/// at a time each millisecond, so that no one call does the work of a large object (no one
+/// instant has the fuel for it: decision 0072).
+struct Making {
+    key: Vec<u8>,
+    version: u32,
+    size: u32,
+    content_type: ContentType,
+    bytes: MadeBytes,
+    /// While hashing: the hash so far. Once put: `None`, and `request` the put's.
+    hash: Option<Sha256>,
+    request: u64,
 }
 
 /// A request of the owner's or a client's, as its reply will report it.
 struct Asked {
     word: &'static str,
     key: Vec<u8>,
-    size: u32,
+    size: u64,
     to: To,
+    /// A get answered in parts: its head, and what is done with the parts.
+    head: Option<Named>,
+    parts: Parts,
+}
+
+/// What a get answered in parts does with its parts.
+enum Parts {
+    /// Counts them (the owner's `object-get`).
+    Count(u64),
+    /// Hands each to the client as it comes (a client's [`ClientOp::Stream`]).
+    Forward,
 }
 
 /// Who asked: the owner on stdin (answered by a line) or a client of the store interface
@@ -108,7 +173,26 @@ pub(crate) enum ClientOp {
         content_type: ContentType,
         wait: Option<u64>,
     },
-    Get(Vec<u8>),
+    /// Get in parts: the head ([`Answer::Head`]), then each part ([`Answer::Part`]) after the
+    /// client asks for it, then [`Answer::End`] (or [`Answer::Cut`]).
+    Stream(Vec<u8>),
+    /// The next part of a get in parts.
+    GetMore,
+    /// The client of a get in parts went, or will not take its parts: the store lets it go.
+    GetAbort,
+    /// A put of `size` bytes whose SHA-256 is `hash`, its body to follow in pieces; answered
+    /// as a put once the last piece is in.
+    PutStart {
+        key: Vec<u8>,
+        size: u64,
+        hash: ObjectHash,
+        content_type: ContentType,
+        wait: Option<u64>,
+    },
+    /// The next piece of a put begun with [`ClientOp::PutStart`].
+    PutBytes(Vec<u8>),
+    /// The client of a put in pieces went: what it kept is let go.
+    PutAbort,
     /// What the index names under the key, without the bytes.
     Head(Vec<u8>),
     Delete(Vec<u8>),
@@ -119,7 +203,7 @@ pub(crate) enum ClientOp {
 /// A client's put that was stored and waits for `safe`.
 struct Waiter {
     hash: ObjectHash,
-    size: u32,
+    size: u64,
     /// When to stop waiting, in ms.
     until: u64,
 }
@@ -148,6 +232,11 @@ impl<D: ObjectDisk> Objects<D> {
                 asked: BTreeMap::new(),
                 next: 1,
                 waiting: BTreeMap::new(),
+                streams: BTreeMap::new(),
+                keep_error: None,
+                making: Vec::new(),
+                making_at: 0,
+                owner_put: None,
             },
             count,
         ))
@@ -161,12 +250,13 @@ impl<D: ObjectDisk> Objects<D> {
         while let Some(input) = inputs.pop_front() {
             for output in self.store.handle(at(now), input) {
                 match output {
-                    Output::Keep { hash, bytes } => {
-                        if let Err(e) = self.disk.keep(&hash, &bytes) {
-                            requests.push(Request::Fail(format!("object disk: keep {hash}: {e}")));
-                            return requests;
+                    Output::Keep { hash, bytes } => match self.disk.keep(&hash, &bytes) {
+                        Ok(()) => inputs.push_back(Input::Kept(hash)),
+                        Err(e) => {
+                            self.keep_error = Some(e.to_string());
+                            inputs.push_back(Input::KeepFailed(hash));
                         }
-                    }
+                    },
                     Output::Drop(hash) => {
                         if let Err(e) = self.disk.remove(&hash) {
                             requests.push(Request::Print(event_line(
@@ -194,11 +284,31 @@ impl<D: ObjectDisk> Objects<D> {
                     Output::Reply { request, reply } => {
                         requests.extend(self.reply(now, request, reply));
                     }
+                    Output::Part { request, bytes } => {
+                        let Some(asked) = self.asked.get_mut(&request) else {
+                            continue;
+                        };
+                        match (&mut asked.parts, asked.to) {
+                            (Parts::Count(n), _) => {
+                                *n = n.saturating_add(bytes.len() as u64);
+                                inputs.push_back(Input::GetMore { request });
+                            }
+                            (Parts::Forward, To::Client { token, .. }) => {
+                                requests.push(to_client(token, Answer::Part(bytes)));
+                            }
+                            (Parts::Forward, To::Owner) => {}
+                        }
+                    }
                     Output::Send { peer, bytes } => requests.push(Request::Send { peer, bytes }),
                     Output::Event(event) => {
-                        requests.push(Request::Print(event_text(&event)));
-                        if let Event::Safe { hash, .. } = event {
-                            requests.extend(self.safe(hash));
+                        requests.push(Request::Print(event_text(
+                            &event,
+                            self.keep_error.as_deref(),
+                        )));
+                        match event {
+                            Event::Safe { hash, .. } => requests.extend(self.safe(hash)),
+                            Event::Short { hash, .. } => requests.extend(self.short(hash)),
+                            _ => {}
                         }
                     }
                     other => requests.push(Request::Print(event_line(
@@ -213,12 +323,64 @@ impl<D: ObjectDisk> Objects<D> {
 
     /// What answers request `request`: a line for the owner; for a client, its answer (and the
     /// `stored` line, which every put prints), or nothing yet for a put that waits for `safe`.
+    /// A get answered in parts is kept until its end.
     fn reply(&mut self, now: Time, request: u64, reply: Reply) -> Vec<Request> {
-        let Some(asked) = self.asked.remove(&request) else {
+        let Some(mut asked) = self.asked.remove(&request) else {
             return vec![Request::Print(event_line(
                 "output",
                 &[("text", format!("a reply to no request: {reply:?}"))],
             ))];
+        };
+        // A get in parts: its head now, its parts as they come, its end later.
+        let reply = match reply {
+            Reply::Head(named) => {
+                let answer = match (&asked.parts, asked.to) {
+                    (Parts::Forward, To::Client { token, .. }) => Some(to_client(
+                        token,
+                        Answer::Head {
+                            hash: named.hash,
+                            size: named.size,
+                            content_type: named.content_type.clone(),
+                        },
+                    )),
+                    _ => None,
+                };
+                asked.head = Some(named);
+                self.asked.insert(request, asked);
+                return answer.into_iter().collect();
+            }
+            Reply::End | Reply::Cut => {
+                let end = matches!(reply, Reply::End);
+                let Some(named) = asked.head.take() else {
+                    return Vec::new();
+                };
+                match std::mem::replace(&mut asked.parts, Parts::Forward) {
+                    Parts::Count(n) => {
+                        let key = ("key", value_text(&asked.key));
+                        let command = ("command", asked.word.to_owned());
+                        let mut fields = vec![
+                            command,
+                            key,
+                            ("hash", named.hash.to_string()),
+                            ("size", n.to_string()),
+                            ("type", named.content_type.to_string()),
+                        ];
+                        if !end {
+                            fields.push(("cut", "yes".to_owned()));
+                        }
+                        return vec![Request::Print(event_line("reply", &fields))];
+                    }
+                    Parts::Forward => {
+                        if let To::Client { token, .. } = asked.to {
+                            self.streams.remove(&token);
+                            let answer = if end { Answer::End } else { Answer::Cut };
+                            return vec![to_client(token, answer)];
+                        }
+                        return Vec::new();
+                    }
+                }
+            }
+            other => other,
         };
         let stored = |hash: &ObjectHash| {
             Request::Print(event_line(
@@ -231,6 +393,7 @@ impl<D: ObjectDisk> Objects<D> {
             ))
         };
         if let To::Client { token, wait } = asked.to {
+            self.streams.remove(&token);
             let size = asked.size;
             let answer = match reply {
                 Reply::Stored(hash) => {
@@ -263,9 +426,11 @@ impl<D: ObjectDisk> Objects<D> {
                 Reply::Unavailable(hash) => Answer::Unavailable(hash),
                 Reply::Refused(e) => Answer::Refused(match e {
                     bramble_store::Error::Key => Refusal::Key,
-                    bramble_store::Error::TooLarge => Refusal::TooLarge,
                     bramble_store::Error::Index => Refusal::Index,
                     bramble_store::Error::List => Refusal::List,
+                    bramble_store::Error::Full => Refusal::Full,
+                    bramble_store::Error::Mismatch => Refusal::Mismatch,
+                    bramble_store::Error::Length => Refusal::Length,
                     _ => Refusal::Busy,
                 }),
                 _ => Answer::Refused(Refusal::Busy),
@@ -298,6 +463,25 @@ impl<D: ObjectDisk> Objects<D> {
             Reply::Refused(e) => event_line("reply", &[command, key, ("refused", e.to_string())]),
             other => event_line("reply", &[command, key, ("text", format!("{other:?}"))]),
         })]
+    }
+
+    /// Answers every client put that waits for `safe` on `hash`, which the machine reported
+    /// short of copies for room: stored, and short.
+    fn short(&mut self, hash: ObjectHash) -> Vec<Request> {
+        let tokens: Vec<u64> = self
+            .waiting
+            .iter()
+            .filter(|(_, w)| w.hash == hash)
+            .map(|(t, _)| *t)
+            .collect();
+        tokens
+            .into_iter()
+            .filter_map(|token| {
+                let w = self.waiting.remove(&token)?;
+                let (hash, size, ack) = (w.hash, w.size, Ack::Short);
+                Some(to_client(token, Answer::Stored { hash, size, ack }))
+            })
+            .collect()
     }
 
     /// Answers every client put that waits for `safe` on `hash`.
@@ -344,6 +528,32 @@ impl<D: ObjectDisk> Objects<D> {
     /// A client's request of the store interface, under the interface's `token`. Answered by
     /// one [`Request::Answer`] with that token, in this call or a later one.
     pub(crate) fn client(&mut self, now: Time, token: u64, op: ClientOp) -> Vec<Request> {
+        // The next step of a stream already begun.
+        let more = |request| match op {
+            ClientOp::GetMore => Some(Input::GetMore { request }),
+            ClientOp::PutBytes(ref bytes) => Some(Input::PutBytes {
+                request,
+                bytes: bytes.clone(),
+            }),
+            ClientOp::PutAbort => Some(Input::PutAbort { request }),
+            ClientOp::GetAbort => Some(Input::GetAbort { request }),
+            _ => None,
+        };
+        if let ClientOp::GetMore | ClientOp::GetAbort | ClientOp::PutBytes(_) | ClientOp::PutAbort =
+            op
+        {
+            let Some(&request) = self.streams.get(&token) else {
+                return Vec::new();
+            };
+            if matches!(op, ClientOp::PutAbort | ClientOp::GetAbort) {
+                self.streams.remove(&token);
+                self.asked.remove(&request);
+            }
+            return match more(request) {
+                Some(input) => self.run(now, input),
+                None => Vec::new(),
+            };
+        }
         let (word, key, what, wait) = match op {
             ClientOp::Put {
                 key,
@@ -351,7 +561,26 @@ impl<D: ObjectDisk> Objects<D> {
                 content_type,
                 wait,
             } => ("put", key, Ask::Put(bytes, content_type), wait),
-            ClientOp::Get(key) => ("get", key, Ask::Get, None),
+            ClientOp::PutStart {
+                key,
+                size,
+                hash,
+                content_type,
+                wait,
+            } => (
+                "put",
+                key,
+                Ask::PutStart {
+                    size,
+                    hash,
+                    content_type,
+                },
+                wait,
+            ),
+            ClientOp::Stream(key) => ("get", key, Ask::Stream, None),
+            ClientOp::GetMore | ClientOp::GetAbort | ClientOp::PutBytes(_) | ClientOp::PutAbort => {
+                return Vec::new();
+            }
             ClientOp::Head(key) => ("head", key, Ask::Stat, None),
             ClientOp::Delete(key) => ("delete", key, Ask::Delete, None),
             ClientOp::List(list) => ("list", list.prefix.clone(), Ask::List(list), None),
@@ -360,7 +589,7 @@ impl<D: ObjectDisk> Objects<D> {
     }
 
     /// An owner's or a client's request: refused while this node is not a member or too many
-    /// wait.
+    /// wait, and a put under `_images/` that is not an image under its name ([`image_refusal`]).
     fn ask(
         &mut self,
         now: Time,
@@ -374,7 +603,7 @@ impl<D: ObjectDisk> Objects<D> {
         } else if self.asked.len() >= MAX_ASKED {
             Some(("too many requests are waiting", Refusal::Busy))
         } else {
-            None
+            image_refusal(&key, &what).map(|why| (why, Refusal::Image))
         };
         if let Some((why, refusal)) = refused {
             if let To::Client { token, .. } = to {
@@ -391,9 +620,30 @@ impl<D: ObjectDisk> Objects<D> {
         }
         let request = self.next;
         self.next += 1;
+        let parts = match (&what, to) {
+            (Ask::Stream, _) | (_, To::Client { .. }) => Parts::Forward,
+            _ => Parts::Count(0),
+        };
+        if let (Ask::Stream | Ask::PutStart { .. }, To::Client { token, .. }) = (&what, to) {
+            self.streams.insert(token, request);
+        }
         let (input, size) = match what {
+            Ask::PutStart {
+                size,
+                hash,
+                content_type,
+            } => (
+                Input::PutStart {
+                    request,
+                    key: key.clone(),
+                    size,
+                    content_type,
+                    hash,
+                },
+                size,
+            ),
             Ask::Put(bytes, content_type) => {
-                let size = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
+                let size = bytes.len() as u64;
                 (
                     Input::Put {
                         request,
@@ -405,7 +655,7 @@ impl<D: ObjectDisk> Objects<D> {
                 )
             }
             Ask::List(list) => (Input::List { request, list }, 0),
-            Ask::Get => (
+            Ask::Get | Ask::Stream => (
                 Input::Get {
                     request,
                     key: key.clone(),
@@ -434,6 +684,8 @@ impl<D: ObjectDisk> Objects<D> {
                 key,
                 size,
                 to,
+                head: None,
+                parts,
             },
         );
         self.run(now, input)
@@ -531,6 +783,168 @@ impl<D: ObjectDisk> Objects<D> {
         event_line("reply", &line)
     }
 
+    /// The owner's `object-make`: one put of the bytes [`made`] gives, whole for an object of a
+    /// chunk at most; past that, begun with its size and hash and fed a piece at a time, so the
+    /// bytes are never all in memory (made twice: once for the hash, once for the put).
+    fn make(
+        &mut self,
+        now: Time,
+        key: Vec<u8>,
+        size: u32,
+        version: u32,
+        content_type: ContentType,
+    ) -> Vec<Request> {
+        if size <= CHUNK {
+            let what = Ask::Put(made(&key, version, size), content_type);
+            return self.ask(now, "object-make", key, what, To::Owner);
+        }
+        self.making_at = now.as_millis() + 1;
+        self.making.push(Making {
+            bytes: MadeBytes::new(&key, version, size),
+            key,
+            version,
+            size,
+            content_type,
+            hash: Some(Sha256::new()),
+            request: 0,
+        });
+        Vec::new()
+    }
+
+    /// A MiB of work on each `object-make` under way: hashing its bytes, or putting them.
+    fn make_more(&mut self, now: Time) -> Vec<Request> {
+        let mut requests = Vec::new();
+        if self.making.is_empty() || now.as_millis() < self.making_at {
+            return requests;
+        }
+        self.making_at = now.as_millis() + 1;
+        for mut job in std::mem::take(&mut self.making) {
+            let done = match job.hash.as_mut() {
+                Some(hash) => {
+                    hash.update(job.bytes.next(CHUNK as usize));
+                    if job.bytes.is_empty() {
+                        let hash = job.hash.take().map(Sha256::finalize).unwrap_or_default();
+                        let what = Ask::PutStart {
+                            size: u64::from(job.size),
+                            hash: ObjectHash::from_bytes(hash.into()),
+                            content_type: job.content_type.clone(),
+                        };
+                        job.request = self.next;
+                        job.bytes = MadeBytes::new(&job.key, job.version, job.size);
+                        let key = job.key.clone();
+                        requests.extend(self.ask(now, "object-make", key, what, To::Owner));
+                    }
+                    false
+                }
+                None => {
+                    // A put the store refused is answered already: nothing more is made.
+                    let mut sent = 0;
+                    while sent < CHUNK as usize
+                        && !job.bytes.is_empty()
+                        && self.asked.contains_key(&job.request)
+                    {
+                        let bytes = job.bytes.next(PIECE);
+                        sent += bytes.len();
+                        let input = Input::PutBytes {
+                            request: job.request,
+                            bytes,
+                        };
+                        requests.extend(self.run(now, input));
+                    }
+                    job.bytes.is_empty() || !self.asked.contains_key(&job.request)
+                }
+            };
+            if !done {
+                self.making.push(job);
+            }
+        }
+        requests
+    }
+
+    /// `object-put-start`: begins the owner's put in pieces, unless one is under way.
+    fn put_start(
+        &mut self,
+        now: Time,
+        key: Vec<u8>,
+        size: u64,
+        hash: ObjectHash,
+        content_type: ContentType,
+    ) -> Vec<Request> {
+        if let Some(p) = &self.owner_put
+            && self.asked.contains_key(&p.request)
+        {
+            return vec![owner_refused(
+                "object-put-start",
+                &key,
+                "a put in pieces is under way",
+            )];
+        }
+        let request = self.next;
+        let what = Ask::PutStart {
+            size,
+            hash,
+            content_type,
+        };
+        let requests = self.ask(now, "object-put", key, what, To::Owner);
+        self.owner_put = self.asked.contains_key(&request).then(|| OwnerPut {
+            request,
+            left: size,
+            at: now.as_millis(),
+        });
+        requests
+    }
+
+    /// `object-put-more`: the next bytes of the owner's put in pieces.
+    fn put_more(&mut self, now: Time, bytes: Vec<u8>) -> Vec<Request> {
+        let Some(mut p) = self
+            .owner_put
+            .take()
+            .filter(|p| self.asked.contains_key(&p.request))
+        else {
+            return vec![owner_refused(
+                "object-put-more",
+                b"",
+                "no put in pieces is under way",
+            )];
+        };
+        let n = bytes.len() as u64;
+        let request = p.request;
+        if n < p.left {
+            p.left -= n;
+            p.at = now.as_millis();
+            self.owner_put = Some(p);
+        }
+        self.run(now, Input::PutBytes { request, bytes })
+    }
+
+    /// Gives up the owner's put in pieces if it got no bytes for [`OWNER_PUT_SILENCE`].
+    fn put_silent(&mut self, now: Time) -> Vec<Request> {
+        let Some(p) = &self.owner_put else {
+            return Vec::new();
+        };
+        if !self.asked.contains_key(&p.request) {
+            self.owner_put = None;
+            return Vec::new();
+        }
+        if now.as_millis() < p.at.saturating_add(OWNER_PUT_SILENCE) {
+            return Vec::new();
+        }
+        let request = p.request;
+        self.owner_put = None;
+        let key = self
+            .asked
+            .remove(&request)
+            .map(|a| a.key)
+            .unwrap_or_default();
+        let mut requests = self.run(now, Input::PutAbort { request });
+        requests.push(owner_refused(
+            "object-put",
+            &key,
+            "no bytes for 30 s: given up",
+        ));
+        requests
+    }
+
     /// How many objects the disk holds, and their bytes.
     fn held(&mut self) -> String {
         match held_all(&mut self.disk) {
@@ -562,10 +976,52 @@ impl<D: ObjectDisk> Objects<D> {
 /// What the owner or a client asked of the store.
 enum Ask {
     Put(Vec<u8>, ContentType),
+    PutStart {
+        size: u64,
+        hash: ObjectHash,
+        content_type: ContentType,
+    },
     Get,
+    Stream,
     Delete,
     Stat,
     List(List),
+}
+
+/// Why a put under `_images/` is refused, if it is (decision 0072): there the node takes one
+/// kind of key, `_images/<hex>`, and only the bytes whose SHA-256 is `<hex>`, so that an image in
+/// the store is never wrong. Whole bytes are hashed; a put in parts must state the name as its
+/// hash, and its bytes are checked against that as every stated hash is. Every way a put comes
+/// (the store interface, `object-put`, `object-put-start`, `object-make`) passes here.
+fn image_refusal(key: &[u8], what: &Ask) -> Option<&'static str> {
+    let prefix = bramble_apps::IMAGES_SEGMENT.as_bytes();
+    if !(key.starts_with(prefix) && key.get(prefix.len()) == Some(&b'/')) {
+        return None;
+    }
+    let hash = match what {
+        Ask::Put(bytes, _) => ObjectHash::of(bytes),
+        Ask::PutStart { hash, .. } => *hash,
+        _ => return None,
+    };
+    match bramble_apps::ImageRef::from_key(key) {
+        None => Some("not an image's key: _images/<64 lower-case hex>"),
+        Some(image) if image.hex() != hash.to_string() => {
+            Some("not the bytes its key names: an image is the bytes whose SHA-256 its key is")
+        }
+        Some(_) => None,
+    }
+}
+
+/// The owner's command `word` on `key`, refused for `why`.
+fn owner_refused(word: &str, key: &[u8], why: &str) -> Request {
+    Request::Print(event_line(
+        "reply",
+        &[
+            ("command", word.to_owned()),
+            ("key", value_text(key)),
+            ("refused", why.to_owned()),
+        ],
+    ))
 }
 
 fn to_client(token: u64, answer: Answer) -> Request {
@@ -584,6 +1040,8 @@ impl<D: ObjectDisk> Consumer for Objects<D> {
     fn words(&self) -> &'static [&'static str] {
         &[
             "object-put",
+            "object-put-start",
+            "object-put-more",
             "object-make",
             "object-get",
             "object-delete",
@@ -611,11 +1069,14 @@ impl<D: ObjectDisk> Consumer for Objects<D> {
                 size,
                 version,
                 content_type,
-            }) => {
-                let bytes = made(&key, version, size);
-                let what = Ask::Put(bytes, content_type);
-                self.ask(now, "object-make", key, what, To::Owner)
-            }
+            }) => self.make(now, key, size, version, content_type),
+            Ok(Command::PutStart {
+                key,
+                size,
+                hash,
+                content_type,
+            }) => self.put_start(now, key, size, hash, content_type),
+            Ok(Command::PutMore(bytes)) => self.put_more(now, bytes),
             Ok(Command::Get(key)) => self.ask(now, "object-get", key, Ask::Get, To::Owner),
             Ok(Command::Delete(key)) => self.ask(now, "object-delete", key, Ask::Delete, To::Owner),
             Ok(Command::List(list)) => vec![Request::Print(self.list_all(list))],
@@ -672,19 +1133,27 @@ impl<D: ObjectDisk> Consumer for Objects<D> {
     }
 
     fn tick(&mut self, now: Time) -> Vec<Request> {
-        let mut requests = self.run(now, Input::Tick);
+        let mut requests = self.make_more(now);
+        requests.extend(self.run(now, Input::Tick));
         requests.extend(self.expire(now));
+        requests.extend(self.put_silent(now));
         requests
     }
 
     fn next_deadline(&self) -> Option<Time> {
         let store = self.store.next_deadline().map(|t| t.as_millis());
         let waits = self.waiting.values().map(|w| w.until).min();
-        match (store, waits) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        }
-        .map(Time::from_millis)
+        // Work on an `object-make` under way goes on each millisecond.
+        let making = (!self.making.is_empty()).then_some(self.making_at);
+        let owner_put = self
+            .owner_put
+            .as_ref()
+            .map(|p| p.at.saturating_add(OWNER_PUT_SILENCE));
+        [store, waits, making, owner_put]
+            .into_iter()
+            .flatten()
+            .min()
+            .map(Time::from_millis)
     }
 }
 
@@ -693,8 +1162,9 @@ fn at(now: Time) -> bramble_state::Time {
     bramble_state::Time::from_millis(now.as_millis())
 }
 
-/// An event of the machine as a line: `safe`, `replicated`, `dropped`, `unavailable`.
-fn event_text(event: &Event) -> String {
+/// An event of the machine as a line: `safe`, `replicated`, `dropped`, `unavailable`, `refused`
+/// (with what the disk last said when it did not take a keep), `short`.
+fn event_text(event: &Event, keep_error: Option<&str>) -> String {
     match event {
         Event::Safe { key, hash } => event_line(
             "safe",
@@ -703,6 +1173,21 @@ fn event_text(event: &Event) -> String {
         Event::Replicated(hash) => event_line("replicated", &[("hash", hash.to_string())]),
         Event::Dropped(hash) => event_line("dropped", &[("hash", hash.to_string())]),
         Event::Unavailable(hash) => event_line("unavailable", &[("hash", hash.to_string())]),
+        Event::Refused(hash) => event_line(
+            "refused",
+            &[
+                ("hash", hash.to_string()),
+                ("why", keep_error.unwrap_or("full").to_owned()),
+            ],
+        ),
+        Event::Short { key, hash } => event_line(
+            "short",
+            &[
+                ("key", value_text(key)),
+                ("hash", hash.to_string()),
+                ("why", "room".to_owned()),
+            ],
+        ),
         other => event_line("event", &[("text", format!("{other:?}"))]),
     }
 }
@@ -711,6 +1196,49 @@ fn event_text(event: &Event) -> String {
 /// the version (`u32`, big-endian) and the size (`u64`, big-endian); each next block is
 /// SHA-256 over the one before; the stream is cut at `size`. The same bytes as `bramble-sim`
 /// makes for a script's `PutObject`, so both simulators store objects with equal hashes.
+/// A piece of made bytes put at once.
+const PIECE: usize = 64 * 1024;
+
+/// [`made`]'s bytes, a piece at a time.
+struct MadeBytes {
+    block: [u8; 32],
+    /// How much of `block` was handed out.
+    at: usize,
+    left: u64,
+}
+
+impl MadeBytes {
+    fn new(key: &[u8], version: u32, size: u32) -> MadeBytes {
+        let size_bytes = u64::from(size).to_be_bytes();
+        MadeBytes {
+            block: *ObjectHash::of(&[key, &version.to_be_bytes(), &size_bytes].concat()).as_bytes(),
+            at: 0,
+            left: u64::from(size),
+        }
+    }
+
+    /// The next bytes, at most `most`; none at the end.
+    fn next(&mut self, most: usize) -> Vec<u8> {
+        let n = usize::try_from(self.left).map_or(most, |left| left.min(most));
+        let mut out = Vec::with_capacity(n);
+        while out.len() < n {
+            if self.at == self.block.len() {
+                self.block = *ObjectHash::of(&self.block).as_bytes();
+                self.at = 0;
+            }
+            let take = (self.block.len() - self.at).min(n - out.len());
+            out.extend_from_slice(self.block.get(self.at..self.at + take).unwrap_or_default());
+            self.at += take;
+        }
+        self.left -= n as u64;
+        out
+    }
+
+    fn is_empty(&self) -> bool {
+        self.left == 0
+    }
+}
+
 pub(crate) fn made(key: &[u8], version: u32, size: u32) -> Vec<u8> {
     let size_bytes = u64::from(size).to_be_bytes();
     let mut out = Vec::with_capacity(size as usize + 32);
@@ -724,13 +1252,17 @@ pub(crate) fn made(key: &[u8], version: u32, size: u32) -> Vec<u8> {
     out
 }
 
-/// The largest object `object-make` makes: the store's default cap, 1 MiB.
-const MAX_MAKE: u32 = 1 << 20;
-
 /// A command of the object store, as typed.
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Put(Vec<u8>, Vec<u8>, ContentType),
+    PutStart {
+        key: Vec<u8>,
+        size: u64,
+        hash: ObjectHash,
+        content_type: ContentType,
+    },
+    PutMore(Vec<u8>),
     Make {
         key: Vec<u8>,
         size: u32,
@@ -761,11 +1293,24 @@ fn parse(words: &[&str]) -> Result<Command, String> {
         ["object-put", k, v, rest @ ..] if rest.len() <= 1 => {
             Ok(Command::Put(key(k)?, value(v)?, kind(rest.first())?))
         }
+        ["object-put-start", k, size, hash, rest @ ..] if rest.len() <= 1 => {
+            let size = size
+                .parse::<u64>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| format!("{size}: a size of at least 1 byte"))?;
+            let hash = unhex32(hash).ok_or("the sha256: 64 lower-case hex digits")?;
+            Ok(Command::PutStart {
+                key: key(k)?,
+                size,
+                hash: ObjectHash::from_bytes(hash),
+                content_type: kind(rest.first())?,
+            })
+        }
+        ["object-put-more", v] => Ok(Command::PutMore(value(v)?)),
         ["object-make", k, size, version, rest @ ..] if rest.len() <= 1 => {
+            // Any size a `u32` holds (decision 0072): past a chunk it is streamed.
             let size = number(size)?;
-            if size > MAX_MAKE {
-                return Err(format!("object-make: at most {MAX_MAKE} bytes"));
-            }
             Ok(Command::Make {
                 key: key(k)?,
                 size,
@@ -797,9 +1342,29 @@ fn parse(words: &[&str]) -> Result<Command, String> {
     }
 }
 
+/// 64 lower-case hex digits as 32 bytes.
+fn unhex32(text: &str) -> Option<[u8; 32]> {
+    let digits = text.as_bytes();
+    if digits.len() != 64 {
+        return None;
+    }
+    let digit = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut out = [0u8; 32];
+    for (byte, [hi, lo]) in out.iter_mut().zip(digits.as_chunks::<2>().0) {
+        *byte = digit(*hi)? << 4 | digit(*lo)?;
+    }
+    Some(out)
+}
+
 fn usage(word: &str) -> &'static str {
     match word {
         "object-put" => "`object-put <key> <bytes> [<content type>]`",
+        "object-put-start" => "`object-put-start <key> <size> <sha256 hex> [<content type>]`",
+        "object-put-more" => "`object-put-more <bytes>`",
         "object-make" => "`object-make <key> <size> <version> [<content type>]`",
         "object-get" => "`object-get <key>`",
         "object-delete" => "`object-delete <key>`",
@@ -860,7 +1425,7 @@ mod tests {
             &["object-put", "a"][..],
             &["object-put", "a", "b", "text"],
             &["object-get", "%61"],
-            &["object-make", "a", "1048577", "1"],
+            &["object-make", "a", "4294967296", "1"],
             &["object-make", "a", "x", "1"],
             &["object-make", "a", "1", "1", "text/html", "x"],
             &["object-list", "a", "0"],

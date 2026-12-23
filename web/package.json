@@ -18,6 +18,8 @@
     "test:passkey": "node test/passkey.mjs",
     "test:meeting": "node test/meeting.mjs",
     "test:meeting-box": "node test/meeting-box.mjs",
+    "test:join": "node test/join.mjs",
+    "test:images": "node test/images.mjs",
     "test": "node test/box.mjs && node test/owner.mjs && node test/door.mjs && node test/home.mjs && node test/run.mjs && node test/terminal.mjs"
   },
   "devDependencies": {

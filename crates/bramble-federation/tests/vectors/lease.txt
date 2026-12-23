@@ -1,0 +1,7 @@
+bramble-lease 1 federation
+issuer=https://bramble.invalid/owner/0123456789abcdef
+subject=bramble-box:00112233445566778899aabbccddeeff
+organization=00000000-0000-4000-8000-000000000000
+rule=fdrl_01MadeUp
+account=svac_01MadeUp
+key=ERERERERERERERERERERERERERERERERERERERERERE

@@ -19,7 +19,7 @@
 
 use bramble_facts::Facts;
 use bramble_gossip::Time;
-use bramble_membership::NodeId;
+use bramble_keys::NodeId;
 use bramble_state::{
     Change, Config, Entry, Error, Event, Input, MAX_ENTRIES, Output, Replica, Reply, Version, Wall,
 };
@@ -80,7 +80,7 @@ impl State {
         Ok((state, requests))
     }
 
-    /// The members, as this node's grant set now resolves them.
+    /// The members, as the access core now counts them.
     fn members(&mut self, now: Time, members: Vec<NodeId>) -> Vec<Request> {
         let was = self.member;
         self.member = members.contains(&self.id);

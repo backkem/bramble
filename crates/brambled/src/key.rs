@@ -5,7 +5,9 @@
 //! never overwritten, since whoever held the old one would lose their mesh. On Unix it is
 //! created readable by its owner only (`0600`), as `ctl enter` asks of it; on Windows it takes
 //! its folder's access, and `ctl enter` does not check it (decision 0064). The key is never
-//! printed: only the file's name and the mesh's mark, which is no secret.
+//! printed: only the file's name and the mesh's mark, which is no secret. A folder the file is
+//! named in that does not exist yet is made first (on Unix readable by its owner only, `0700`),
+//! and said.
 
 use std::io::Write as _;
 use std::path::Path;
@@ -13,6 +15,23 @@ use std::path::Path;
 /// Makes a new owner key and writes its text to `file`, which must not exist.
 pub(crate) fn new(file: &Path) -> Result<(), String> {
     let shown = file.display();
+    if let Some(folder) = file
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty() && !p.exists())
+    {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        builder
+            .create(folder)
+            .map_err(|e| format!("making the folder {}: {e}", folder.display()))?;
+        println!("folder made {}", folder.display());
+    }
+
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| format!("the operating system's random bytes: {e}"))?;
     let secret = bramble_owner::OwnerSecret::from_bytes(&bytes);

@@ -1,6 +1,7 @@
-//! The relay's proof of work, as places solve it (decision 0067, stage b1): places meet through a
-//! relay that asks it for every Connect and Send; and a measure of one solution at 10 and 16
-//! bits, natively and (`--target wasm32-wasip2`) inside wasmtime.
+//! The relay's proof of work, as places solve it (decision 0067, stage b1), a slice an instant
+//! (decision 0090): places meet through a relay that asks it for every Connect and Send, at 10
+//! bits and at 20, no event of a place passing its slice; and a measure of one solution at 10
+//! and 16 bits, natively and (`--target wasm32-wasip2`) inside wasmtime.
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -44,6 +45,42 @@ fn places_meet_through_a_relay_that_asks_proof_of_work() {
             .map_or(0, |d| d.open_links().count());
         assert_eq!(links, 1, "place {p}: {:?}", sim.records[p].said());
     }
+}
+
+/// The relay asks 20 bits of every Connect and Listen: a solution takes about a million hashes,
+/// found a slice an instant. The places link, and no event of a place (an instant of the device)
+/// takes more than the slice, wherever each solution lies.
+#[test]
+fn no_instant_of_a_place_passes_its_slice_at_20_bits() {
+    let entry = |bits| PolicyEntry::new(Arc::new(PowScheme::new(bits).expect("in range")));
+    let mut sim = Sim::new(Policy {
+        connect: vec![entry(20)],
+        send: vec![entry(8)],
+        ..Policy::default()
+    });
+    sim.start([0x34; 32], 6);
+    sim.run_until(T0 + 7_000, |_| false);
+    sim.start([0x34; 32], 6);
+    sim.run_until(T0 + 300_000, |s| {
+        (0..2).all(|p| {
+            s.places[p]
+                .as_ref()
+                .and_then(Place::door)
+                .is_some_and(|d| d.open_links().count() == 1)
+        })
+    });
+    for p in 0..2 {
+        let links = sim.places[p]
+            .as_ref()
+            .and_then(Place::door)
+            .map_or(0, |d| d.open_links().count());
+        assert_eq!(links, 1, "place {p}: {:?}", sim.records[p].said());
+    }
+    assert!(
+        sim.most_hashes > 0 && sim.most_hashes <= crate::work::SLICE,
+        "{}",
+        sim.most_hashes
+    );
 }
 
 /// One solution's time at 10 and 16 bits, over 64 request proofs each: the mean and the most.

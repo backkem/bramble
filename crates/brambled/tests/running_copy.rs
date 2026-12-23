@@ -13,7 +13,7 @@ mod common;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use common::{BOOT, Host, STEP, booted_id, field, fresh};
+use common::{BOOT, Host, STEP, booted_id, enter, field, fresh};
 
 /// Copies `from` into `to` one file at a time, `between` running after each file: a copy that
 /// a running box keeps writing under. A file gone by the time it is copied is skipped.
@@ -71,8 +71,7 @@ fn a_copy_taken_while_the_box_writes_recovers_a_state_it_had() {
     let mut b = Host::start(1, &dir, 0, &[], &[]);
     b.expect(BOOT, "host ready", |l| l.starts_with("host ready"));
     let id = booted_id(&mut b);
-    b.send("claim");
-    b.expect(STEP, "claimed", |l| l.starts_with("reply command=claim"));
+    enter(&mut b, &id);
     for i in 0..100 {
         b.send(&format!("put early/{i:03} value-{i}"));
     }

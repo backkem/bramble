@@ -4,7 +4,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt;
 
-use bramble_membership::NodeId;
+use bramble_keys::NodeId;
 use bramble_state::Change;
 
 use crate::{Invalid, Template, TemplateId};
@@ -118,7 +118,7 @@ pub enum Input {
     /// Nothing happened but time passed. Call with this at
     /// [`Reconciler::next_deadline`](crate::Reconciler::next_deadline).
     Tick,
-    /// The members of the mesh now, as this node's grant set resolves them. Replaces the set
+    /// The members of the mesh now, as this node's access core counts them. Replaces the set
     /// given before. A node takes part only while it is among them.
     Members(Vec<NodeId>),
     /// The members in reserve: those whose node facts state a label, low power or ephemeral (a
@@ -129,6 +129,12 @@ pub enum Input {
     /// that state one. Placement spreads an app's replicas over the sites (the crate docs say
     /// how); a member not listed is at the site of no label. Replaces the sites given before.
     Sites(Vec<(NodeId, Vec<u8>)>),
+    /// The members that state in their node facts that they run images by reference (decision
+    /// 0070): an app whose image is an [`ImageRef`](crate::ImageRef) is placed only on them,
+    /// apps by catalog name on every member as before. A hint for placement, not a promise: a
+    /// member that states it and cannot run the image fails as any replica does, and the others
+    /// stand in. Replaces the set given before; none until given.
+    RunsImages(Vec<NodeId>),
     /// A member's health changed. A member starts `down` when this node learns of it.
     Health {
         /// The member.
@@ -259,6 +265,15 @@ pub enum Event {
     StepBack {
         /// The app.
         app: String,
+    },
+    /// No member states that it runs images by reference, so `app`, whose image is a reference,
+    /// is placed nowhere (decision 0070). Said once, until a member that runs images is there or
+    /// the app changes.
+    Unplaced {
+        /// The app.
+        app: String,
+        /// Its template.
+        template: TemplateId,
     },
     /// Desired state in the map is not in the subset, so the app is not run. Every node reads
     /// the same text the same way and says the same.

@@ -59,7 +59,7 @@ for n in 1 2 3; do wait_for '^host ready' "box$n.log" 240; done
 # A release's box checks its components against the manifest it was built with.
 case $manifest in
     unchecked) ;;
-    *) grep -q "^host ready .* manifest=$manifest\$" box1.log || fail "box 1 did not check its components' manifest $manifest" ;;
+    *) grep -q -E "^host ready .* manifest=$manifest( |\$)" box1.log || fail "box 1 did not check its components' manifest $manifest" ;;
 esac
 
 for n in 1 2 3; do

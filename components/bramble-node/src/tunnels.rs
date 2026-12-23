@@ -48,7 +48,7 @@ use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 
 use bramble_appnet::{Outer, Reach};
 use bramble_gossip::Time;
-use bramble_membership::NodeId;
+use bramble_keys::NodeId;
 
 use crate::config::Contact;
 use crate::consumer::Request;

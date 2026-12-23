@@ -159,7 +159,7 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
 
-  # The pre-release, with every archive and its checksum. Tags only.
+  # The pre-release, with every archive and their checksums. Tags only.
   release:
     needs: [components, build, attest]
     if: startsWith(github.ref, 'refs/tags/v')

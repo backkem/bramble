@@ -388,3 +388,62 @@ fn a_held_text_is_read_back_and_nothing_else_is() {
     assert!(bramble_meeting::decode_held(&text["bramble-held/1\n".len()..]).is_err());
     assert_eq!(bramble_meeting::encode_held(&[[7u8; 32], [0u8; 32]]), None);
 }
+
+/// A place whose every listen and request is refused (a relay that will not have it, a clock that
+/// is off) opens at most six doorbell listens in any minute, every meeting of it together.
+#[test]
+fn a_place_refused_for_good_opens_at_most_six_listens_a_minute() {
+    let mut place = Place::new(Config {
+        relay: super::common::RELAY.into(),
+        name: [1, 2, 3, 4],
+        random: [7; 32],
+    });
+    let mut now = T0;
+    let mut opened: Vec<Millis> = Vec::new();
+    let mut queue = place.handle(now, Event::Expand(ROOT));
+    let end = T0 + 300_000;
+    let mut rounds = 0u32;
+    while now < end {
+        rounds += 1;
+        assert!(rounds < 200_000, "the place never settles");
+        if queue.is_empty() {
+            now = place.deadline().unwrap_or(now + 1_000).max(now + 1);
+            queue = place.handle(now, Event::Tick);
+            continue;
+        }
+        for a in std::mem::take(&mut queue) {
+            match a {
+                Action::OpenSocket { socket, url, .. } => {
+                    if url.ends_with("/listen") {
+                        opened.push(now);
+                    }
+                    queue.extend(place.handle(
+                        now,
+                        Event::SocketClosed {
+                            socket,
+                            code: None,
+                            status: Some(401),
+                        },
+                    ));
+                }
+                Action::Request(r) => queue.extend(place.handle(
+                    now,
+                    Event::Answered {
+                        call: r.call,
+                        answer: None,
+                    },
+                )),
+                _ => {}
+            }
+        }
+    }
+    assert!(opened.len() > 6, "it kept trying: {} listens", opened.len());
+    for (i, t) in opened.iter().enumerate() {
+        let in_minute = opened[i..].iter().take_while(|u| **u < t + 60_000).count();
+        assert!(
+            in_minute <= 6,
+            "{in_minute} listens in the minute from {}",
+            t - T0
+        );
+    }
+}

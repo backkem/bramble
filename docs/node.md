@@ -8,9 +8,9 @@ A set of WebAssembly components on WASI 0.3, the same bytes on every host, alway
 
 | Layer | Job | Possible source |
 |---|---|---|
-| Identity | Per-node key generated at first boot; signed member list | *Built:* an Ed25519 key per node and a set of signed grants (`bramble-membership`); a mesh rooted in an owner key, which admits boxes by admissions, or founded by a first box that is claimed; any member may invite another box (`bramble-owner` carries the owner's secret) |
-| Links | Discovery, mutually authenticated links | *Built:* [karyon](https://github.com/karyontech/karyon)'s `karyon_p2p` over TCP, whose transport proves each end's node id; not encrypted yet; boxes on one LAN find each other and an unclaimed box by mDNS (`bramble-mdns`). *Intent:* encryption |
-| Gossip | Membership, health, desired state | *Built:* `bramble-gossip` (grants and health) and `bramble-state` (a replicated map for desired state), sans-IO state machines |
+| Identity | Per-node key generated at first boot; signed member list | *Built:* an Ed25519 key per node and a set of signed records (`bramble-access`, the access core); a mesh rooted in an owner key, which admits boxes by admissions; any member may invite another box; the owner, or the box that admitted or invited one, takes a box out, and a box takes itself out for good (`bramble-owner` carries the owner's secret) |
+| Links | Discovery, mutually authenticated links | *Built:* [karyon](https://github.com/karyontech/karyon)'s `karyon_p2p` over TCP, whose transport proves each end's node id; not encrypted yet; boxes on one LAN find each other and a box in no mesh by mDNS (`bramble-mdns`). *Intent:* encryption |
+| Gossip | Membership, health, desired state | *Built:* `bramble-gossip` (records and health) and `bramble-state` (a replicated map for desired state), sans-IO state machines |
 | Store | Independent disks, replicated objects, S3 API | *Built:* `bramble-store` and an S3-shaped HTTP interface, written to through it only with the owner's key or an app's key for its own bucket, and read by anyone on the LAN (the key guards that interface only: the [README](../README.md#what-is-not-there-yet) says who can still write); see [storage.md](storage.md) |
 | Host | Wasmtime, one virtual network per app | wasmnet. *Built:* an app network with a segment and a subnet per box, which every app on the box shares, and a router per box |
 | Reconciler | Runs whatever desired state assigns to this node | *Built:* `bramble-apps` and the node's app host, which runs each replica as a device of its own |
@@ -19,7 +19,7 @@ A set of WebAssembly components on WASI 0.3, the same bytes on every host, alway
 ## Node to node
 
 - **Same LAN:** mDNS finds peers, links connect them, the member list says which keys to accept. *Built:* all three, on the simulated network and between processes on one machine: a new box hears the mesh and joins with an invite and no address.
-- **First node:** advertises as unclaimed; the first browser to reach it claims it. *Built:* the `claim` command on the node; and a mesh rooted in the owner's key instead, which a box enters with an admission the owner's tool signs (`brambled ctl <dir> enter <key file>`, or the playground for its own boxes); a browser that brings in a real box is intent.
+- **First node:** advertises that it is in no mesh; the first browser to reach it brings it in. *Built:* every mesh is rooted in the owner's key, not in a first box: a box enters with an admission the owner's tool signs (`brambled ctl <dir> enter <key file>`, or the playground for its own boxes); a browser that brings in a real box is intent.
 - **Later nodes:** "add a node" in the dashboard produces an install one-liner or image carrying the mesh public key and a one-time join token. The box boots and joins without a ceremony. *Built:* the token (an invite from any member, presented to any member it can reach), and the owner's admission, which needs no member; the dashboard and the installer are intent.
 - **Across sites:** *Built:* boxes at two places behind home routers reach each other over tunnels between those routers, directly where one side is reachable and otherwise through a member both can reach. NAT traversal through a signalling server later.
 

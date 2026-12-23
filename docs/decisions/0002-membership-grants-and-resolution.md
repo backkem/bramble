@@ -2,6 +2,8 @@
 
 Status: accepted for rung 1 (`bramble-membership`); the reused-token rule amended 2026-11-21
 (below). Rung 4 (removal) builds on it.
+The crate is gone since decision 0081's slice 5: its rules are the access core's
+(`spec/records.md`).
 
 ## Context
 

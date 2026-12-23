@@ -1,0 +1,22 @@
+// node-bramble-localhost = wasmnet's netstack + our bramble-localhost: a device's own names
+// (decision 0085), the device a host's loopback port leads to.
+//
+// The netstack is instantiated once and takes its address and MAC from the device's config
+// (`ipv4`, `mac`). Its `wasi:sockets` export serves the one listener and the connections to the
+// pages. Every other import (clocks, wasi:config, the netstack's wasmnet:link wire and log,
+// through which the component journals its events) is forwarded to the host with `...`. The device
+// exports the netstack's device side and the component's `wasi:cli/run`, renamed
+// `app-bramble-localhost`.
+package bramble:node-bramble-localhost;
+
+let net = new wasmnet:netstack { ... };
+
+let names = new bramble:localhost {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    ...
+};
+
+export net["wasmnet:link/device@0.1.0"];
+export net["wasmnet:link/lifecycle@0.1.0"];
+export net["wasmnet:link/counters@0.1.0"];
+export names["wasi:cli/run@0.3.0"] as "app-bramble-localhost";

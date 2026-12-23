@@ -8,8 +8,11 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-# The owner secret and key, the rooted seed and admissions (decision 0059).
-bramble-membership.workspace = true
+# The owner secret and key.
+bramble-keys.workspace = true
+# The seed, the owner's membership grant and the admission text, by the access core's makers
+# (decision 0081): the bytes of every mesh the owner roots are the core's.
+bramble-access.workspace = true
 # SHA-256 for the text's check, the mesh nonce, and HMAC under HKDF.
 sha2.workspace = true
 

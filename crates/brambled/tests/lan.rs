@@ -1,12 +1,13 @@
 //! Found on the LAN (decision 0054): three `brambled` processes on this machine, none given
 //! another's address. Their hosts find each other by the hello on a multicast group on the
-//! loopback interface, and their nodes find each other by mDNS over the tunnels. One box claims a
-//! mesh, one stays unclaimed; a new box hears both, the claimed one with its mesh, dials neither,
+//! loopback interface, and their nodes find each other by mDNS over the tunnels. One box is entered
+//! by the owner's admission, one stays in no mesh (`unclaimed`, in mDNS's word); a new box hears
+//! both, the first with its mesh, dials neither,
 //! and then joins the mesh with an invite and nothing else.
 
 mod common;
 
-use common::{BOOT, Host, STEP, booted_id, field, free_port, fresh};
+use common::{BOOT, Host, STEP, booted_id, enter, field, free_port, fresh};
 
 /// Starts box `n` with the hello on `port` (a port of this check's own, so that checks that run
 /// at once do not meet) and no peer.
@@ -20,20 +21,18 @@ fn a_new_box_finds_an_unclaimed_box_and_a_mesh_and_joins_it() {
     let dir = fresh("lan");
     let port = free_port();
 
-    let mut claimed = start(1, &dir.join("one"), port);
+    let mut founder = start(1, &dir.join("one"), port);
     let mut unclaimed = start(2, &dir.join("two"), port);
-    for b in [&mut claimed, &mut unclaimed] {
+    for b in [&mut founder, &mut unclaimed] {
         let ready = b.expect(BOOT, "host ready", |l| l.starts_with("host ready"));
         assert!(
             field(&ready, "hello") == Some(&format!("127.0.0.1:{port}")),
             "{ready}"
         );
     }
-    let one = booted_id(&mut claimed);
+    let one = booted_id(&mut founder);
     let two = booted_id(&mut unclaimed);
-    claimed.send("claim");
-    let reply = claimed.expect(STEP, "claimed", |l| l.starts_with("reply command=claim"));
-    let mesh = field(&reply, "mesh").expect("mesh=").to_owned();
+    let mesh = enter(&mut founder, &one);
 
     // The new box: its host hears the two others' hellos, its node hears the two boxes.
     let mut new = start(3, &dir.join("three"), port);
@@ -49,13 +48,13 @@ fn a_new_box_finds_an_unclaimed_box_and_a_mesh_and_joins_it() {
         }
     };
     let found_mesh = new.expect(STEP, "the mesh heard", heard(&one, &mesh));
-    assert_eq!(field(&found_mesh, "address"), Some("10.0.0.1:7000"));
+    assert_eq!(field(&found_mesh, "address"), Some("203.0.113.1:7000"));
     let found_unclaimed = new.expect(STEP, "the unclaimed box heard", heard(&two, "unclaimed"));
     eprintln!(
         "the new box heard both boxes {} ms after its host was ready",
         ready.elapsed().as_millis()
     );
-    assert_eq!(field(&found_unclaimed, "address"), Some("10.0.0.2:7000"));
+    assert_eq!(field(&found_unclaimed, "address"), Some("203.0.113.2:7000"));
     let peers = new
         .seen
         .iter()
@@ -70,9 +69,9 @@ fn a_new_box_finds_an_unclaimed_box_and_a_mesh_and_joins_it() {
     );
 
     // The owner carries an invite, and nothing else.
-    let from = claimed.mark();
-    claimed.send("invite");
-    let invite = claimed.expect_after(from, STEP, "an invite", |l| {
+    let from = founder.mark();
+    founder.send("invite");
+    let invite = founder.expect_after(from, STEP, "an invite", |l| {
         l.starts_with("reply command=invite") && field(l, "invite").is_some()
     });
     let invite = field(&invite, "invite").expect("invite=").to_owned();
@@ -84,7 +83,7 @@ fn a_new_box_finds_an_unclaimed_box_and_a_mesh_and_joins_it() {
         "it joined {} ms after its join",
         asked.elapsed().as_millis()
     );
-    claimed.expect(STEP, "the new member", |l| {
+    founder.expect(STEP, "the new member", |l| {
         l.starts_with("member-added ") && field(l, "node") == Some(three.as_str())
     });
 
@@ -96,7 +95,7 @@ fn a_new_box_finds_an_unclaimed_box_and_a_mesh_and_joins_it() {
         "the unclaimed box linked:\n{}",
         unclaimed.tail()
     );
-    for b in [&mut claimed, &mut unclaimed, &mut new] {
+    for b in [&mut founder, &mut unclaimed, &mut new] {
         assert!(b.stop(STEP), "{} stops when told", b.name);
     }
 }
@@ -130,7 +129,7 @@ fn cpu_ms(pid: u32) -> f64 {
     }) * 1000.0
 }
 
-/// Two boxes, one claimed and the other joined, then at rest for a minute: each process's CPU
+/// Two boxes, one entered by the owner's admission and the other joined, then at rest for a minute: each process's CPU
 /// time and the host's counts, printed. `found`: by the hello and mDNS; otherwise each given the
 /// other (`--peer`, `--dial`), with the hello and discovery off, as decision 0053's boxes.
 fn at_rest(found: bool) {
@@ -151,7 +150,7 @@ fn at_rest(found: bool) {
                 "--discovery".into(),
                 "off".into(),
                 "--dial".into(),
-                format!("10.0.0.{other}:7000"),
+                format!("203.0.113.{other}:7000"),
             ]
         };
         let peers: Vec<u16> = if found { vec![] } else { vec![ports[1 - i]] };
@@ -164,10 +163,9 @@ fn at_rest(found: bool) {
     for h in [&mut a, &mut b] {
         h.expect(BOOT, "host ready", |l| l.starts_with("host ready"));
     }
-    booted_id(&mut a);
+    let id = booted_id(&mut a);
     booted_id(&mut b);
-    a.send("claim");
-    a.expect(STEP, "claimed", |l| l.starts_with("reply command=claim"));
+    enter(&mut a, &id);
     a.send("invite");
     let invite = a.expect(STEP, "an invite", |l| {
         l.starts_with("reply command=invite") && field(l, "invite").is_some()
@@ -225,4 +223,22 @@ fn at_rest(found: bool) {
 fn measure_at_rest() {
     at_rest(true);
     at_rest(false);
+}
+
+/// Decision 0089: the boxes' LAN moved out of a home's ranges; an old `--dial` is refused naming the
+/// new form, and nothing starts.
+#[test]
+fn a_dial_of_the_old_lan_is_refused_naming_the_new() {
+    let dir = fresh("dial-old").join("box");
+    let mut b = Host::start(1, &dir, 0, &[], &["--dial", "10.0.0.2:7000"]);
+    assert_eq!(b.exited(BOOT), Some(1), "{}", b.tail());
+    assert!(
+        b.seen
+            .iter()
+            .any(|l| l.starts_with("stderr brambled: --dial 10.0.0.2:7000")
+                && l.contains("--dial 203.0.113.2:7000")),
+        "{}",
+        b.tail()
+    );
+    assert!(!dir.join("state").exists(), "nothing made");
 }

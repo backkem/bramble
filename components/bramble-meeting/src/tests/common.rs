@@ -101,6 +101,17 @@ impl Record {
             .collect()
     }
 
+    /// The lines of its join room.
+    pub(crate) fn join(&self) -> Vec<String> {
+        self.actions
+            .iter()
+            .filter_map(|(_, a)| match a {
+                Action::JoinSaid(s) => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Its words.
     pub(crate) fn said(&self) -> Vec<String> {
         self.actions
@@ -125,6 +136,10 @@ pub(crate) struct Sim {
     peers: BTreeMap<(usize, u64), Peer>,
     queue: BTreeMap<(Millis, u64), (usize, Event)>,
     seq: u64,
+    /// The most hashes of proofs of work one event of a place took (`crate::work`).
+    pub(crate) most_hashes: u64,
+    /// Peers never reach each other (two places the relay joins and no path between them).
+    pub(crate) unreachable: bool,
 }
 
 impl Sim {
@@ -155,6 +170,8 @@ impl Sim {
             peers: BTreeMap::new(),
             queue: BTreeMap::new(),
             seq: 0,
+            most_hashes: 0,
+            unreachable: false,
         }
     }
 
@@ -173,6 +190,22 @@ impl Sim {
         self.records.push(Record::default());
         self.deliver(p, Event::Contact(format!("contact-{p}")));
         self.deliver(p, Event::Expand(root));
+        p
+    }
+
+    /// A place started now with no key (a phone that joins by a code): nothing until it is asked
+    /// a join room.
+    pub(crate) fn start_bare(&mut self, seed: u8) -> usize {
+        let p = self.places.len();
+        let mut random = [seed; 32];
+        random[0] = u8::try_from(p).unwrap_or(0);
+        let config = Config {
+            relay: RELAY.into(),
+            name: [seed, 0x51, 0x7e, u8::try_from(p).unwrap_or(0)],
+            random,
+        };
+        self.places.push(Some(Place::new(config)));
+        self.records.push(Record::default());
         p
     }
 
@@ -209,7 +242,9 @@ impl Sim {
         let Some(place) = self.places.get_mut(p).and_then(Option::as_mut) else {
             return;
         };
+        let before = crate::work::SPENT.get();
         let actions = place.handle(self.now, e);
+        self.most_hashes = self.most_hashes.max(crate::work::SPENT.get() - before);
         for a in actions {
             self.records[p].actions.push((self.now, a.clone()));
             self.act(p, a);
@@ -387,6 +422,9 @@ impl Sim {
     /// Two fake peer connections that each have a local description and name the other as
     /// remote open their three channels, as negotiated channels do.
     fn try_link(&mut self, p: usize, peer: u64) {
+        if self.unreachable {
+            return;
+        }
         let Some(mine) = self.peers.get(&(p, peer)) else {
             return;
         };

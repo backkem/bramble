@@ -10,18 +10,21 @@
 import { hasJspi, JSPI_MISSING } from './codelib-web/dist/jspi.js';
 import { runInWorker, type WorkerRun } from './codelib-web/dist/worker/index.js';
 import type { ComponentSource } from './network.js';
+import type { Translated } from './supply.js';
+import type { TranslateAnswer } from './translator.js';
 import { Drawer, type Machine, type Source, type TerminalSource } from './drawer.js';
 import { Screen } from './term.js';
 import { STEP_MS, type Action, type Applied, type Done, type Frame, type FrameBytes, type FromRun, type Init, type Line, type Memory, type Said, type ToRun, type Trip } from './protocol.js';
-import { Reader, T, type View, type Visit } from './reader.js';
+import { Reader, T, olderWords, type View, type Visit } from './reader.js';
 import { Room } from './room.js';
 import { Shelf, clearShelf, drawBranding } from './shelf.js';
 import { EDGE_IMAGE, MEETING_IMAGE, NOTE_MAX, TERMINAL, WORLD, lanName, laptop, linked, setGround } from './world.js';
 import type { Injected } from './edge.js';
 import type { TabsInit, TabsLink } from './tabs.js';
 import type { Login } from './passkey.js';
-import { Owner } from './owner.js';
+import { Owner, admissionComponent, useAdmission } from './owner.js';
 import { Expand } from './expand.js';
+import { type QrEncode, qrComponent } from './qr.js';
 import { MeetingMark, heldText, replicationWords, starvedWords, type MeetingDoor } from './mark.js';
 import { takeItHome } from './home.js';
 
@@ -33,6 +36,13 @@ interface Assets {
   onDemand?: Record<string, AssetComponent>;
   /** What the machine room's Components list (scripts/build.mjs); absent from an older build. */
   machine?: Machine;
+  /**
+   * The admission component (decision 0081, "The page"): instantiated on this thread beside the
+   * owner key, never handed to the run.
+   */
+  admission: AssetComponent;
+  /** A join code's QR code (decision 0090): likewise on this thread; absent from an older build. */
+  qr?: AssetComponent;
 }
 type Loaded = {
   simulator: WebAssembly.Module;
@@ -78,6 +88,8 @@ const MEETING = document.querySelector<HTMLMetaElement>('meta[name="bramble-meet
 let peers: import('./peers.js').Peers | null = null;
 let login: Login | null = null;
 let expand: Expand | null = null;
+/** The QR encoder, once its component is ready. */
+let qrEncode: QrEncode | null = null;
 /**
  * The tab's owner key (decision 0064), from the moment it loads: random by default, then
  * imported or a passkey's. Its secret is never in `window.bramble`, the run, the DOM or storage.
@@ -101,9 +113,10 @@ function setState(state: string): void {
 async function load(): Promise<Loaded> {
   const assets = (await (await fetch('assets.json')).json()) as Assets;
   const cores = new Map<string, { bytes: number; module?: Promise<WebAssembly.Module> }>();
-  for (const c of Object.values(assets.components)) for (const f of c.coreModules) cores.set(f.path, { bytes: f.bytes });
+  const atStart = [...Object.values(assets.components), assets.admission, ...(assets.qr ? [assets.qr] : [])];
+  for (const c of atStart) for (const f of c.coreModules) cores.set(f.path, { bytes: f.bytes });
   const startCores = new Set(cores.keys());
-  const glue = Object.values(assets.components).reduce((n, c) => n + c.moduleBytes, 0);
+  const glue = atStart.reduce((n, c) => n + c.moduleBytes, 0);
   const bytes = assets.simulator.bytes + glue + [...cores.values()].reduce((n, c) => n + c.bytes, 0);
   const simulator = WebAssembly.compileStreaming(fetch(assets.simulator.file));
   const compile = (path: string) => {
@@ -115,6 +128,21 @@ async function load(): Promise<Loaded> {
     });
     return core.module;
   };
+  // The owner key's admission component first: the tab's key needs it before its run starts.
+  useAdmission(
+    Promise.all(assets.admission.coreModules.map(async (f) => [f.file, await compile(f.path)] as const)).then((compiled) =>
+      admissionComponent(new URL(assets.admission.module, document.baseURI).href, Object.fromEntries(compiled)),
+    ),
+  );
+  // The QR component, for the "Add a phone" dialog: small, and ready before anyone asks.
+  const qrAsset = assets.qr;
+  if (qrAsset)
+    void Promise.all(qrAsset.coreModules.map(async (f) => [f.file, await compile(f.path)] as const))
+      .then((compiled) => qrComponent(new URL(qrAsset.module, document.baseURI).href, Object.fromEntries(compiled)))
+      .then(
+        (e) => (qrEncode = e),
+        (err: unknown) => console.error(`the QR component: ${err instanceof Error ? err.message : String(err)}`),
+      );
   const entries = await Promise.all(
     Object.entries(assets.components).map(async ([key, c]) => {
       const compiled = await Promise.all(c.coreModules.map(async (f) => [f.file, await compile(f.path)] as const));
@@ -251,10 +279,10 @@ function drawMeeting(mark: HTMLElement, line: HTMLElement): void {
     mark.dataset.state = d.replication.state;
     mark.dataset.short = d.replication.state === 'replicated' ? 'replicated' : `starved: ${d.replication.only}`;
   }
-  // The dialog's line: where the door is, and what stands in the way in the meeting's own words.
-  const where = d.phase === 'keeping' || d.phase === 'checking' ? 'keeps the door' : d.phase === 'in' ? 'is in' : 'is calling at the door';
-  const others = d.links.length === 1 ? '1 other place linked' : `${d.links.length} other places linked`;
-  line.textContent = `This tab ${where}; ${others}.${d.problem ? ` ${d.problem}` : ''}`;
+  // The dialog's line, in a visitor's words: how many other devices are linked, and what stands in
+  // the way in the meeting's own words (where the door is stays in `window.bramble.door()`).
+  const others = d.links.length === 0 ? 'No other device yet.' : d.links.length === 1 ? '1 other device linked.' : `${d.links.length} other devices linked.`;
+  line.textContent = `${others}${d.problem ? ` ${d.problem}` : ''}${olderWords(live.reader.view.older.length)}`;
   // The control from the same state, in the same turn.
   expand?.draw();
 }
@@ -271,7 +299,9 @@ function confirmMeetingEnd(what: string): boolean {
   return ok;
 }
 
-const plain = <V>(v: V): V => JSON.parse(JSON.stringify(v, (_k, x: unknown) => (typeof x === 'bigint' ? String(x) : x instanceof Set ? [...x] : x instanceof Map ? Object.fromEntries(x) : x)));
+// Bytes (the owner's objects in a `put`, decision 0071) as their size: JSON would make each byte a
+// key of an object, megabytes of text on every read of the view.
+const plain = <V>(v: V): V => JSON.parse(JSON.stringify(v, (_k, x: unknown) => (typeof x === 'bigint' ? String(x) : x instanceof Uint8Array ? { bytes: x.length } : x instanceof Set ? [...x] : x instanceof Map ? Object.fromEntries(x) : x)));
 
 /** One live run: its Worker, its reader, and what the page draws from it. */
 class Live implements Source {
@@ -314,6 +344,8 @@ class Live implements Source {
   private laptopsAsked = false;
   /** What the run did about the laptops (the guard, a crash), the newest last; bounded. */
   readonly laptopNews: Extract<FromRun, { type: 'laptop' }>[] = [];
+  /** The images the boxes' nodes supplied and the run translated (decision 0071), the newest last; bounded. */
+  readonly translated: Translated[] = [];
   private screenWant = { want: false, site: -1 };
 
   constructor(
@@ -388,6 +420,19 @@ class Live implements Source {
       this.screens[m.site]?.note(m.what === 'stopped' ? `at ${at} the run interrupted this (Ctrl-C): ${m.why}` : m.what === 'restarted' ? `at ${at} the run started the laptop again: ${m.why}` : `at ${at} the laptop crashed: ${m.why}`);
       this.room.devices.set(laptop(m.site), { component: TERMINAL, state: m.what === 'crashed' ? 'stopped' : 'on', owner: null });
       this.dirty = true;
+    } else if (m.type === 'start-failed') {
+      // The simulator's words in the console; short ones on the box's card or the laptop's screen.
+      const words = /out of memory/i.test(m.why) ? 'could not start: this tab is out of memory' : 'could not start';
+      console.warn(`${m.box !== null ? WORLD.boxes[m.box]!.name : `the laptop at ${WORLD.sites[m.site!]!.place}`} ${words}: ${m.why}`);
+      if (m.box !== null) this.reader.refused(m.box, words);
+      else {
+        this.screens[m.site!]?.note(`at ${(m.at / 1000).toFixed(1)} s the laptop ${words}`);
+        this.room.devices.set(laptop(m.site!), { component: TERMINAL, state: 'stopped', owner: null });
+      }
+      this.dirty = true;
+    } else if (m.type === 'translated') {
+      this.translated.push(m.translated);
+      if (this.translated.length > 20) this.translated.shift();
     } else if (m.type === 'applied') {
       if (m.applied.action.kind === 'terminal') {
         this.laptops = true;
@@ -410,6 +455,8 @@ class Live implements Source {
       this.asked.delete(m.id);
     } else if (m.type === 'digest') {
       for (const w of this.digestWaiters.splice(0)) w(m);
+    } else if (m.type === 'join-said') {
+      expand?.joinSaid(m.text);
     } else if (m.type === 'pace') {
       this.speed = m.speed;
       this.paused = m.paused;
@@ -937,11 +984,17 @@ async function main(): Promise<void> {
           // A tab that meets through its own node: its door and links as last drawn (`drawMeeting`), so that
           // the control, the mark and `window.bramble.door()` never disagree.
           const d = meetDoor ?? meetMark.state([]);
-          return { open: d.links.length, problem: d.problem !== null, kept: d.phase === 'keeping' || d.phase === 'checking', ready };
+          return { open: d.links.length, problem: d.problem !== null, kept: d.phase === 'keeping' || d.phase === 'checking', ready, atDoor: meetMark.atDoor() };
         }
         return { ...login!.linked(), ready };
       },
       confirmEnd: (what) => (meetMark ? confirmMeetingEnd(what) : (login?.confirmEnd(what) ?? true)),
+      // The join room (decision 0090): only in a tab that meets through its own node, once it expanded.
+      // Only once its meeting device is at the door: before, it holds no root and refuses a room.
+      canJoin: () => MEETING && meetMark !== null && meetMark.atDoor() && live !== null && !live.stopped,
+      join: (put) => live?.send({ type: 'join', put }),
+      offersJoin: MEETING,
+      qr: () => qrEncode,
       // The tab expands with a key (its own, imported, or a passkey's): to that key's door, whose
       // first decision starts the run again as a linked tab's, entered by that key.
       expand: async (o) => {
@@ -1005,6 +1058,7 @@ async function main(): Promise<void> {
         },
         changed: () => {},
         others: () => othersSeen('the other tabs’'),
+        older: () => olderWords(live?.reader.view.older.length ?? 0),
       }, expand!.state.started);
       },
     });
@@ -1113,6 +1167,32 @@ async function main(): Promise<void> {
     memoryLog: () => live?.memoryLog ?? [],
     lines: () => live?.lines ?? [],
     slow: () => ({ lag: live?.lag, slow: live?.slow ?? [] }),
+    /** The images the boxes' nodes supplied and the run translated, with the times (decision 0071). */
+    images: () => live?.translated ?? [],
+    /**
+     * The translator asked to translate the file at `path` as `name`, as the run's is: answers the
+     * SHA-256 of the glue and of each core module, or why not (the images check compares them
+     * with the build's own translation, decision 0071).
+     */
+    translate: async (path: string, name: string) => {
+      const bytes = await (await fetch(new URL(path, location.href))).arrayBuffer();
+      const sha = async (b: BufferSource) => [...new Uint8Array(await crypto.subtle.digest('SHA-256', b))].map((x) => x.toString(16).padStart(2, '0')).join('');
+      const digest = `sha256:${await sha(bytes)}`;
+      const worker = new Worker(new URL('translator.js', import.meta.url), { type: 'module' });
+      try {
+        const answer = await new Promise<TranslateAnswer>((resolve) => {
+          worker.onmessage = ({ data }: MessageEvent<TranslateAnswer>) => resolve(data);
+          worker.onerror = (e) => resolve({ error: e.message || 'the translator did not start' });
+          worker.postMessage({ name, digest, bytes }, [bytes]);
+        });
+        if ('error' in answer) return { error: answer.error };
+        const cores: Record<string, string> = {};
+        for (const [f, b] of Object.entries(answer.cores)) cores[f] = await sha(b);
+        return { glue: await sha(new TextEncoder().encode(answer.glue)), glueBytes: answer.glue.length, cores, ms: answer.ms };
+      } finally {
+        worker.terminate();
+      }
+    },
     act: (a: Action) => live?.act(a),
     pause: (p: boolean) => live?.pause(p),
     /** Ends the live run and frees its Worker (a replay beside a live run needs room for both). */
@@ -1122,12 +1202,12 @@ async function main(): Promise<void> {
     speed: (s: number) => live?.send({ type: 'speed', speed: s }),
     digest: () => live?.digest(),
     /**
-     * Runs `seed` with `script` in a Worker of its own, as fast as it can, to `untilStep`; answers its digest, and when each box said `booted`.
+     * Runs `seed` with `script` in a Worker of its own, as fast as it can, to `untilStep`; answers its digest, when each box said `booted`, and each start the simulator refused.
      * `records`: what the simulator keeps of the run's records, if not the page's own (decisions 0037 and 0041).
      */
     replay: async (seed: string, script: Applied[], untilStep: number, timeoutMs = 600_000, records?: Init['records'], grep?: string, linked?: { tabs: TabsInit; injected: Injected[] }) => {
       // `grep`: the boxes' lines (printed or typed) that match it, as the machine room's console has them.
-      const seen: { slow: FromRun[]; step: number; booted: { at: number; device: string }[]; said: Said[] } = { slow: [], step: 0, booted: [], said: [] };
+      const seen: { slow: FromRun[]; step: number; booted: { at: number; device: string }[]; said: Said[]; refused: FromRun[] } = { slow: [], step: 0, booted: [], said: [], refused: [] };
       const pick = grep ? new RegExp(grep) : null;
       const run = runInWorker<Init, Done>(new URL('run.js', import.meta.url), {
         init: { seed, simulator: loaded.simulator, components: loaded.components, speed: 0, script, untilStep, ...(records ? { records } : {}), ...(linked ?? {}) },
@@ -1140,10 +1220,11 @@ async function main(): Promise<void> {
             if (pick) for (const s of m.said) if (pick.test(s.text) && seen.said.length < 200) seen.said.push(s);
           }
           if (m.type === 'slow') seen.slow.push(m);
+          if (m.type === 'start-failed') seen.refused.push(m);
         },
       });
       const o = await run.outcome;
-      return o.status === 'ok' ? { ...o.value, slow: seen.slow, booted: seen.booted, said: seen.said } : { error: o.status === 'error' ? o.error.message : o.status, step: seen.step, slow: seen.slow, booted: seen.booted, said: seen.said };
+      return o.status === 'ok' ? { ...o.value, slow: seen.slow, booted: seen.booted, said: seen.said, refused: seen.refused } : { error: o.status === 'error' ? o.error.message : o.status, step: seen.step, slow: seen.slow, booted: seen.booted, said: seen.said, refused: seen.refused };
     },
   };
 }

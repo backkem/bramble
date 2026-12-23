@@ -37,7 +37,7 @@ use bramble_apps::{
 };
 use bramble_facts::Facts;
 use bramble_gossip::Time;
-use bramble_membership::NodeId;
+use bramble_keys::NodeId;
 use bramble_state::{Change, Entry};
 
 use crate::apphost;
@@ -79,6 +79,10 @@ pub(crate) struct Apps {
     labelled: BTreeSet<NodeId>,
     /// The reserve set as last handed over.
     reserve: Vec<NodeId>,
+    /// Boxes whose facts state that they run images by reference (decision 0070).
+    runs: BTreeSet<NodeId>,
+    /// The members among them, as last handed over.
+    runs_given: Vec<NodeId>,
     /// The site each box states in its facts, for those that state one.
     sites: BTreeMap<NodeId, Vec<u8>>,
     /// The sites as last handed over.
@@ -92,6 +96,8 @@ pub(crate) struct Apps {
     commands: BTreeMap<u64, Command>,
     /// The name this box's front holds for each app on its site's LAN (decision 0030).
     lan_held: BTreeMap<String, String>,
+    /// The box's app grant, if it was given one (decision 0077, a shortcut).
+    grant: Option<bramble_access::AppGrant>,
 }
 
 impl Apps {
@@ -106,6 +112,8 @@ impl Apps {
             incarnations: BTreeMap::new(),
             labelled: BTreeSet::new(),
             reserve: Vec::new(),
+            runs: BTreeSet::new(),
+            runs_given: Vec::new(),
             sites: BTreeMap::new(),
             sites_given: BTreeMap::new(),
             desired: BTreeMap::new(),
@@ -114,7 +122,15 @@ impl Apps {
             asked: BTreeMap::new(),
             commands: BTreeMap::new(),
             lan_held: BTreeMap::new(),
+            grant: None,
         }
+    }
+
+    /// The box's app grant (decision 0077, a shortcut): the app it names may apply apps of its
+    /// own, held to the grant's bounds (`crate::made`).
+    pub(crate) fn with_grant(mut self, grant: Option<bramble_access::AppGrant>) -> Apps {
+        self.grant = grant;
+        self
     }
 
     /// The name visitors use for `app` on this box's LAN (decision 0030): the one this box's
@@ -162,6 +178,7 @@ impl Apps {
         self.machine = Some(machine);
         let mut inputs = vec![Input::Members(self.members.clone())];
         inputs.push(Input::Reserve(self.reserve.clone()));
+        inputs.push(Input::RunsImages(self.runs_given.clone()));
         self.sites_given.clone_from(&self.sites);
         inputs.push(Input::Sites(sites_list(&self.sites)));
         for (node, h) in &self.health {
@@ -208,6 +225,20 @@ impl Apps {
         })
     }
 
+    /// The members that run images by reference, if they changed: those whose facts state it.
+    fn runs_input(&mut self) -> Option<Input> {
+        let runs: Vec<NodeId> = self
+            .members
+            .iter()
+            .filter(|m| self.runs.contains(m))
+            .copied()
+            .collect();
+        (runs != self.runs_given).then(|| {
+            self.runs_given.clone_from(&runs);
+            Input::RunsImages(runs)
+        })
+    }
+
     /// The sites, if they changed since last handed over.
     fn sites_input(&mut self) -> Option<Input> {
         (self.sites != self.sites_given).then(|| {
@@ -237,6 +268,11 @@ impl Apps {
                 } else {
                     self.labelled.remove(&owner);
                 }
+                if facts.as_ref().is_some_and(Facts::runs_images) {
+                    self.runs.insert(owner);
+                } else {
+                    self.runs.remove(&owner);
+                }
                 match facts.as_ref().and_then(Facts::site) {
                     Some(site) => self.sites.insert(owner, site.as_bytes().to_vec()),
                     None => self.sites.remove(&owner),
@@ -258,6 +294,7 @@ impl Apps {
             }
         }
         let mut inputs: Vec<Input> = self.reserve_input().into_iter().collect();
+        inputs.extend(self.runs_input());
         inputs.extend(self.sites_input());
         if !records.is_empty() {
             inputs.push(Input::Desired(records));
@@ -337,13 +374,18 @@ impl Apps {
                         Reply::Refused(_) => 503,
                         _ => 200,
                     };
-                    let line = reply_line(command, reply, lan);
+                    let made_by = command
+                        .as_ref()
+                        .and_then(|c| crate::made::maker(&self.desired, &c.app))
+                        .flatten();
+                    let line = reply_line(command, reply, lan, made_by);
                     if let (Some(token), Request::Print(text)) = (token, &line) {
                         out.push(Request::Answer {
                             token,
                             answer: Answer::Desired {
                                 status,
                                 line: text.clone(),
+                                refused: None,
                             },
                         });
                     }
@@ -394,11 +436,19 @@ impl Apps {
     }
 
     /// A request for desired state from the store interface (decision 0052), already found to
-    /// be the owner's: handled as the console's `app-apply`, `app-delete` or `app-status`, and
-    /// answered to `token` as well as printed.
-    pub(crate) fn desire(&mut self, now: Time, token: u64, desire: Desire) -> Vec<Request> {
+    /// be the owner's, or (`by`) the app's that the box's grant names: handled as the console's
+    /// `app-apply`, `app-delete` or `app-status`, and answered to `token` as well as printed. An
+    /// app's request is first held to the grant's bounds (decision 0077), and its apply written
+    /// with the mark and the grant's image.
+    pub(crate) fn desire(
+        &mut self,
+        now: Time,
+        token: u64,
+        desire: Desire,
+        by: Option<String>,
+    ) -> Vec<Request> {
         let request = self.id();
-        let answer = |status: u16, word: &str, why: String| {
+        let answer = |status: u16, word: &str, why: String, refused: Option<String>| {
             let line = event_line("reply", &[("command", word.to_owned()), ("refused", why)]);
             vec![
                 Request::Answer {
@@ -406,19 +456,76 @@ impl Apps {
                     answer: Answer::Desired {
                         status,
                         line: line.clone(),
+                        refused,
                     },
                 },
                 Request::Print(line),
             ]
         };
+        // A bound of the grant: `403`, its words in `bramble-refused`, and the grant's line.
+        let bound = |app: &str, op: &str, name: &str, why: String| {
+            let mut out = vec![line(
+                "app-grant",
+                &[
+                    ("refused", "yes".to_owned()),
+                    ("app", app.to_owned()),
+                    ("op", op.to_owned()),
+                    ("name", name.to_owned()),
+                    ("reason", why.clone()),
+                ],
+            )];
+            out.extend(answer(403, &format!("app-{op}"), why.clone(), Some(why)));
+            out
+        };
+        // A made app's delete or status: only of one its maker made.
+        if let (Some(maker), Desire::Delete(name) | Desire::Status(name)) = (&by, &desire) {
+            let refusal = match &self.grant {
+                Some(g) => crate::made::change(g, &self.desired, name).err(),
+                None => Some("no app grant".to_owned()),
+            };
+            if let Some(why) = refusal {
+                let op = if matches!(desire, Desire::Status(_)) {
+                    "status"
+                } else {
+                    "delete"
+                };
+                return bound(maker, op, name, why);
+            }
+        }
+        let mut applied = None;
         let (input, word, app) = match desire {
-            Desire::Apply { name, text } => {
+            Desire::Apply { name, mut text } => {
                 let named = Deployment::parse(&text).map(|d| d.name().to_owned());
                 if let Ok(named) = &named
                     && *named != name
                 {
                     let why = format!("the path names {name}, the Deployment {named}");
-                    return answer(400, "app-apply", why);
+                    return answer(400, "app-apply", why, None);
+                }
+                if let Some(maker) = &by {
+                    let Some(grant) = &self.grant else {
+                        return bound(maker, "apply", &name, "no app grant".to_owned());
+                    };
+                    match crate::made::apply(grant, &self.desired, &name, &text) {
+                        Ok((written, made)) => {
+                            text = written;
+                            applied = Some(line(
+                                "app-grant",
+                                &[
+                                    ("applied", "yes".to_owned()),
+                                    ("app", maker.clone()),
+                                    ("name", name.clone()),
+                                    ("made", format!("{made}/{}", grant.count())),
+                                ],
+                            ));
+                        }
+                        Err(crate::made::Refused::Invalid(why)) => {
+                            return answer(400, "app-apply", why, None);
+                        }
+                        Err(crate::made::Refused::Bound(why)) => {
+                            return bound(maker, "apply", &name, why);
+                        }
+                    }
                 }
                 (Input::Apply { request, text }, "app-apply", name)
             }
@@ -440,7 +547,7 @@ impl Apps {
             ),
         };
         if self.machine.is_none() {
-            return answer(503, word, "not a member".to_owned());
+            return answer(503, word, "not a member".to_owned(), None);
         }
         self.commands.insert(
             request,
@@ -450,7 +557,9 @@ impl Apps {
                 token: Some(token),
             },
         );
-        self.feed(now, vec![input])
+        let mut out: Vec<Request> = applied.into_iter().collect();
+        out.extend(self.feed(now, vec![input]));
+        out
     }
 
     fn command_input(&mut self, words: &[&str]) -> Result<(Input, Command), String> {
@@ -544,7 +653,12 @@ fn ids(nodes: &[NodeId]) -> String {
         .join(",")
 }
 
-fn reply_line(command: Option<Command>, reply: Reply, lan: Option<String>) -> Request {
+fn reply_line(
+    command: Option<Command>,
+    reply: Reply,
+    lan: Option<String>,
+    made_by: Option<String>,
+) -> Request {
     let (word, app) = command.map_or(("?", String::new()), |c| (c.word, c.app));
     let mut fields = vec![("command", word.to_owned()), ("app", app)];
     match reply {
@@ -557,6 +671,9 @@ fn reply_line(command: Option<Command>, reply: Reply, lan: Option<String>) -> Re
             fields.push(("placed", ids(&s.placed)));
             fields.push(("ready", ids(&s.ready)));
             fields.push(("older", ids(&s.older)));
+            if let Some(by) = made_by {
+                fields.push(("made-by", by));
+            }
             if let Some(lan) = lan {
                 fields.push(("lan-name", lan));
             }
@@ -589,6 +706,14 @@ fn event_of(event: Event) -> Request {
         Event::CannotRun { app, template } => line(
             "app-cannot-run",
             &[("app", app), ("template", template.to_string())],
+        ),
+        Event::Unplaced { app, template } => line(
+            "app-cannot-run",
+            &[
+                ("app", app),
+                ("template", template.to_string()),
+                ("reason", "no-member-runs-images".to_owned()),
+            ],
         ),
         Event::StandIn { app } => line("app-stand-in", &[("app", app)]),
         Event::StepBack { app } => line("app-step-back", &[("app", app)]),
@@ -665,6 +790,7 @@ impl Consumer for Apps {
                 self.incarnations.retain(|m, _| members.contains(m));
                 let mut inputs = vec![Input::Members(members.clone())];
                 inputs.extend(self.reserve_input());
+                inputs.extend(self.runs_input());
                 self.feed(now, inputs)
             }
             Note::Health(node, h) => {

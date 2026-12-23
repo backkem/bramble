@@ -1,8 +1,8 @@
 //! Byte-level helpers: a bounds-checked reader, fixed-width big-endian integers, hashing.
 //!
-//! Copied in small from `bramble-membership` and `bramble-gossip`, whose helpers are private:
-//! every integer that reaches bytes has a fixed width, so encodings are canonical by
-//! construction and identical on 32- and 64-bit targets.
+//! Copied in small from `bramble-gossip`, whose helpers are private: every integer that reaches
+//! bytes has a fixed width, so encodings are canonical by construction and identical on 32- and
+//! 64-bit targets.
 
 use alloc::vec::Vec;
 

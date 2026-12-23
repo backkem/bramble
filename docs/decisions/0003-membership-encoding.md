@@ -1,6 +1,8 @@
 # 0003. Membership encoding: fixed widths, domain prefixes, canonical set order
 
 Status: accepted for rung 1 (`bramble-membership`). The formats are in `docs/protocol.md`.
+The crate and its vectors are gone since decision 0081's slice 5; what is left of the formats is
+`docs/protocol.md`'s "The old release's stored blob", with the crossing's vectors.
 
 ## Context
 

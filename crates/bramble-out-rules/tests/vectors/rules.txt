@@ -1,0 +1,102 @@
+# Out rules (decision 0074, section 1; version 2, decision 0075; version 3, decision 0078; version 4, decision 0091). `ok <text>`: a rule's text, canonical, which decodes and
+# encodes to itself. `no <field> <text>`: a text refused, and the field the refusal names.
+ok out-rule 1 from=169.254.1.2 to=https://relay.example/
+ok out-rule 1 from=169.254.1.2 to=https://api.anthropic.com/v1/messages methods=POST secret=anthropic header=x-api-key cap=60
+ok out-rule 1 from=169.254.1.4 to=https://provider.example/v1/ methods=GET,POST secret=provider header=authorization cap=10000
+ok out-rule 1 from=169.254.1.4 to=http://198.51.100.1:8080/hello
+ok out-rule 1 from=169.254.1.4 to=https://[2001:db8::1]:8443/a/b
+ok out-rule 1 from=169.254.1.4 to=https://elsewhere.example/ methods=GET
+no version out-rule 3 from=169.254.1.2 to=https://relay.example/
+no from out-rule 1
+no from out-rule 1 to=https://relay.example/
+no from out-rule 1 from=10.0.0.2 to=https://relay.example/
+no to out-rule 1 from=169.254.1.2
+no to out-rule 1 from=169.254.1.2 to=https://relay.example
+no to out-rule 1 from=169.254.1.2 to=https://Relay.example/
+no to out-rule 1 from=169.254.1.2 to=https://relay.example:443/
+no to out-rule 1 from=169.254.1.2 to=https://relay.example:0443/
+no to out-rule 1 from=169.254.1.2 to=https://relay.example/a/../b
+no to out-rule 1 from=169.254.1.2 to=https://relay.example/a//b
+no to out-rule 1 from=169.254.1.2 to=https://relay.example/a%2fb
+no to out-rule 1 from=169.254.1.2 to=https://relay.example/a?b=c
+no to out-rule 1 from=169.254.1.2 to=https://[2001:DB8::1]/
+no to out-rule 1 from=169.254.1.2 to=ftp://relay.example/
+no to out-rule 1 from=169.254.1.2 to=http://api.anthropic.com/v1/messages methods=POST secret=anthropic header=x-api-key cap=60
+no methods out-rule 1 from=169.254.1.2 to=https://api.anthropic.com/v1/messages secret=anthropic header=x-api-key cap=60
+no methods out-rule 1 from=169.254.1.2 to=https://relay.example/ methods=POST,GET
+no methods out-rule 1 from=169.254.1.2 to=https://relay.example/ methods=post
+no cap out-rule 1 from=169.254.1.2 to=https://api.anthropic.com/v1/messages methods=POST secret=anthropic header=x-api-key
+no cap out-rule 1 from=169.254.1.2 to=https://relay.example/ cap=0
+no cap out-rule 1 from=169.254.1.2 to=https://relay.example/ cap=10001
+no secret out-rule 1 from=169.254.1.2 to=https://relay.example/ methods=POST secret=Anthropic header=x-api-key cap=1
+no header out-rule 1 from=169.254.1.2 to=https://relay.example/ methods=POST secret=anthropic header=host cap=1
+no header out-rule 1 from=169.254.1.2 to=https://relay.example/ methods=POST secret=anthropic header=bramble-secret cap=1
+no header out-rule 1 from=169.254.1.2 to=https://relay.example/ methods=POST secret=anthropic cap=1
+no secret out-rule 1 from=169.254.1.2 to=https://relay.example/ methods=POST header=x-api-key cap=1
+no from out-rule 1 to=https://relay.example/ from=169.254.1.2
+no rule out-rule 1 from=169.254.1.2 to=https://relay.example/ else=1
+no rule out-rule 1 from=169.254.1.2  to=https://relay.example/
+# Version 2 (decision 0075): an app as the requester, a rule's own wait and body bound.
+ok out-rule 2 from=app:agent to=https://api.anthropic.com/v1/messages methods=POST secret=anthropic header=x-api-key cap=60 wait=300 body=256
+ok out-rule 2 from=app:probe to=https://provider.example/v1/ methods=POST secret=provider header=x-api-key cap=3 wait=120 body=256
+ok out-rule 2 from=app:a to=https://relay.example/
+ok out-rule 2 from=169.254.1.4 to=https://relay.example/ wait=600
+ok out-rule 2 from=169.254.1.4 to=https://relay.example/ body=1024
+ok out-rule 2 from=app:x-1 to=http://198.51.100.1:8080/hello wait=1 body=1
+no version out-rule 2 from=169.254.1.2 to=https://relay.example/
+no version out-rule 2 from=169.254.1.2 to=https://api.anthropic.com/v1/messages methods=POST secret=anthropic header=x-api-key cap=60
+no version out-rule 1 from=app:agent to=https://relay.example/
+no version out-rule 1 from=169.254.1.4 to=https://relay.example/ wait=300
+no wait out-rule 2 from=app:agent to=https://relay.example/ wait=30
+no wait out-rule 2 from=app:agent to=https://relay.example/ wait=601
+no wait out-rule 2 from=app:agent to=https://relay.example/ wait=0
+no wait out-rule 2 from=app:agent to=https://relay.example/ wait=090
+no body out-rule 2 from=app:agent to=https://relay.example/ body=64
+no body out-rule 2 from=app:agent to=https://relay.example/ body=0
+no body out-rule 2 from=app:agent to=https://relay.example/ body=1025
+no from out-rule 2 from=app: to=https://relay.example/
+no from out-rule 2 from=app:Agent to=https://relay.example/
+no from out-rule 2 from=app:-agent to=https://relay.example/
+no from out-rule 2 from=app:agent- to=https://relay.example/
+no from out-rule 2 from=app:a_b to=https://relay.example/
+no wait out-rule 2 from=app:agent to=https://relay.example/ body=256 wait=300
+# Version 3 (decision 0078): a lease in a secret's place, held to a secret's conditions.
+ok out-rule 3 from=app:agent to=https://api.anthropic.com/v1/messages methods=POST lease=anthropic header=authorization cap=60 wait=300 body=256
+ok out-rule 3 from=169.254.1.2 to=https://api.anthropic.com/v1/messages methods=POST lease=anthropic header=authorization cap=60
+ok out-rule 3 from=169.254.1.4 to=https://provider.example:8443/v1/ methods=GET,POST lease=provider-2 header=x-api-key cap=1
+no version out-rule 3 from=169.254.1.2 to=https://relay.example/ wait=300
+no version out-rule 3 from=app:agent to=https://api.anthropic.com/v1/messages methods=POST secret=anthropic header=x-api-key cap=60
+no version out-rule 2 from=app:agent to=https://api.anthropic.com/v1/messages methods=POST lease=anthropic header=authorization cap=60
+no version out-rule 1 from=169.254.1.2 to=https://api.anthropic.com/v1/messages methods=POST lease=anthropic header=authorization cap=60
+no lease out-rule 3 from=169.254.1.2 to=https://api.anthropic.com/v1/messages methods=POST secret=anthropic lease=anthropic header=authorization cap=60
+no to out-rule 3 from=169.254.1.2 to=http://api.anthropic.com/v1/messages methods=POST lease=anthropic header=authorization cap=60
+no methods out-rule 3 from=169.254.1.2 to=https://api.anthropic.com/v1/messages lease=anthropic header=authorization cap=60
+no cap out-rule 3 from=169.254.1.2 to=https://api.anthropic.com/v1/messages methods=POST lease=anthropic header=authorization
+no header out-rule 3 from=169.254.1.2 to=https://api.anthropic.com/v1/messages methods=POST lease=anthropic cap=60
+no header out-rule 3 from=169.254.1.2 to=https://api.anthropic.com/v1/messages methods=POST lease=anthropic header=bramble-lease cap=60
+no lease out-rule 3 from=169.254.1.2 to=https://api.anthropic.com/v1/messages methods=POST lease=Anthropic header=authorization cap=60
+no lease out-rule 3 from=169.254.1.2 to=https://api.anthropic.com/v1/messages methods=POST lease=anthropic- header=authorization cap=60
+no lease out-rule 3 from=169.254.1.2 to=https://api.anthropic.com/v1/messages methods=POST header=authorization lease=anthropic cap=60
+no version out-rule 4 from=169.254.1.2 to=https://relay.example/
+# Version 4 (decision 0091): a tunnel rule, a device's alone, to one host and port, with a cap.
+ok out-rule 4 from=169.254.1.5 to=tunnel://api.anthropic.com:443 cap=60
+ok out-rule 4 from=169.254.1.5 to=tunnel://provider.example:8443 cap=1
+ok out-rule 4 from=169.254.1.5 to=tunnel://198.51.100.1:443 cap=10000
+ok out-rule 4 from=169.254.1.5 to=tunnel://[2001:db8::1]:443 cap=60
+no version out-rule 3 from=169.254.1.5 to=tunnel://api.anthropic.com:443 cap=60
+no version out-rule 1 from=169.254.1.5 to=tunnel://api.anthropic.com:443 cap=60
+no version out-rule 4 from=169.254.1.2 to=https://api.anthropic.com/v1/messages methods=POST lease=anthropic header=authorization cap=60
+no to out-rule 4 from=169.254.1.5 to=tunnel://api.anthropic.com cap=60
+no to out-rule 4 from=169.254.1.5 to=tunnel://api.anthropic.com:443/ cap=60
+no to out-rule 4 from=169.254.1.5 to=tunnel://api.anthropic.com:0443 cap=60
+no to out-rule 4 from=169.254.1.5 to=tunnel://api.anthropic.com:0 cap=60
+no to out-rule 4 from=169.254.1.5 to=tunnel://API.anthropic.com:443 cap=60
+no to out-rule 4 from=169.254.1.5 to=tunnel://:443 cap=60
+no to out-rule 4 from=169.254.1.5 to=TUNNEL://api.anthropic.com:443 cap=60
+no from out-rule 4 from=app:agent to=tunnel://api.anthropic.com:443 cap=60
+no cap out-rule 4 from=169.254.1.5 to=tunnel://api.anthropic.com:443
+no methods out-rule 4 from=169.254.1.5 to=tunnel://api.anthropic.com:443 methods=POST cap=60
+no secret out-rule 4 from=169.254.1.5 to=tunnel://api.anthropic.com:443 secret=anthropic header=authorization cap=60
+no lease out-rule 4 from=169.254.1.5 to=tunnel://api.anthropic.com:443 lease=anthropic header=authorization cap=60
+no wait out-rule 4 from=169.254.1.5 to=tunnel://api.anthropic.com:443 cap=60 wait=300
+no body out-rule 4 from=169.254.1.5 to=tunnel://api.anthropic.com:443 cap=60 body=256

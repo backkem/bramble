@@ -18,6 +18,7 @@ use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::Poll;
 
+use sha2::{Digest as _, Sha256};
 use wasip3::clocks::{monotonic_clock, system_clock};
 use wasip3::sockets::ip_name_lookup;
 use wasip3::sockets::types::{
@@ -26,8 +27,8 @@ use wasip3::sockets::types::{
 use wit_bindgen::{StreamReader, StreamResult, StreamWriter};
 
 use crate::{
-    Command, MAX_LINE, MAX_RESPONSE, Read, Response, Signing, Verb, Via, answer_line, event_line,
-    read_page, read_response, signing_line,
+    Command, Input, MAX_RESPONSE, PIECE, Read, Reader, Receiver, Response, Rest, Signing, Upload,
+    Verb, Via, answer_line, event_line, read_page, signing_line,
 };
 
 struct Client;
@@ -55,18 +56,57 @@ type StdinRead = Pin<Box<dyn Future<Output = (StreamReader<u8>, StreamResult, Ve
 enum Next {
     Stdin(StreamReader<u8>, StreamResult, Vec<u8>),
     Done(usize, String),
+    /// The image or the streamed `put` under way answered.
+    Image(String),
+    /// Input is wanted again, and the reader holds bytes not yet cut.
+    Held,
 }
 
+/// Where the serve loop hands the parts of an image, or of a `put` past the cap, to its upload,
+/// one at a time.
+#[derive(Default)]
+struct Slot {
+    /// The next part, and whether it is the last.
+    part: Option<(Vec<u8>, bool)>,
+    /// The upload waits for a part: the loop may read stdin.
+    hungry: bool,
+    /// Stdin ended before the image's last byte.
+    ended: bool,
+    /// The sender of framed bytes stopped before the last.
+    cut: bool,
+    /// The last part was taken.
+    last: bool,
+    /// An image's upload, which hashes every part taken.
+    tap: Option<Rc<RefCell<Upload>>>,
+}
+
+type Shared = Rc<RefCell<Slot>>;
+
 /// Reads commands until stdin ends and runs each; returns once stdin has ended and every
-/// request has been answered.
+/// request has been answered. While an image is put (`image`), stdin is read only when its
+/// upload waits for its next part, so the device holds one part at a time; lines after an
+/// image's bytes are read once it is answered.
 async fn serve(out: &mut StreamWriter<u8>) {
     let (rx, _done) = wasip3::cli::stdin::read_via_stream();
     let mut stdin: Option<StdinRead> = Some(Box::pin(read_stdin(rx)));
+    // Stdin, while it is not read.
+    let mut paused: Option<StreamReader<u8>> = None;
     let mut requests: Vec<Request> = Vec::new();
+    let mut image: Option<(Request, Shared)> = None;
+    // Framed bytes taken for the job under way, when to say so next, and every how many.
+    let mut taken: Option<Said> = None;
     let cache: Cache = Rc::new(RefCell::new(BTreeMap::new()));
-    let mut line: Vec<u8> = Vec::new();
+    let mut reader = Reader::default();
     let mut signing: Option<Signing> = None;
-    while stdin.is_some() || !requests.is_empty() {
+    while stdin.is_some()
+        || paused.is_some()
+        || reader.holds()
+        || !requests.is_empty()
+        || image.is_some()
+    {
+        let wanted = |image: &Option<(Request, Shared)>| {
+            image.as_ref().is_none_or(|(_, slot)| slot.borrow().hungry)
+        };
         let next = poll_fn(|cx| {
             if let Some(read) = stdin.as_mut()
                 && let Poll::Ready((rx, status, chunk)) = read.as_mut().poll(cx)
@@ -78,61 +118,249 @@ async fn serve(out: &mut StreamWriter<u8>) {
                     return Poll::Ready(Next::Done(i, text));
                 }
             }
+            if let Some((job, _)) = image.as_mut()
+                && let Poll::Ready(text) = job.as_mut().poll(cx)
+            {
+                return Poll::Ready(Next::Image(text));
+            }
+            if wanted(&image) && stdin.is_none() {
+                if reader.holds() {
+                    return Poll::Ready(Next::Held);
+                }
+                if let Some(rx) = paused.take() {
+                    stdin = Some(Box::pin(read_stdin(rx)));
+                    if let Some(read) = stdin.as_mut()
+                        && let Poll::Ready((rx, status, chunk)) = read.as_mut().poll(cx)
+                    {
+                        return Poll::Ready(Next::Stdin(rx, status, chunk));
+                    }
+                }
+            }
+            if let Some((_, slot)) = image.as_ref() {
+                let mut slot = slot.borrow_mut();
+                if slot.hungry && stdin.is_none() && paused.is_none() && !reader.holds() {
+                    // Nothing more will come for the upload.
+                    slot.ended = true;
+                    return Poll::Ready(Next::Held);
+                }
+            }
             Poll::Pending
         })
         .await;
-        match next {
+        let inputs = match next {
             Next::Done(i, text) => {
                 drop(requests.remove(i));
                 // If the host stops reading stdout there is no one left to tell.
                 drop(out.write_all(text.into_bytes()).await);
+                continue;
             }
+            Next::Image(text) => {
+                image = None;
+                taken = None;
+                // What is left of its bytes, if it ended before them (a refusal), is skipped.
+                reader.discard();
+                drop(out.write_all(text.into_bytes()).await);
+                continue;
+            }
+            Next::Held => reader.feed(&[]),
             Next::Stdin(rx, status, chunk) => {
                 stdin = None;
-                for b in chunk {
-                    if b != b'\n' {
-                        if line.len() <= MAX_LINE {
-                            line.push(b);
-                        }
-                        continue;
+                if !matches!(status, StreamResult::Dropped) {
+                    paused = Some(rx);
+                }
+                reader.feed(&chunk)
+            }
+        };
+        for read in inputs {
+            let (text, follow) = match read {
+                Input::Line(text) | Input::Image(text) | Input::Stream(text) => (text, None),
+                Input::Put(text, bytes) => (text, Some(bytes)),
+                Input::Part(bytes, last) => {
+                    if let Some(said) = taken.as_mut()
+                        && let Some(text) = said.took(bytes.len() as u64)
+                    {
+                        drop(out.write_all(text.into_bytes()).await);
                     }
-                    if line.last() == Some(&b'\r') {
-                        line.pop();
+                    if let Some((_, slot)) = image.as_ref() {
+                        let mut slot = slot.borrow_mut();
+                        slot.part = Some((bytes, last));
+                        slot.hungry = false;
                     }
-                    let text = String::from_utf8_lossy(&line).into_owned();
-                    line.clear();
-                    if let Some(set) = signing_line(&text) {
-                        match set {
-                            Ok(key) => signing = key,
-                            Err(reason) => {
-                                let text = event_line("command-error", &[("reason", reason)]);
-                                drop(out.write_all(text.into_bytes()).await);
-                            }
-                        }
-                        continue;
+                    continue;
+                }
+                Input::Cut => {
+                    if let Some((_, slot)) = image.as_ref() {
+                        let mut slot = slot.borrow_mut();
+                        slot.cut = true;
+                        slot.hungry = false;
                     }
-                    match Command::parse(&text) {
-                        Ok(Some(mut command)) => {
-                            command.signing = signing.clone();
-                            requests.push(Box::pin(run(command, cache.clone())));
-                        }
-                        Ok(None) => {}
-                        Err(reason) => {
-                            let text = event_line("command-error", &[("reason", reason)]);
-                            drop(out.write_all(text.into_bytes()).await);
-                        }
+                    continue;
+                }
+            };
+            if let Some(set) = signing_line(&text) {
+                match set {
+                    Ok(key) => signing = key,
+                    Err(reason) => {
+                        let text = event_line("command-error", &[("reason", reason)]);
+                        drop(out.write_all(text.into_bytes()).await);
                     }
                 }
-                if !matches!(status, StreamResult::Dropped) {
-                    stdin = Some(Box::pin(read_stdin(rx)));
+                continue;
+            }
+            match Command::parse(&text) {
+                Ok(Some(mut command)) => {
+                    command.signing = signing.clone();
+                    if let Some(bytes) = follow {
+                        command.body = Some(bytes);
+                    }
+                    taken = command.taken.map(|every| Said {
+                        id: command.id.clone(),
+                        every,
+                        total: 0,
+                        next: every,
+                    });
+                    if command.stream.is_some() {
+                        let slot = Shared::default();
+                        image = Some((Box::pin(put_stream(command, slot.clone())), slot));
+                    } else if command.verb != Verb::Image {
+                        requests.push(Box::pin(run(command, cache.clone())));
+                    } else if let Some(upload) = Upload::new(&command) {
+                        let slot = Shared::default();
+                        image = Some((Box::pin(put_image(upload, slot.clone())), slot));
+                    } else {
+                        reader.discard();
+                    }
+                }
+                Ok(None) => {}
+                Err(reason) => {
+                    reader.discard();
+                    let text = event_line("command-error", &[("reason", reason)]);
+                    drop(out.write_all(text.into_bytes()).await);
                 }
             }
         }
     }
 }
 
+/// A `put` whose bytes past the cap come from stdin (decision 0072), start to end: its answer
+/// line. Its head names their hash; each part is sent as the serve loop hands it over.
+async fn put_stream(mut command: Command, slot: Shared) -> String {
+    let started = monotonic_clock::now();
+    command.now = wall_ms();
+    let (head, sent, rest) = command.outgoing();
+    let total = head.len() as u64 + rest.len();
+    let mut received = 0;
+    let outcome = within(
+        command.timeout.saturating_mul(1_000_000),
+        exchange(&command, &head, rest, Some(&slot), &mut received),
+    )
+    .await
+    .unwrap_or_else(|| Err("timeout".to_owned()));
+    let elapsed = monotonic_clock::now().saturating_sub(started) / 1_000;
+    let total = usize::try_from(total).unwrap_or(usize::MAX);
+    answer_line(&command, &outcome, sent, total, received, elapsed)
+}
+
+/// The next part the serve loop hands over, and whether it is the last; `None` if stdin ended
+/// first.
+async fn next_part(slot: &Shared) -> Option<(Vec<u8>, bool)> {
+    poll_fn(|_| {
+        let mut slot = slot.borrow_mut();
+        if let Some(part) = slot.part.take() {
+            slot.hungry = false;
+            slot.last = part.1;
+            if let Some(upload) = &slot.tap {
+                upload.borrow_mut().part(&part.0);
+            }
+            return Poll::Ready(Some(part));
+        }
+        if slot.ended || slot.cut {
+            slot.hungry = false;
+            return Poll::Ready(None);
+        }
+        // The serve loop polls this again once it has read more.
+        slot.hungry = true;
+        Poll::Pending
+    })
+    .await
+}
+
+/// Framed bytes taken for a command, said every so many (`taken=`).
+struct Said {
+    id: String,
+    every: u64,
+    total: u64,
+    next: u64,
+}
+
+impl Said {
+    /// `n` more bytes taken: the line to say, if another `every` were.
+    fn took(&mut self, n: u64) -> Option<String> {
+        self.total = self.total.saturating_add(n);
+        if self.total < self.next {
+            return None;
+        }
+        while self.next <= self.total {
+            self.next = self.next.saturating_add(self.every.max(1));
+        }
+        Some(event_line(
+            "taken",
+            &[("id", self.id.clone()), ("bytes", self.total.to_string())],
+        ))
+    }
+}
+
+/// An `image` command, start to end ([`Upload`]): its answer line. Every part read is hashed
+/// into the upload as it is taken (the slot's tap). An image that was there is read all the same,
+/// to say whether the bytes are its; a failure is answered at once, the rest of its bytes skipped.
+async fn put_image(upload: Upload, slot: Shared) -> String {
+    let started = monotonic_clock::now();
+    let upload = Rc::new(RefCell::new(upload));
+    let head = upload.borrow().head();
+    let headed = ask(head).await;
+    upload.borrow_mut().headed(&headed);
+    slot.borrow_mut().tap = Some(upload.clone());
+    let put = upload.borrow().put();
+    if let Some(mut put) = put {
+        put.now = wall_ms();
+        let (first, _, rest) = put.outgoing();
+        let mut received = 0;
+        let outcome = within(
+            put.timeout.saturating_mul(1_000_000),
+            exchange(&put, &first, rest, Some(&slot), &mut received),
+        )
+        .await
+        .unwrap_or_else(|| Err("timeout".to_owned()));
+        upload.borrow_mut().put_answer(&outcome);
+    }
+    while !slot.borrow().last && upload.borrow().reads_on() {
+        if next_part(&slot).await.is_none() {
+            break;
+        }
+    }
+    slot.borrow_mut().tap = None;
+    let mut upload = upload.borrow_mut();
+    upload.finish();
+    upload.line(monotonic_clock::now().saturating_sub(started) / 1_000)
+}
+
+/// One request of an upload, sent once: its answer. The body is dropped once the request's
+/// bytes are made, so that a part is held once.
+async fn ask(mut command: Command) -> Result<Response, String> {
+    command.now = wall_ms();
+    let (request, _) = command.request();
+    command.body = None;
+    let mut received = 0;
+    within(
+        command.timeout.saturating_mul(1_000_000),
+        exchange(&command, &request, Rest::Nothing, None, &mut received),
+    )
+    .await
+    .unwrap_or_else(|| Err("timeout".to_owned()))
+}
+
 async fn read_stdin(mut rx: StreamReader<u8>) -> (StreamReader<u8>, StreamResult, Vec<u8>) {
-    let (status, chunk) = rx.read(Vec::with_capacity(4096)).await;
+    let (status, chunk) = rx.read(Vec::with_capacity(64 * 1024)).await;
     (rx, status, chunk)
 }
 
@@ -142,6 +370,24 @@ type Cache = Rc<RefCell<BTreeMap<String, (IpAddr, u64)>>>;
 /// One command, start to end: its answer line, or for a `list` with `pages=all` one line per
 /// page, each page asked once the one before it has answered.
 async fn run(mut command: Command, cache: Cache) -> String {
+    // Made bytes past the cap are hashed first, a piece at a time with a pause after each
+    // MiB, so that no one instant takes all the work of a large object (decision 0072).
+    if command.verb == Verb::Put
+        && command.body.is_none()
+        && let Some((size, version)) = command.made.filter(|(size, _)| *size > crate::MAX_PUT)
+    {
+        let mut bytes = crate::Made::new(&crate::object_key(&command.path), version, size);
+        let mut hash = Sha256::new();
+        let mut pieces = 0u32;
+        while !bytes.is_empty() {
+            hash.update(bytes.next(PIECE));
+            pieces += 1;
+            if pieces.is_multiple_of(16) {
+                monotonic_clock::wait_for(1_000_000).await;
+            }
+        }
+        command.made_hash = Some(hash.finalize().into());
+    }
     let mut lines = String::new();
     loop {
         let (line, next) = once(&command, &cache).await;
@@ -200,7 +446,7 @@ async fn once(command: &Command, cache: &Cache) -> (String, Option<String>) {
     let deadline = started.saturating_add(limit);
     let mut command = command.clone();
     let mut tries = 0;
-    let (outcome, request, sent, received) = loop {
+    let (outcome, total, sent, received) = loop {
         tries += 1;
         let left = deadline.saturating_sub(monotonic_clock::now());
         let mut via = Via {
@@ -223,8 +469,9 @@ async fn once(command: &Command, cache: &Cache) -> (String, Option<String>) {
                         Some(Err(why)) => why,
                         _ => "timeout".to_owned(),
                     };
-                    let (request, sent) = command.request();
-                    break (Err(why), request, sent, 0);
+                    let (request, sent, rest) = command.outgoing();
+                    let total = request.len() as u64 + rest.len();
+                    break (Err(why), total, sent, 0);
                 }
             }
         }
@@ -232,17 +479,21 @@ async fn once(command: &Command, cache: &Cache) -> (String, Option<String>) {
             command.via = Some(via);
         }
         command.now = wall_ms();
-        let (request, sent) = command.request();
+        let (request, sent, rest) = command.outgoing();
+        let total = request.len() as u64 + rest.len();
         let mut received = 0;
         let left = deadline.saturating_sub(monotonic_clock::now());
-        let outcome = within(left, exchange(&command, &request, &mut received))
-            .await
-            .unwrap_or_else(|| Err("timeout".to_owned()));
+        let outcome = within(
+            left,
+            exchange(&command, &request, rest, None, &mut received),
+        )
+        .await
+        .unwrap_or_else(|| Err("timeout".to_owned()));
         let again = tries <= command.again
             && received == 0
             && matches!(&outcome, Err(r) if r == "closed" || r.starts_with("connect-"));
         if !again {
-            break (outcome, request, sent, received);
+            break (outcome, total, sent, received);
         }
     };
     let elapsed = monotonic_clock::now().saturating_sub(started) / 1_000;
@@ -250,15 +501,20 @@ async fn once(command: &Command, cache: &Cache) -> (String, Option<String>) {
         (Ok(r), Verb::List) if r.status == 200 => read_page(&r.body).and_then(|p| p.next),
         _ => None,
     };
-    let line = answer_line(&command, &outcome, sent, request.len(), received, elapsed);
+    let total = usize::try_from(total).unwrap_or(usize::MAX);
+    let line = answer_line(&command, &outcome, sent, total, received, elapsed);
     (line, next)
 }
 
-/// Connects, sends `request` and reads the answer, both at once: an answer may come before
-/// the request is all sent (a refusal before the body). `received` counts the answer's bytes.
+/// Connects, sends `request` and then `rest` (made bytes as they are made, or the parts `slot`
+/// is handed), and reads the answer, both at once: an answer may come before the request is all
+/// sent (a refusal before the body). `received` counts the answer's bytes. A found `GET`'s body
+/// is hashed and counted as it comes, not held (decision 0072).
 async fn exchange(
     command: &Command,
     request: &[u8],
+    rest: Rest,
+    slot: Option<&Shared>,
     received: &mut usize,
 ) -> Result<Response, String> {
     let family = if command.to.is_ipv4() {
@@ -288,25 +544,55 @@ async fn exchange(
                 monotonic_clock::wait_for(every.saturating_mul(1_000_000)).await;
             }
             if !tx.write_all(piece.to_vec()).await.is_empty() {
-                return;
+                return None;
             }
         }
+        match rest {
+            Rest::Made(mut made) => {
+                while !made.is_empty() {
+                    if !tx.write_all(made.next(PIECE)).await.is_empty() {
+                        return None;
+                    }
+                }
+            }
+            Rest::Stdin(_) => loop {
+                let Some((part, last)) = (match slot {
+                    Some(slot) => next_part(slot).await,
+                    None => None,
+                }) else {
+                    return Some("short".to_owned());
+                };
+                if !tx.write_all(part).await.is_empty() {
+                    return None;
+                }
+                if last {
+                    break;
+                }
+            },
+            _ => {}
+        }
         // The sending side stays open until the answer: no FIN before it.
-        std::future::pending::<()>().await;
+        std::future::pending::<Option<String>>().await
+    };
+    let keep = match command.verb {
+        Verb::Get => command.show_body.unwrap_or(0),
+        _ => usize::MAX,
     };
     let read = async {
-        let mut buf = Vec::new();
+        let mut answer = Receiver::new(head_only, keep);
         loop {
             let (status, chunk) = rx.read(Vec::with_capacity(64 * 1024)).await;
             let eof = matches!(status, StreamResult::Dropped);
-            buf.extend_from_slice(&chunk);
-            *received = buf.len();
-            if buf.len() > MAX_RESPONSE {
+            *received += chunk.len();
+            let read = answer.feed(&chunk, eof);
+            if answer.held() > MAX_RESPONSE {
                 return Err("too-large".to_owned());
             }
-            match read_response(&buf, head_only, eof) {
+            match read {
                 Read::Done(response) => return Ok(response),
                 Read::Malformed(_) => return Err("malformed".to_owned()),
+                // Its head came and its body ended short: a source gone half way.
+                Read::Partial if eof && answer.headed() => return Err("cut".to_owned()),
                 Read::Partial if eof => return Err("closed".to_owned()),
                 Read::Partial => {}
             }
@@ -318,8 +604,11 @@ async fn exchange(
         if let Poll::Ready(answer) = read.as_mut().poll(cx) {
             return Poll::Ready(answer);
         }
-        if writing && write.as_mut().poll(cx).is_ready() {
+        if writing && let Poll::Ready(failed) = write.as_mut().poll(cx) {
             writing = false;
+            if let Some(why) = failed {
+                return Poll::Ready(Err(why));
+            }
         }
         Poll::Pending
     })

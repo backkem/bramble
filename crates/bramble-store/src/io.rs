@@ -3,7 +3,7 @@
 use alloc::vec::Vec;
 use core::fmt;
 
-use bramble_membership::NodeId;
+use bramble_keys::NodeId;
 use bramble_state::Change;
 
 use crate::codec::{sha256, write_hex};
@@ -87,7 +87,7 @@ pub enum Input {
     /// Nothing happened but time passed. Call with this at
     /// [`Store::next_deadline`](crate::Store::next_deadline).
     Tick,
-    /// The members of the mesh now, as this node's grant set resolves them. Replaces the set
+    /// The members of the mesh now, as this node's access core counts them. Replaces the set
     /// given before. A node takes part only while it is among them.
     Members(Vec<NodeId>),
     /// The members in reserve: those whose node facts state a label, low power or ephemeral (a
@@ -133,8 +133,60 @@ pub enum Input {
         /// The bytes.
         bytes: Option<Vec<u8>>,
     },
+    /// The answer to [`Output::Keep`]: the file is durable on the object disk. Every keep is
+    /// answered, by this or [`Input::KeepFailed`], before anything that depends on it follows
+    /// (a confirmation to a peer, an index write naming the object).
+    Kept(ObjectHash),
+    /// The answer to [`Output::Keep`]: the disk did not take the file (it is full, or failed).
+    /// The node runs on: a put this box was taking is refused ([`Error::Full`]), and a copy this
+    /// box was taking is refused for room (decision 0072): the members it is linked to pass it
+    /// over for that object, and the next one takes the copy.
+    KeepFailed(ObjectHash),
+    /// The owner starts a put of `size` bytes under `key`, which [`Input::PutBytes`] carries,
+    /// in order, and whose SHA-256 the owner states (`hash`; S3's `x-amz-content-sha256`). Gets
+    /// exactly one [`Reply`], after its last byte: [`Reply::Stored`], or [`Reply::Refused`] with
+    /// [`Error::Mismatch`] if the bytes are not the stated hash, [`Error::Length`] if more bytes
+    /// come than stated, [`Error::Full`] if this box's disk cannot take them; or at once with
+    /// [`Error::Key`], or [`Error::Busy`] if [`MAX_PUTS`](crate::MAX_PUTS) puts are being taken.
+    PutStart {
+        /// The caller's id for this put; its bytes and its reply carry it.
+        request: u64,
+        /// The object key: 1 to [`MAX_KEY`](crate::MAX_KEY) bytes.
+        key: Vec<u8>,
+        /// The object's size in bytes.
+        size: u64,
+        /// Its content type, as for [`Input::Put`].
+        content_type: ContentType,
+        /// The SHA-256 the owner states for the bytes.
+        hash: ObjectHash,
+    },
+    /// The next bytes of a put started with [`Input::PutStart`], of any length. Bytes of a put
+    /// not started, or already answered, are ignored.
+    PutBytes {
+        /// The put.
+        request: u64,
+        /// Its next bytes.
+        bytes: Vec<u8>,
+    },
+    /// The put will get no more bytes (its client went): what it kept is let go. No reply.
+    PutAbort {
+        /// The put.
+        request: u64,
+    },
+    /// The consumer of a get answered [`Reply::Head`] has taken the last [`Output::Part`] and
+    /// wants the next.
+    GetMore {
+        /// The get.
+        request: u64,
+    },
+    /// The consumer of a get answered [`Reply::Head`] wants no more: the get ends, no reply.
+    GetAbort {
+        /// The get.
+        request: u64,
+    },
     /// The owner stores `bytes` under `key`, with its content type. Gets exactly one
-    /// [`Reply`].
+    /// [`Reply`]. Of any size; one larger than a [`CHUNK`](crate::CHUNK) is taken as a
+    /// [`Input::PutStart`] with all its bytes would be.
     Put {
         /// The caller's id for this request; the reply carries it.
         request: u64,
@@ -147,7 +199,11 @@ pub enum Input {
         /// and moves no bytes.
         content_type: ContentType,
     },
-    /// The owner reads the object under `key`. Gets exactly one [`Reply`].
+    /// The owner reads the object under `key`. Gets exactly one [`Reply`]: for an object of one
+    /// chunk, [`Reply::Found`]; for a larger one, [`Reply::Head`] with its first
+    /// [`Output::Part`], then a part after each [`Input::GetMore`], and [`Reply::End`] after the
+    /// last ([`Reply::Cut`] if a part cannot be had). Either may be [`Reply::NotFound`],
+    /// [`Reply::Unavailable`] or [`Reply::Refused`] instead.
     Get {
         /// The caller's id for this request.
         request: u64,
@@ -190,7 +246,7 @@ pub struct Named {
     /// The object's hash.
     pub hash: ObjectHash,
     /// Its size in bytes.
-    pub size: u32,
+    pub size: u64,
     /// Its content type.
     pub content_type: ContentType,
 }
@@ -211,6 +267,15 @@ pub enum Reply {
         /// The bytes.
         bytes: Vec<u8>,
     },
+    /// The first answer to a get of an object of more than one chunk: what the index names,
+    /// followed by the first [`Output::Part`]. Said only once the first chunk is in hand.
+    Head(Named),
+    /// The get's last part has gone: the parts, in order, are the object, checked against its
+    /// hash. The last part is handed out only once the whole matches.
+    End,
+    /// The get ends short: a part could not be had, or the whole did not match its hash. The
+    /// parts handed out are not the object.
+    Cut,
     /// The answer to [`Input::Stat`]: what the index names under the key.
     Named(Named),
     /// The answer to [`Input::List`]: one page.
@@ -239,6 +304,9 @@ impl fmt::Debug for Reply {
                 .field("content_type", content_type)
                 .field("len", &bytes.len())
                 .finish(),
+            Self::Head(named) => f.debug_tuple("Head").field(named).finish(),
+            Self::End => f.write_str("End"),
+            Self::Cut => f.write_str("Cut"),
             Self::Named(named) => f.debug_tuple("Named").field(named).finish(),
             Self::Listed(listing) => f.debug_tuple("Listed").field(listing).finish(),
             Self::Deleted => f.write_str("Deleted"),
@@ -270,31 +338,49 @@ pub enum Event {
     /// This box should hold the object, and no linked member has it now: it is
     /// under-replicated, and may be lost. Tried again when links or members change.
     Unavailable(ObjectHash),
+    /// This box's disk did not take a copy of the object it should hold (decision 0072): it
+    /// refuses it for room, tells the members it is linked to, and they pass it over for this
+    /// object. Withdrawn when this box frees as many bytes as it was short by.
+    Refused(ObjectHash),
+    /// A put made here cannot become safe: fewer than `copies` members do not refuse the object
+    /// for room, and every one of them holds it. Said once per object; [`Event::Safe`] may
+    /// still follow if room is freed.
+    Short {
+        /// The object key the put stored.
+        key: Vec<u8>,
+        /// The object.
+        hash: ObjectHash,
+    },
 }
 
 /// Something for the caller to carry out, in the order given.
 ///
 /// One call's outputs come in this order: `Keep` and `Drop`, then `Read`s, then `Index`
-/// writes, then `Reply`s, then `Send`s, then `Event`s. A `Keep` must be durable before the
-/// outputs after it are carried out: a confirmation sent to a peer then always describes a
-/// copy that survives a crash here.
+/// writes, then `Reply`s and `Part`s, then `Send`s, then `Event`s. Every `Keep` is answered,
+/// [`Input::Kept`] or [`Input::KeepFailed`], once it is durable or has failed; nothing that
+/// depends on it (a confirmation to a peer, an index write) comes before that answer.
+///
+/// The disk holds **files** under their hashes, each at most one [`CHUNK`](crate::CHUNK): an
+/// object of one chunk is its own file; a larger one is its chunks and chunk lists (decision
+/// 0072).
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Output {
-    /// Write the object `bytes` under `hash` to the object disk, durably.
+    /// Write the file `bytes` under `hash` to the object disk, durably, and answer with
+    /// [`Input::Kept`] or [`Input::KeepFailed`].
     Keep {
-        /// The object's hash.
+        /// The file's hash.
         hash: ObjectHash,
         /// Its bytes.
         bytes: Vec<u8>,
     },
-    /// Remove the object `hash` from the object disk.
+    /// Remove the file `hash` from the object disk.
     Drop(ObjectHash),
-    /// Read `len` bytes of object `hash` from `offset`, and answer with [`Input::Loaded`].
+    /// Read `len` bytes of file `hash` from `offset`, and answer with [`Input::Loaded`].
     Read {
         /// The read's id, for the answer.
         read: u64,
-        /// The object.
+        /// The file.
         hash: ObjectHash,
         /// Where to start.
         offset: u32,
@@ -314,6 +400,13 @@ pub enum Output {
         request: u64,
         /// The reply.
         reply: Reply,
+    },
+    /// The next bytes of a get answered [`Reply::Head`]: at most one chunk, in order.
+    Part {
+        /// The get.
+        request: u64,
+        /// The bytes.
+        bytes: Vec<u8>,
     },
     /// Send `bytes` to `peer` on the link's store channel. Dropped if there is no link.
     Send {
@@ -357,6 +450,11 @@ impl fmt::Debug for Output {
                 .field("request", request)
                 .field("reply", reply)
                 .finish(),
+            Self::Part { request, bytes } => f
+                .debug_struct("Part")
+                .field("request", request)
+                .field("len", &bytes.len())
+                .finish(),
             Self::Send { peer, bytes } => f
                 .debug_struct("Send")
                 .field("peer", peer)
@@ -377,9 +475,13 @@ pub enum Error {
     Config,
     /// An object key is empty or longer than [`MAX_KEY`](crate::MAX_KEY).
     Key,
-    /// The object is larger than [`Config::max_object`].
-    TooLarge,
-    /// Too many reads are waiting already.
+    /// A put carried more bytes than it stated.
+    Length,
+    /// A put's bytes are not the SHA-256 it stated.
+    Mismatch,
+    /// This box's disk did not take the put's bytes (it is full, or failed).
+    Full,
+    /// Too many gets or puts are waiting already.
     Busy,
     /// The shared map refused the index write (it is full).
     Index,
@@ -394,8 +496,10 @@ impl fmt::Display for Error {
         f.write_str(match self {
             Self::Config => "the configuration is out of range",
             Self::Key => "not a valid object key",
-            Self::TooLarge => "the object is too large",
-            Self::Busy => "too many reads are waiting",
+            Self::Length => "more bytes than the put stated",
+            Self::Mismatch => "the bytes are not the hash the put stated",
+            Self::Full => "the disk did not take the bytes",
+            Self::Busy => "too many gets or puts are waiting",
             Self::Index => "the shared map refused the index write",
             Self::ContentType => "not a content type",
             Self::List => "a listing's prefix, delimiter, start or page size is out of range",
@@ -405,16 +509,11 @@ impl fmt::Display for Error {
 
 impl core::error::Error for Error {}
 
-/// The largest object size a configuration may allow: 16 MiB.
-pub const MAX_OBJECT: u32 = 16 << 20;
-
 /// The machine's settings. Times are in milliseconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Config {
     /// How many boxes should hold each object: 1 to 16.
     pub copies: u8,
-    /// The largest object, in bytes: 1 to [`MAX_OBJECT`].
-    pub max_object: u32,
     /// How long bytes that no index entry refers to are kept before they are dropped.
     pub grace: u64,
     /// How long a holder must have been `down` before the next box in placement order stands
@@ -429,12 +528,11 @@ pub struct Config {
 }
 
 impl Default for Config {
-    /// Two copies, objects up to 1 MiB, a grace period of 30 s, stand-ins after 30 s down, a
+    /// Two copies, a grace period of 30 s, stand-ins after 30 s down, a
     /// member unheard of passed over after 15 s, a patience of 5 s.
     fn default() -> Self {
         Self {
             copies: 2,
-            max_object: 1 << 20,
             grace: 30_000,
             stand_in: 30_000,
             unheard: 15_000,
@@ -446,7 +544,6 @@ impl Default for Config {
 impl Config {
     pub(crate) fn check(&self) -> Result<(), Error> {
         let ok = (1..=16).contains(&self.copies)
-            && (1..=MAX_OBJECT).contains(&self.max_object)
             && self.grace > 0
             && self.stand_in > 0
             && self.unheard > 0

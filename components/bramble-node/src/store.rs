@@ -128,8 +128,9 @@ pub trait Entropy {
     fn fill(&mut self, bytes: &mut [u8]);
 }
 
-/// The largest object an [`ObjectDisk`] takes, and the longest read: 16 MiB, the store's cap.
-pub const MAX_OBJECT: u32 = bramble_store::MAX_OBJECT;
+/// The largest file an [`ObjectDisk`] takes, and the longest read: 16 MiB, the disk contract's
+/// bound on one call (the store's files are at most a chunk, 1 MiB: decision 0072).
+pub const MAX_OBJECT: u32 = 16 << 20;
 /// The most objects one [`ObjectDisk::held`] returns.
 pub const MAX_HELD: u32 = 4096;
 

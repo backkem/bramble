@@ -1,6 +1,7 @@
 //! The door's rules as a state machine: when a place calls in, keeps the door, checks it, meets
 //! in pair rooms, and what it says over each link (`docs/protocol.md`, "The door's rules"). The
-//! page's `web/src/door.ts` is the other implementation of the same rules.
+//! page's `web/src/door.ts` is the other implementation of the same rules, but for the checks of a
+//! keeper alone after its first two (decision 0089), which it does not make yet.
 //!
 //! Sans-IO: the caller makes the meetings ([`Output::Meet`]) through the signaller, reports what
 //! becomes of them ([`Input`]), sends the lines it is given, and calls [`Door::handle`] with
@@ -21,11 +22,17 @@ pub const DOOR_LABEL: &str = "bramble-tabs/home/door";
 
 /// How long a place that starts calls at the door before it takes nobody to keep it.
 pub const FIND_MS: u64 = 5_000;
-/// How many times a keeper alone checks the door, in this span after it took it, each call this
-/// long.
+/// How many times a keeper alone checks the door, in this span after it took it (and after a link's
+/// closing left it alone), each call this long.
 const CHECKS: usize = 2;
 const CHECK_SPAN_MS: (u64, u64) = (2_000, 16_000);
 const CHECK_MS: u64 = 4_000;
+/// A keeper alone after those checks goes on checking: the first this long after the last, each
+/// next twice as long, at most [`AGAIN_MAX_MS`], each moment drawn between half and one and a half
+/// times it. A split (two places that each kept a door while apart) is mended by them (decision 0089).
+const AGAIN_MS: u64 = 30_000;
+/// The longest a keeper alone waits between two checks.
+const AGAIN_MAX_MS: u64 = 300_000;
 /// A call that was answered but gave no link within this is made again.
 const ANSWERED_MS: u64 = 75_000;
 /// A pair meeting that gave no link within this is given up until the next roster.
@@ -144,6 +151,10 @@ pub struct Door {
     checks_at: Vec<u64>,
     checks: u32,
     kept_once: bool,
+    /// How long the next check of a keeper alone waits, after its first checks.
+    again_ms: u64,
+    /// A link of this place closed since it last kept the door alone.
+    lost: bool,
     /// The keeper: links whose asks wait for this place's contact.
     asks: Vec<MeetingId>,
     contact: Option<String>,
@@ -175,6 +186,8 @@ impl Door {
             checks_at: Vec::new(),
             checks: 0,
             kept_once: false,
+            again_ms: AGAIN_MS,
+            lost: false,
             asks: Vec::new(),
             contact: None,
             asked: false,
@@ -350,12 +363,29 @@ impl Door {
         self.roster = roster;
         self.wait_at_door();
         self.tell_roster();
-        if first && self.open_count() == 0 {
-            let (a, b) = CHECK_SPAN_MS;
-            for _ in 0..CHECKS {
-                let at = now + a + self.random() % (b - a);
+        if self.open_count() == 0 {
+            if first || self.lost {
+                self.first_checks(now);
+            } else if self.checks_at.is_empty() {
+                // Alone still, its checks found no one: the next, later each time.
+                let wait = self.again_ms;
+                let at = now + wait / 2 + self.random() % wait.max(1);
                 self.checks_at.push(at);
+                self.again_ms = wait.saturating_mul(2).min(AGAIN_MAX_MS);
             }
+        }
+    }
+
+    /// The first checks of a keeper alone: when it took the door, and again whenever a link of
+    /// its left it alone (a split, or a place gone).
+    fn first_checks(&mut self, now: u64) {
+        self.lost = false;
+        self.again_ms = AGAIN_MS;
+        self.checks_at.clear();
+        let (a, b) = CHECK_SPAN_MS;
+        for _ in 0..CHECKS {
+            let at = now + a + self.random() % (b - a);
+            self.checks_at.push(at);
         }
     }
 
@@ -506,6 +536,10 @@ impl Door {
                 }
             }
             return;
+        }
+        self.lost = true;
+        if self.phase == Phase::Keeping && self.open_count() == 0 {
+            self.first_checks(now);
         }
         let Some(gone) = link.other else {
             return;

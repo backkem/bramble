@@ -1,8 +1,12 @@
 // The page's owner key against `bramble-owner`'s golden vectors (decision 0064): the page makes
-// its owner secret's text, the mesh it roots, the signaller root, the owner secret of a passkey and
-// each box's admission itself (src/owner.ts), with WebCrypto; this check holds every one of them
-// to the bytes the crate gives, and every text the crate refuses to the same reason.
-// `cargo run -p xtask -- web` stages the vectors in inputs/vectors/owner/; dist/ must be built.
+// its owner secret's text, the signaller root and the owner secret of a passkey itself
+// (src/owner.ts), with WebCrypto, and asks the admission component (decision 0081, "The page") for
+// the mesh its key roots, what to sign for each box's admission, and the admission made from
+// WebCrypto's signatures; this check holds every one of them to the bytes the crate gives, a
+// signature with one bit flipped refused in the core's word, and every text the crate refuses to
+// the same reason. The component is the build's, translated by the host kit, instantiated here as
+// the page's main thread does. `cargo run -p xtask -- web` stages the vectors in
+// inputs/vectors/owner/; dist/ must be built.
 //
 //   node test/owner.mjs
 
@@ -22,7 +26,14 @@ for (const [f, how] of [
     process.exit(2);
   }
 }
-const { Owner, decodeText, rootText, TEXT_ERRORS, TEXT_LEN } = await import(pathToFileURL(ownerFile).href);
+const { Owner, AdmissionRefused, admissionComponent, useAdmission, decodeText, rootText, TEXT_ERRORS, TEXT_LEN } = await import(pathToFileURL(ownerFile).href);
+
+// The admission component as the page loads it: its translated module and its core modules, from
+// the build's assets.
+const assets = JSON.parse(fs.readFileSync(path.join(web, 'dist', 'assets.json'), 'utf8'));
+const modules = Object.fromEntries(assets.admission.coreModules.map((f) => [f.file, new WebAssembly.Module(fs.readFileSync(path.join(web, 'dist', f.path)))]));
+const calls = await admissionComponent(pathToFileURL(path.join(web, 'dist', assets.admission.module)).href, modules);
+useAdmission(Promise.resolve(calls));
 
 /** A vector file's `name value` lines. */
 const read = (file) =>
@@ -55,8 +66,30 @@ check(hex(await owner.signallerRoot()) === derived['signaller-root'], 'its signa
 // The root's text, which the meeting device reads from its disk (decision 0067).
 const root = read('root.txt');
 check((await rootText(unhex(root.root))) === root.text, 'the text of its signaller root, as bramble-owner writes it');
+// The admission, in the component's two calls around WebCrypto's signatures (decision 0081).
+const node = unhex(derived.node);
+const asked = calls.toSign(owner.ownerKey, node);
+check(hex(asked.mesh) === derived.mesh && hex(asked.seed) === derived['seed-to-sign'] && hex(asked.grant) === derived['grant-to-sign'], 'what the component asks the key to sign for the node of 02×32: the mesh, the seed’s and the grant’s ToBeSigned, byte for byte');
+const signer = await crypto.subtle.importKey('pkcs8', Buffer.concat([Buffer.from('302e020100300506032b657004220420', 'hex'), Buffer.from(unhex(secret.secret))]), { name: 'Ed25519' }, false, ['sign']);
+const seedSig = new Uint8Array(await crypto.subtle.sign('Ed25519', signer, asked.seed));
+const grantSig = new Uint8Array(await crypto.subtle.sign('Ed25519', signer, asked.grant));
+check(hex(seedSig) === derived['seed-signature'] && hex(grantSig) === derived['grant-signature'], 'WebCrypto’s signature of each is bramble-owner’s, byte for byte (Ed25519 is deterministic)');
+check(calls.admission(owner.ownerKey, node, seedSig, grantSig) === derived['admission-text'], 'the admission the component makes of the two signatures, byte for byte');
 const admission = await owner.admission(derived.node);
-check(admission === derived['admission-text'], 'the admission of the node of 02×32, byte for byte (Ed25519 is deterministic)');
+check(admission === derived['admission-text'], 'the owner’s admission of the node of 02×32, end to end, byte for byte');
+// A signature with one bit flipped, of either record: refused in the core's word, no text.
+const refusedWords = [];
+for (const which of ['seed', 'grant']) {
+  const s = seedSig.slice();
+  const g = grantSig.slice();
+  (which === 'seed' ? s : g)[9] ^= 0x04;
+  try {
+    refusedWords.push(`text ${calls.admission(owner.ownerKey, node, s, g).slice(0, 24)}`);
+  } catch (e) {
+    refusedWords.push(e instanceof AdmissionRefused ? e.word : `other: ${e}`);
+  }
+}
+check(refusedWords.every((w) => w === 'record'), 'a signature with one bit flipped, of the seed or of the grant, is refused in the core’s word and no admission is made', `(${refusedWords.join(', ')})`);
 const back = await Owner.fromText(secret.text);
 check(typeof back !== 'string' && back.meshHex === derived.mesh, 'the text decodes back to the same mesh');
 const fromPasskey = await Owner.fromPasskey(unhex(passkey.prf));

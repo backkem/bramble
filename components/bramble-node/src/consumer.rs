@@ -4,7 +4,8 @@
 //! of its own on every link, a prefix of its own in the state store and command words of its
 //! own on stdin. It hears links come and go, messages on its channel, its commands, time, and
 //! what other consumers tell; it answers with [`Request`]s, which the node carries out in order.
-//! Five exist: gossip ([`crate::gossip`], channel 1, `gossip/`, `claim` `invite` `join`), the
+//! Five exist: gossip ([`crate::gossip`], channel 1, its whole keys `gossip/held` and
+//! `access/r/…`, `enter` `invite` `join` `remove` `records` `membership`), the
 //! shared map ([`crate::state`], channel 2, `state/`, `put` `delete` `get` `map` `fill`), the
 //! object store ([`crate::objects`], channel 3, `store/`, `object-*`), the app network
 //! ([`crate::net`], channel 4, which it sends nothing on yet, `net/`, `endpoint-*` `appnet`) and
@@ -25,9 +26,10 @@
 //! a replica (told by the host for its app host, `apphost.rs`). The order in which notes are
 //! delivered is the host's ("Cross-consumer effects" in `host.rs`).
 
+use bramble_access::hook::MeshId;
 use bramble_apps::{ReplicaEvent, Template};
 use bramble_gossip::{Health, Time};
-use bramble_membership::{MeshId, NodeId};
+use bramble_keys::NodeId;
 use bramble_state::{Change, Entry};
 
 use crate::front::FrontPlan;
@@ -56,9 +58,6 @@ pub(crate) enum Request {
     /// The answer to a client's request of the store interface (`crate::clients`), by the
     /// token the interface gave it.
     Answer { token: u64, answer: Answer },
-    /// The consumer cannot go on (a disk of its own failed): the node stops, as it does when
-    /// the state store fails, and sends nothing more.
-    Fail(String),
     /// Make the box's router this (`bramble:node/fabric`): asked by the app network.
     Program(RouterPlan),
     /// Add or remove a tunnel on the box's router (decision 0019): asked by the app network,
@@ -93,8 +92,8 @@ pub(crate) enum Request {
 pub(crate) enum Note {
     /// The mesh this node is a member of, told once, before the first members that hold it.
     Mesh(MeshId),
-    /// The members, as gossip's grant set resolves them now: at boot, and after every call
-    /// that changed the grant set. Empty while the node holds no grants.
+    /// The members, as the access core counts them now: at boot, and after every call that
+    /// changed them. Empty while the node is no member.
     Members(Vec<NodeId>),
     /// A member's health changed, as gossip judges it.
     Health(NodeId, Health),
@@ -131,7 +130,8 @@ pub(crate) enum Note {
 pub(crate) trait Consumer {
     /// Its channel on every link.
     fn channel(&self) -> Channel;
-    /// The prefix of its keys in the state store, ending in `/`.
+    /// The prefix of its keys in the state store, ending in `/`; empty for gossip, whose keys
+    /// are whole (`gossip/held`, `access/r/…`).
     fn prefix(&self) -> &'static [u8];
     /// The first words of the command lines it answers.
     fn words(&self) -> &'static [&'static str];

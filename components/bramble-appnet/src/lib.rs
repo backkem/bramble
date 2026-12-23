@@ -87,7 +87,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::net::{Ipv6Addr, SocketAddrV6};
 
-use bramble_membership::{MeshId, NodeId};
+use bramble_keys::NodeId;
 use sha2::{Digest, Sha256};
 
 mod front;
@@ -224,16 +224,17 @@ impl fmt::Debug for Prefix {
     }
 }
 
-/// The prefix of every app subnet of `mesh`: `fd` and 40 bits of SHA-256 over a domain and the
-/// mesh id, a /48.
-pub fn mesh_prefix(mesh: &MeshId) -> Prefix {
-    prefix_of(mesh.as_bytes())
+/// The prefix of every app subnet of the mesh whose id is `mesh`: `fd` and 40 bits of SHA-256 over
+/// a domain and the mesh id, a /48.
+pub fn mesh_prefix(mesh: &[u8; 32]) -> Prefix {
+    prefix_of(mesh)
 }
 
-/// The app subnet of the box `node` in `mesh`: the mesh's prefix and 48 bits of SHA-256 over a
-/// domain, the mesh id and the node id, a /96. The same on every box that knows both ids.
-pub fn box_subnet(mesh: &MeshId, node: &NodeId) -> Prefix {
-    subnet_of(mesh.as_bytes(), node.as_bytes())
+/// The app subnet of the box `node` in the mesh whose id is `mesh`: the mesh's prefix and 48 bits
+/// of SHA-256 over a domain, the mesh id and the node id, a /96. The same on every box that knows
+/// both ids.
+pub fn box_subnet(mesh: &[u8; 32], node: &NodeId) -> Prefix {
+    subnet_of(mesh, node.as_bytes())
 }
 
 /// The id of the entry tunnel of the box `node` (decision 0019): the tunnel a reachable box
@@ -687,7 +688,7 @@ mod tests {
     use super::*;
     use alloc::string::ToString;
     use alloc::vec;
-    use bramble_membership::SecretKey;
+    use bramble_keys::SecretKey;
     use proptest::prelude::*;
 
     fn id(n: u8) -> NodeId {

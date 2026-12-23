@@ -16,12 +16,15 @@ fn brambled_box_2() -> (Place, Parts) {
             router_port: Some(1),
             home_port: None,
             latency: 1_000,
+            drawn: None,
+            inner: bramble_box::Inner::NATIVE,
         },
         Parts {
             store: true,
             apps: Some(Apps {
                 images: images(),
                 replica_fuel: Some(4_000_000_000),
+                grant: None,
             }),
             discovery: true,
             ..Parts::default()
@@ -41,12 +44,15 @@ fn site_home_host_2() -> (Place, Parts) {
             router_port: Some(3),
             home_port: None,
             latency: 500_000,
+            drawn: None,
+            inner: bramble_box::Inner::SHARED,
         },
         Parts {
             store: true,
             apps: Some(Apps {
                 images: images(),
                 replica_fuel: Some(4_000_000_000),
+                grant: None,
             }),
             home_router: true,
             front: Some("lan0:13".into()),
@@ -86,7 +92,8 @@ fn joined_place_reachable() -> (Place, Parts) {
 
 /// The box `brambled --box 1 --meet https://relay.example` makes (decision 0067, section 11.9):
 /// a way out to every public address, its router's uplink the default route beside the place's
-/// home router, which carries the key's shared Internet; its meeting device and home router on
+/// home router, which carries the key's shared Internet; its edge device keeping the box's
+/// secrets (decision 0074); its meeting device and home router on
 /// a ground drawn from fixed bytes.
 fn brambled_box_1_meets() -> (Place, Parts) {
     let (mut place, mut parts) = brambled_box_2();
@@ -97,9 +104,35 @@ fn brambled_box_1_meets() -> (Place, Parts) {
     parts.out = Some(WayOut {
         edge: Some(("bramble-http-edge-client".into(), Vec::new())),
         relay: Some("https://relay.example".into()),
+        rules: Vec::new(),
+        keeps_secrets: true,
+        sign_in: None,
     });
     parts.uplink = Some(Uplink::default());
     parts.meet = Some(Ground::draw([1, 2, 3, 4, 0xa5, 6, 7, 8]).meet(Vec::new()));
+    (place, parts)
+}
+
+/// The first box of the agent's kit (decision 0075): `brambled`'s box with an app space and a way
+/// out, its edge keeping the box's secrets, and the owner's rules of both versions: a device's
+/// (version 1) and an app's with its wait and body (version 2).
+fn brambled_box_1_agent() -> (Place, Parts) {
+    let (mut place, mut parts) = brambled_box_2();
+    place.index = 0;
+    place.host = 1;
+    parts.out = Some(WayOut {
+        edge: Some(("bramble-http-edge-client".into(), Vec::new())),
+        relay: None,
+        rules: vec![
+            "out-rule 1 from=169.254.1.4 to=https://elsewhere.example/".into(),
+            "out-rule 2 from=app:agent to=https://api.anthropic.com/v1/messages methods=POST \
+             secret=anthropic header=x-api-key cap=60 wait=300 body=256"
+                .into(),
+        ],
+        keeps_secrets: true,
+        sign_in: None,
+    });
+    parts.uplink = Some(Uplink::default());
     (place, parts)
 }
 
@@ -120,6 +153,9 @@ fn tab_box_0_meets() -> (Place, Parts) {
     parts.out = Some(WayOut {
         edge: Some(("bramble-http-edge-page".into(), Vec::new())),
         relay: Some("https://relay.example".into()),
+        rules: Vec::new(),
+        keeps_secrets: false,
+        sign_in: None,
     });
     let ground = Ground::draw([1, 2, 3, 4, 0xa5, 6, 7, 8]);
     parts.meet = Some(Meet {
@@ -165,6 +201,7 @@ fn the_boxes_hosts_make() {
         ("joined-place-reachable", joined_place_reachable()),
         ("brambled-box-1-meets", brambled_box_1_meets()),
         ("tab-box-0-meets", tab_box_0_meets()),
+        ("brambled-box-1-agent", brambled_box_1_agent()),
     ] {
         let got = text(&place, &parts);
         let file = dir.join(format!("{name}.txt"));

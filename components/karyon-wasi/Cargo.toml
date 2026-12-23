@@ -17,7 +17,7 @@ karyon_core = { workspace = true, features = ["crypto"] }
 karyon_net.workspace = true
 tokio.workspace = true
 # The link handshake (`src/auth.rs`): node ids and their link proofs.
-bramble-membership.workspace = true
+bramble-keys.workspace = true
 # The certificate a stream hands karyon (`ByteStream::peer_certificates`).
 rustls-pki-types.workspace = true
 async-trait.workspace = true

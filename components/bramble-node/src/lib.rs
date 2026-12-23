@@ -7,7 +7,7 @@
 //! ```text
 //!  bramble-node
 //!  ┌────────────────────────────────────────────────────────────────────────┐
-//!  │ consumers   gossip    channel 1  gossip/  claim invite join            │
+//!  │ consumers   gossip    channel 1  gossip/held access/r/  enter invite   │
 //!  │             state     channel 2  state/   put delete get map fill      │
 //!  │             store     channel 3  store/   object-put -make -get -delete│
 //!  │             net       channel 4  net/     endpoint-put -delete appnet  │
@@ -29,11 +29,14 @@
 //! The node is a framework plus **consumers** that register with it (`consumer.rs`). A consumer
 //! has a channel on every link, a prefix in the state store and command words; it hears links
 //! come and go, messages on its channel, its commands, time and what other consumers tell, and
-//! answers with sends, closes, writes, notes and event lines. Gossip is the first; the shared
-//! map the second, told the members by gossip; the object store the third, told the members
-//! and health by gossip and the index and node facts by the map, whose index writes the map
-//! answers once they are durable. The order in which one call's notes are delivered is fixed
-//! ([`host`], "Cross-consumer effects").
+//! answers with sends, closes, writes, notes and event lines. Gossip is the first: version 3 of
+//! `bramble-gossip`, with the box's one access core (`bramble-access`) of its mesh, which says
+//! who is a member (decision 0081); its keys in the state store are whole, `gossip/held` (the
+//! machine's blob) and one key per record, `access/r/` ‖ record id. The shared map is the
+//! second, told the members by gossip; the object store the third, told the members and health
+//! by gossip and the index and node facts by the map, whose index writes the map answers once
+//! they are durable. The order in which one call's notes are delivered is fixed ([`host`],
+//! "Cross-consumer effects").
 //!
 //! # The host contract, kept
 //!
@@ -87,11 +90,12 @@
 //! `stored` or, with `x-bramble-wait: safe`, at `safe`. It is a way in to the store consumer
 //! beside the commands on stdin, not a protocol among nodes. **Who may ask** is
 //! `bramble_access`'s rule (decision 0052): a write, a delete or a change to desired state must
-//! be signed by the owner key the rooted seed names, or by an app's key for its own bucket; a
-//! request without a signature may read from the LAN, every bucket, and do nothing else; a mesh
-//! with no owner key (a claimed one) takes no write from the LAN at all. The signature guards this
-//! interface only: the console on stdin, and the members through the shared map, are not asked
-//! for it. [`http`] reads request heads; the mapping to the store is `s3.rs`; [`clients`] keeps
+//! be signed by the owner key the mesh's seed names, or by an app's key for its own bucket; a
+//! request without a signature may read from the LAN, every bucket, and do nothing else. The
+//! signature guards this interface only: the console on stdin, and the members through the
+//! shared map, are not asked for it. This path has not moved onto the access core yet (rung W3):
+//! it takes only the seed's owner key from the core. [`http`] reads request heads; the mapping to
+//! the store is `s3.rs`; [`clients`] keeps
 //! the connections, checks who asks and states their bounds. The repository's `docs/protocol.md` ("Store interface") has the
 //! requests and answers.
 //!
@@ -143,14 +147,19 @@
 //!
 //! | command | answered by | does |
 //! |---|---|---|
-//! | `claim`, `invite`, `join <invite>`, `enter <admission>`, `id` | gossip | found a mesh, issue an invite ([`invite_text`]), join, enter with an admission ([`admission_text`], decision 0059); this node's id and mesh, for the owner's tool that makes its admission off the box (decision 0064). A line holding an owner secret is refused whole, and not repeated |
+//! | `enter <admission>`, `invite`, `join <invite>`, `id` | gossip | enter the mesh of an admission the owner's tool made for this box (`BRAMBLE-ADMISSION:`, the access core's text; decision 0081): the box holds its records and is a member if they count it one; issue an invite (`BRAMBLE-INVITE:`); join with one, a member answering with the membership grant it makes; this node's id and mesh, for the owner's tool that makes its admission off the box (decision 0064). A line holding an owner secret is refused whole, and not repeated |
+//! | `remove <node id>`, `leave for-good` | gossip | take back the records that bind that node's key, or this node's own: a record this node makes, admitted by the core only from one who may, kept and gossiped (decision 0081, section 6) |
+//! | `records <text>` | gossip | records the owner's tool made off the box (`BRAMBLE-RECORDS:`, the access core's text: its taking back of a box, say), each inserted, kept and gossiped as a record made here; answered with how many were `taken`, `held` already and `refused` (each refusal in the core's line) |
+//! | `membership <node id>` | gossip | the mesh (`mesh`), the ids of the records that bind that node's key (`records`) and the membership closure's heads (`heads`): what the owner's tool signs a taking back on |
 //! | `leave` | gossip | say to every linked member, in a word signed by this node's key that each passes on once, that this node is about to stop: they see it `down` at once and cover for its copies (decision 0063). Answered `reply command=leave incarnation=<the one it left> quiet-ms=15000`; the node is then quiet for that long (no heartbeat), and takes every later line as usual. A host that stops sends it first; one that does not stop is `up` again after the quiet time |
 //! | `put <key> <value>`, `delete <key>` | state | write the shared map (members only) |
 //! | `fill <prefix> <from> <count> <value>` | state | put `count` keys, `prefix` and six-digit numbers from `from`, in one write |
 //! | `get <key>` | state | read one key |
 //! | `map` | state | the map's digest and count |
 //! | `object-put <key> <bytes>` | store | store an object (members only) |
-//! | `object-make <key> <size> <version>` | store | store an object of `size` bytes (at most 1 MiB) made from the key, the version and the size: a SHA-256 stream, the same bytes `bramble-sim` makes for `PutObject` |
+//! | `object-put-start <key> <size> <sha256>` | store | begin a put of `size` bytes whose SHA-256 is given, fed by `object-put-more` and answered as `object-put` once they all came; one at a time, given up after 30 s without bytes (decision 0072) |
+//! | `object-put-more <bytes>` | store | the next bytes of the put `object-put-start` began |
+//! | `object-make <key> <size> <version>` | store | store an object of `size` bytes (any a `u32` holds) made from the key, the version and the size: a SHA-256 stream, the same bytes `bramble-sim` makes for `PutObject` |
 //! | `object-get <key>` | store | read an object, from this box or another; prints its hash and size |
 //! | `object-delete <key>` | store | delete an object from the index |
 //! | `objects` | store | how many objects this box's disk holds, and their bytes |
@@ -177,12 +186,15 @@
 //! | `safe` | `key`, `hash`: a put's second acknowledgement (two boxes, this one counted, hold it) |
 //! | `replicated`, `dropped`, `unavailable` | `hash`: this box took a copy; let one go; should hold one that no linked box has |
 //! | `command-error` | `reason` |
-//! | `member-added` | `node` |
-//! | `digest` | `value`, `grants` (how many) |
+//! | `member-added`, `member-removed` | `node`: the access core counts it a member now, or no longer |
+//! | `digest` | `value`, `records` (how many the box holds) |
 //! | `health` | `node`, `state` (`up`, `suspect`, `down`), and `away=yes` when a member in reserve (its facts state low power or ephemeral) is `suspect` or `down`: it said it comes and goes (decision 0031) |
 //! | `joined` | `mesh` |
-//! | `join-refused` | `peer`, `reason` |
-//! | `token-conflict` | `inviter`, `nodes` |
+//! | `join-refused` | `peer`, `reason` (the core's word) |
+//! | `removed` | `mesh`, `record` and `by` (each taking back that ended this box's key and its issuer, `owner` or a node id; two, comma-separated, when two ended it at once), `words`: this box's key was taken back, and it can never be a member again; said again at every start. Without `record` and `by`, `words` say its admission fell with the member that admitted it, and it may be admitted again |
+//! | `other-mesh` | `peer`: a box of another mesh linked |
+//! | `gossip-older` | `peer`, `version`, `words`: a box that speaks version 2 linked |
+//! | `access …` | the access core's own lines, as it writes them: a record not restored at a start, a record refused, a conflict (`spec/hook.md`) |
 //! | `changed` | `key`, `version`, `writer`, and `deleted=yes` for a delete: one line per key of the shared map whose entry changed |
 //! | `link-up` | `peer`, `dir` (`out`, `in`), `remote`, and `replaced=yes` for a session that replaced the peer's earlier one |
 //! | `link-down` | `peer`, `reason` (`session ended`: karyon ended it, its keep-alive among other causes; `peer closed`, `closed`, `connection`, ...) |
@@ -228,7 +240,6 @@
 
 #![deny(unsafe_code)]
 
-pub mod admission_text;
 pub mod apphost;
 mod apps;
 pub mod clients;
@@ -242,13 +253,14 @@ pub mod http;
 #[cfg(any(test, target_arch = "wasm32"))]
 mod inbound;
 pub mod ingress;
-pub mod invite_text;
 pub mod lan;
 pub mod lines;
 pub mod link;
+mod made;
 pub mod net;
 mod objects;
 mod s3;
+pub mod signin;
 mod state;
 pub mod store;
 pub mod text;

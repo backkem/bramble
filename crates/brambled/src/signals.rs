@@ -36,10 +36,9 @@
 #![allow(unsafe_code)]
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::Sender;
 use std::time::Duration;
 
-use crate::pace::Input;
+use bramble_native_host::Handle;
 
 /// How many stop signals have come.
 static STOPS: AtomicUsize = AtomicUsize::new(0);
@@ -50,10 +49,10 @@ static RUNNING: AtomicBool = AtomicBool::new(false);
 /// How often the watching thread looks at the counter: a stop is seen within this.
 const LOOK_EVERY: Duration = Duration::from_millis(20);
 
-/// Installs the handlers, and starts a thread that sends `stops` one [`Input::Stop`] for each
+/// Installs the handlers, and starts a thread that sends `stops` one stop for each
 /// signal once the loop runs, and ends the process at once for a signal before. Called first,
 /// before the host starts any other thread. Fails, saying which, if the system refuses a handler.
-pub(crate) fn watch(stops: Sender<Input>) -> Result<(), String> {
+pub(crate) fn watch(stops: Handle) -> Result<(), String> {
     install()?;
     std::thread::Builder::new()
         .name("signals".to_owned())
@@ -68,7 +67,7 @@ pub(crate) fn watch(stops: Sender<Input>) -> Result<(), String> {
                 }
                 while seen < now {
                     seen += 1;
-                    if stops.send(Input::Stop).is_err() {
+                    if !stops.stop() {
                         return;
                     }
                 }

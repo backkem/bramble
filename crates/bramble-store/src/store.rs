@@ -1,18 +1,22 @@
 //! The machine: one node's part of the object store.
 
+mod large;
+
 use alloc::collections::{BTreeMap, BTreeSet, VecDeque};
 use alloc::vec::Vec;
 use core::fmt;
 
-use bramble_membership::NodeId;
+use bramble_keys::NodeId;
 use bramble_state::{Change, Time};
+use sha2::Sha256;
 
-use crate::index::{check_key, decode_value, encode_value, index_key, object_key};
+use crate::index::{Entry, check_key, decode_value, encode_value, index_key, object_key};
 use crate::list::page;
 use crate::message::{
     self, HEADER, MAX_MESSAGE, Message, OFFER_ITEM, PIECE, STATUS_ITEM, Want, answer_cost,
 };
 use crate::place::{by_site, rank, reserve_last, walk};
+use crate::tree::{CHUNK, Tree};
 use crate::{
     Config, ContentType, Error, Event, Health, IndexRecord, Input, List, Listing, Named,
     ObjectHash, Output, Reply,
@@ -20,16 +24,21 @@ use crate::{
 
 /// Fetch messages a node keeps unanswered on one link, and fetches it serves at once per link.
 pub(crate) const WINDOW: usize = 2;
-/// Copies being fetched at once, and the bytes they may add up to (one is always allowed).
+/// Copies being fetched at once, and the bytes they may add up to (one is always allowed). A
+/// copy of an object of more than one chunk counts one chunk: it fetches one file at a time.
 const MAX_TRANSFERS: usize = 64;
 const TRANSFER_BYTES: u64 = 4 << 20;
-/// Gets waiting at once.
+/// Gets waiting at once, of any size.
 const MAX_GETS: usize = 64;
+/// Gets of objects of more than one chunk handing out bytes at once; more wait, holding none.
+const MAX_STREAMS: usize = 4;
+/// Puts started with [`Input::PutStart`] taken at once; a fifth is refused [`Error::Busy`].
+pub const MAX_PUTS: usize = 4;
 /// Peers remembered per object as holding it, while this node lacks it.
 const MAX_HINTS: usize = 8;
 /// Objects not in the index yet for which such peers are remembered.
 const MAX_EARLY: usize = 4_096;
-/// Hashes per offer, and items per status, that fit one message.
+/// Hashes per offer, and items per status or refusals message, that fit one message.
 const OFFERS: usize = (MAX_MESSAGE - HEADER) / OFFER_ITEM;
 const STATUSES: usize = (MAX_MESSAGE - HEADER) / STATUS_ITEM;
 
@@ -62,22 +71,48 @@ pub struct Store {
     index: BTreeMap<Vec<u8>, Named>,
     /// Every object the index refers to or this box holds.
     objects: BTreeMap<ObjectHash, Obj>,
+    /// Every file on this box's disk, as far as the machine knows: its size, and how many
+    /// objects of more than one chunk (held, being copied or being put) name it.
+    files: BTreeMap<ObjectHash, File>,
+    /// Files handed to the disk and not answered yet, and what waits for each.
+    keeping: BTreeMap<ObjectHash, Keeping>,
     /// Held objects nothing refers to, by the moment the grace period ends.
     garbage: BTreeSet<(u64, ObjectHash)>,
     /// Peers that offered objects this node does not know of yet.
     early: BTreeMap<ObjectHash, BTreeSet<NodeId>>,
     links: BTreeMap<NodeId, Link>,
+    /// Files being fetched.
     transfers: BTreeMap<ObjectHash, Transfer>,
+    /// Objects of more than one chunk whose tree this box is reading from its disk or fetching.
+    fills: BTreeMap<ObjectHash, Fill>,
     /// Objects this node should hold and lacks, not being fetched yet.
     want: BTreeSet<ObjectHash>,
     /// Objects this node should hold and no linked peer had; tried again on a change.
     stalled: BTreeSet<ObjectHash>,
+    /// Objects this box refuses for room (decision 0072), with the bytes it was short by.
+    refusing: BTreeMap<ObjectHash, u64>,
+    /// Bytes this box has let go since it last withdrew a refusal.
+    freed: u64,
+    /// Refusals made or withdrawn, to tell every linked member.
+    refusal_news: BTreeMap<ObjectHash, bool>,
+    /// Peers whose link came up, to be told every refusal.
+    refusal_peers: BTreeSet<NodeId>,
     /// Puts and deletes waiting for their index write.
     pending: BTreeMap<u64, Pending>,
+    /// Puts of one chunk waiting for their keep: the key and the entry to write.
+    small_puts: BTreeMap<u64, (Vec<u8>, Named)>,
+    /// Puts started with [`Input::PutStart`].
+    uploads: BTreeMap<u64, Upload>,
     /// Object keys stored here, by object, until the object is safe.
     safe_wait: BTreeMap<ObjectHash, Vec<Vec<u8>>>,
-    /// Gets waiting for a read or a transfer: what the index named when each was asked.
+    /// Objects of `safe_wait` said to be short.
+    short: BTreeSet<ObjectHash>,
+    /// Gets of objects of one chunk waiting for a read or a transfer: what the index named when
+    /// each was asked.
     gets: BTreeMap<u64, Named>,
+    /// Gets of objects of more than one chunk handing out bytes, and those waiting to.
+    streams: BTreeMap<u64, Stream>,
+    stream_queue: VecDeque<(u64, Named, ObjectHash)>,
     reads: BTreeMap<u64, ReadFor>,
     next_read: u64,
     /// Objects to look at again before the call ends, or all of them.
@@ -90,11 +125,17 @@ struct Obj {
     /// How many index keys name this object.
     refs: u32,
     /// Its size, as the index says.
-    size: u32,
+    size: u64,
+    /// The root of its chunk list, for an object of more than one chunk.
+    root: Option<ObjectHash>,
     /// The node that last wrote an index entry naming it.
     origin: Option<NodeId>,
-    /// Its size on this box's disk, if held.
-    disk: Option<u32>,
+    /// Its size on this box's disk, if held whole.
+    disk: Option<u64>,
+    /// Its tree, while held (an object of more than one chunk).
+    tree: Option<Tree>,
+    /// Its tree was read from this disk and was not whole: not read again.
+    tried_load: bool,
     /// While held and named by no key: since when.
     unref_since: Option<u64>,
     /// Peers that said they hold it, while this box lacks it.
@@ -102,16 +143,44 @@ struct Obj {
 }
 
 impl Obj {
-    fn new(size: u32) -> Self {
+    fn new(size: u64) -> Self {
         Self {
             refs: 0,
             size,
+            root: None,
             origin: None,
             disk: None,
+            tree: None,
+            tried_load: false,
             unref_since: None,
             hints: BTreeSet::new(),
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct File {
+    size: u32,
+    claims: u32,
+}
+
+#[derive(Clone)]
+struct Keeping {
+    size: u32,
+    waiters: Vec<KeepFor>,
+}
+
+/// What waits for a keep.
+#[derive(Clone, Copy)]
+enum KeepFor {
+    /// A put of one chunk, to write its index entry.
+    SmallPut(u64),
+    /// A copy of an object of one chunk, fetched from this source.
+    Copy(Option<NodeId>),
+    /// A fill of this object.
+    Fill(ObjectHash),
+    /// A put started with [`Input::PutStart`].
+    Upload(u64),
 }
 
 #[derive(Clone, Default)]
@@ -120,9 +189,11 @@ struct Link {
     holds: BTreeSet<ObjectHash>,
     /// Objects the peer said it lacks; not offered again until something changes.
     lacks: BTreeSet<ObjectHash>,
-    /// Objects this box holds and told the peer it did not, not being a holder of them then; it
-    /// tells the peer once it is one.
+    /// Objects this box told the peer it did not hold, lacking them or not being a holder of
+    /// them then; it tells the peer once it holds one as a holder.
     denied: BTreeSet<ObjectHash>,
+    /// Objects the peer refuses for room (decision 0072).
+    refuses: BTreeSet<ObjectHash>,
     /// Objects offered and not answered yet, and when. An offer unanswered for the patience
     /// (the peer did not count this node a member yet, say) is made again.
     asked: BTreeMap<ObjectHash, u64>,
@@ -147,7 +218,19 @@ enum Slot {
 #[derive(Clone)]
 enum ReadFor {
     Get(u64),
-    Serve { peer: NodeId, seq: u64, item: usize },
+    Serve {
+        peer: NodeId,
+        seq: u64,
+        item: usize,
+    },
+    Fill {
+        object: ObjectHash,
+        file: ObjectHash,
+    },
+    Stream {
+        request: u64,
+        file: ObjectHash,
+    },
 }
 
 #[derive(Clone)]
@@ -156,8 +239,11 @@ enum Pending {
     Delete,
 }
 
+/// A file being fetched, and what waits for it.
 #[derive(Clone)]
 struct Transfer {
+    /// The object it is fetched for: its sources are the object's.
+    object: ObjectHash,
     size: u32,
     /// The bytes so far, from the start.
     buf: Vec<u8>,
@@ -166,10 +252,118 @@ struct Transfer {
     source: Option<NodeId>,
     /// Peers that lacked it, or gave bytes that did not match.
     tried: BTreeSet<NodeId>,
-    /// Whether this box keeps it.
+    /// Whether this box keeps it as its copy of an object of one chunk (the file is the object).
     keep: bool,
-    /// Gets waiting for it.
+    /// Gets of objects of one chunk waiting for it.
     gets: Vec<u64>,
+    /// Fills waiting for it.
+    fills: BTreeSet<ObjectHash>,
+    /// Streams waiting for it.
+    streams: Vec<u64>,
+}
+
+impl Transfer {
+    fn new(object: ObjectHash, size: u32) -> Self {
+        Self {
+            object,
+            size,
+            buf: Vec::new(),
+            requested: 0,
+            source: None,
+            tried: BTreeSet::new(),
+            keep: false,
+            gets: Vec::new(),
+            fills: BTreeSet::new(),
+            streams: Vec::new(),
+        }
+    }
+
+    fn waited_for(&self) -> bool {
+        self.keep || !self.gets.is_empty() || !self.fills.is_empty() || !self.streams.is_empty()
+    }
+}
+
+/// A walk over an object's tree, its lists from the root down and then its chunks, in order.
+#[derive(Clone)]
+struct Cursor {
+    level: usize,
+    next: u64,
+    done: bool,
+}
+
+impl Cursor {
+    fn start(tree: &Tree) -> Self {
+        let level = if tree.is_known() { 0 } else { tree.top() };
+        Self {
+            level,
+            next: 0,
+            done: false,
+        }
+    }
+
+    fn advance(&mut self, tree: &Tree) {
+        self.next = self.next.saturating_add(1);
+        if self.next >= tree.count(self.level) {
+            if self.level == 0 {
+                self.done = true;
+            } else {
+                self.level = self.level.saturating_sub(1);
+                self.next = 0;
+            }
+        }
+    }
+}
+
+/// An object of more than one chunk whose tree this box reads from its disk (a load) or
+/// fetches (a copy it owes), claiming each file as it has it.
+#[derive(Clone)]
+struct Fill {
+    tree: Tree,
+    at: Cursor,
+    /// Files claimed for it, each once.
+    claimed: BTreeSet<ObjectHash>,
+    /// Keeps for it not answered yet.
+    unacked: u32,
+    /// Peers it fetched from.
+    sources: BTreeSet<NodeId>,
+    /// A read or a transfer is outstanding for the file at the cursor.
+    waiting: bool,
+    /// Whether it fetches what is not on the disk (a copy this box owes); a load gives up.
+    fetch: bool,
+}
+
+/// A get of an object of more than one chunk.
+#[derive(Clone)]
+struct Stream {
+    named: Named,
+    tree: Tree,
+    at: Cursor,
+    hasher: Sha256,
+    /// The head has been answered.
+    head: bool,
+    /// A read or a transfer is outstanding.
+    waiting: bool,
+    /// The consumer asked for the next part.
+    asked: bool,
+}
+
+/// A put started with [`Input::PutStart`].
+#[derive(Clone)]
+struct Upload {
+    key: Vec<u8>,
+    content_type: ContentType,
+    size: u64,
+    declared: ObjectHash,
+    got: u64,
+    /// The chunk being filled; the whole object if it is one chunk.
+    buf: Vec<u8>,
+    hasher: Sha256,
+    /// The hashes of the chunks cut so far.
+    chunks: Vec<ObjectHash>,
+    claimed: BTreeSet<ObjectHash>,
+    unacked: u32,
+    /// Its last byte has come and its lists are cut: the tree.
+    tree: Option<Tree>,
 }
 
 /// The outputs of one call, gathered by kind and put in the documented order at the end.
@@ -204,9 +398,11 @@ fn len64(n: usize) -> u64 {
 }
 
 impl Store {
-    /// Boots the store of node `id`, which holds these objects on its disk (hash and size, in
-    /// any order). Nothing else is needed: what the node owes follows from its objects and the
-    /// index, which the host hands over next ([`Input::Index`]), with the members.
+    /// Boots the store of node `id`, whose disk holds these files (hash and size, in any
+    /// order): objects of one chunk, and the chunks and lists of larger ones. Nothing else is
+    /// needed: what the node holds and owes follows from its files and the index, which the
+    /// host hands over next ([`Input::Index`]), with the members. The lists of the objects the
+    /// index names are read back from the disk ([`Output::Read`]).
     ///
     /// Fails only with [`Error::Config`].
     pub fn boot<I>(config: Config, id: NodeId, held: I, now: Time) -> Result<Self, Error>
@@ -215,10 +411,12 @@ impl Store {
     {
         config.check()?;
         let mut objects = BTreeMap::new();
+        let mut files = BTreeMap::new();
         for (hash, size) in held {
-            let mut obj = Obj::new(size);
-            obj.disk = Some(size);
+            let mut obj = Obj::new(u64::from(size));
+            obj.disk = Some(u64::from(size));
             objects.insert(hash, obj);
+            files.insert(hash, File { size, claims: 0 });
         }
         Ok(Self {
             config,
@@ -234,15 +432,27 @@ impl Store {
             health_at: None,
             index: BTreeMap::new(),
             objects,
+            files,
+            keeping: BTreeMap::new(),
             garbage: BTreeSet::new(),
             early: BTreeMap::new(),
             links: BTreeMap::new(),
             transfers: BTreeMap::new(),
+            fills: BTreeMap::new(),
             want: BTreeSet::new(),
             stalled: BTreeSet::new(),
+            refusing: BTreeMap::new(),
+            freed: 0,
+            refusal_news: BTreeMap::new(),
+            refusal_peers: BTreeSet::new(),
             pending: BTreeMap::new(),
+            small_puts: BTreeMap::new(),
+            uploads: BTreeMap::new(),
             safe_wait: BTreeMap::new(),
+            short: BTreeSet::new(),
             gets: BTreeMap::new(),
+            streams: BTreeMap::new(),
+            stream_queue: VecDeque::new(),
             reads: BTreeMap::new(),
             next_read: 0,
             dirty: BTreeSet::new(),
@@ -268,13 +478,26 @@ impl Store {
             Input::Index(records) => self.on_index(records),
             Input::Indexed { request, written } => self.on_indexed(request, written, &mut out),
             Input::Loaded { read, bytes } => self.on_loaded(read, bytes, &mut out),
+            Input::Kept(file) => self.on_kept(file, &mut out),
+            Input::KeepFailed(file) => self.on_keep_failed(file, &mut out),
             Input::Put {
                 request,
                 key,
                 bytes,
                 content_type,
             } => self.put(request, key, bytes, content_type, &mut out),
+            Input::PutStart {
+                request,
+                key,
+                size,
+                content_type,
+                hash,
+            } => self.put_start(request, key, size, content_type, hash, &mut out),
+            Input::PutBytes { request, bytes } => self.put_bytes(request, &bytes, &mut out),
+            Input::PutAbort { request } => self.abort_upload(request, &mut out),
             Input::Get { request, key } => self.get(request, &key, &mut out),
+            Input::GetMore { request } => self.get_more(request, &mut out),
+            Input::GetAbort { request } => self.end_stream(request, None, &mut out),
             Input::Delete { request, key } => self.delete(request, key, &mut out),
             Input::Stat { request, key } => self.stat(request, &key, &mut out),
             Input::List { request, list } => {
@@ -327,17 +550,36 @@ impl Store {
         self.id
     }
 
-    /// Whether this box holds the object, as far as the machine knows.
+    /// Whether this box holds the object whole, as far as the machine knows.
     pub fn holds(&self, hash: &ObjectHash) -> bool {
         self.objects.get(hash).is_some_and(|o| o.disk.is_some())
     }
 
-    /// The objects this box holds, as far as the machine knows, ascending by hash.
+    /// The objects this box holds whole, as far as the machine knows, ascending by hash.
     pub fn held(&self) -> impl Iterator<Item = &ObjectHash> + '_ {
         self.objects
             .iter()
             .filter(|(_, o)| o.disk.is_some())
             .map(|(h, _)| h)
+    }
+
+    /// Whether this box refuses the object for room now (decision 0072, section 11): a copy of
+    /// it did not fit its disk, and it has not freed as many bytes since. Its linked members
+    /// pass it over in that object's placement.
+    pub fn refuses(&self, hash: &ObjectHash) -> bool {
+        self.refusing.contains_key(hash)
+    }
+
+    /// The object bytes the machine holds in memory now: the files being fetched and the
+    /// chunks of puts being cut. At most 4 MiB of copies (one more file always
+    /// allowed), one chunk per get of a large object being handed out (four at once), and
+    /// one chunk per put being taken ([`MAX_PUTS`]); gets of objects of one chunk add their
+    /// object each, as before decision 0072. The trees of held objects (32 bytes per chunk)
+    /// are not object bytes and are not counted.
+    pub fn buffered(&self) -> u64 {
+        let transfers: u64 = self.transfers.values().map(|t| len64(t.buf.len())).sum();
+        let uploads: u64 = self.uploads.values().map(|u| len64(u.buf.len())).sum();
+        transfers.saturating_add(uploads)
     }
 
     /// What the index names under `key` now.
@@ -358,13 +600,32 @@ impl Store {
 
     // ---- Placement. ----
 
+    /// Whether `member` refuses `hash` for room, as this box knows.
+    fn member_refuses(&self, member: &NodeId, hash: &ObjectHash) -> bool {
+        if *member == self.id {
+            self.refusing.contains_key(hash)
+        } else {
+            self.links
+                .get(member)
+                .is_some_and(|l| l.refuses.contains(hash))
+        }
+    }
+
+    fn refused_by_any(&self, hash: &ObjectHash) -> bool {
+        self.refusing.contains_key(hash) || self.links.values().any(|l| l.refuses.contains(hash))
+    }
+
     /// The boxes that hold `hash`, each once, in this order: the first `copies` members in
     /// placement order, those in reserve after the others, spread over sites (chosen); the first
     /// `copies` of them that have not been `down` for the stand-in interval, spread the same way
-    /// (active); and the first `copies` that are not missing now (covering, decision 0063).
+    /// (active); and the first `copies` that are not missing now (covering, decision 0063). A
+    /// member that refuses the object for room is passed over in all three (decision 0072).
     fn holders(&self, hash: &ObjectHash) -> Vec<NodeId> {
         let copies = usize::from(self.config.copies);
-        let ranked = reserve_last(rank(hash, &self.members), &self.reserve);
+        let mut ranked = reserve_last(rank(hash, &self.members), &self.reserve);
+        if self.refused_by_any(hash) {
+            ranked.retain(|m| !self.member_refuses(m, hash));
+        }
         let mut holders = walk(by_site(&ranked, &self.sites), copies, |_| true);
         let mut add = |boxes: Vec<NodeId>| {
             for b in boxes {
@@ -446,6 +707,20 @@ impl Store {
         self.want.extend(stalled);
     }
 
+    /// The placement of one object changed (a member refused it or withdrew a refusal): what
+    /// peers said of it is asked again, as for a change of view.
+    fn changed_object(&mut self, hash: ObjectHash) {
+        for link in self.links.values_mut() {
+            link.lacks.remove(&hash);
+            link.holds.remove(&hash);
+            link.asked.remove(&hash);
+        }
+        if self.stalled.remove(&hash) {
+            self.want.insert(hash);
+        }
+        self.dirty.insert(hash);
+    }
+
     fn on_members(&mut self, members: Vec<NodeId>) {
         let mut set: BTreeSet<NodeId> = members.into_iter().collect();
         if !set.contains(&self.id) {
@@ -517,7 +792,17 @@ impl Store {
             return;
         }
         self.forget_link(&peer);
-        self.links.insert(peer, Link::default());
+        let refused = self
+            .links
+            .insert(peer, Link::default())
+            .map(|l| l.refuses)
+            .unwrap_or_default();
+        for hash in refused {
+            self.changed_object(hash);
+        }
+        if !self.refusing.is_empty() {
+            self.refusal_peers.insert(peer);
+        }
         // A peer met again may have what it lacked before.
         for t in self.transfers.values_mut() {
             t.tried.remove(&peer);
@@ -529,7 +814,11 @@ impl Store {
 
     fn peer_down(&mut self, peer: NodeId) {
         self.forget_link(&peer);
-        self.links.remove(&peer);
+        if let Some(link) = self.links.remove(&peer) {
+            for hash in link.refuses {
+                self.changed_object(hash);
+            }
+        }
     }
 
     /// Transfers from `peer` resume elsewhere, from where they got to.
@@ -616,15 +905,11 @@ impl Store {
     // ---- The index. ----
 
     fn on_index(&mut self, records: Vec<IndexRecord>) {
-        let max = self.config.max_object;
         for record in records {
             let Some(key) = object_key(&record.key) else {
                 continue;
             };
-            let new = record
-                .value
-                .as_deref()
-                .and_then(|v| decode_value(v, max).ok());
+            let new = record.value.as_deref().and_then(|v| decode_value(v).ok());
             // The whole entry is replaced, content type and all: last-writer-wins settled it
             // as one value, so a change of type alone is a change like any other.
             let old = self.index.get(key).map(|n| n.hash);
@@ -632,10 +917,11 @@ impl Store {
                 self.unref(hash);
             }
             match new {
-                Some(named) => {
+                Some(entry) => {
+                    let Entry { named, root } = entry;
                     let (hash, size) = (named.hash, named.size);
                     self.index.insert(key.to_vec(), named);
-                    self.reference(hash, size, record.writer);
+                    self.reference(hash, size, root, record.writer);
                 }
                 None => {
                     self.index.remove(key);
@@ -644,13 +930,31 @@ impl Store {
         }
     }
 
-    fn reference(&mut self, hash: ObjectHash, size: u32, writer: NodeId) {
+    fn reference(&mut self, hash: ObjectHash, size: u64, root: Option<ObjectHash>, writer: NodeId) {
         let early = self.early.remove(&hash);
+        let on_disk = root.is_none() && self.files.contains_key(&hash);
         let obj = self.objects.entry(hash).or_insert_with(|| Obj::new(size));
         obj.refs = obj.refs.saturating_add(1);
+        if on_disk && obj.disk.is_none() {
+            // On the disk already, as a file of a larger object this box holds.
+            obj.disk = Some(size);
+        }
         obj.size = size;
+        obj.root = root;
         obj.origin = Some(writer);
+        // A new entry names it: a peer that said it lacked it may have forgotten it since, and
+        // with it what it told this box. Asked again, an earlier offer unanswered or not.
+        for link in self.links.values_mut() {
+            link.lacks.remove(&hash);
+            link.asked.remove(&hash);
+        }
         if let Some(early) = early {
+            // Each of them offered it before this box knew it, and was told it was not held.
+            for peer in &early {
+                if let Some(link) = self.links.get_mut(peer) {
+                    link.denied.insert(hash);
+                }
+            }
             obj.hints.extend(early.into_iter().take(MAX_HINTS));
         }
         if let Some(since) = obj.unref_since.take() {
@@ -681,35 +985,40 @@ impl Store {
             out.reply(request, Reply::Refused(Error::Key));
             return;
         };
-        let size = match u32::try_from(bytes.len()) {
-            Ok(n) if n <= self.config.max_object => n,
-            _ => {
-                out.reply(request, Reply::Refused(Error::TooLarge));
-                return;
-            }
-        };
+        let size = len64(bytes.len());
         let hash = ObjectHash::of(&bytes);
-        let obj = self.objects.entry(hash).or_insert_with(|| Obj::new(size));
-        if obj.disk.is_none() {
-            obj.disk = Some(size);
-            if let Some(t) = self.transfers.remove(&hash) {
-                for get in t.gets {
-                    self.found(get, bytes.clone(), out);
-                }
-            }
-            self.want.remove(&hash);
-            self.stalled.remove(&hash);
-            out.disk.push(Output::Keep { hash, bytes });
+        if size > u64::from(CHUNK) {
+            self.put_start(request, key, size, content_type, hash, out);
+            self.put_bytes(request, &bytes, out);
+            return;
         }
-        self.dirty.insert(hash);
         let named = Named {
             hash,
             size,
             content_type,
         };
+        let on_disk = self.files.contains_key(&hash);
+        let obj = self.objects.entry(hash).or_insert_with(|| Obj::new(size));
+        if obj.disk.is_none() {
+            if on_disk {
+                // On the disk already, as a file of a larger object this box holds.
+                obj.disk = Some(size);
+            } else {
+                if let Some(t) = self.transfers.remove(&hash) {
+                    self.deliver(hash, t, &bytes, out);
+                }
+                self.want.remove(&hash);
+                self.stalled.remove(&hash);
+                self.dirty.insert(hash);
+                self.small_puts.insert(request, (key, named));
+                self.keep(hash, bytes, KeepFor::SmallPut(request), out);
+                return;
+            }
+        }
+        self.dirty.insert(hash);
         out.index.push(Output::Index {
             request,
-            change: Change::put(map_key, encode_value(&named)),
+            change: Change::put(map_key, encode_value(&Entry { named, root: None })),
         });
         self.pending.insert(request, Pending::Put { key, hash });
     }
@@ -753,7 +1062,12 @@ impl Store {
             out.reply(request, Reply::Refused(Error::Key));
             return;
         }
-        if self.gets.len() >= MAX_GETS {
+        let waiting = self
+            .gets
+            .len()
+            .saturating_add(self.streams.len())
+            .saturating_add(self.stream_queue.len());
+        if waiting >= MAX_GETS {
             out.reply(request, Reply::Refused(Error::Busy));
             return;
         }
@@ -762,6 +1076,12 @@ impl Store {
             return;
         };
         let (hash, size) = (named.hash, named.size);
+        if let Some(root) = self.objects.get(&hash).and_then(|o| o.root) {
+            self.stream_queue.push_back((request, named, root));
+            self.start_streams(out);
+            return;
+        }
+        let size = u32::try_from(size).unwrap_or(CHUNK);
         self.gets.insert(request, named);
         if self.holds(&hash) {
             let read = self.read_id();
@@ -809,35 +1129,23 @@ impl Store {
         id
     }
 
-    /// Fetches an object for a get: joins a transfer of it, or starts one (kept, if this box
-    /// should hold it).
+    /// Fetches an object of one chunk for a get: joins a transfer of it, or starts one (kept,
+    /// if this box should hold it).
     fn get_remote(&mut self, request: u64, hash: ObjectHash, size: u32, out: &mut Out) {
         if let Some(t) = self.transfers.get_mut(&hash) {
             t.gets.push(request);
             return;
         }
-        let keep = self.is_mine(&hash);
+        let keep = self.is_holder(&hash) && !self.keeping.contains_key(&hash);
         if keep {
             self.want.remove(&hash);
             self.stalled.remove(&hash);
         }
-        self.transfers.insert(
-            hash,
-            Transfer {
-                size,
-                buf: Vec::new(),
-                requested: 0,
-                source: None,
-                tried: BTreeSet::new(),
-                keep,
-                gets: alloc::vec![request],
-            },
-        );
+        let mut t = Transfer::new(hash, size);
+        t.keep = keep;
+        t.gets.push(request);
+        self.transfers.insert(hash, t);
         self.choose_source(hash, out);
-    }
-
-    fn is_mine(&self, hash: &ObjectHash) -> bool {
-        self.is_holder(hash)
     }
 
     fn on_loaded(&mut self, read: u64, bytes: Option<Vec<u8>>, out: &mut Out) {
@@ -853,7 +1161,8 @@ impl Store {
                     Some(b) if ObjectHash::of(&b) == hash => self.found(request, b, out),
                     _ => {
                         // The copy here is gone or damaged: let it go, and fetch the object.
-                        self.lose_copy(hash, out);
+                        self.lose_file(hash, true, out);
+                        let size = u32::try_from(size).unwrap_or(CHUNK);
                         self.get_remote(request, hash, size, out);
                     }
                 }
@@ -872,26 +1181,203 @@ impl Store {
                 let bytes = bytes.filter(|b| !b.is_empty() && len32(b.len()) <= PIECE);
                 let missing = bytes.is_none();
                 *slot = Slot::Ready(bytes);
-                if missing && self.holds(&hash) {
+                if missing && self.files.contains_key(&hash) {
                     // The disk does not have it after all.
-                    if let Some(obj) = self.objects.get_mut(&hash) {
-                        obj.disk = None;
-                    }
-                    self.dirty.insert(hash);
+                    self.lose_file(hash, false, out);
                 }
                 self.flush(peer, out);
             }
+            ReadFor::Fill { object, file } => self.fill_read(object, file, bytes, out),
+            ReadFor::Stream { request, file } => self.stream_read(request, file, bytes, out),
         }
     }
 
-    /// The copy on this disk is gone or does not match its hash: drop what is there.
-    fn lose_copy(&mut self, hash: ObjectHash, out: &mut Out) {
-        if let Some(obj) = self.objects.get_mut(&hash)
+    /// A file on this disk is gone or does not match its hash: let go of it (with a drop, if
+    /// it may still be there), and of every object that named it.
+    fn lose_file(&mut self, file: ObjectHash, drop: bool, out: &mut Out) {
+        if self.files.remove(&file).is_none() {
+            return;
+        }
+        if drop {
+            out.disk.push(Output::Drop(file));
+        }
+        if let Some(obj) = self.objects.get_mut(&file)
+            && obj.root.is_none()
             && obj.disk.take().is_some()
         {
-            out.disk.push(Output::Drop(hash));
+            self.dirty.insert(file);
+        }
+        let hit: Vec<ObjectHash> = self
+            .objects
+            .iter()
+            .filter(|(_, o)| {
+                o.tree
+                    .as_ref()
+                    .is_some_and(|t| t.files().contains_key(&file))
+            })
+            .map(|(h, _)| *h)
+            .collect();
+        for hash in hit {
+            let tree = self.objects.get_mut(&hash).and_then(|o| {
+                o.disk = None;
+                o.tree.take()
+            });
+            if let Some(tree) = tree {
+                for f in tree.files().into_keys() {
+                    self.release(f, out);
+                }
+            }
             self.dirty.insert(hash);
         }
+        let fills: Vec<ObjectHash> = self
+            .fills
+            .iter()
+            .filter(|(_, f)| f.claimed.contains(&file))
+            .map(|(h, _)| *h)
+            .collect();
+        for hash in fills {
+            self.cancel_fill(hash, out);
+            self.dirty.insert(hash);
+        }
+    }
+
+    // ---- Files on the disk. ----
+
+    /// Whether `file` is held as an object of one chunk.
+    fn small_held(&self, file: &ObjectHash) -> bool {
+        self.objects
+            .get(file)
+            .is_some_and(|o| o.root.is_none() && o.disk.is_some())
+    }
+
+    fn claim(&mut self, file: ObjectHash) {
+        if let Some(f) = self.files.get_mut(&file) {
+            f.claims = f.claims.saturating_add(1);
+        }
+    }
+
+    /// One claim on `file` fewer: dropped if nothing names it any more.
+    fn release(&mut self, file: ObjectHash, out: &mut Out) {
+        let unclaimed = match self.files.get_mut(&file) {
+            Some(f) => {
+                f.claims = f.claims.saturating_sub(1);
+                f.claims == 0
+            }
+            None => false,
+        };
+        if unclaimed && !self.small_held(&file) {
+            self.drop_file(file, out);
+        }
+    }
+
+    fn drop_file(&mut self, file: ObjectHash, out: &mut Out) {
+        if let Some(f) = self.files.remove(&file) {
+            self.freed = self.freed.saturating_add(u64::from(f.size));
+            out.disk.push(Output::Drop(file));
+        }
+    }
+
+    /// Hands `bytes` to the disk under `file` for `waiter`, or adds the waiter to a keep of it
+    /// already on its way.
+    fn keep(&mut self, file: ObjectHash, bytes: Vec<u8>, waiter: KeepFor, out: &mut Out) {
+        if let Some(k) = self.keeping.get_mut(&file) {
+            k.waiters.push(waiter);
+            return;
+        }
+        let size = len32(bytes.len());
+        self.keeping.insert(
+            file,
+            Keeping {
+                size,
+                waiters: alloc::vec![waiter],
+            },
+        );
+        out.disk.push(Output::Keep { hash: file, bytes });
+    }
+
+    fn on_kept(&mut self, file: ObjectHash, out: &mut Out) {
+        let Some(keeping) = self.keeping.remove(&file) else {
+            return;
+        };
+        self.files.entry(file).or_insert(File {
+            size: keeping.size,
+            claims: 0,
+        });
+        for waiter in keeping.waiters {
+            match waiter {
+                KeepFor::SmallPut(request) => {
+                    let Some((key, named)) = self.small_puts.remove(&request) else {
+                        continue;
+                    };
+                    let Ok(map_key) = index_key(&key) else {
+                        continue;
+                    };
+                    let hash = named.hash;
+                    let obj = self
+                        .objects
+                        .entry(hash)
+                        .or_insert_with(|| Obj::new(named.size));
+                    obj.disk = Some(named.size);
+                    self.dirty.insert(hash);
+                    out.index.push(Output::Index {
+                        request,
+                        change: Change::put(map_key, encode_value(&Entry { named, root: None })),
+                    });
+                    self.pending.insert(request, Pending::Put { key, hash });
+                }
+                KeepFor::Copy(source) => self.copied(file, source, out),
+                KeepFor::Fill(hash) => {
+                    let claim = match self.fills.get_mut(&hash) {
+                        Some(fill) => {
+                            fill.unacked = fill.unacked.saturating_sub(1);
+                            fill.claimed.insert(file)
+                        }
+                        None => false,
+                    };
+                    if claim {
+                        self.claim(file);
+                    }
+                    self.fill_step(hash, out);
+                }
+                KeepFor::Upload(request) => {
+                    let claim = match self.uploads.get_mut(&request) {
+                        Some(upload) => {
+                            upload.unacked = upload.unacked.saturating_sub(1);
+                            upload.claimed.insert(file)
+                        }
+                        None => false,
+                    };
+                    if claim {
+                        self.claim(file);
+                    }
+                    self.upload_finish(request, out);
+                }
+            }
+        }
+        if self.files.get(&file).is_some_and(|f| f.claims == 0) && !self.small_held(&file) {
+            self.drop_file(file, out);
+        }
+    }
+
+    /// A copy of an object of one chunk is durable here: held, and said.
+    fn copied(&mut self, file: ObjectHash, source: Option<NodeId>, out: &mut Out) {
+        let Some(obj) = self.objects.get_mut(&file) else {
+            return;
+        };
+        if obj.disk.is_some() || obj.refs == 0 {
+            return;
+        }
+        obj.disk = Some(obj.size);
+        let mut notify: BTreeSet<NodeId> = core::mem::take(&mut obj.hints);
+        notify.extend(obj.origin);
+        notify.extend(source);
+        out.events.push(Event::Replicated(file));
+        for peer in notify {
+            if peer != self.id && self.links.contains_key(&peer) && self.is_member(&peer) {
+                out.notes.entry(peer).or_default().insert(file);
+            }
+        }
+        self.dirty.insert(file);
     }
 
     // ---- Messages. ----
@@ -908,6 +1394,7 @@ impl Store {
             Message::Status(items) => self.on_status(peer, items),
             Message::Fetch(wants) => self.on_fetch(peer, wants, out),
             Message::Data(items) => self.on_data(peer, items, out),
+            Message::Refusals(items) => self.on_refusals(peer, items),
         }
     }
 
@@ -916,7 +1403,10 @@ impl Store {
     ///
     /// The peer counts "held" toward letting its own copy go, so a box says it only of a copy it
     /// is a holder of in its own view: a copy it will let go itself is "not held" (decision 0031,
-    /// finding 1). It says "held" once it becomes a holder of it.
+    /// finding 1). It says "held" once it holds it as a holder, however the copy came: by a
+    /// transfer, or by a put of its own while its transfer was under way. The peer offers it
+    /// to no box that said "not held" until something changes, and keeps its own copy while it
+    /// counts too few holders.
     fn on_offer(&mut self, peer: NodeId, hashes: Vec<ObjectHash>, out: &mut Out) {
         let mut items = Vec::with_capacity(hashes.len());
         let grace = self.config.grace;
@@ -925,8 +1415,8 @@ impl Store {
             let held = self.holds(&hash);
             let keeps = held && self.is_holder(&hash);
             items.push((hash, keeps));
-            if held
-                && !keeps
+            if !keeps
+                && self.objects.contains_key(&hash)
                 && let Some(link) = self.links.get_mut(&peer)
             {
                 link.denied.insert(hash);
@@ -951,8 +1441,10 @@ impl Store {
                     if let Some(link) = self.links.get_mut(&peer) {
                         link.lacks.remove(&hash);
                     }
-                    if let Some(t) = self.transfers.get_mut(&hash) {
-                        t.tried.remove(&peer);
+                    for t in self.transfers.values_mut() {
+                        if t.object == hash {
+                            t.tried.remove(&peer);
+                        }
                     }
                     if self.stalled.remove(&hash) {
                         self.want.insert(hash);
@@ -987,8 +1479,10 @@ impl Store {
             if held {
                 link.holds.insert(hash);
                 link.lacks.remove(&hash);
-                if let Some(t) = self.transfers.get_mut(&hash) {
-                    t.tried.remove(&peer);
+                for t in self.transfers.values_mut() {
+                    if t.object == hash {
+                        t.tried.remove(&peer);
+                    }
                 }
                 if self.stalled.remove(&hash) {
                     self.want.insert(hash);
@@ -998,6 +1492,31 @@ impl Store {
                 link.holds.remove(&hash);
             }
             self.dirty.insert(hash);
+        }
+    }
+
+    /// The peer refuses these objects for room, or withdraws its refusal (decision 0072): for
+    /// each, it is passed over, or counted again, in that object's placement.
+    fn on_refusals(&mut self, peer: NodeId, items: Vec<(ObjectHash, bool)>) {
+        let mut changed = Vec::new();
+        for (hash, refused) in items {
+            if !self.objects.contains_key(&hash) {
+                continue;
+            }
+            let Some(link) = self.links.get_mut(&peer) else {
+                return;
+            };
+            let moved = if refused {
+                link.refuses.insert(hash)
+            } else {
+                link.refuses.remove(&hash)
+            };
+            if moved {
+                changed.push(hash);
+            }
+        }
+        for hash in changed {
+            self.changed_object(hash);
         }
     }
 
@@ -1015,7 +1534,7 @@ impl Store {
         let mut items = Vec::with_capacity(wants.len());
         let mut reads = Vec::new();
         for (n, want) in wants.into_iter().enumerate() {
-            let disk = self.objects.get(&want.hash).and_then(|o| o.disk);
+            let disk = self.files.get(&want.hash).map(|f| f.size);
             match disk {
                 Some(size) if want.offset < size => {
                     let len = want.len.min(size.saturating_sub(want.offset));
@@ -1113,72 +1632,104 @@ impl Store {
         }
     }
 
-    /// A transfer has every byte: check them, then keep the object and answer the gets, or
-    /// start again from another source.
-    fn complete(&mut self, hash: ObjectHash, out: &mut Out) {
-        let Some(mut t) = self.transfers.remove(&hash) else {
+    /// A transfer has every byte: check them, then hand them to what waits for them, or start
+    /// again from another source.
+    fn complete(&mut self, file: ObjectHash, out: &mut Out) {
+        let Some(mut t) = self.transfers.remove(&file) else {
             return;
         };
-        if ObjectHash::of(&t.buf) != hash {
+        if ObjectHash::of(&t.buf) != file {
             if let Some(source) = t.source.take() {
                 t.tried.insert(source);
             }
             t.buf.clear();
             t.requested = 0;
-            self.transfers.insert(hash, t);
-            self.choose_source(hash, out);
+            self.transfers.insert(file, t);
+            self.choose_source(file, out);
             return;
         }
-        for get in &t.gets {
-            self.found(*get, t.buf.clone(), out);
+        let bytes = core::mem::take(&mut t.buf);
+        let source = t.source;
+        let keep = t.keep;
+        for fill in &t.fills {
+            if let Some(f) = self.fills.get_mut(fill) {
+                f.sources.extend(source);
+            }
         }
-        let keep = t.keep
+        self.deliver(file, t, &bytes, out);
+        let keep = keep
             && self
                 .objects
-                .get(&hash)
+                .get(&file)
                 .is_some_and(|o| o.refs > 0 && o.disk.is_none());
         if !keep {
             return;
         }
-        let Some(obj) = self.objects.get_mut(&hash) else {
-            return;
-        };
-        obj.disk = Some(t.size);
-        let mut notify: BTreeSet<NodeId> = core::mem::take(&mut obj.hints);
-        notify.extend(obj.origin);
-        notify.extend(t.source);
-        out.disk.push(Output::Keep { hash, bytes: t.buf });
-        out.events.push(Event::Replicated(hash));
-        for peer in notify {
-            if peer != self.id && self.links.contains_key(&peer) && self.is_member(&peer) {
-                out.notes.entry(peer).or_default().insert(hash);
-            }
+        if self.files.contains_key(&file) {
+            self.copied(file, source, out);
+        } else {
+            self.keep(file, bytes, KeepFor::Copy(source), out);
         }
-        self.dirty.insert(hash);
+    }
+
+    /// Hands a file's bytes, checked, to the gets, streams and fills that wait for it.
+    fn deliver(&mut self, file: ObjectHash, t: Transfer, bytes: &[u8], out: &mut Out) {
+        for get in t.gets {
+            self.found(get, bytes.to_vec(), out);
+        }
+        for request in t.streams {
+            self.stream_got(request, file, bytes.to_vec(), false, out);
+        }
+        for fill in t.fills {
+            self.fill_got(fill, file, bytes.to_vec(), false, out);
+        }
     }
 
     // ---- Transfers. ----
 
-    /// Picks the next source for a transfer that has none: peers that said they hold it, then
-    /// its holders in placement order, then the node that wrote it to the index, then any
-    /// linked member. With none left, its gets are answered `Unavailable` and a copy this box
-    /// owes waits for a change.
-    fn choose_source(&mut self, hash: ObjectHash, out: &mut Out) {
-        let Some(t) = self.transfers.get(&hash) else {
+    /// Fetches `file` of `object` for `waiter`: joins a transfer of it, or starts one.
+    fn fetch_file(
+        &mut self,
+        file: ObjectHash,
+        object: ObjectHash,
+        size: u32,
+        waiter: Waiter,
+        out: &mut Out,
+    ) {
+        let t = self
+            .transfers
+            .entry(file)
+            .or_insert_with(|| Transfer::new(object, size));
+        match waiter {
+            Waiter::Fill(hash) => {
+                t.fills.insert(hash);
+            }
+            Waiter::Stream(request) => t.streams.push(request),
+        }
+        self.choose_source(file, out);
+    }
+
+    /// Picks the next source for a transfer that has none: peers that said they hold its
+    /// object, then the object's holders in placement order, then the node that wrote it to the
+    /// index, then any linked member. With none left, its gets are answered `Unavailable`, its
+    /// streams end, and a copy this box owes waits for a change.
+    fn choose_source(&mut self, file: ObjectHash, out: &mut Out) {
+        let Some(t) = self.transfers.get(&file) else {
             return;
         };
         if t.source.is_some() {
             return;
         }
         if t.size == 0 {
-            self.complete(hash, out);
+            self.complete(file, out);
             return;
         }
+        let object = t.object;
         let tried = t.tried.clone();
         let mut order: Vec<NodeId> = Vec::new();
-        if let Some(obj) = self.objects.get(&hash) {
+        if let Some(obj) = self.objects.get(&object) {
             order.extend(obj.hints.iter().copied());
-            order.extend(self.holders(&hash));
+            order.extend(self.holders(&object));
             order.extend(obj.origin);
         }
         order.extend(self.links.keys().copied());
@@ -1187,28 +1738,47 @@ impl Store {
         });
         match pick {
             Some(peer) => {
-                if let Some(t) = self.transfers.get_mut(&hash) {
+                let mut fills = Vec::new();
+                if let Some(t) = self.transfers.get_mut(&file) {
                     t.source = Some(peer);
                     t.requested = len32(t.buf.len());
+                    fills.extend(t.fills.iter().copied());
                 }
-                self.stalled.remove(&hash);
+                self.stalled.remove(&file);
+                for fill in fills {
+                    self.stalled.remove(&fill);
+                }
             }
             None => {
-                let Some(t) = self.transfers.get_mut(&hash) else {
+                let Some(t) = self.transfers.get_mut(&file) else {
                     return;
                 };
-                for get in core::mem::take(&mut t.gets) {
-                    self.gets.remove(&get);
-                    out.reply(get, Reply::Unavailable(hash));
-                }
+                let gets = core::mem::take(&mut t.gets);
+                let streams = core::mem::take(&mut t.streams);
+                let fills: Vec<ObjectHash> = core::mem::take(&mut t.fills).into_iter().collect();
                 // A copy this box owes keeps the bytes it has, until a source turns up; one
                 // with none waits among the stalled, without a transfer.
                 let keep = t.keep;
                 if !keep || t.buf.is_empty() {
-                    self.transfers.remove(&hash);
+                    self.transfers.remove(&file);
                 }
-                if keep && self.stalled.insert(hash) {
-                    out.events.push(Event::Unavailable(hash));
+                for get in gets {
+                    self.gets.remove(&get);
+                    out.reply(get, Reply::Unavailable(object));
+                }
+                for request in streams {
+                    self.stream_failed(request, out);
+                }
+                for fill in fills {
+                    if let Some(f) = self.fills.get_mut(&fill) {
+                        f.waiting = false;
+                    }
+                    if self.stalled.insert(fill) {
+                        out.events.push(Event::Unavailable(fill));
+                    }
+                }
+                if keep && self.stalled.insert(file) {
+                    out.events.push(Event::Unavailable(file));
                 }
             }
         }
@@ -1217,12 +1787,18 @@ impl Store {
     /// Starts transfers of copies this box owes, within the bounds.
     fn start_transfers(&mut self, out: &mut Out) {
         loop {
-            let kept: Vec<u64> = self
+            let mut kept: Vec<u64> = self
                 .transfers
                 .values()
                 .filter(|t| t.keep)
                 .map(|t| u64::from(t.size))
                 .collect();
+            kept.extend(
+                self.fills
+                    .iter()
+                    .filter(|(h, f)| f.fetch && !self.stalled.contains(*h))
+                    .map(|_| u64::from(CHUNK)),
+            );
             if kept.len() >= MAX_TRANSFERS {
                 return;
             }
@@ -1232,31 +1808,39 @@ impl Store {
             let Some(obj) = self.objects.get(&hash) else {
                 continue;
             };
-            if obj.refs == 0 || obj.disk.is_some() {
+            if obj.refs == 0 || obj.disk.is_some() || self.keeping.contains_key(&hash) {
                 continue;
             }
-            if let Some(t) = self.transfers.get_mut(&hash) {
+            let chunked = obj.root.is_some();
+            if !chunked && let Some(t) = self.transfers.get_mut(&hash) {
                 t.keep = true;
                 continue;
             }
-            let size = obj.size;
+            if chunked
+                && let Some(fill) = self.fills.get(&hash)
+                && fill.fetch
+            {
+                // Under way, or stalled until a source turned up: it goes on from where it
+                // stopped.
+                if !fill.waiting {
+                    self.fill_step(hash, out);
+                }
+                continue;
+            }
+            let size = if chunked { u64::from(CHUNK) } else { obj.size };
             let total: u64 = kept.iter().sum();
-            if !kept.is_empty() && total.saturating_add(u64::from(size)) > TRANSFER_BYTES {
+            if !kept.is_empty() && total.saturating_add(size) > TRANSFER_BYTES {
                 self.want.insert(hash);
                 return;
             }
-            self.transfers.insert(
-                hash,
-                Transfer {
-                    size,
-                    buf: Vec::new(),
-                    requested: 0,
-                    source: None,
-                    tried: BTreeSet::new(),
-                    keep: true,
-                    gets: Vec::new(),
-                },
-            );
+            if chunked {
+                self.start_fill(hash, true, out);
+                continue;
+            }
+            let size = u32::try_from(obj.size).unwrap_or(CHUNK);
+            let mut t = Transfer::new(hash, size);
+            t.keep = true;
+            self.transfers.insert(hash, t);
             self.choose_source(hash, out);
         }
     }
@@ -1311,7 +1895,7 @@ impl Store {
     // ---- Looking at objects again. ----
 
     /// After every input: looks again at every object that may need something, then starts
-    /// transfers, sends fetches, offers and confirmations.
+    /// transfers, sends fetches, offers, confirmations and refusals.
     fn settle(&mut self, out: &mut Out) {
         // A round can mark objects again (an empty object kept at once, say): a few rounds
         // settle them, and anything left is looked at by the next call.
@@ -1338,6 +1922,7 @@ impl Store {
                 self.choose_source(hash, out);
             }
             self.start_transfers(out);
+            self.withdraw_refusals();
         }
         self.pump(out);
         for (peer, hashes) in core::mem::take(&mut out.offers) {
@@ -1352,6 +1937,7 @@ impl Store {
                 out.send(peer, message::status(chunk));
             }
         }
+        self.send_refusals(out);
     }
 
     /// What one object needs now.
@@ -1362,16 +1948,31 @@ impl Store {
         };
         let held = obj.disk.is_some();
         let since = obj.unref_since;
+        let chunked = obj.root.is_some();
         if obj.refs == 0 {
             self.want.remove(&hash);
             self.stalled.remove(&hash);
             if let Some(t) = self.transfers.get_mut(&hash) {
                 t.keep = false;
-                if t.gets.is_empty() {
+                if !t.waited_for() {
                     self.transfers.remove(&hash);
                 }
             }
+            self.cancel_fill(hash, out);
             if !held {
+                self.forget(hash);
+                return;
+            }
+            if !chunked && self.files.get(&hash).is_some_and(|f| f.claims > 0) {
+                // A file a held tree names (a chunk, kept at boot as an object of its own):
+                // no object of its own, and nothing to drop.
+                if let Some(obj) = self.objects.get_mut(&hash) {
+                    obj.disk = None;
+                }
+                if let Some(since) = since {
+                    self.garbage
+                        .remove(&(since.saturating_add(self.config.grace), hash));
+                }
                 self.forget(hash);
                 return;
             }
@@ -1384,30 +1985,65 @@ impl Store {
                     }
                     self.garbage.insert((now.saturating_add(grace), hash));
                 }
-                Some(since) if member && now >= since.saturating_add(grace) => {
+                // While trees are read back from the disk, a file of this disk may yet be
+                // named by one of them.
+                Some(since)
+                    if member
+                        && now >= since.saturating_add(grace)
+                        && !self.fills.values().any(|f| !f.fetch) =>
+                {
                     self.drop_copy(hash, out);
                 }
                 Some(_) => {}
             }
             return;
         }
-        let mut holders = self.holders(&hash);
-        let mine = holders.contains(&self.id);
+        let all = self.holders(&hash);
+        let mine = all.contains(&self.id);
         if !held {
+            if self.keeping.contains_key(&hash) {
+                // Its keep is on its way.
+                return;
+            }
             if mine {
-                if !self.transfers.get(&hash).is_some_and(|t| t.keep)
-                    && !self.stalled.contains(&hash)
-                {
+                let running = if chunked {
+                    self.fills.get(&hash).is_some_and(|f| f.fetch)
+                } else {
+                    self.transfers.get(&hash).is_some_and(|t| t.keep)
+                };
+                if !running && !self.stalled.contains(&hash) {
                     self.want.insert(hash);
                 }
+                if chunked && !self.fills.contains_key(&hash) {
+                    self.load(hash, out);
+                }
             } else {
+                // Put here and let go at once, before its index entry was written, because
+                // enough holders already had it: the put is safe once they still say so.
+                if self.safe_wait.contains_key(&hash) {
+                    let confirmed = all
+                        .iter()
+                        .filter(|p| self.links.get(p).is_some_and(|l| l.holds.contains(&hash)))
+                        .count();
+                    if confirmed >= usize::from(self.config.copies) {
+                        for key in self.safe_wait.remove(&hash).unwrap_or_default() {
+                            out.events.push(Event::Safe { key, hash });
+                        }
+                    }
+                }
                 self.want.remove(&hash);
                 self.stalled.remove(&hash);
                 if let Some(t) = self.transfers.get_mut(&hash) {
                     t.keep = false;
-                    if t.gets.is_empty() {
+                    if !t.waited_for() {
                         self.transfers.remove(&hash);
                     }
+                }
+                if chunked {
+                    if self.fills.get(&hash).is_some_and(|f| f.fetch) {
+                        self.cancel_fill(hash, out);
+                    }
+                    self.load(hash, out);
                 }
             }
             return;
@@ -1422,6 +2058,7 @@ impl Store {
                 }
             }
         }
+        let mut holders = all.clone();
         holders.retain(|h| *h != self.id);
         let waiting = self.safe_wait.contains_key(&hash);
         let mut confirmed = 0usize;
@@ -1444,6 +2081,19 @@ impl Store {
             for key in self.safe_wait.remove(&hash).unwrap_or_default() {
                 out.events.push(Event::Safe { key, hash });
             }
+            self.short.remove(&hash);
+        } else if waiting
+            && !self.short.contains(&hash)
+            && all.len() < copies
+            && confirmed == holders.len()
+            && self.refused_by_any(&hash)
+        {
+            // Fewer members than `copies` do not refuse it, and each of them holds it: it
+            // cannot become safe while they lack room (decision 0072).
+            self.short.insert(hash);
+            for key in self.safe_wait.get(&hash).cloned().unwrap_or_default() {
+                out.events.push(Event::Short { key, hash });
+            }
         }
         if member && !mine && confirmed >= copies {
             self.drop_copy(hash, out);
@@ -1462,12 +2112,25 @@ impl Store {
                 .remove(&(since.saturating_add(self.config.grace), hash));
         }
         let unreferenced = obj.refs == 0;
-        out.disk.push(Output::Drop(hash));
+        let tree = obj.tree.take();
+        let chunked = obj.root.is_some();
+        match tree {
+            Some(tree) => {
+                for file in tree.files().into_keys() {
+                    self.release(file, out);
+                }
+            }
+            None if !chunked && self.files.get(&hash).is_none_or(|f| f.claims == 0) => {
+                self.drop_file(hash, out);
+            }
+            None => {}
+        }
         out.events.push(Event::Dropped(hash));
         for link in self.links.values_mut() {
             link.denied.remove(&hash);
         }
         self.safe_wait.remove(&hash);
+        self.short.remove(&hash);
         if unreferenced {
             self.forget(hash);
         }
@@ -1477,11 +2140,16 @@ impl Store {
     fn forget(&mut self, hash: ObjectHash) {
         self.objects.remove(&hash);
         self.safe_wait.remove(&hash);
+        self.short.remove(&hash);
+        if self.refusing.remove(&hash).is_some() {
+            self.refusal_news.insert(hash, false);
+        }
         for link in self.links.values_mut() {
             link.holds.remove(&hash);
             link.denied.remove(&hash);
             link.lacks.remove(&hash);
             link.asked.remove(&hash);
+            link.refuses.remove(&hash);
         }
     }
 
@@ -1497,6 +2165,13 @@ impl Store {
     }
 }
 
+/// What a fetched file is for, besides an object of one chunk.
+#[derive(Clone, Copy)]
+enum Waiter {
+    Fill(ObjectHash),
+    Stream(u64),
+}
+
 impl fmt::Debug for Store {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Store")
@@ -1506,9 +2181,14 @@ impl fmt::Debug for Store {
                 "held",
                 &self.objects.values().filter(|o| o.disk.is_some()).count(),
             )
+            .field("files", &self.files.len())
             .field("transfers", &self.transfers.len())
+            .field("fills", &self.fills.len())
+            .field("streams", &self.streams.len())
+            .field("uploads", &self.uploads.len())
             .field("waiting", &self.want.len())
             .field("stalled", &self.stalled.len())
+            .field("refusing", &self.refusing.len())
             .field("links", &self.links.len())
             .finish_non_exhaustive()
     }

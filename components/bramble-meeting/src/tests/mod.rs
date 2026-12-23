@@ -6,5 +6,7 @@
 
 mod bridge;
 mod common;
+mod join;
 mod meet;
 mod pow;
+mod wall;

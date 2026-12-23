@@ -1,0 +1,24 @@
+[package]
+name = "bramble-sigv4"
+version = "0.0.0"
+description = "Requests to a Bramble box signed in S3's shape: Signature Version 4's canonical request, an app key's signature and the owner's."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# Sans-IO and `no_std`: the client device, the apps and the owner's tools sign their requests
+# with it, and the access core rebuilds what a signature covers with it. The caller supplies
+# the time and the keys.
+
+[dependencies]
+# The owner key and its signature of a request.
+bramble-keys.workspace = true
+# SHA-256, under HMAC-SHA256 (written here) and the canonical request's hash.
+sha2.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

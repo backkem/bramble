@@ -28,6 +28,8 @@ package = "bramble:way-out-probe"
 bramble-http-wire.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
+# An app replica's signature (decision 0075), in its app mode.
+bramble-sigv4.workspace = true
 # The bindings of world `wasmnet:app/app` (wasi:config, wasmnet:link/log), from the same wasmnet
 # revision as the host.
 wasmnet-app-kit.workspace = true

@@ -41,14 +41,21 @@
 //! map does not hold, `400` for a Deployment refused (or a name that is not the path's), `503`
 //! when the box cannot write desired state.
 //!
+//! **Images by reference** (decision 0070) are one object each, `_images/<hex>` (decision 0072):
+//! `_images` is reached as a bucket is (objects and listings) and is no app's bucket, so only the
+//! owner writes there, and the node takes there only the bytes the key names (`400
+//! XAmzContentSHA256Mismatch` for any other put, as for a body that is not its stated hash).
+//!
 //! # Answers
 //!
 //! | request | answer |
 //! |---|---|
 //! | `PUT`, stored | `200`, `x-bramble-ack: stored` |
+//! | `PUT` with `x-bramble-wait: safe`, stored on fewer than `copies` boxes for want of room | `202 Accepted`, `x-bramble-ack: stored`, `x-bramble-short: room` |
+//! | `PUT` that does not fit the disk of the box that takes it | `507 InsufficientStorage` |
 //! | `PUT` with `x-bramble-wait: safe`, safe in time | `200`, `x-bramble-ack: safe` |
 //! | the same, not safe within the wait | `202 Accepted`, `x-bramble-ack: stored` |
-//! | `GET`, `HEAD`, found | `200`, the bytes (`GET`), `Content-Length` the size, `Content-Type` as stored |
+//! | `GET`, `HEAD`, found | `200`, the bytes (`GET`, streamed a chunk at a time: decision 0072), `Content-Length` the size, `Content-Type` as stored; a `GET` whose source goes half way is closed short of its length |
 //! | `GET /<bucket>?list-type=2` | `200`, S3's `ListBucketResult` XML |
 //! | `GET`, `HEAD`: the index names nothing | `404 NoSuchKey` |
 //! | `GET`: named, but no reachable box has the bytes | `503 ObjectUnavailable`, `x-bramble-unavailable: <hash>` |
@@ -61,6 +68,11 @@
 //! `400 XAmzContentSHA256Mismatch`). `GET` and `HEAD` honour `If-Match` (`412`) and
 //! `If-None-Match` (`304`) against that `ETag`. Error bodies are S3's XML,
 //! `<Error><Code>…</Code><Message>…</Message></Error>`.
+//!
+//! **Objects of any size** (decision 0072): a `PUT` of more than a chunk (1 MiB) is handed to the
+//! store as its body arrives, and must name its SHA-256 at its head, in hex in
+//! `x-amz-content-sha256` (which every signed write carries); the store checks the body against
+//! it at its end. Its body may be silent for at most 30 s at a time.
 //!
 //! The wait for `safe` is asked with `x-bramble-wait: safe` on a `PUT`, for
 //! `x-bramble-wait-ms` milliseconds (1 to [`WAIT_MAX`], default [`WAIT_DEFAULT`]).
@@ -169,6 +181,8 @@ pub(crate) enum Ack {
     Safe,
     /// Stored; the wait ended before `safe`.
     NotYetSafe,
+    /// Stored, and short of copies: the other members refuse it for room (decision 0072).
+    Short,
 }
 
 /// Why the store did nothing.
@@ -178,14 +192,20 @@ pub(crate) enum Refusal {
     NotMember,
     /// Too many requests are waiting for the store already.
     Busy,
-    /// The object is over the store's cap.
-    TooLarge,
+    /// The box that took the put has no room for it on its disk.
+    Full,
+    /// The body does not match the SHA-256 the put named.
+    Mismatch,
+    /// The body is longer than the put said.
+    Length,
     /// Not a valid object key.
     Key,
     /// The shared map refused the index write.
     Index,
     /// A listing out of the store's range (the interface checks first, so not expected).
     List,
+    /// A put under `_images/` that is not an image under its name (decision 0072).
+    Image,
 }
 
 /// What the store answered a client's request.
@@ -194,7 +214,7 @@ pub(crate) enum Answer {
     /// A put, acknowledged.
     Stored {
         hash: ObjectHash,
-        size: u32,
+        size: u64,
         ack: Ack,
     },
     /// A get: the bytes, checked against `hash`, and the content type the index named.
@@ -206,9 +226,21 @@ pub(crate) enum Answer {
     /// A head: what the index names.
     Named {
         hash: ObjectHash,
-        size: u32,
+        size: u64,
         content_type: ContentType,
     },
+    /// A get in parts: what it names, before its parts.
+    Head {
+        hash: ObjectHash,
+        size: u64,
+        content_type: ContentType,
+    },
+    /// A get in parts: the next part.
+    Part(Vec<u8>),
+    /// A get in parts: every part was handed out, and the whole matched.
+    End,
+    /// A get in parts: ended short, its source gone or its bytes wrong.
+    Cut,
     /// A page of a listing.
     Listed(Listing),
     /// A delete, written to the index.
@@ -220,8 +252,13 @@ pub(crate) enum Answer {
     /// Nothing was done.
     Refused(Refusal),
     /// What the reconciler answered a request for desired state: the status to give, and its
-    /// `reply` line, as the owner's command would have printed it.
-    Desired { status: u16, line: String },
+    /// `reply` line, as the owner's command would have printed it; and the words of a bound of
+    /// the box's app grant that refused it, given in `bramble-refused` (decision 0077).
+    Desired {
+        status: u16,
+        line: String,
+        refused: Option<String>,
+    },
 }
 
 impl std::fmt::Debug for Answer {
@@ -238,19 +275,29 @@ impl std::fmt::Debug for Answer {
                 size,
                 content_type,
             } => write!(f, "Named({hash:?}, {size}, {content_type})"),
+            Answer::Head {
+                hash,
+                size,
+                content_type,
+            } => write!(f, "Head({hash:?}, {size}, {content_type})"),
+            Answer::Part(bytes) => write!(f, "Part({} bytes)", bytes.len()),
+            Answer::End => f.write_str("End"),
+            Answer::Cut => f.write_str("Cut"),
             Answer::Listed(l) => write!(f, "Listed({} entries)", l.entries.len()),
             Answer::Deleted => f.write_str("Deleted"),
             Answer::NotFound => f.write_str("NotFound"),
             Answer::Unavailable(h) => write!(f, "Unavailable({h:?})"),
             Answer::Refused(r) => write!(f, "Refused({r:?})"),
-            Answer::Desired { status, line } => write!(f, "Desired({status}, {})", line.trim_end()),
+            Answer::Desired { status, line, .. } => {
+                write!(f, "Desired({status}, {})", line.trim_end())
+            }
         }
     }
 }
 
 /// Reads what `head` asks. `Err` is the answer to give at once, without reading a body; it
 /// closes the connection when a body it did not read follows the head.
-pub(crate) fn request(head: &Head, max_object: u32) -> Result<Request, Response> {
+pub(crate) fn request(head: &Head) -> Result<Request, Response> {
     let keep_alive = head.minor == 1 && !head.has_token("connection", "close");
     let declared = head.one("content-length");
     // An answer before the body is read ends the connection if a body may follow.
@@ -359,13 +406,6 @@ pub(crate) fn request(head: &Head, max_object: u32) -> Result<Request, Response>
                 411,
                 "MissingContentLength",
                 "a PUT needs Content-Length",
-            ));
-        }
-        (Method::Put, Some(n)) if n > u64::from(max_object) => {
-            return Err(refuse(
-                400,
-                "EntityTooLarge",
-                "the object is larger than this store's cap of 1 MiB",
             ));
         }
         (Method::Put, Some(n)) => n,
@@ -551,7 +591,7 @@ fn target(target: &str, method: Method) -> Result<Target, Refused> {
         && params.iter().any(|(k, v)| k == "list-type" && v == b"2")
     {
         let bucket = decode(bucket).ok_or((400, "InvalidURI", "a malformed percent escape"))?;
-        if !valid_bucket(&bucket) {
+        if !reachable_bucket(&bucket) {
             return Err((400, "InvalidBucketName", "the bucket is not a valid name"));
         }
         let bucket = String::from_utf8(bucket).map_err(|_| (400, "InvalidBucketName", "-"))?;
@@ -573,7 +613,7 @@ fn target(target: &str, method: Method) -> Result<Target, Refused> {
     };
     let bucket = decode(bucket).ok_or((400, "InvalidURI", "a malformed percent escape"))?;
     let key = decode(key).ok_or((400, "InvalidURI", "a malformed percent escape"))?;
-    if !valid_bucket(&bucket) {
+    if !reachable_bucket(&bucket) {
         return Err((400, "InvalidBucketName", "the bucket is not a valid name"));
     }
     let full = [&bucket[..], b"/", &key].concat();
@@ -716,6 +756,12 @@ fn decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// A first segment the interface reaches: a bucket name, or `_images`, where images by reference
+/// lie (decision 0070), which no app's key reaches, so that only the owner writes there.
+fn reachable_bucket(name: &[u8]) -> bool {
+    valid_bucket(name) || name == bramble_apps::IMAGES_SEGMENT.as_bytes()
+}
+
 /// A bucket name as S3 allows them: 3 to 63 of `a-z`, `0-9`, `.` and `-`, a letter or digit at
 /// each end, no two dots in a row.
 fn valid_bucket(name: &[u8]) -> bool {
@@ -733,6 +779,13 @@ fn decimal(text: &[u8]) -> Option<u64> {
         return None;
     }
     std::str::from_utf8(text).ok()?.parse().ok()
+}
+
+/// The SHA-256 a `PUT` names in hex in `x-amz-content-sha256`, if it names one: what a body
+/// over a chunk is handed to the store with, and checked against at its end.
+pub(crate) fn declared(request: &Request) -> Option<ObjectHash> {
+    let bytes: [u8; 32] = unhex(request.content_sha256.as_deref()?)?.try_into().ok()?;
+    Some(ObjectHash::from_bytes(bytes))
 }
 
 /// Checks a `PUT`'s body against the checksums its head gave. `Err` is the answer.
@@ -773,10 +826,13 @@ pub(crate) fn respond(request: &Request, answer: Answer) -> Response {
             let (status, said) = match ack {
                 Ack::Stored => (200, "stored"),
                 Ack::Safe => (200, "safe"),
-                Ack::NotYetSafe => (202, "stored"),
+                Ack::NotYetSafe | Ack::Short => (202, "stored"),
             };
             let mut fields = tags(&hash);
             fields.push(("x-bramble-ack", said.to_owned()));
+            if ack == Ack::Short {
+                fields.push(("x-bramble-short", "room".to_owned()));
+            }
             Response::new(status, fields, Vec::new())
         }
         Answer::Found {
@@ -788,7 +844,18 @@ pub(crate) fn respond(request: &Request, answer: Answer) -> Response {
             hash,
             size,
             content_type,
-        } => found(request, &hash, &content_type, u64::from(size), Vec::new()),
+        }
+        | Answer::Head {
+            hash,
+            size,
+            content_type,
+        } => found(request, &hash, &content_type, size, Vec::new()),
+        Answer::Part(_) | Answer::End | Answer::Cut => error(
+            500,
+            "InternalError",
+            "a part of an object outside a get",
+            head_only,
+        ),
         Answer::Listed(listing) => match &request.list {
             Some(list) => listed(list, &listing),
             None => error(
@@ -798,11 +865,17 @@ pub(crate) fn respond(request: &Request, answer: Answer) -> Response {
                 false,
             ),
         },
-        Answer::Desired { status, line } => Response::new(
+        Answer::Desired {
             status,
-            vec![("Content-Type", "text/plain".to_owned())],
-            line.into_bytes(),
-        ),
+            line,
+            refused,
+        } => {
+            let mut fields = vec![("Content-Type", "text/plain".to_owned())];
+            if let Some(words) = refused {
+                fields.push(("bramble-refused", words));
+            }
+            Response::new(status, fields, line.into_bytes())
+        }
         Answer::Deleted => deleted(true),
         Answer::NotFound if request.method == Method::Delete => deleted(false),
         Answer::NotFound => error(404, "NoSuchKey", "the key names no object", head_only),
@@ -824,11 +897,17 @@ pub(crate) fn respond(request: &Request, answer: Answer) -> Response {
                     "this node is not a member of a mesh",
                 ),
                 Refusal::Busy => (503, "SlowDown", "too many requests are waiting"),
-                Refusal::TooLarge => (
-                    400,
-                    "EntityTooLarge",
-                    "the object is larger than this store's cap of 1 MiB",
+                Refusal::Full => (
+                    507,
+                    "InsufficientStorage",
+                    "the disk of the box that took the put has no room for the object",
                 ),
+                Refusal::Mismatch => (
+                    400,
+                    "XAmzContentSHA256Mismatch",
+                    "the body does not match x-amz-content-sha256",
+                ),
+                Refusal::Length => (400, "IncompleteBody", "the body is longer than it said"),
                 Refusal::Key => (400, "KeyTooLongError", "not a valid object key"),
                 Refusal::Index => (
                     503,
@@ -836,6 +915,11 @@ pub(crate) fn respond(request: &Request, answer: Answer) -> Response {
                     "the shared map refused the index write",
                 ),
                 Refusal::List => (400, "InvalidArgument", "the listing is out of range"),
+                Refusal::Image => (
+                    400,
+                    "XAmzContentSHA256Mismatch",
+                    "under _images/ only _images/<hex>, of the bytes whose SHA-256 is <hex>",
+                ),
             };
             error(status, code, message, head_only)
         }
@@ -1060,8 +1144,6 @@ mod tests {
     use crate::http::{Parsed, parse};
     use proptest::prelude::*;
 
-    const CAP: u32 = 1 << 20;
-
     fn head(text: &str) -> Head {
         let text = text.replace('\n', "\r\n");
         match parse(text.as_bytes()) {
@@ -1072,7 +1154,7 @@ mod tests {
 
     /// The status and S3 code of the answer to `text` (a head, lines ending in `\n`).
     fn refused(text: &str) -> (u16, String, bool) {
-        let r = request(&head(text), CAP).expect_err("refused");
+        let r = request(&head(text)).expect_err("refused");
         let body = String::from_utf8(r.body.clone()).unwrap();
         let code = body
             .split_once("<Code>")
@@ -1083,35 +1165,42 @@ mod tests {
 
     #[test]
     fn a_path_names_bucket_and_key() {
-        let r = request(
-            &head("PUT /photos/2026/a%20b.jpg HTTP/1.1\nHost: n\nContent-Length: 3\n\n"),
-            CAP,
-        )
+        let r = request(&head(
+            "PUT /photos/2026/a%20b.jpg HTTP/1.1\nHost: n\nContent-Length: 3\n\n",
+        ))
         .unwrap();
         assert_eq!(r.method, Method::Put);
         assert_eq!(r.key, b"photos/2026/a b.jpg");
         assert_eq!(r.length, 3);
         assert!(r.keep_alive);
         assert_eq!(r.wait, None);
-        let r = request(
-            &head("GET /site/index.html?x-id=GetObject HTTP/1.1\nHost: n\n\n"),
-            CAP,
-        )
+        let r = request(&head(
+            "GET /site/index.html?x-id=GetObject HTTP/1.1\nHost: n\n\n",
+        ))
         .unwrap();
         assert_eq!(r.key, b"site/index.html");
-        let r = request(&head("DELETE /abc/%00 HTTP/1.0\n\n"), CAP).unwrap();
+        let r = request(&head("DELETE /abc/%00 HTTP/1.0\n\n")).unwrap();
         assert_eq!(r.key, b"abc/\0");
         assert!(!r.keep_alive, "HTTP/1.0 closes");
+        // Images by reference (decision 0070): `_images` is reached as a bucket, `_other` is not.
+        let r = request(&head(
+            "PUT /_images/ab12/0 HTTP/1.1\nHost: n\nContent-Length: 3\n\n",
+        ))
+        .unwrap();
+        assert_eq!(r.key, b"_images/ab12/0");
+        let r = request(&head("GET /_images?list-type=2 HTTP/1.1\nHost: n\n\n")).unwrap();
+        assert_eq!(r.method, Method::List);
+        assert!(request(&head("GET /_other/k HTTP/1.1\nHost: n\n\n")).is_err());
     }
 
     #[test]
     fn the_wait_for_safe() {
         let put = "PUT /b0b/k HTTP/1.1\nHost: n\nContent-Length: 1\nx-bramble-wait: safe\n";
         assert_eq!(
-            request(&head(&format!("{put}\n")), CAP).unwrap().wait,
+            request(&head(&format!("{put}\n"))).unwrap().wait,
             Some(WAIT_DEFAULT)
         );
-        let r = request(&head(&format!("{put}x-bramble-wait-ms: 2500\n\n")), CAP).unwrap();
+        let r = request(&head(&format!("{put}x-bramble-wait-ms: 2500\n\n"))).unwrap();
         assert_eq!(r.wait, Some(2500));
         for bad in [
             format!("{put}x-bramble-wait-ms: 0\n\n"),
@@ -1128,12 +1217,6 @@ mod tests {
     #[test]
     fn refusals_as_s3_gives_them() {
         let cases: &[(&str, u16, &str, bool)] = &[
-            (
-                "PUT /b0b/k HTTP/1.1\nHost: n\nContent-Length: 1048577\n",
-                400,
-                "EntityTooLarge",
-                true,
-            ),
             (
                 "PUT /b0b/k HTTP/1.1\nHost: n\n",
                 411,
@@ -1233,14 +1316,14 @@ mod tests {
         let long = format!("GET /b0b/{} HTTP/1.1\nHost: n\n\n", "k".repeat(247));
         assert_eq!(refused(&long).1, "KeyTooLongError");
         let fits = format!("GET /b0b/{} HTTP/1.1\nHost: n\n\n", "k".repeat(246));
-        assert_eq!(request(&head(&fits), CAP).unwrap().key.len(), 250);
+        assert_eq!(request(&head(&fits)).unwrap().key.len(), 250);
     }
 
     #[test]
     fn answers_as_s3_gives_them() {
         let bytes = b"hello".to_vec();
         let hash = ObjectHash::of(&bytes);
-        let get = request(&head("GET /b0b/k HTTP/1.1\nHost: n\n\n"), CAP).unwrap();
+        let get = request(&head("GET /b0b/k HTTP/1.1\nHost: n\n\n")).unwrap();
         let r = respond(
             &get,
             Answer::Found {
@@ -1259,7 +1342,7 @@ mod tests {
             "x-amz-checksum-sha256",
             "LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=".to_owned()
         )));
-        let head_req = request(&head("HEAD /b0b/k HTTP/1.1\nHost: n\n\n"), CAP).unwrap();
+        let head_req = request(&head("HEAD /b0b/k HTTP/1.1\nHost: n\n\n")).unwrap();
         let html = ContentType::new("text/html").unwrap();
         let named = Answer::Named {
             hash,
@@ -1277,11 +1360,7 @@ mod tests {
             r.fields
                 .contains(&("x-bramble-unavailable", hash.to_string()))
         );
-        let put = request(
-            &head("PUT /b0b/k HTTP/1.1\nHost: n\nContent-Length: 5\n\n"),
-            CAP,
-        )
-        .unwrap();
+        let put = request(&head("PUT /b0b/k HTTP/1.1\nHost: n\nContent-Length: 5\n\n")).unwrap();
         for (ack, status, said) in [
             (Ack::Stored, 200, "stored"),
             (Ack::Safe, 200, "safe"),
@@ -1291,7 +1370,7 @@ mod tests {
             assert_eq!(r.status, status);
             assert!(r.fields.contains(&("x-bramble-ack", said.to_owned())));
         }
-        let del = request(&head("DELETE /b0b/k HTTP/1.1\nHost: n\n\n"), CAP).unwrap();
+        let del = request(&head("DELETE /b0b/k HTTP/1.1\nHost: n\n\n")).unwrap();
         assert_eq!(respond(&del, Answer::Deleted).status, 204);
         assert_eq!(respond(&del, Answer::NotFound).status, 204);
         assert_eq!(
@@ -1305,11 +1384,7 @@ mod tests {
         let hash = ObjectHash::of(b"x");
         let etag = format!("\"{hash}\"");
         let ask = |field: &str| {
-            let r = request(
-                &head(&format!("GET /b0b/k HTTP/1.1\nHost: n\n{field}\n\n")),
-                CAP,
-            )
-            .unwrap();
+            let r = request(&head(&format!("GET /b0b/k HTTP/1.1\nHost: n\n{field}\n\n"))).unwrap();
             respond(
                 &r,
                 Answer::Found {
@@ -1331,12 +1406,9 @@ mod tests {
     #[test]
     fn checksums_are_checked() {
         let put = |field: &str| {
-            request(
-                &head(&format!(
-                    "PUT /b0b/k HTTP/1.1\nHost: n\nContent-Length: 5\n{field}\n\n"
-                )),
-                CAP,
-            )
+            request(&head(&format!(
+                "PUT /b0b/k HTTP/1.1\nHost: n\nContent-Length: 5\n{field}\n\n"
+            )))
             .unwrap()
         };
         let good = put("x-amz-checksum-sha256: LPJNul+wow4m6DsqxbninhsWHlwfp0JecwQzYpOLmCQ=");
@@ -1367,12 +1439,9 @@ mod tests {
     #[test]
     fn a_put_names_its_content_type() {
         let put = |field: &str| {
-            request(
-                &head(&format!(
-                    "PUT /b0b/k HTTP/1.1\nHost: n\nContent-Length: 1\n{field}\n\n"
-                )),
-                CAP,
-            )
+            request(&head(&format!(
+                "PUT /b0b/k HTTP/1.1\nHost: n\nContent-Length: 1\n{field}\n\n"
+            )))
         };
         let r = put("Content-Type: text/html; charset=utf-8").unwrap();
         assert_eq!(r.content_type.as_str(), "text/html; charset=utf-8");
@@ -1391,7 +1460,7 @@ mod tests {
     /// The listing of `target`'s request (a `GET` head), or its refusal's status and code.
     fn list_of(target: &str) -> Result<ListRequest, (u16, String)> {
         let text = format!("GET {target} HTTP/1.1\nHost: n\n\n");
-        match request(&head(&text), CAP) {
+        match request(&head(&text)) {
             Ok(r) => {
                 assert_eq!(r.method, Method::List, "{target}");
                 Ok(r.list.unwrap())
@@ -1479,7 +1548,7 @@ mod tests {
     fn page(entries: &[&str], next: Option<&str>) -> Listing {
         let mut store = bramble_store::Store::boot(
             bramble_store::Config::default(),
-            bramble_membership::SecretKey::from_bytes(&[1; 32]).node_id(),
+            bramble_keys::SecretKey::from_bytes(&[1; 32]).node_id(),
             Vec::new(),
             bramble_state::Time::from_millis(0),
         )
@@ -1603,7 +1672,7 @@ mod tests {
         #[test]
         fn no_head_makes_it_panic(bytes in proptest::collection::vec(any::<u8>(), 0..300)) {
             if let Parsed::Complete(head, _) = parse(&bytes) {
-                let _ = request(&head, CAP);
+                let _ = request(&head);
             }
         }
 
@@ -1611,7 +1680,7 @@ mod tests {
         fn any_target_is_taken_or_refused(target in "/[ -~]{0,80}") {
             let text = format!("GET {} HTTP/1.1\r\nHost: n\r\n\r\n", target.replace(' ', "%20"));
             if let Parsed::Complete(head, _) = parse(text.as_bytes())
-                && let Ok(r) = request(&head, CAP)
+                && let Ok(r) = request(&head)
             {
                 prop_assert!(r.key.len() <= MAX_KEY);
                 prop_assert!(valid_bucket(r.key.split(|b| *b == b'/').next().unwrap()));
@@ -1624,7 +1693,7 @@ mod tests {
             let target = format!("/site?list-type=2&{}", query.replace(' ', "%20"));
             let text = format!("GET {target} HTTP/1.1\r\nHost: n\r\n\r\n");
             if let Parsed::Complete(head, _) = parse(text.as_bytes())
-                && let Ok(r) = request(&head, CAP)
+                && let Ok(r) = request(&head)
                 && let Some(l) = &r.list
             {
                 let store = l.store();

@@ -4,7 +4,8 @@
 //! cargo run -p xtask -- build       build wasmnet's netstack, switch and router (and any app of
 //!                                   wasmnet's a workspace member asks for) from the pinned
 //!                                   wasmnet checkout, build our components for wasm32-wasip2,
-//!                                   compose every compositions/<node>.wac into
+//!                                   compose every compositions/<node>.wac (and
+//!                                   plugins/<name>/<node>.wac) into
 //!                                   node-<node>.wasm with wac, and validate all of them with
 //!                                   wasm-tools
 //! cargo run -p xtask -- wit         copy wasmnet's WIT that our components use into wit/deps
@@ -13,10 +14,11 @@
 //!                                   everything the tab needs into web/ (`web/README.md`)
 //! ```
 //!
-//! `build --without-image` leaves out the root filesystem image a member asks for (the
-//! terminal's: its programs are downloaded from outside crates.io), wasmshim's provider and the
-//! compositions that need it; every other file is the same bytes. A release of `brambled` is
-//! built so (decision 0066), so that it hangs on no host but crates.io and GitHub.
+//! `build --without-image` leaves out the root filesystem images members ask for (the
+//! terminal's, and any a plug-in asks for: their programs are downloaded from outside crates.io),
+//! wasmshim's providers and the compositions that need them; every other file is the same bytes.
+//! A release of `brambled` is built so (decision 0066), so that it hangs on no host but crates.io
+//! and GitHub.
 //!
 //! Everything lands in `<target>/components/`: `netstack.wasm`, `switch.wasm`, `router.wasm`,
 //! and `router-uplink.wasm` (wasmnet's router composed with its uplink, from wasmnet's own
@@ -30,6 +32,12 @@
 //! `wasmnet-<name>` and composed into wasmnet's own node of it (`compositions/<name>.wac` in its
 //! tree), for tests that place them on the fabric.
 //!
+//! A component whose manifest says `imports = "none"` (the page's `bramble-admission` and
+//! `bramble-qr-modules`, decisions 0081 and 0090) is a library that asks its host for nothing: it
+//! is built for `wasm32-unknown-unknown`, where `std` imports nothing, in a cargo run of its own
+//! (so the other components' features do not reach it), made a component by `wasm-tools
+//! component new`, and refused if the component imports anything.
+//!
 //! **How wasmnet is found.** The root `Cargo.toml` names wasmnet's crates as git dependencies at
 //! one revision. `cargo metadata` reports where cargo checked that revision out; the checkout is
 //! the whole wasmnet repository, with its own `Cargo.lock` and its patched `smoltcp`. wasmnet's
@@ -37,9 +45,18 @@
 //! into `<target>/wasmnet/`. A local override of the dependency (a `[patch]` in an uncommitted
 //! `.cargo/config.toml`) is followed the same way.
 //!
-//! **wasmshim** is found the same way, for a member that asks for a root filesystem image (the
-//! terminal's): `wasmshim.rs` packs the image and builds wasmshim's image provider with it, for
-//! the compositions, and `web` stages the terminal for the page to fetch on demand.
+//! **wasmshim** is found the same way, for the members that ask for a root filesystem image (the
+//! terminal, and any a plug-in asks for): `wasmshim.rs` packs each image and builds a wasmshim
+//! image provider with it, for the compositions, and `web` stages the terminal for the page to
+//! fetch on demand.
+//!
+//! **A plug-in** (decision 0091) is kept in a folder of its own, `plugins/<name>/`, which the
+//! public tree does not have: its component is a workspace member as any other, and the
+//! compositions in that folder are composed with those of `compositions/`.
+//!
+//! **No path of this machine** is left in what is built (`paths.rs`): cargo's home, this tree, the
+//! target directory and the checkouts are written under fixed names, and the build fails if a
+//! component still holds one.
 //!
 //! **Needs** `wac` and `wasm-tools` on `PATH`, and `curl` for the image's downloads; the versions
 //! are below and in `AGENTS.md`.
@@ -52,7 +69,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
+mod paths;
 mod wasmshim;
+
+use paths::Places;
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
@@ -156,7 +176,12 @@ struct Ours {
     package: String,
     artifact: String,
     wac: (String, String),
+    /// `imports = "none"`: a library that imports nothing, built for [`LIBRARY_TARGET`].
+    imports_nothing: bool,
 }
+
+/// The target of a component that imports nothing: no WASI, so `std` asks the host for nothing.
+const LIBRARY_TARGET: &str = "wasm32-unknown-unknown";
 
 /// The WIT we copy from wasmnet: our directory, and the directory in wasmnet's tree.
 const WIT_COPIES: [(&str, &str); 7] = [
@@ -226,8 +251,8 @@ struct Workspace {
     wasmnet_source: String,
     /// Our components: the workspace members with `[package.metadata.component]`, by package.
     ours: Vec<Ours>,
-    /// The root filesystem image a workspace member asks for, and where wasmshim is.
-    image: Option<wasmshim::Image>,
+    /// The root filesystem images workspace members ask for, and where wasmshim is.
+    images: Vec<wasmshim::Image>,
     /// The apps of wasmnet's that workspace members ask for, by name, sorted.
     wasmnet_apps: Vec<String>,
 }
@@ -235,6 +260,12 @@ struct Workspace {
 impl Workspace {
     fn components(&self) -> PathBuf {
         self.target.join("components")
+    }
+
+    /// The machine's places a build of this workspace must not leave in what it builds.
+    fn places(&self) -> Places {
+        let wasmshim = self.images.first().map(|image| image.wasmshim.as_path());
+        Places::new(&self.root, &self.target, &self.wasmnet, wasmshim)
     }
 }
 
@@ -310,10 +341,21 @@ fn workspace() -> Result<Workspace> {
                 })
                 .and_then(|t| t["name"].as_str())
                 .ok_or_else(|| format!("{name}: a component, but its lib is not a cdylib"))?;
+            let imports_nothing = match p["metadata"]["component"]["imports"].as_str() {
+                None => false,
+                Some("none") => true,
+                Some(other) => {
+                    return Err(format!(
+                        "{name}: [package.metadata.component] imports `{other}`: the one value is `none`"
+                    )
+                    .into());
+                }
+            };
             ours.push(Ours {
                 package: name.to_owned(),
                 artifact: artifact.to_owned(),
                 wac: (namespace.to_owned(), wac_name.to_owned()),
+                imports_nothing,
             });
         }
         for app in p["metadata"]["wasmnet"]["apps"]
@@ -327,7 +369,7 @@ fn workspace() -> Result<Workspace> {
             wasmnet_apps.push(app.to_owned());
         }
     }
-    let image = wasmshim::image(&meta)?;
+    let images = wasmshim::images(&meta)?;
     ours.sort_by(|a, b| a.package.cmp(&b.package));
     wasmnet_apps.sort();
     wasmnet_apps.dedup();
@@ -338,7 +380,7 @@ fn workspace() -> Result<Workspace> {
         wasmnet_source,
         ours,
         wasmnet_apps,
-        image,
+        images,
     })
 }
 
@@ -439,7 +481,8 @@ fn check_tools() -> Result<Vec<String>> {
     Ok(found)
 }
 
-/// Whether `build` packs the root filesystem image a member asks for (the terminal's).
+/// Whether `build` packs the root filesystem images members ask for (the terminal's, and a
+/// plug-in's).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Image {
     /// Packed (its programs downloaded once, checked by SHA-256), its provider built, and every
@@ -449,6 +492,14 @@ enum Image {
     /// instantiates the image's provider is not made. A release of `brambled` needs none of them
     /// (decision 0066); every other file is the same bytes as a full build's.
     LeftOut,
+}
+
+/// The compositions (`*.wac`) in `dir`.
+fn compositions(dir: &Path) -> Result<Vec<PathBuf>> {
+    Ok(fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension() == Some(OsStr::new("wac")))
+        .collect())
 }
 
 fn build(image: Image) -> Result<Workspace> {
@@ -492,18 +543,23 @@ fn build(image: Image) -> Result<Workspace> {
             .collect::<Vec<_>>()
             .join(", ")
     );
-    run(&mut cmd, "building wasmnet's components")?;
+    let places = ws.places();
+    run(places.name(&mut cmd), "building wasmnet's components")?;
     let wasmnet_out = wasmnet_target.join(TARGET).join("release");
     steps.step("wasmnet components built");
 
     let mut cmd = Command::new(cargo());
     cmd.current_dir(&ws.root)
         .args(["build", "--release", "--target", TARGET]);
-    for ours in &ws.ours {
+    for ours in ws.ours.iter().filter(|o| !o.imports_nothing) {
         cmd.args(["-p", &ours.package]);
     }
-    run(&mut cmd, "building our components")?;
+    run(places.name(&mut cmd), "building our components")?;
     let our_out = ws.target.join(TARGET).join("release");
+    let library_out = ws.target.join(LIBRARY_TARGET).join("release");
+    for ours in ws.ours.iter().filter(|o| o.imports_nothing) {
+        library(&ws, ours, &library_out)?;
+    }
     steps.step(&format!(
         "our components built: {}",
         ws.ours
@@ -559,7 +615,11 @@ fn build(image: Image) -> Result<Workspace> {
         built.push(to);
     }
     for ours in &ws.ours {
-        let from = our_out.join(format!("{}.wasm", ours.artifact));
+        let from = if ours.imports_nothing {
+            library_out.join(format!("{}.component.wasm", ours.artifact))
+        } else {
+            our_out.join(format!("{}.wasm", ours.artifact))
+        };
         let to = components.join(format!("{}.wasm", ours.package));
         copy(&from, &to)?;
         let (namespace, name) = &ours.wac;
@@ -567,20 +627,19 @@ fn build(image: Image) -> Result<Workspace> {
         copy(&from, &deps.join(namespace).join(format!("{name}.wasm")))?;
         built.push(to);
     }
-    let mut wacs: Vec<PathBuf> = fs::read_dir(ws.root.join("compositions"))?
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension() == Some(OsStr::new("wac")))
-        .collect();
+    let mut wacs = compositions(&ws.root.join("compositions"))?;
+    // A plug-in's compositions are in its own folder (decision 0091), if this tree has any.
+    if let Ok(plugins) = fs::read_dir(ws.root.join("plugins")) {
+        for plugin in plugins.flatten() {
+            wacs.extend(compositions(&plugin.path())?);
+        }
+    }
     wacs.sort();
     if image == Image::Packed {
         wasmshim_image(&ws, &deps, &mut steps)?;
     } else {
-        // The compositions that instantiate the image's provider cannot be made without it.
-        let provider = format!(
-            "new {}:{} ",
-            wasmshim::PROVIDER_WAC.0,
-            wasmshim::PROVIDER_WAC.1
-        );
+        // The compositions that instantiate an image's provider cannot be made without it.
+        let provider = format!("new {}:", wasmshim::PROVIDER_NAMESPACE);
         let mut left = Vec::new();
         for wac in std::mem::take(&mut wacs) {
             if fs::read_to_string(&wac)?.contains(&provider) {
@@ -643,8 +702,9 @@ fn build(image: Image) -> Result<Workspace> {
     if !invalid.is_empty() {
         return Err(format!("`wasm-tools validate` rejected:\n{invalid}").into());
     }
+    places.check(&built)?;
     steps.step(&format!(
-        "validated {} component(s) with wasm-tools",
+        "validated {} component(s) with wasm-tools; no path of this machine in them",
         built.len()
     ));
 
@@ -684,8 +744,8 @@ fn web_on_demand(ws: &Workspace, inputs: &Path) -> Result<()> {
     }
     // Each on-demand key's file name, and the wasmshim commit it was built from.
     let wasmshim = ws
-        .image
-        .as_ref()
+        .images
+        .first()
         .map(|i| wasmshim::public_commit(&i.source))
         .unwrap_or_default();
     let stage = serde_json::json!({ "files": files, "wasmshim": wasmshim });
@@ -696,21 +756,75 @@ fn web_on_demand(ws: &Workspace, inputs: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The image a member asks for and wasmshim's provider with it, into wac's `deps` (one step).
+/// The images members ask for and wasmshim's provider with each, into wac's `deps` (one step).
 fn wasmshim_image(ws: &Workspace, deps: &Path, steps: &mut Steps) -> Result<()> {
-    let Some(image) = &ws.image else {
+    if ws.images.is_empty() {
         steps.step("no wasmshim image asked for");
         return Ok(());
-    };
-    println!(
-        "      wasmshim: {}, the image of {} (downloads once)",
-        image.source, image.package
-    );
-    let (tar, bytes) = wasmshim::provide(image, &ws.target, deps)?;
+    }
+    let mut said = Vec::new();
+    for image in &ws.images {
+        println!(
+            "      wasmshim: {}, the image of {} (downloads once)",
+            image.source, image.package
+        );
+        let (tar, bytes) = wasmshim::provide(image, &ws.target, deps, &ws.places())?;
+        said.push(format!("{} ({bytes} bytes)", tar.display()));
+    }
     steps.step(&format!(
-        "wasmshim's image provider built, with {} ({bytes} bytes)",
-        tar.display()
+        "wasmshim's image providers built, with {}",
+        said.join(", ")
     ));
+    Ok(())
+}
+
+/// Builds `ours`, a component that imports nothing, in a cargo run of its own for
+/// [`LIBRARY_TARGET`]; makes it a component (`<artifact>.component.wasm` in `out`); and refuses it
+/// if it imports anything.
+fn library(ws: &Workspace, ours: &Ours, out: &Path) -> Result<()> {
+    run(
+        ws.places()
+            .name(Command::new(cargo()).current_dir(&ws.root).args([
+                "build",
+                "--release",
+                "--target",
+                LIBRARY_TARGET,
+                "-p",
+                &ours.package,
+            ])),
+        &format!("building {} for {LIBRARY_TARGET}", ours.package),
+    )?;
+    let core = out.join(format!("{}.wasm", ours.artifact));
+    let component = out.join(format!("{}.component.wasm", ours.artifact));
+    run(
+        Command::new("wasm-tools")
+            .args(["component", "new"])
+            .arg(&core)
+            .arg("-o")
+            .arg(&component),
+        &format!("making {} a component", ours.package),
+    )?;
+    let wit = Command::new("wasm-tools")
+        .args(["component", "wit"])
+        .arg(&component)
+        .output()?;
+    if !wit.status.success() {
+        return Err(format!("wasm-tools component wit {} failed", component.display()).into());
+    }
+    let imports: Vec<String> = String::from_utf8_lossy(&wit.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("import "))
+        .map(str::to_owned)
+        .collect();
+    if !imports.is_empty() {
+        return Err(format!(
+            "{}: its manifest says it imports nothing, and it imports: {}",
+            ours.package,
+            imports.join(" ")
+        )
+        .into());
+    }
     Ok(())
 }
 
@@ -719,6 +833,14 @@ fn copy(from: &Path, to: &Path) -> Result<()> {
         .map(|_| ())
         .map_err(|e| format!("copying {} to {}: {e}", from.display(), to.display()).into())
 }
+
+/// The page's library components, each `<package>.wasm` in `<target>/components/`, staged as
+/// `inputs/<dir>/<package>.wasm`: the admission component (decision 0081, "The page") and the QR
+/// code's (decision 0090). Each imports nothing; the page's main thread instantiates it.
+const LIBRARIES: [(&str, &str); 2] = [
+    ("bramble-admission", "admission"),
+    ("bramble-qr-modules", "qr"),
+];
 
 /// The components the tab runs, by the key the page names them with, and their file in
 /// `<target>/components/`. The keys `router`, `bramble-app-noticeboard` and `bramble-front` are
@@ -747,19 +869,22 @@ fn web() -> Result<()> {
     println!("xtask web: wasmnet's page simulator with disks (wasm32-unknown-unknown)");
     let wasmnet_target = wasmnet_target(&ws);
     run(
-        Command::new(cargo())
-            .current_dir(&ws.wasmnet)
-            .env_remove("CARGO_TARGET_DIR")
-            .args(["build", "--release", "--locked", "--target"])
-            .arg("wasm32-unknown-unknown")
-            .args(["-p", "wasmnet-disk-page", "--target-dir"])
-            .arg(&wasmnet_target),
+        ws.places().name(
+            Command::new(cargo())
+                .current_dir(&ws.wasmnet)
+                .env_remove("CARGO_TARGET_DIR")
+                .args(["build", "--release", "--locked", "--target"])
+                .arg("wasm32-unknown-unknown")
+                .args(["-p", "wasmnet-disk-page", "--target-dir"])
+                .arg(&wasmnet_target),
+        ),
         "building wasmnet-disk-page",
     )?;
     let simulator = wasmnet_target
         .join("wasm32-unknown-unknown")
         .join("release")
         .join("wasmnet_disk_page.wasm");
+    ws.places().check(std::slice::from_ref(&simulator))?;
 
     let inputs = web.join("inputs");
     if inputs.exists() {
@@ -837,6 +962,22 @@ fn web() -> Result<()> {
         format!("{}\n", serde_json::to_string_pretty(&stage)?),
     )?;
     web_on_demand(&ws, &inputs)?;
+    // The page's library components: the owner key's admission component (decision 0081, "The
+    // page") and the QR code's (decision 0090), instantiated by the page's main thread, never
+    // handed to the run; with their interfaces, for the machine room's Components.
+    for (name, dir) in LIBRARIES {
+        fs::create_dir_all(inputs.join(dir))?;
+        let wasm = ws.components().join(format!("{name}.wasm"));
+        copy(&wasm, &inputs.join(dir).join(format!("{name}.wasm")))?;
+        let out = Command::new("wasm-tools")
+            .args(["component", "wit"])
+            .arg(&wasm)
+            .output()?;
+        if !out.status.success() {
+            return Err(format!("wasm-tools component wit {name}.wasm failed").into());
+        }
+        fs::write(inputs.join("wit").join(format!("{name}.wit")), &out.stdout)?;
+    }
     // `bramble-box`'s golden vectors, which the page's box check reads (`web/test/box.mjs`,
     // decision 0057, way (a)): the page writes its boxes' config itself, and is checked against
     // the crate's description of the same box.

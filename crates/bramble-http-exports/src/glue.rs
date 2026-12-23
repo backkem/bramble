@@ -4,12 +4,14 @@
 //!
 //! What of `wasi:http/types` is here (decision 0067, section 13.2's addendum): fields, requests,
 //! responses and their bodies, whole. A request's body is read to its end (at most
-//! [`bounds::REQUEST_BODY`]) before anything is sent; an answer is read whole (at most
-//! [`bounds::ANSWER_BODY`]) before `send` returns, and its body is then written into the
-//! response's stream by a task of `send`'s that outlives its return. Refused: request options
-//! (their setters answer `not-supported`; the bounds here apply), trailers on a request
-//! (refused as an internal error), trailers on an answer (dropped: the future gives none), and
-//! anything but `http` and `https`.
+//! [`bounds::LARGE_BODY`]: only the node's traffic meets this crate in `bramble-http-client`, and
+//! the node holds a device's to its rule's bound) before anything is sent; an answer is read
+//! whole (at most [`bounds::ANSWER_BODY`]) before `send` returns, and its body is then written
+//! into the response's stream by a task of `send`'s that outlives its return. Request options:
+//! `first-byte-timeout` and `between-bytes-timeout` up to 600 s, which lengthen the exchange's
+//! deadline (decision 0075, section 3); `connect-timeout` answers `not-supported`. Refused:
+//! trailers on a request (refused as an internal error), trailers on an answer (dropped: the
+//! future gives none), and anything but `http` and `https`.
 
 // Generated bindings and `export!` need unsafe (raw ABI glue); our own code here does not.
 #![allow(unsafe_code)]
@@ -59,6 +61,9 @@ pub mod bindings {
     });
 }
 
+use bindings::exports::bramble::http::tunnel::{
+    self, Connection as TunnelConnection, OpenError as TunnelOpenError,
+};
 pub use bindings::exports::bramble::http::websocket::OpenError;
 use bindings::exports::bramble::http::websocket::{self, Connection, Message};
 use bindings::exports::wasi::http::client;
@@ -69,11 +74,10 @@ use bindings::exports::wasi::http::types::{
 };
 use bindings::{wit_future, wit_stream};
 
+use crate::wait::{REQUEST_NS, exchange_ns, settable};
+
 /// How long connecting may take, in ns.
 const CONNECT_NS: u64 = 10_000_000_000;
-/// How long a request may take from connecting to the end of its answer, in ns: past the
-/// node's own 30 s for an answer (section 13.4), so the node's `504` comes first.
-const REQUEST_NS: u64 = 40_000_000_000;
 /// What one read from the connection asks for.
 const READ: usize = 16 * 1024;
 
@@ -190,12 +194,13 @@ pub trait Way: 'static {
                 fields,
                 body,
             } = request;
-            let head = bramble_http_wire::request_head_as(
+            let head = bramble_http_wire::request_head_within(
                 Self::FORM,
                 &method,
                 &target,
                 &fields,
                 body.len(),
+                bounds::LARGE_BODY,
             )
             .map_err(|f| error_code(&f))?;
             let asked = if method == "HEAD" {
@@ -218,6 +223,12 @@ pub trait Way: 'static {
         protocols: Vec<String>,
     ) -> impl Future<Output = Option<Result<Rc<dyn HostSocket>, OpenError>>> {
         let _ = (url, protocols);
+        async { None }
+    }
+    /// Opens a tunnel's connection to `host` and `port` (decision 0091), and nowhere else; `None`
+    /// where this way opens none (`bramble-http-fetch`: a tab has no TCP). By default `None`.
+    fn tunnel(host: String, port: u16) -> impl Future<Output = Option<Result<Conn, ErrorCode>>> {
+        let _ = (host, port);
         async { None }
     }
 }
@@ -248,7 +259,7 @@ pub struct Whole {
     pub target: Target,
     /// Its fields, in order, names as the caller gave them.
     pub fields: Vec<(String, Vec<u8>)>,
-    /// Its body, whole: at most [`bounds::REQUEST_BODY`] bytes.
+    /// Its body, whole: at most [`bounds::LARGE_BODY`] bytes.
     pub body: Vec<u8>,
 }
 
@@ -364,6 +375,29 @@ impl Conn {
         incoming.seal = Some(seal.clone());
         self.rx = Some(incoming);
         self.seal = Some(seal);
+        Ok(self)
+    }
+
+    /// This connection to a forward proxy made a tunnel to `host` and `port` (decision 0091):
+    /// its `CONNECT` written and a `2xx` read within [`REQUEST_NS`]; the bytes after its head are
+    /// the tunnel's first. Any other answer fails, `http-request-denied`.
+    pub async fn connect_through(mut self, host: &str, port: u16) -> Result<Conn, ErrorCode> {
+        let head = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
+        let exchange = async {
+            self.write(head.into_bytes()).await?;
+            self.answer(Asked::Tunnel).await
+        };
+        let (answer, rest) = within(REQUEST_NS, exchange)
+            .await
+            .unwrap_or(Err(ErrorCode::ConnectionReadTimeout))?;
+        if !(200..300).contains(&answer.status) {
+            return Err(ErrorCode::HttpRequestDenied);
+        }
+        if let Some(rx) = self.rx.as_mut() {
+            let mut early = rest;
+            early.extend_from_slice(&core::mem::take(&mut rx.early));
+            rx.early = early;
+        }
         Ok(self)
     }
 
@@ -564,14 +598,35 @@ fn take_list(fields: Fields) -> Rc<RefCell<FieldList>> {
     fields.into_inner::<OurFields>().list
 }
 
-// ---- request options: refused ----
+// ---- request options: two timeouts ----
 
-/// Request options: none is applied; the proxy's bounds are.
-pub struct OurOptions;
+/// Request options: `first-byte-timeout` and `between-bytes-timeout`, each up to 600 s, which
+/// lengthen the whole exchange's deadline ([`exchange_ns`]); `connect-timeout` is refused, and
+/// connecting keeps its 10 s.
+#[derive(Default)]
+pub struct OurOptions {
+    first_byte: Cell<Option<u64>>,
+    between_bytes: Cell<Option<u64>>,
+}
+
+impl OurOptions {
+    /// The deadline of an exchange made with these options, in ns.
+    fn exchange_ns(&self) -> u64 {
+        exchange_ns(self.first_byte.get(), self.between_bytes.get())
+    }
+}
+
+fn set_timeout(cell: &Cell<Option<u64>>, ns: Option<u64>) -> Result<(), RequestOptionsError> {
+    if !settable(ns) {
+        return Err(RequestOptionsError::NotSupported);
+    }
+    cell.set(ns);
+    Ok(())
+}
 
 impl types::GuestRequestOptions for OurOptions {
     fn new() -> Self {
-        OurOptions
+        OurOptions::default()
     }
     fn get_connect_timeout(&self) -> Option<u64> {
         None
@@ -580,19 +635,22 @@ impl types::GuestRequestOptions for OurOptions {
         Err(RequestOptionsError::NotSupported)
     }
     fn get_first_byte_timeout(&self) -> Option<u64> {
-        None
+        self.first_byte.get()
     }
-    fn set_first_byte_timeout(&self, _: Option<u64>) -> Result<(), RequestOptionsError> {
-        Err(RequestOptionsError::NotSupported)
+    fn set_first_byte_timeout(&self, ns: Option<u64>) -> Result<(), RequestOptionsError> {
+        set_timeout(&self.first_byte, ns)
     }
     fn get_between_bytes_timeout(&self) -> Option<u64> {
-        None
+        self.between_bytes.get()
     }
-    fn set_between_bytes_timeout(&self, _: Option<u64>) -> Result<(), RequestOptionsError> {
-        Err(RequestOptionsError::NotSupported)
+    fn set_between_bytes_timeout(&self, ns: Option<u64>) -> Result<(), RequestOptionsError> {
+        set_timeout(&self.between_bytes, ns)
     }
     fn clone(&self) -> RequestOptions {
-        RequestOptions::new(OurOptions)
+        RequestOptions::new(OurOptions {
+            first_byte: Cell::new(self.first_byte.get()),
+            between_bytes: Cell::new(self.between_bytes.get()),
+        })
     }
 }
 
@@ -637,6 +695,8 @@ pub struct OurRequest {
     authority: RefCell<Option<String>>,
     headers: Rc<RefCell<FieldList>>,
     body: Body,
+    /// Its options: two timeouts, or none.
+    options: OurOptions,
     /// Where the outcome of sending the body goes; dropped (`Ok`) once sent.
     done: RefCell<Option<FutureWriter<Result<(), ErrorCode>>>>,
 }
@@ -648,7 +708,9 @@ impl types::GuestRequest for OurRequest {
         trailers: TrailersFuture,
         options: Option<RequestOptions>,
     ) -> (Request, DoneFuture) {
-        drop(options);
+        let options = options
+            .map(|o| o.into_inner::<OurOptions>())
+            .unwrap_or_default();
         let (done, done_reader) = wit_future::new::<Result<(), ErrorCode>>(|| Ok(()));
         let request = OurRequest {
             method: RefCell::new(Method::Get),
@@ -657,6 +719,7 @@ impl types::GuestRequest for OurRequest {
             authority: RefCell::new(None),
             headers: take_list(headers),
             body: Body::new(contents, Some(trailers)),
+            options,
             done: RefCell::new(Some(done)),
         };
         (Request::new(request), done_reader)
@@ -709,7 +772,7 @@ impl types::GuestRequest for OurRequest {
         Ok(())
     }
     fn get_options(&self) -> Option<RequestOptions> {
-        None
+        Some(types::GuestRequestOptions::clone(&self.options))
     }
     fn get_headers(&self) -> Fields {
         OurFields::shared(self.headers.clone())
@@ -783,7 +846,7 @@ impl<W: Way> types::Guest for Exports<W> {
 
 // ---- the client ----
 
-/// Reads a body stream to its end, at most `bounds::REQUEST_BODY` bytes.
+/// Reads a body stream to its end, at most `bounds::LARGE_BODY` bytes.
 async fn read_body(mut contents: StreamReader<u8>) -> Result<Vec<u8>, ErrorCode> {
     let mut body = Vec::new();
     loop {
@@ -791,7 +854,7 @@ async fn read_body(mut contents: StreamReader<u8>) -> Result<Vec<u8>, ErrorCode>
         match result {
             StreamResult::Complete(_) => {
                 body.extend_from_slice(&data);
-                if body.len() > bounds::REQUEST_BODY {
+                if body.len() > bounds::LARGE_BODY {
                     return Err(ErrorCode::HttpRequestBodySize(None));
                 }
             }
@@ -844,7 +907,7 @@ async fn send<W: Way>(request: OurRequest) -> Result<Response, ErrorCode> {
         fields,
         body,
     });
-    let answer = within(REQUEST_NS, exchange)
+    let answer = within(request.options.exchange_ns(), exchange)
         .await
         .unwrap_or(Err(ErrorCode::ConnectionReadTimeout))?;
     // The request's body went out whole: its outcome future gives `Ok` as its writer drops.
@@ -1129,6 +1192,80 @@ impl<W: Way> websocket::Guest for Exports<W> {
     }
 }
 
-/// The three exports (`wasi:http/types`, `wasi:http/client`, `bramble:http/websocket`) of a
-/// component whose requests leave by `W`: what its `export!` names.
+// ---- Tunnels (decision 0091) ----
+
+/// A tunnel `connection` resource: its connection's sending half, and its receiving half, each
+/// held by the one call using it.
+pub struct OurTunnel {
+    wire: RefCell<Option<Conn>>,
+    rx: RefCell<Option<Incoming>>,
+}
+
+impl tunnel::GuestConnection for OurTunnel {
+    async fn send(&self, bytes: Vec<u8>) -> Result<(), ErrorCode> {
+        // One call at a time: a second while one writes finds no wire.
+        let Some(mut wire) = self.wire.borrow_mut().take() else {
+            return Err(ErrorCode::ConnectionTerminated);
+        };
+        let result = wire.write(bytes).await;
+        if result.is_ok() {
+            *self.wire.borrow_mut() = Some(wire);
+        }
+        result
+    }
+
+    async fn receive(&self) -> Option<Vec<u8>> {
+        let mut rx = self.rx.borrow_mut().take()?;
+        let data = rx.next().await;
+        if data.is_empty() {
+            return None;
+        }
+        *self.rx.borrow_mut() = Some(rx);
+        Some(data)
+    }
+}
+
+impl<W: Way> tunnel::Guest for Exports<W> {
+    type Connection = OurTunnel;
+
+    async fn open(host: String, port: u16) -> Result<TunnelConnection, TunnelOpenError> {
+        let Some(opened) = W::tunnel(host, port).await else {
+            return Err(TunnelOpenError::NotHere);
+        };
+        let mut wire = opened.map_err(TunnelOpenError::Failed)?;
+        let rx = wire.rx.take();
+        Ok(TunnelConnection::new(OurTunnel {
+            wire: RefCell::new(Some(wire)),
+            rx: RefCell::new(rx),
+        }))
+    }
+}
+
+/// The four exports (`wasi:http/types`, `wasi:http/client`, `bramble:http/websocket`,
+/// `bramble:http/tunnel`) of a component whose requests leave by `W`: what its `export!` names.
 pub struct Exports<W>(PhantomData<W>);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A way that names no tunnel of its own: as the tab's (`bramble-http-fetch`), which has no
+    /// TCP.
+    struct Tab;
+
+    impl Way for Tab {
+        const FORM: Form = Form::Absolute;
+
+        async fn open(_target: &Target) -> Result<Conn, ErrorCode> {
+            Err(ErrorCode::HttpRequestDenied)
+        }
+    }
+
+    /// A way opens a tunnel only where it says how (decision 0091): the tab's plug names none, so
+    /// its `bramble:http/tunnel` answers `not-here`, which the edge answers `no-tunnels-here`.
+    #[test]
+    fn a_way_that_names_no_tunnel_opens_none() {
+        let opened = wit_bindgen::block_on(Tab::tunnel("api.example".to_owned(), 443));
+        assert!(opened.is_none());
+    }
+}

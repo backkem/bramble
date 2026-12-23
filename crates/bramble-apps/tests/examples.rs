@@ -83,6 +83,28 @@ fn an_app_states_its_lan_name_or_is_known_by_its_own() {
 }
 
 #[test]
+fn labels_are_kept_and_a_made_app_names_its_maker() {
+    // Labels, the selector and annotations change nothing a replica runs, and are kept as written
+    // so that a node can hold a made app's Deployment to its shape (decision 0077).
+    let plain = Deployment::parse(deployment("board", 2, "img:1").as_bytes()).unwrap();
+    assert_eq!(plain.made_by(), None);
+    let made = deployment("board", 2, "img:1").replacen(
+        r#""metadata":{"#,
+        r#""metadata":{"labels":{"app":"board","tier":"x"},"annotations":{"bramble/made-by":"agent"},"#,
+        1,
+    );
+    let made = Deployment::parse(made.as_bytes()).unwrap();
+    assert_eq!(made.made_by(), Some("agent"));
+    assert_eq!(made.template().id(), plain.template().id());
+    let l = made.labels();
+    assert_eq!(l.labels.get("tier").map(String::as_str), Some("x"));
+    assert_eq!(l.annotations.len(), 1);
+    assert_eq!(l.selector, plain.labels().selector);
+    assert_eq!(l.template, plain.labels().template);
+    assert!(!l.selector.is_empty() && !l.template.is_empty());
+}
+
+#[test]
 fn what_kubectl_writes_for_nothing_is_taken() {
     // `kubectl create deployment --dry-run=client -o json` writes empty fields like these.
     let text = deployment("web", 2, "img:1")
@@ -354,4 +376,87 @@ fn replicas_spread_over_sites_and_a_stand_in_keeps_the_spread() {
             .iter()
             .any(|(b, e)| *b == spare && *e == Event::StandIn { app: "web".into() })
     );
+}
+
+#[test]
+fn an_app_by_reference_runs_only_where_images_run() {
+    // Decision 0070: boxes 0 to 2 state that they run images by reference; box 3 (a tab, say)
+    // does not, and is never asked to run an app by reference, however placement ranks it.
+    let image = bramble_apps::ImageRef::of(b"a component").to_string();
+    let mut w = World::new(4);
+    let runs: Vec<_> = (0..3).map(|i| w.ids[i]).collect();
+    for i in 0..4 {
+        w.give(i, Input::RunsImages(runs.clone()));
+    }
+    w.give(
+        0,
+        Input::Apply {
+            request: 1,
+            text: deployment("web", 3, &image).into_bytes(),
+        },
+    );
+    // A catalog app beside it is placed over all four, as before.
+    w.give(
+        0,
+        Input::Apply {
+            request: 2,
+            text: deployment("old", 4, "img:1").into_bytes(),
+        },
+    );
+    pass_all(&mut w, 1_000);
+    assert_eq!(w.ready_on("web"), [0, 1, 2].into());
+    assert_eq!(w.ready_on("old"), [0, 1, 2, 3].into());
+    // One of them is lost: nobody stands in, since box 3 runs no images by reference.
+    w.lose(1);
+    pass_all(&mut w, 40_000);
+    assert_eq!(w.ready_on("web"), [0, 2].into());
+    assert!(
+        !w.events
+            .iter()
+            .any(|(b, e)| *b == 3 && matches!(e, Event::StandIn { app } if app == "web"))
+    );
+}
+
+#[test]
+fn an_app_by_reference_with_no_member_that_runs_images_is_placed_nowhere_and_says_so() {
+    let image = bramble_apps::ImageRef::of(b"a component").to_string();
+    let mut w = World::new(2);
+    w.give(
+        0,
+        Input::Apply {
+            request: 1,
+            text: deployment("web", 2, &image).into_bytes(),
+        },
+    );
+    pass_all(&mut w, 1_000);
+    assert!(w.ready_on("web").is_empty());
+    let said = |w: &World, b: usize| {
+        w.events
+            .iter()
+            .filter(|(at, e)| *at == b && matches!(e, Event::Unplaced { app, .. } if app == "web"))
+            .count()
+    };
+    assert_eq!((said(&w, 0), said(&w, 1)), (1, 1), "once on each box");
+    // A malformed reference is refused at apply, by path.
+    let mut r = Reconciler::boot(Config::default(), id(1), 1, Time::from_millis(0)).unwrap();
+    r.handle(Time::from_millis(0), Input::Members(vec![id(1)]));
+    let bad = deployment("web", 1, "sha256:abc");
+    let out = r.handle(
+        Time::from_millis(0),
+        Input::Apply {
+            request: 9,
+            text: bad.into_bytes(),
+        },
+    );
+    assert!(out.iter().any(|o| matches!(
+        o,
+        Output::Reply { reply: Reply::Refused(Error::Invalid(why)), .. } if why.to_string().contains("sha256:")
+    )), "{out:?}");
+    // Once a member runs images, it is placed there.
+    let runs = vec![w.ids[1]];
+    for i in 0..2 {
+        w.give(i, Input::RunsImages(runs.clone()));
+    }
+    pass_all(&mut w, 2_000);
+    assert_eq!(w.ready_on("web"), [1].into());
 }

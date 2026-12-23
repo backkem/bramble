@@ -1,0 +1,21 @@
+[package]
+name = "bramble-federation"
+version = "0.0.0"
+description = "A box's own short-lived token from the model provider by Workload Identity Federation: its key, its assertion, the token exchange and the lease of kind federation, sans-IO."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The lease's text and the seam its kind sits behind (decision 0078).
+bramble-out-rules.workspace = true
+# ES256: ECDSA over P-256 with RFC 6979's nonce, and SHA-256 for the key id.
+p256.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

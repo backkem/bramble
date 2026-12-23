@@ -24,6 +24,7 @@ let edge = new bramble:http-edge {
     "wasi:http/types@0.3.0": fetch["wasi:http/types@0.3.0"],
     "wasi:http/client@0.3.0": fetch["wasi:http/client@0.3.0"],
     "bramble:http/websocket@0.1.0": fetch["bramble:http/websocket@0.1.0"],
+    "bramble:http/tunnel@0.1.0": fetch["bramble:http/tunnel@0.1.0"],
     ...
 };
 

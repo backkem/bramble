@@ -77,6 +77,32 @@ fn key_new_writes_a_key_once_and_never_prints_it() {
         std::fs::read(&other).expect("the other key"),
         text.as_bytes()
     );
+
+    // A folder that does not exist yet is made, and said; on Unix readable by its owner only.
+    let folder = root.join("bramble").join("keys");
+    let nested = folder.join("owner.key");
+    let mut fourth = Host::spawn(
+        "key new in a new folder",
+        &[OsString::from("key"), "new".into(), nested.clone().into()],
+    );
+    assert_eq!(fourth.exited(STEP), Some(0), "{}", fourth.tail());
+    assert_eq!(
+        fourth.seen.first().map(String::as_str),
+        Some(format!("folder made {}", folder.display()).as_str()),
+        "{}",
+        fourth.tail()
+    );
+    let line = std::fs::read_to_string(&nested).expect("the key in the new folder");
+    assert!(bramble_owner::decode(line.trim_end()).is_ok());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = std::fs::metadata(&folder)
+            .expect("its metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700, "the folder readable by its owner only");
+    }
 }
 
 #[test]

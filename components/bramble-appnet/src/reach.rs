@@ -28,7 +28,7 @@
 use alloc::vec::Vec;
 use core::net::{IpAddr, SocketAddr};
 
-use bramble_membership::NodeId;
+use bramble_keys::NodeId;
 use sha2::{Digest, Sha256};
 
 use crate::{Malformed, owned, split_owned};
@@ -251,7 +251,7 @@ mod tests {
 
     use super::*;
     use alloc::vec;
-    use bramble_membership::SecretKey;
+    use bramble_keys::SecretKey;
     use proptest::prelude::*;
 
     fn id(n: u8) -> NodeId {

@@ -97,3 +97,23 @@ impl Config {
         }
     }
 }
+
+/// A reading of the caller's wall clock, milliseconds since the Unix epoch, handed in with each
+/// call ([`Node::handle`](crate::Node::handle)). The machine keeps the reading of each beat's first
+/// sending and hands it back in [`Event::InStep`](crate::Event::InStep); it never compares one or
+/// computes with it. Its own clock is [`Time`], which may stop while the machine sleeps and so
+/// says nothing of the wall clock (`spec/freshness.md`, "In step").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stamp(u64);
+
+impl Stamp {
+    /// The reading `millis` milliseconds after the Unix epoch.
+    pub const fn from_unix_millis(millis: u64) -> Self {
+        Self(millis)
+    }
+
+    /// Milliseconds after the Unix epoch.
+    pub const fn as_unix_millis(self) -> u64 {
+        self.0
+    }
+}

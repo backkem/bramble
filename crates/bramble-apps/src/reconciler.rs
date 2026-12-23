@@ -5,7 +5,7 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use bramble_membership::NodeId;
+use bramble_keys::NodeId;
 use bramble_state::{Change, Time};
 
 use crate::deployment::dns_label;
@@ -30,6 +30,10 @@ pub struct Reconciler {
     reserve: BTreeSet<NodeId>,
     /// The site each member states, for those that state one.
     sites: BTreeMap<NodeId, Vec<u8>>,
+    /// The members that state they run images by reference (decision 0070).
+    runs_images: BTreeSet<NodeId>,
+    /// Apps by reference this node said are placed nowhere, with the template it said it of.
+    unplaced: BTreeMap<String, TemplateId>,
     /// Members believed `down`, and since when.
     down: BTreeMap<NodeId, u64>,
     /// Other members' incarnations, as gossip knows them.
@@ -122,6 +126,8 @@ impl Reconciler {
             members: BTreeSet::new(),
             reserve: BTreeSet::new(),
             sites: BTreeMap::new(),
+            runs_images: BTreeSet::new(),
+            unplaced: BTreeMap::new(),
             down: BTreeMap::new(),
             incarnations: BTreeMap::new(),
             named: BTreeSet::new(),
@@ -148,6 +154,7 @@ impl Reconciler {
             Input::Members(members) => self.on_members(members),
             Input::Reserve(reserve) => self.reserve = reserve.into_iter().collect(),
             Input::Sites(sites) => self.sites = sites.into_iter().collect(),
+            Input::RunsImages(nodes) => self.runs_images = nodes.into_iter().collect(),
             Input::Health { node, health } => self.on_health(node, health),
             Input::Incarnation { node, incarnation } => self.on_incarnation(node, incarnation),
             Input::Desired(records) => self.on_desired(records, &mut out),
@@ -265,9 +272,19 @@ impl Reconciler {
     }
 
     /// The members in placement order for the app `name`, those in reserve after the others,
-    /// split by the site each states (one queue when none states one).
+    /// split by the site each states (one queue when none states one). For an app whose image
+    /// is a reference, only the members that state they run images (decision 0070).
     fn ranked(&self, name: &str) -> Vec<VecDeque<NodeId>> {
-        let ranked = reserve_last(rank(name, &self.members), &self.reserve);
+        let by_reference = self
+            .apps
+            .get(name)
+            .is_some_and(|d| d.template().image_ref().is_some());
+        let ranked = if by_reference {
+            rank(name, self.members.intersection(&self.runs_images))
+        } else {
+            rank(name, &self.members)
+        };
+        let ranked = reserve_last(ranked, &self.reserve);
         by_site(&ranked, &self.sites)
     }
 
@@ -571,9 +588,23 @@ impl Reconciler {
                 self.stop(id, out);
             }
             self.standing.remove(name);
+            self.unplaced.remove(name);
             return;
         };
         let current = template.id();
+        // An app by reference that no member runs images for is placed nowhere: said once.
+        let nowhere = replicas > 0
+            && template.image_ref().is_some()
+            && !self.members.iter().any(|m| self.runs_images.contains(m));
+        if !nowhere {
+            self.unplaced.remove(name);
+        } else if self.unplaced.get(name) != Some(&current) {
+            self.unplaced.insert(name.to_string(), current);
+            out.event(Event::Unplaced {
+                app: name.to_string(),
+                template: current,
+            });
+        }
         self.watch(name, replicas, seen);
         let (chosen, placed) = self.placement(name, replicas);
         let locals = self.locals(name);

@@ -1,0 +1,43 @@
+[package]
+name = "bramble-qr-modules"
+version = "0.0.0"
+description = "A QR code's modules for a host that runs no Rust of its own: the component a page asks for the code of a join code's text."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A library component the page instantiates on its main thread (decision 0090, "Drawn"), never
+# handed to the run: it exports `bramble:qr/code` and imports nothing (`imports = "none"` below),
+# so it reaches nothing. Its Rust is `bramble-qr`'s, which a native host links itself.
+# `src/lib.rs` is the logic, `src/component.rs` the glue, compiled for the component only.
+
+[lib]
+# The artifact is `bramble_qr_modules.wasm`; `rlib` for the tests.
+name = "bramble_qr_modules"
+crate-type = ["cdylib", "rlib"]
+
+# Built by `cargo run -p xtask -- build` and staged by `cargo run -p xtask -- web`, as
+# `bramble-admission` is: for `wasm32-unknown-unknown`, refused by the build if it imports
+# anything.
+[package.metadata.component]
+package = "bramble:qr"
+imports = "none"
+
+[dependencies]
+# The encoder.
+bramble-qr.workspace = true
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+wit-bindgen = { workspace = true, features = ["macros", "realloc"] }
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
+# wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module
+# (`component.rs`). Our own code stays free of it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

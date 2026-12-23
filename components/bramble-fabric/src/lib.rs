@@ -17,8 +17,11 @@
 //! `<segment>-<name>`, cabled to the box's app segment, labelled `bramble=replica` and
 //! `bramble-segment=<segment>`. Its **image** is a name this component resolves from the
 //! images its embedder declares in its config (below): a component of the fabric's catalog and
-//! the settings it starts with. Nothing is fetched: a box runs only images its embedder put in
-//! its catalog. The replica's config is, in order: the image's settings, with `{replica}` (the
+//! the settings it starts with. An image may also be an **image reference** (`sha256:<64 hex>`,
+//! decision 0070): an image the node read from the store, checked and handed over
+//! (`supply-image`), which wasmnet keeps until `release-image`; such a replica's config is its
+//! environment only, with no settings of the box's and no placeholders. The fabric fetches
+//! nothing itself. The replica's config is, in order: the image's settings, with `{replica}` (the
 //! device's name), `{port}` (the first port the template lists) and `{address}` (its address)
 //! replaced; then the template's environment, each entry a config key and its value, later ones
 //! winning (wasmnet's devices take their settings from `wasi:config`; they get no environment
@@ -53,6 +56,7 @@
 //! | `way-out.allow` | the uplink's egress rules, comma-separated (`<any\|tcp\|udp\|dns> [from <prefix>] [to <prefix>] [dport <p>]`), added by its commands when the router is made | none: nothing goes out |
 //! | `way-out.loopback` | the inside address that stands for the host's own loopback (`uplink.host-loopback`) | none |
 //! | `way-out.stun-address` | the address the uplink's STUN answers name (`uplink.stun-address`): the loopback's inside address, for a box whose grant reaches its own machine alone | the uplink's choice |
+//! | `way-out.transit` | the router's IPv4 address on its uplink's port, port 3, the first of a `/30` whose second is the uplink's: the default route's next hop and the name service (decision 0089: a box whose peers are machines of a home takes one in no home's range) | `10.255.255.1` ([`UPLINK_PORT_ADDRESS`]) |
 //!
 //! The router it makes carries the label `bramble=box-router`.
 //!
@@ -103,6 +107,18 @@ pub const SEGMENT_LABEL: &str = "bramble-segment";
 
 /// The most images a box's config declares.
 pub const MAX_IMAGES: usize = 64;
+
+/// Whether `image` is an image reference (`sha256:` and anything, decision 0070), which the
+/// fabric hands to wasmnet as it is: wasmnet refuses one that is not 64 lower-case hex digits.
+pub fn is_reference(image: &str) -> bool {
+    image.starts_with("sha256:")
+}
+
+/// The digest the fabric asks wasmnet to release to learn whether this box may supply images
+/// (`may-supply`): one nobody holds, so the release changes nothing and journals nothing. It
+/// stands in for a question wasmnet does not have (`docs/wasmnet-needs.md`).
+pub const PROBE_DIGEST: &str =
+    "sha256:0000000000000000000000000000000000000000000000000000000000000000";
 
 /// Config keys a replica's environment may not set: the fabric sets them.
 const RESERVED: [&str; 5] = ["mac", "ipv4", "ipv6", "ipv6-gateway", "ports"];
@@ -229,6 +245,8 @@ pub struct WayOut {
     /// The address the uplink's STUN answers name (`uplink.stun-address`), if not the uplink's own
     /// choice: the loopback's inside address, for a box whose grant reaches its machine alone.
     pub stun_address: Option<Ipv4Addr>,
+    /// The router's address on port 3, the first of a `/30`; the uplink is the second.
+    pub transit: Ipv4Addr,
 }
 
 /// The router's address on its uplink's port, port 3, and the port's length.
@@ -236,6 +254,16 @@ pub const UPLINK_PORT_ADDRESS: &str = "10.255.255.1/30";
 
 /// The uplink's address: the next hop of the IPv4 default route, and the name service.
 pub const UPLINK_ADDRESS: &str = "10.255.255.2";
+
+/// The router's address on port 3 by default ([`UPLINK_PORT_ADDRESS`]'s).
+pub const TRANSIT: Ipv4Addr = Ipv4Addr::new(10, 255, 255, 1);
+
+impl WayOut {
+    /// The uplink's address: the second of the transit `/30`, the default route's next hop.
+    pub fn uplink(&self) -> Ipv4Addr {
+        Ipv4Addr::from(u32::from(self.transit).wrapping_add(1))
+    }
+}
 
 /// The rule that lets a port with it forward IPv6 only (wasmnet's router: a rule with a prefix
 /// matches only that prefix's family).
@@ -661,15 +689,26 @@ impl Wiring {
 
     /// The device spec of `replica` for `wasmnet:infra`'s `apply`: deterministic CBOR. Fails,
     /// saying why, if its image is not declared, it has arguments, or its environment sets a
-    /// key the fabric sets.
+    /// key the fabric sets. An image reference (`sha256:<64 hex>`, decision 0070) is the spec's
+    /// component as it is, an image this box supplied, and its settings are the environment
+    /// only: no catalog settings, so no placeholders.
     pub fn replica_spec(&self, replica: &Replica) -> Result<Vec<u8>, String> {
-        let image = self.images.get(&replica.image).ok_or_else(|| {
-            format!(
-                "no image {:?} on this box (its images: {})",
-                replica.image,
-                self.images.keys().cloned().collect::<Vec<_>>().join(", ")
-            )
-        })?;
+        let by_reference;
+        let image = if is_reference(&replica.image) {
+            by_reference = Image {
+                component: replica.image.clone(),
+                config: Vec::new(),
+            };
+            &by_reference
+        } else {
+            self.images.get(&replica.image).ok_or_else(|| {
+                format!(
+                    "no image {:?} on this box (its images: {})",
+                    replica.image,
+                    self.images.keys().cloned().collect::<Vec<_>>().join(", ")
+                )
+            })?
+        };
         if !replica.args.is_empty() {
             return Err(
                 "a replica with arguments: wasmnet's devices take settings, not arguments"
@@ -751,7 +790,7 @@ impl Wiring {
             config.push(("port0.allow", build::text(IPV6_ONLY)));
             config.push(("port1.allow", build::text(IPV6_ONLY)));
             config.push(("port2.ipv4", build::text(&format!("{}/32", w.address))));
-            config.push(("port3.ipv4", build::text(UPLINK_PORT_ADDRESS)));
+            config.push(("port3.ipv4", build::text(&format!("{}/30", w.transit))));
             config.push(("port3.uplink", build::text("component")));
             if let Some(inside) = w.loopback {
                 config.push(("uplink.host-loopback", build::text(&inside.to_string())));
@@ -799,7 +838,7 @@ impl Wiring {
             (None, _) => {}
         }
         if let Some(w) = &self.way_out {
-            items.push(format!("default via {UPLINK_ADDRESS}"));
+            items.push(format!("default via {}", w.uplink()));
             for device in &w.devices {
                 items.push(format!("{device}/32 port 2"));
             }
@@ -834,9 +873,10 @@ fn way_out(keys: &mut BTreeMap<String, String>) -> Result<Option<WayOut>, String
     let allow = keys.remove("way-out.allow");
     let loopback = keys.remove("way-out.loopback");
     let stun_address = keys.remove("way-out.stun-address");
+    let transit = keys.remove("way-out.transit");
     let Some(address) = address else {
-        return match (devices, allow, loopback, stun_address) {
-            (None, None, None, None) => Ok(None),
+        return match (devices, allow, loopback, stun_address, transit) {
+            (None, None, None, None, None) => Ok(None),
             _ => Err(format!(
                 "config {PREFIX}way-out.*: set without `way-out.address`"
             )),
@@ -870,12 +910,25 @@ fn way_out(keys: &mut BTreeMap<String, String>) -> Result<Option<WayOut>, String
     let stun_address = stun_address
         .map(|s| v4("way-out.stun-address", &s))
         .transpose()?;
+    let transit = match transit {
+        None => TRANSIT,
+        Some(t) => {
+            let t = v4("way-out.transit", &t)?;
+            if u32::from(t) % 4 != 1 {
+                return Err(format!(
+                    "config {PREFIX}way-out.transit={t}: the first address of a /30"
+                ));
+            }
+            t
+        }
+    };
     Ok(Some(WayOut {
         address,
         devices,
         allow,
         loopback,
         stun_address,
+        transit,
     }))
 }
 
@@ -1234,6 +1287,34 @@ mod tests {
             .is_err()
         );
         assert!(config(&[("app.bramble-fabric.way-out.address", "nowhere")]).is_err());
+        // A transit of its own (decision 0089): port 3 and the default route move with it.
+        let moved = config(&[
+            ("app.bramble-fabric.way-out.address", "169.254.1.254"),
+            ("app.bramble-fabric.way-out.transit", "192.0.2.253"),
+        ])
+        .unwrap()
+        .unwrap();
+        let v = decode(&moved.spec(&router(0))).unwrap();
+        let c = v.get("config").unwrap();
+        assert_eq!(
+            c.get("port3.ipv4").and_then(Value::as_text),
+            Some("192.0.2.253/30")
+        );
+        assert_eq!(
+            moved.routes_command(&router(0), &[]).1,
+            "default via 192.0.2.254"
+        );
+        for bad in ["192.0.2.252", "192.0.2.254", "nowhere"] {
+            assert!(
+                config(&[
+                    ("app.bramble-fabric.way-out.address", "169.254.1.254"),
+                    ("app.bramble-fabric.way-out.transit", bad),
+                ])
+                .is_err(),
+                "{bad}"
+            );
+        }
+        assert!(config(&[("app.bramble-fabric.way-out.transit", "192.0.2.253")]).is_err());
         // No way out: the spec is the plain router's, as before.
         assert_eq!(wiring().uplink_commands(), Vec::new());
     }
@@ -1435,6 +1516,23 @@ mod tests {
         let mut r = replica("pages:1");
         r.env = vec![("ipv6".to_owned(), "fd00::1/64".to_owned())];
         assert!(w.replica_spec(&r).unwrap_err().contains("ipv6"));
+        // An image reference (decision 0070): the component as named, the environment only.
+        let reference = format!("sha256:{}", "ab".repeat(32));
+        let v = decode(&w.replica_spec(&replica(&reference)).unwrap()).unwrap();
+        assert_eq!(
+            v.get("component").and_then(Value::as_text),
+            Some(reference.as_str())
+        );
+        let config = v.get("config").unwrap();
+        let get = |k: &str| config.get(k).and_then(Value::as_text);
+        assert_eq!(get("app.http-server.version"), Some("9"));
+        assert_eq!(get("app.http-server.listen"), None, "no catalog settings");
+        assert_eq!(get("ipv6"), Some("fd44:4174:2d57:3046:d057:82f5:1:5/96"));
+        let mut r = replica(&reference);
+        r.env = vec![("mac".to_owned(), "02:00:00:00:00:01".to_owned())];
+        assert!(w.replica_spec(&r).unwrap_err().contains("mac"));
+        assert!(is_reference(PROBE_DIGEST));
+        assert_eq!(PROBE_DIGEST.len(), 71);
         // A malformed image is named in the error.
         let err = Wiring::from_config(pairs(&[
             ("app.bramble-fabric.router", "r0"),

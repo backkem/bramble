@@ -32,7 +32,7 @@ Two-node meshes: a phone or browser tab as a vote-only witness.
 
 ## Membership
 
-- Signed add and remove grants in a CRDT. *Built:* a set of signed grants, each naming the grants its issuer had seen, which every member resolves to the same member set; a grant counts only if its issuer was a member in its own past. Adding is built; removing is not, so a member cannot be removed yet.
+- Signed add and remove grants in a CRDT. *Built:* a set of signed records, each naming the records its issuer had seen, which every member resolves to the same member set; a grant counts only if its issuer could make it in its own past. Adding and removing are built: a removal is a taking back, by the owner, by the member that admitted or invited the box (or one above it), or by the box itself, for good.
 - Open: what a partitioned node accepts after a revocation it has not seen. The intended rule: a removal beats everything the removed node issued that the removal had not seen, and is permanent for a key.
 - Settled: pairing with one node vouches for the whole mesh. An invite from any member admits a node to the mesh, and the inviter need not be online when it is used; a member that has seen a token used refuses it for another node.
 - Settled: a mesh can be rooted in the owner's key instead of in a first box. Its seed is signed by the owner key and admits nobody; the owner admits each box with a signed admission, with no member online, and two groups of boxes admitted by one key are one mesh when they meet. *Built:* the playground's tabs (the key from a passkey, an imported key or a random one) and `brambled` boxes enter meshes this way.

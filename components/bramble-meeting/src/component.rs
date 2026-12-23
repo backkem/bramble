@@ -174,6 +174,7 @@ enum Tag {
     Socket(u64),
     Peer(u64),
     Held,
+    Join,
 }
 
 type Pending = Pin<Box<dyn Future<Output = Step>>>;
@@ -269,6 +270,7 @@ impl Loop {
                 None => note("meeting-enter", &[("contact", contact)]),
             },
             Action::Say(words) => note("meeting-say", &[("words", words)]),
+            Action::JoinSaid(line) => join_said(&line),
             Action::Heard {
                 link,
                 name,
@@ -318,6 +320,7 @@ impl Loop {
                     self.pending.push((Tag::Peer(id), next_peer_event(id, p)));
                 }
             }
+            Some(Tag::Join) => self.pending.push((Tag::Join, Box::pin(watch_join()))),
             Some(Tag::Held) => self.pending.push((
                 Tag::Held,
                 Box::pin(watch_held(self.held_from.clone(), step.held.clone())),
@@ -335,11 +338,14 @@ impl Loop {
     /// Waits for the deadline (if any) or for pending work: what finished, and whether the
     /// deadline came.
     async fn wait(&mut self, deadline: Option<Millis>) -> (Vec<Step>, bool) {
+        // By the wall clock: a slice of the monotonic clock at a time, the wall read after each,
+        // so that a deadline a sleep passed fires at most a slice after the wake.
         let mut timer = deadline.map(|d| {
-            let ms = d.saturating_sub(now_ms());
-            Box::pin(monotonic_clock::wait_until(
-                monotonic_clock::now().saturating_add(ms.saturating_mul(1_000_000)),
-            ))
+            Box::pin(async move {
+                while let Some(ms) = crate::wait_for(d, now_ms()) {
+                    monotonic_clock::wait_for(ms.saturating_mul(1_000_000)).await;
+                }
+            })
         });
         poll_fn(|cx| {
             let mut done = Vec::new();
@@ -775,6 +781,167 @@ async fn watch_held(node: Option<String>, last: Option<String>) -> Step {
     }
 }
 
+// ---- the join room (decision 0090): asked and answered through keys of the meeting's disk ----
+
+/// What the host asks: `keep <owner key, 64 hex>` (the device draws the room's secret); `call <node, 64 hex>`, the code and the name on
+/// the next two lines; `end`. Read and removed by the device.
+const JOIN_KEY: &str = "join";
+/// The owner's answer, which the keeper's host writes: `yes <admission>` or `no`.
+const JOIN_ANSWER_KEY: &str = "join-answer";
+/// The room's lines (`crate::join`'s table), one per line, the room's own since its asking.
+const JOIN_SAID_KEY: &str = "join-said";
+/// How often the two keys a host writes are read.
+const JOIN_EVERY_MS: u64 = 500;
+
+/// Removes what a room of an earlier run left: a device that starts keeps no room.
+fn clear_join() {
+    let Ok(bucket) = kv::open(DISK) else {
+        return;
+    };
+    let mut left = false;
+    for key in [JOIN_KEY, JOIN_ANSWER_KEY, JOIN_SAID_KEY] {
+        if bucket.exists(key).unwrap_or(false) {
+            left = true;
+            let _ = bucket.delete(key);
+        }
+    }
+    if left {
+        note(
+            "meeting-join",
+            &[
+                ("state", "cleared".into()),
+                ("words", "a join room left from before was removed".into()),
+            ],
+        );
+    }
+}
+
+/// A line of the room: appended to the key the host reads, and journalled by its first word
+/// alone (an `ended` line with its words, which are the room's own): neither the code, nor a
+/// name, nor an admission is ever in a journal line.
+fn join_said(line: &str) {
+    let state = line.split(' ').next().unwrap_or("");
+    let mut fields = vec![("state", state.to_owned())];
+    if state == "ended" {
+        fields.push(("words", line.trim_start_matches("ended ").to_owned()));
+    }
+    note("meeting-join", &fields);
+    let Ok(bucket) = kv::open(DISK) else {
+        return;
+    };
+    let mut text = bucket
+        .get(JOIN_SAID_KEY)
+        .ok()
+        .flatten()
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    text.push_str(line);
+    text.push('\n');
+    let _ = bucket.set(JOIN_SAID_KEY, text.as_bytes());
+}
+
+/// Takes `key` off the disk: its text, if it held one.
+fn take(bucket: &kv::Bucket, key: &str) -> Option<String> {
+    let bytes = bucket.get(key).ok().flatten()?;
+    let _ = bucket.delete(key);
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// 32 bytes from 64 small hex digits.
+fn unhex32(text: &str) -> Option<[u8; 32]> {
+    let text = text.as_bytes();
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (o, pair) in out.iter_mut().zip(text.as_chunks::<2>().0) {
+        let s = core::str::from_utf8(pair).ok()?;
+        if s.bytes().any(|b| b.is_ascii_uppercase()) {
+            return None;
+        }
+        *o = u8::from_str_radix(s, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// What the host asked of the room, as the place hears it; or the words of a refusal.
+fn join_asked(text: &str) -> Result<Event, String> {
+    let mut lines = text.lines();
+    let first = lines.next().unwrap_or("").trim_end();
+    if first == "end" {
+        return Ok(Event::JoinEnd);
+    }
+    if let Some(owner) = first.strip_prefix("keep ") {
+        let owner = unhex32(owner.trim()).ok_or("the owner key is not 64 hex digits")?;
+        // The room's secret, drawn here: the host never chooses it.
+        let secret = random::<32>();
+        return Ok(Event::Join(crate::Join::Keep { secret, owner }));
+    }
+    let node = first
+        .strip_prefix("call ")
+        .ok_or("the host asked something no room does")?;
+    let node = unhex32(node.trim()).ok_or("this box's node id is not 64 hex digits")?;
+    let code = bramble_owner::decode_join_code(lines.next().unwrap_or("").trim()).map_err(|e| {
+        match e {
+            // A code all the same, of a newer Bramble: its words say what to do.
+            bramble_owner::JoinCodeError::UnknownVersion => {
+                format!("this join code cannot be used here: {e}")
+            }
+            _ => format!("this is not a join code: {e}"),
+        }
+    })?;
+    let name = lines.next().unwrap_or("").trim().to_owned();
+    if !bramble_door::name_ok(&name) {
+        return Err(format!(
+            "the name is not plain text of 1 to {} characters",
+            bramble_door::MAX_NAME
+        ));
+    }
+    Ok(Event::Join(crate::Join::Call { code, node, name }))
+}
+
+/// Waits until the host asks something of the room or answers its question.
+async fn watch_join() -> Step {
+    loop {
+        monotonic_clock::wait_until(
+            monotonic_clock::now().saturating_add(JOIN_EVERY_MS * 1_000_000),
+        )
+        .await;
+        let Ok(bucket) = kv::open(DISK) else {
+            continue;
+        };
+        let mut events = Vec::new();
+        if let Some(text) = take(&bucket, JOIN_KEY) {
+            // A new asking: the room's lines start again.
+            let _ = bucket.delete(JOIN_SAID_KEY);
+            match join_asked(&text) {
+                Ok(e) => events.push(e),
+                Err(words) => join_said(&format!("ended {words}")),
+            }
+        }
+        if let Some(text) = take(&bucket, JOIN_ANSWER_KEY) {
+            let text = text.trim();
+            match text.strip_prefix("yes ") {
+                Some(admission) => {
+                    events.push(Event::JoinAnswer(Some(admission.trim().to_owned())))
+                }
+                None if text == "no" => events.push(Event::JoinAnswer(None)),
+                None => {
+                    join_said("ended the answer is neither yes nor no: nothing was sent");
+                    events.push(Event::JoinEnd);
+                }
+            }
+        }
+        if !events.is_empty() {
+            return Step {
+                events,
+                again: Some(Tag::Join),
+                ..Step::default()
+            };
+        }
+    }
+}
+
 /// The signaller root from the disk, if it holds one.
 fn root() -> Result<Option<[u8; 32]>, String> {
     let bucket = kv::open(DISK).map_err(|e| format!("the disk {DISK}: {e:?}"))?;
@@ -846,6 +1013,8 @@ async fn run() -> Result<(), String> {
     }
     l.pending
         .push((Tag::Held, Box::pin(watch_held(l.held_from.clone(), None))));
+    clear_join();
+    l.pending.push((Tag::Join, Box::pin(watch_join())));
     match root()? {
         Some(root) => l.hear(Event::Expand(root)),
         None => {

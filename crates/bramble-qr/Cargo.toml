@@ -1,0 +1,16 @@
+[package]
+name = "bramble-qr"
+version = "0.0.0"
+description = "A QR code of a text in alphanumeric mode, versions 1 to 6 at level M, as modules: what a join code is drawn as on a page or in a terminal."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

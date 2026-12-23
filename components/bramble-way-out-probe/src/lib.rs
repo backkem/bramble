@@ -5,12 +5,28 @@
 //! uplink from one socket, and reads the STUN answer.
 //!
 //! **Settings** (under `app.bramble-way-out-probe.`): `get`, URLs to fetch in turn,
-//! comma-separated; `ws`, a `ws:` or `wss:` URL to open, say `one` and `two` to, read two
-//! messages from and close; `stun`, the STUN server's `address:port`; `udp`, the echo's
-//! `address:port`. **Events**: `probe-get index status bytes refused`, `probe-get-failed index
-//! reason`; `probe-ws-opened`, `probe-ws-message text`, `probe-ws-closed code`, `probe-ws-failed
-//! reason`; `probe-stun mapped`; `probe-udp bytes`; `probe-udp-failed reason`; `probe-done` last.
-//! This file is the STUN codec, sans-IO; `src/component.rs` the glue, compiled for wasm only.
+//! comma-separated; `post`, URLs to send a `POST` of `{}` to in turn, after the gets, each with
+//! `field` (`name:value`) if given, `every` milliseconds apart if given (decision 0074); `ws`, a `ws:` or `wss:` URL to open, say
+//! `one` and `two` to, read two messages from and close; `stun`, the STUN server's
+//! `address:port`; `udp`, the echo's `address:port`; `udp-refused`, an `address:port` the host
+//! does not grant, sent one datagram from the same socket before the echo (lost, the socket kept:
+//! decision 0089). **Events**: `probe-get index status bytes
+//! refused`, `probe-get-failed index reason`; `probe-post` and `probe-post-failed` likewise;
+//! `probe-ws-opened`, `probe-ws-message text`, `probe-ws-closed code`, `probe-ws-failed reason`;
+//! `probe-stun mapped`; `probe-udp-refused to said`; `probe-udp bytes`; `probe-udp-failed reason`;
+//! `probe-done` last.
+//!
+//! **As an app's replica** (decision 0075; check-only, in no release): given `plan`, it runs as
+//! a box's app replica does. It listens on `listen` (so its app host finds it ready), says
+//! `probe-facts app=<its app> out=<app.bramble.out, or none>`, then takes the plan's steps in
+//! turn against `base` (`https://host`), each `POST` signed with its replica's key
+//! (`app.bramble.access-key-id` and its secret) as 0075 says, through its `bramble-http-out` to
+//! `app.bramble.out` ([`Step`]), its requests' timeouts set to the longest wait a rule may name.
+//! **Events**: `probe-step index kind status refused bytes`, `probe-step-failed index kind reason`;
+//! `probe-connect to outcome` for a `connect` step; `probe-done` last.
+//!
+//! This file is the STUN codec and the plan's text, sans-IO; `src/component.rs` the glue,
+//! compiled for wasm only.
 
 #![deny(unsafe_code)]
 
@@ -111,6 +127,130 @@ mod tests {
                 mapped(&response(tid, (addr, port)), tid),
                 Some(SocketAddr::new(IpAddr::V4(addr), port))
             );
+        }
+    }
+}
+
+/// One step of an app replica's plan (decision 0075), as `plan` writes it: steps separated by
+/// `,`, each `<kind>:<argument>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Step {
+    /// `signed:<path>` or `signed:<path>:<KiB>`: a `POST` to `base` + path, its body `{}` or that
+    /// many KiB, signed with the replica's key.
+    Signed {
+        /// The path and query.
+        path: String,
+        /// The body's size in KiB; `None`: `{}`.
+        kib: Option<u32>,
+    },
+    /// `unsigned:<path>`: the same, with no signature.
+    Unsigned(String),
+    /// `made-up:<path>`: signed with a key the box did not make.
+    MadeUp(String),
+    /// `twice:<path>`: one signature, sent on two requests one after the other.
+    Twice(String),
+    /// `connect:<address:port>`: a TCP connection opened and closed, nothing sent.
+    Connect(SocketAddr),
+}
+
+impl Step {
+    /// Its kind, as its events name it.
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Step::Signed { .. } => "signed",
+            Step::Unsigned(_) => "unsigned",
+            Step::MadeUp(_) => "made-up",
+            Step::Twice(_) => "twice",
+            Step::Connect(_) => "connect",
+        }
+    }
+}
+
+/// The steps `text` names; an error names the first it cannot read.
+pub fn plan(text: &str) -> Result<Vec<Step>, String> {
+    let path = |p: &str| {
+        if p.starts_with('/') {
+            Ok(p.to_owned())
+        } else {
+            Err(format!("a path begins with /: {p}"))
+        }
+    };
+    text.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|step| {
+            let (kind, arg) = step
+                .split_once(':')
+                .ok_or_else(|| format!("a step is <kind>:<argument>: {step}"))?;
+            Ok(match kind {
+                "signed" => match arg.rsplit_once(':') {
+                    Some((p, kib))
+                        if kib.bytes().all(|b| b.is_ascii_digit()) && !kib.is_empty() =>
+                    {
+                        Step::Signed {
+                            path: path(p)?,
+                            kib: Some(kib.parse().map_err(|_| format!("KiB: {kib}"))?),
+                        }
+                    }
+                    _ => Step::Signed {
+                        path: path(arg)?,
+                        kib: None,
+                    },
+                },
+                "unsigned" => Step::Unsigned(path(arg)?),
+                "made-up" => Step::MadeUp(path(arg)?),
+                "twice" => Step::Twice(path(arg)?),
+                "connect" => Step::Connect(
+                    arg.parse()
+                        .map_err(|_| format!("an address and port: {arg}"))?,
+                ),
+                other => return Err(format!("no step {other}")),
+            })
+        })
+        .collect()
+}
+
+/// A body of `kib` KiB, or `{}`.
+pub fn body(kib: Option<u32>) -> Vec<u8> {
+    match kib {
+        Some(k) => vec![b'a'; usize::try_from(k).unwrap_or(0).saturating_mul(1024)],
+        None => b"{}".to_vec(),
+    }
+}
+
+#[cfg(test)]
+mod plan_tests {
+    use super::*;
+
+    #[test]
+    fn a_plan_read() {
+        let steps = plan(
+            "signed:/v1/messages, signed:/v1/messages?wait=90000:200, unsigned:/v1/m, \
+             made-up:/v1/m,twice:/v1/m,connect:[fd00:1a::1]:3128",
+        )
+        .unwrap();
+        assert_eq!(
+            steps,
+            vec![
+                Step::Signed {
+                    path: "/v1/messages".into(),
+                    kib: None
+                },
+                Step::Signed {
+                    path: "/v1/messages?wait=90000".into(),
+                    kib: Some(200)
+                },
+                Step::Unsigned("/v1/m".into()),
+                Step::MadeUp("/v1/m".into()),
+                Step::Twice("/v1/m".into()),
+                Step::Connect("[fd00:1a::1]:3128".parse().unwrap()),
+            ]
+        );
+        assert_eq!(body(Some(2)).len(), 2048);
+        assert_eq!(body(None), b"{}");
+        for bad in ["signed", "signed:v1", "jump:/x", "connect:nowhere"] {
+            assert!(plan(bad).is_err(), "{bad}");
         }
     }
 }

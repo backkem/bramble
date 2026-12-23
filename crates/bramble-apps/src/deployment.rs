@@ -11,6 +11,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use crate::codec::{TEMPLATE, sha256, write_hex};
+use crate::image::{ImageRef, is_reference};
 use crate::json::{self, Value};
 
 /// The most replicas a Deployment may ask for.
@@ -30,6 +31,9 @@ pub const MAX_LABELS: usize = 32;
 /// The annotation that states an app's LAN name (decision 0030): a DNS label, the name its
 /// visitors ask for on a site's LAN as `<name>.local`.
 pub const LAN_NAME: &str = "bramble/lan-name";
+/// The annotation that marks a **made app** (decision 0077): the app that applied it under its
+/// app grant. Written by the node that took the apply, never by the app.
+pub const MADE_BY: &str = "bramble/made-by";
 
 /// A desired app: a Deployment in the subset this crate reads, from its JSON text.
 ///
@@ -43,13 +47,16 @@ pub const LAN_NAME: &str = "bramble/lan-name";
 /// metadata.namespace                         "default", or absent
 /// metadata.labels, metadata.annotations      string to string, at most 32 each; kept, not acted on,
 ///                                            but for the annotation `bramble/lan-name`: the
-///                                            app's LAN name, a DNS label (decision 0030)
+///                                            app's LAN name, a DNS label (decision 0030), and
+///                                            `bramble/made-by`, a made app's maker (decision 0077)
 /// spec.replicas                              an integer 0 to 16; 1 if absent
 /// spec.selector.matchLabels                  required, not empty; each label must be on the template
 /// spec.template.metadata.labels              required, not empty
 /// spec.template.spec.containers              exactly one:
 ///   .name                                    required; a DNS label
-///   .image                                   required; 1 to 255 bytes of printable ASCII, no spaces
+///   .image                                   required; 1 to 255 bytes of printable ASCII, no spaces;
+///                                            one that starts with sha256: is an image reference,
+///                                            sha256: and 64 lower-case hex digits (decision 0070)
 ///   .args                                    strings, at most 64
 ///   .env[] .name, .value                     at most 64; a name of letters, digits, - . _ (not a
 ///                                            digit first); a value, "" if absent
@@ -63,6 +70,25 @@ pub struct Deployment {
     lan_name: Option<String>,
     replicas: u16,
     template: Template,
+    labels: Labels,
+}
+
+/// Labels and annotations, by name.
+type Map = BTreeMap<String, String>;
+
+/// What a Deployment says that no replica runs and nothing places or routes by: its labels, its
+/// annotations, its selector and its template's labels. Kept so that a node can hold the
+/// Deployment of a **made app** to a closed shape and read its mark ([`MADE_BY`], decision 0077).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Labels {
+    /// `metadata.labels`.
+    pub labels: BTreeMap<String, String>,
+    /// `metadata.annotations`.
+    pub annotations: BTreeMap<String, String>,
+    /// `spec.selector.matchLabels`.
+    pub selector: BTreeMap<String, String>,
+    /// `spec.template.metadata.labels`.
+    pub template: BTreeMap<String, String>,
 }
 
 /// What every replica of an app runs: the one container of the Deployment's pod template.
@@ -222,6 +248,18 @@ impl Deployment {
     pub fn lan_name(&self) -> &str {
         self.lan_name.as_deref().unwrap_or(&self.name)
     }
+
+    /// Its labels, annotations and selector, as written: kept, and acted on by nothing but the
+    /// annotations [`LAN_NAME`] and [`MADE_BY`].
+    pub fn labels(&self) -> &Labels {
+        &self.labels
+    }
+
+    /// The app that made this one under its app grant (decision 0077): the annotation
+    /// [`MADE_BY`], if the Deployment carries it.
+    pub fn made_by(&self) -> Option<&str> {
+        self.labels.annotations.get(MADE_BY).map(String::as_str)
+    }
 }
 
 impl Template {
@@ -230,9 +268,15 @@ impl Template {
         &self.container
     }
 
-    /// The image: a name the host resolves to component bytes.
+    /// The image: a name the host resolves to component bytes, or an image reference.
     pub fn image(&self) -> &str {
         &self.image
+    }
+
+    /// The image as a reference (decision 0070), if it is one: then the box runs the bytes the
+    /// store holds under it, and only a member that states it runs images is placed it.
+    pub fn image_ref(&self) -> Option<ImageRef> {
+        ImageRef::parse(&self.image)
     }
 
     /// The arguments, in order.
@@ -437,18 +481,25 @@ impl Check {
                 None
             }
         };
-        let (replicas, template) = spec?;
-        let (name, lan_name) = name?;
+        let (replicas, template, selector, template_labels) = spec?;
+        let (name, labels, annotations) = name?;
+        let lan_name = annotations.get(LAN_NAME).cloned();
         Some(Deployment {
             name,
             lan_name,
             replicas,
             template,
+            labels: Labels {
+                labels,
+                annotations,
+                selector,
+                template: template_labels,
+            },
         })
     }
 
-    /// The app's name and the LAN name its annotation states, if it states one.
-    fn metadata(&mut self, v: Option<&Value>) -> Option<(String, Option<String>)> {
+    /// The app's name, its labels and its annotations.
+    fn metadata(&mut self, v: Option<&Value>) -> Option<(String, Map, Map)> {
         let Some(v) = v else {
             self.problem("metadata is required".into());
             return None;
@@ -464,7 +515,7 @@ impl Check {
         {
             self.problem("metadata.namespace must be \"default\", or absent".into());
         }
-        self.labels("metadata.labels", Self::get(m, "labels"), true);
+        let labels = self.labels("metadata.labels", Self::get(m, "labels"), true);
         let annotations = self.labels("metadata.annotations", Self::get(m, "annotations"), false);
         let lan_name = annotations.get(LAN_NAME).cloned();
         if lan_name.as_ref().is_some_and(|n| !dns_label(n, MAX_NAME)) {
@@ -480,10 +531,10 @@ impl Check {
             );
             return None;
         }
-        Some((name, lan_name))
+        Some((name, labels, annotations))
     }
 
-    fn spec(&mut self, v: &Value) -> Option<(u16, Template)> {
+    fn spec(&mut self, v: &Value) -> Option<(u16, Template, Map, Map)> {
         let s = self.object("spec", v, &["replicas", "selector", "template"])?;
         let replicas = match Self::get(s, "replicas") {
             None => Some(1),
@@ -546,7 +597,7 @@ impl Check {
                 None
             }
         };
-        Some((replicas?, template?))
+        Some((replicas?, template?, selector?, labels))
     }
 
     fn pod_spec(&mut self, v: &Value) -> Option<Template> {
@@ -581,6 +632,13 @@ impl Check {
         }) {
             self.problem(format!(
                 "{path}.image must be 1 to 255 bytes of printable ASCII without spaces"
+            ));
+        } else if image
+            .as_ref()
+            .is_some_and(|i| is_reference(i) && ImageRef::parse(i).is_none())
+        {
+            self.problem(format!(
+                "{path}.image starts with sha256: and must then be 64 lower-case hex digits"
             ));
         }
         let args = self.args(path, Self::get(c, "args"));

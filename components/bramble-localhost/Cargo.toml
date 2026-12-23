@@ -1,0 +1,46 @@
+[package]
+name = "bramble-localhost"
+version = "0.0.0"
+description = "A device's own names: one HTTP port whose requests go, by their Host, to the page or app called <name>.localhost."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A WASI 0.3 component in wasmnet's app shape (world `wasmnet:app/app`), composed with wasmnet's
+# netstack into a device of its own (`compositions/bramble-localhost.wac`), which a host puts where
+# its loopback port leads (decision 0085). `src/lib.rs` is the logic (its settings, which name a
+# request is for, its own answers), tested natively and inside wasmtime; `src/component.rs` is the
+# glue, compiled for wasm only. Built by `cargo run -p xtask -- build`.
+
+[lib]
+# The artifact is `bramble_localhost.wasm`.
+name = "bramble_localhost"
+crate-type = ["cdylib"]
+
+# Built as a component by `cargo run -p xtask -- build`; compositions name it `bramble:localhost`.
+[package.metadata.component]
+package = "bramble:localhost"
+
+[dependencies]
+# An app's name, one label.
+bramble-appnet.workspace = true
+# Which host a request names, the head passed on, and this component's own answers.
+bramble-http-wire.workspace = true
+# The bindings of world `wasmnet:app/app` (wasi:config, wasmnet:link/log for the journal), from the
+# same wasmnet revision as the host.
+wasmnet-app-kit.workspace = true
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async"] }
+# The standard WASI 0.3 bindings: sockets, clocks, `wasi:cli/run`.
+wasip3 = { workspace = true, features = ["std"] }
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
+# wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module
+# (`component.rs`). Our own code stays free of it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

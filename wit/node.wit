@@ -306,7 +306,9 @@ interface fabric {
         /// Its name on this box, unique across the box's boots (`<app>-<incarnation>-<n>`).
         name: string,
         /// What it runs: a name the fabric resolves to a component and its settings, from the
-        /// images its embedder declares.
+        /// images its embedder declares; or an image reference (`sha256:<64 hex>`, decision
+        /// 0070), an image this box supplied (`supply-image`), whose settings are its
+        /// environment only.
         image: string,
         /// Its address in the box's subnet, with the subnet's length.
         address: prefix,
@@ -349,6 +351,24 @@ interface fabric {
     /// The replicas the fabric runs for this box, by name, and their phases. One being removed
     /// is not listed.
     replicas: func() -> result<list<replica-state>, string>;
+
+    /// Whether this box's host lets the fabric supply images by reference (decision 0070): asked
+    /// once, at boot, for the node's facts.
+    may-supply: func() -> bool;
+
+    /// Hands the host the bytes of the image `image` (`sha256:<64 hex>`), which the node read
+    /// from the store and checked: the host checks them again, judges what they import and
+    /// keeps them until `release-image`; replicas may name it from then on. Fails, with the
+    /// host's reason, if it refuses them (an import it does not admit, too large, too many) or
+    /// the box may not supply.
+    supply-image: func(image: string, content: list<u8>) -> result<_, string>;
+
+    /// The host no longer keeps `image` for this box once no replica names it. Releasing one
+    /// not held is no error.
+    release-image: func(image: string) -> result<_, string>;
+
+    /// The images by reference the host keeps for this box.
+    images: func() -> result<list<string>, string>;
 
     /// The box's front as the node wants it while the box holds its site's front (decision
     /// 0030): a device on the site's LAN with the site's service address and MAC, answering the
@@ -501,6 +521,8 @@ world fabric-adapter {
     import wasmnet:infra/changes@0.1.2;
     /// Reading the router's tunnel events.
     import wasmnet:infra/events@0.1.2;
+    /// Supplying, releasing and listing images by reference (decision 0070).
+    import wasmnet:infra/components@0.1.2;
     export fabric;
 }
 

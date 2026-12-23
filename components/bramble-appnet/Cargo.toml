@@ -13,7 +13,7 @@ publish.workspace = true
 # knowing anything else about the network.
 
 [dependencies]
-bramble-membership.workspace = true
+bramble-keys.workspace = true
 # The app subnets are derived from the mesh id and the node id by SHA-256.
 sha2.workspace = true
 

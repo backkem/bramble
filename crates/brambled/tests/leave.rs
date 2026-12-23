@@ -12,7 +12,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use common::{BOOT, Host, STEP, booted_id, field, free_port, fresh, health};
+use common::{BOOT, Host, STEP, booted_id, enter, field, free_port, fresh, health};
 
 /// How soon the others must see the box that left `down`, and hold the object's two copies:
 /// within a second of the stop.
@@ -30,7 +30,7 @@ fn start(n: u8, dir: &Path, ports: &[u16], wrapper: Option<&str>) -> Host {
         .collect();
     let dials: Vec<String> = (1..=ports.len())
         .filter(|m| *m != usize::from(n))
-        .flat_map(|m| ["--dial".to_owned(), format!("10.0.0.{m}:7000")])
+        .flat_map(|m| ["--dial".to_owned(), format!("203.0.113.{m}:7000")])
         .collect();
     let extra: Vec<&str> = dials.iter().map(String::as_str).collect();
     Host::start_through(wrapper, n, dir, ports[i], &peers, &extra)
@@ -78,8 +78,7 @@ fn mesh_through(name: &str, count: u8, wrappers: &[Option<&str>]) -> (Vec<Host>,
         b.expect(BOOT, "host ready", |l| l.starts_with("host ready"));
     }
     let ids: Vec<String> = boxes.iter_mut().map(booted_id).collect();
-    boxes[0].send("claim");
-    boxes[0].expect(STEP, "claimed", |l| l.starts_with("reply command=claim"));
+    enter(&mut boxes[0], &ids[0]);
     for k in 1..boxes.len() {
         let token = invite(&mut boxes[0]);
         boxes[k].send(&format!("join {token}"));

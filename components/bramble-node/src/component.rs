@@ -19,7 +19,7 @@ use std::task::Poll;
 use std::time::Duration;
 
 use bramble_gossip::Time;
-use bramble_membership::NodeId;
+use bramble_keys::NodeId;
 use bramble_store::ObjectHash;
 use karyon_core::async_runtime::{Executor, Task};
 use karyon_core::async_util::{Either, select};
@@ -131,6 +131,8 @@ enum Io {
     ClientDone(ClientId),
     /// The layer 7 router's out side accepted a connection from a device of the box's own.
     ForwardAccepted(TcpSocket, SocketAddr),
+    /// The out side's listener for this box's apps accepted a connection (decision 0075).
+    ForwardAppAccepted(TcpSocket, SocketAddr),
     /// The layer 7 router accepted a connection.
     IngressAccepted(TcpSocket, SocketAddr),
     /// A connection the router asked for is up.
@@ -141,6 +143,8 @@ enum Io {
     ReplicaStarted(String, Result<(), String>),
     /// The fabric's replicas on this box.
     Replicas(Result<Vec<(String, apphost::Phase)>, String>),
+    /// The fabric answered an image's hand-over.
+    ImageSupplied(String, Result<(), String>),
     /// What the box's router said happened to its tunnels.
     TunnelEvents(Result<TunnelPage, String>),
     /// The box's router's tunnels now.
@@ -149,6 +153,8 @@ enum Io {
     FrontEvents(Result<Vec<(String, String)>, String>),
     /// The boxes heard on the LAN changed (decision 0054), or the provider failed.
     Lan(Result<Vec<lan::Change>, String>),
+    /// The sign-in device answered a call (its status and body), or why it did not.
+    SignInAnswered(u64, Result<(u16, Vec<u8>), String>),
 }
 
 /// What a client's task is asked to read.
@@ -191,16 +197,18 @@ struct Session {
 
 /// Starts the node's links: karyon's node, under the node's key, on `WasiTcp` with the
 /// transport's proof of node ids; its protocol, its discovery fed by the host and its access
-/// control. Returns the node (it runs while it is kept) and where the host's dials go.
+/// control. Returns the node (it runs while it is kept) and where the host's dials go. Given the
+/// node's key and the host's boot dials, not the host: the host is not shared across an await.
 async fn start_links(
     executor: &Executor,
-    host: &Host<WasiState, WasiObjects, WasiEntropy>,
+    secret: bramble_keys::SecretKey,
+    boot_dials: Vec<SocketAddr>,
     listen: &[SocketAddr],
     io: &mpsc::UnboundedSender<Io>,
     lines: &Lines,
     waits: &Arc<AtomicU64>,
 ) -> Result<(NodeRef, mpsc::UnboundedSender<SocketAddr>), String> {
-    let key = LinkKey::new(host.secret_key().clone());
+    let key = LinkKey::new(secret);
     let reports: Reports = {
         let io = io.clone();
         Arc::new(move |report| {
@@ -224,11 +232,7 @@ async fn start_links(
     };
     let config = karyon_p2p::Config {
         listen_endpoints: listen.iter().map(|a| Endpoint::new_tcp_addr(*a)).collect(),
-        dial_peers: host
-            .boot_dials()
-            .into_iter()
-            .map(Endpoint::new_tcp_addr)
-            .collect(),
+        dial_peers: boot_dials.into_iter().map(Endpoint::new_tcp_addr).collect(),
         handshake_timeout: links::HANDSHAKE_SECS,
         ping_interval: links::PING_INTERVAL_SECS,
         ping_timeout: links::PING_TIMEOUT_SECS,
@@ -272,7 +276,15 @@ type Lines = mpsc::UnboundedSender<String>;
 /// stops. Returns only on an error.
 async fn serve(executor: Executor, lines: Lines) -> Result<(), String> {
     let pairs = store::get_all().map_err(|e| format!("config: {e:?}"))?;
-    let config = NodeConfig::from_config(pairs).map_err(|e| e.to_string())?;
+    let mut config = NodeConfig::from_config(pairs).map_err(|e| e.to_string())?;
+    // Images by reference (decision 0070): a box with an app network whose fabric may supply
+    // states it in its facts, having let go of what the fabric kept for it before this boot.
+    if config.net_transit.is_some() && fabric::may_supply() {
+        config.runs_images = true;
+        for image in fabric::images().unwrap_or_default() {
+            let _ = fabric::release_image(&image);
+        }
+    }
     let (io, mut inbox) = mpsc::unbounded_channel();
     let _reading = executor.spawn(stdin(io.clone()));
     // The listening socket is kept for the node's life, beside the task that accepts on it.
@@ -333,6 +345,27 @@ async fn serve(executor: Executor, lines: Lines) -> Result<(), String> {
             ))
         }
     };
+    // Its listener for this box's apps, on the node's LAN address, only while some out rule
+    // names an app (decision 0075).
+    let _out_for_apps = match config.out_for_apps() {
+        None => None,
+        Some(at) => {
+            let (socket, incoming, local) =
+                listen_http(at).map_err(|e| format!("listen on {at}: {e}"))?;
+            let _ = lines.send(event_line(
+                "listening",
+                &[
+                    ("address", local.to_string()),
+                    ("for", "http-out-apps".to_owned()),
+                ],
+            ));
+            let accepted = |socket, remote| Io::ForwardAppAccepted(socket, remote);
+            Some((
+                socket,
+                executor.spawn(accept_clients(incoming, io.clone(), accepted)),
+            ))
+        }
+    };
 
     // Links on the LAN, and on the system network too if the host gave the box an address
     // there (decision 0019).
@@ -343,7 +376,9 @@ async fn serve(executor: Executor, lines: Lines) -> Result<(), String> {
         Host::boot(config, WasiState, WasiObjects, WasiEntropy, wall_ms, now())
             .map_err(|e| e.to_string())?;
     let waits = Arc::new(AtomicU64::new(0));
-    let (node, dials) = start_links(&executor, &host, &listen, &io, &lines, &waits).await?;
+    let (key, boot_dials) = (host.secret_key().clone(), host.boot_dials());
+    let (node, dials) =
+        start_links(&executor, key, boot_dials, &listen, &io, &lines, &waits).await?;
     for (i, at) in listen.iter().enumerate() {
         let mut fields = vec![("address", at.to_string())];
         if i > 0 {
@@ -484,6 +519,11 @@ async fn serve(executor: Executor, lines: Lines) -> Result<(), String> {
                 glue.open_client(client, socket);
                 effects
             }
+            Some(Io::ForwardAppAccepted(socket, remote)) => {
+                let (client, effects) = host.forward_app_accepted(now, remote);
+                glue.open_client(client, socket);
+                effects
+            }
             Some(Io::ClientConnected(client, socket)) => {
                 // Only a connection still wanted: one given up was dropped from `connecting`.
                 if glue.connecting.remove(&client).is_some() {
@@ -502,8 +542,10 @@ async fn serve(executor: Executor, lines: Lines) -> Result<(), String> {
             }
             Some(Io::ReplicaStarted(name, result)) => host.replica_started(now, &name, result),
             Some(Io::Replicas(listed)) => host.replicas_polled(now, listed),
+            Some(Io::ImageSupplied(image, result)) => host.image_supplied(now, &image, result),
             Some(Io::TunnelEvents(page)) => host.tunnel_events(now, page),
             Some(Io::Tunnels(list)) => host.tunnels_listed(now, list),
+            Some(Io::SignInAnswered(id, answered)) => host.sign_in_answered(now, id, answered),
             Some(Io::FrontEvents(page)) => host.front_events(now, page),
             Some(Io::Lan(Ok(changes))) => host.lan_changes(now, changes),
             Some(Io::Lan(Err(reason))) => vec![Effect::Print(event_line(
@@ -677,6 +719,18 @@ impl Glue {
                     let result = fabric::start_replica(&replica);
                     let _ = self.io.send(Io::ReplicaStarted(spec.name, result));
                 }
+                Effect::ImageSupply { image, bytes } => {
+                    let result = fabric::supply_image(&image, &bytes);
+                    let _ = self.io.send(Io::ImageSupplied(image, result));
+                }
+                Effect::ImageRelease(image) => {
+                    if let Err(reason) = fabric::release_image(&image) {
+                        let _ = self.lines.send(event_line(
+                            "image-release-failed",
+                            &[("image", image), ("reason", reason)],
+                        ));
+                    }
+                }
                 Effect::ReplicaStop { name, grace } => {
                     if let Err(reason) = fabric::stop_replica(&name, grace) {
                         let _ = self.lines.send(event_line(
@@ -804,6 +858,22 @@ impl Glue {
                             &[("role", role), ("reason", reason)],
                         ));
                     }
+                }
+                Effect::SignIn { id, to, call } => {
+                    let io = self.io.clone();
+                    let executor = self.executor.clone();
+                    // A task of its own, left to finish: the answer comes in a later instant.
+                    self.executor
+                        .spawn(async move {
+                            let call = sign_in_call(to, &call);
+                            let wait = executor.sleep(SIGN_IN_WAIT);
+                            let answered = match select(call, wait).await {
+                                Either::Left(answered) => answered,
+                                Either::Right(()) => Err("no answer in time".to_owned()),
+                            };
+                            let _ = io.send(Io::SignInAnswered(id, answered));
+                        })
+                        .detach();
                 }
                 Effect::ListTunnels => {
                     let io = self.io.clone();
@@ -1091,7 +1161,7 @@ fn from_lan_change(change: discovery::Change) -> Option<lan::Change> {
         discovery::Change::Found(f) => lan::Change::Found(Heard {
             node: NodeId::from_bytes(id(f.node)?).ok()?,
             mesh: match f.mesh {
-                Some(m) => Some(bramble_membership::MeshId::from_bytes(id(m)?)),
+                Some(m) => Some(bramble_access::hook::MeshId::from_bytes(id(m)?)),
                 None => None,
             },
             address: match f.address {
@@ -1494,4 +1564,59 @@ async fn join3<A: Future, B: Future, C: Future>(
         }
     })
     .await
+}
+
+/// How long the node waits for its sign-in device to answer a call: a sign-in starts the device's
+/// tool and a code is exchanged through the tunnel, each in seconds; the code's call waits for the
+/// exchange.
+const SIGN_IN_WAIT: Duration = Duration::from_secs(300);
+
+/// The most of the device's answer the node reads.
+const SIGN_IN_ANSWER: usize = 64 * 1024;
+
+/// Makes `call` of the sign-in device at `to` (decision 0091): one request, its answer read
+/// whole. The node's address on the system segment is the source, the one the device's sign-in
+/// endpoint takes.
+async fn sign_in_call(
+    to: SocketAddr,
+    call: &bramble_sign_in_lease::Call,
+) -> Result<(u16, Vec<u8>), String> {
+    let (method, path, mut body) = call.request();
+    let mut head = format!(
+        "{method} {path} HTTP/1.1\r\nhost: {to}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+        body.len()
+    )
+    .into_bytes();
+    head.extend_from_slice(&body);
+    // The body may hold the code: overwritten once copied (best effort).
+    body.fill(0);
+    let socket = TcpSocket::create(IpAddressFamily::Ipv4).map_err(|e| format!("create: {e:?}"))?;
+    socket
+        .connect(to_wit(to))
+        .await
+        .map_err(|e| format!("connect: {e:?}"))?;
+    let (mut rx, _rx_done) = socket.receive();
+    let (mut tx, tx_reader) = wasip3::wit_stream::new::<u8>();
+    let sent = socket.send(tx_reader);
+    let left = tx.write_all(head).await;
+    if !left.is_empty() {
+        return Err("the device closed before the request was sent".to_owned());
+    }
+    drop(tx);
+    let mut buf = Vec::new();
+    let answered = loop {
+        let (status, chunk) = rx.read(Vec::with_capacity(4096)).await;
+        let ended = !matches!(status, StreamResult::Complete(_)) || chunk.is_empty();
+        buf.extend_from_slice(&chunk);
+        match bramble_http_wire::answer(&buf, ended, bramble_http_wire::Asked::Request) {
+            Ok(Some((a, _))) if a.body.len() <= SIGN_IN_ANSWER => break Ok((a.status, a.body)),
+            Ok(Some(_)) => break Err("an answer too large".to_owned()),
+            Ok(None) if !ended && buf.len() <= SIGN_IN_ANSWER.saturating_mul(2) => {}
+            Ok(None) => break Err("no whole answer".to_owned()),
+            Err(e) => break Err(format!("not an answer: {e:?}")),
+        }
+    };
+    buf.fill(0);
+    let _ = sent.await;
+    answered
 }

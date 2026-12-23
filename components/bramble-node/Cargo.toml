@@ -27,13 +27,18 @@ crate-type = ["cdylib"]
 package = "bramble:node"
 
 [dependencies]
-bramble-membership.workspace = true
+bramble-keys.workspace = true
 bramble-gossip.workspace = true
+# The mesh nonce of an owner key: the seed a box crossing from membership version 2 awaits
+# (decision 0081, section 4).
+bramble-owner.workspace = true
 # The second consumer: a replica of the shared map, and the node facts it holds.
 bramble-state.workspace = true
 bramble-facts.workspace = true
 # The third consumer: the object store.
 bramble-store.workspace = true
+# SHA-256 a piece at a time: the hash of an object `object-make` streams (decision 0072).
+sha2.workspace = true
 # The fourth: the app network's records (decision 0015).
 bramble-appnet.workspace = true
 # The fifth: the app reconciler (decisions 0016 and 0017).
@@ -51,6 +56,11 @@ tokio.workspace = true
 # Requests, answers and WebSocket frames of the layer 7 router's out side (`src/forward.rs`):
 # the codec the requesting device's adapter and the HTTP edge device share (decision 0067).
 bramble-http-wire.workspace = true
+# The owner's out rules, their cap, the fields dropped and the edge's words (decision 0074).
+bramble-out-rules.workspace = true
+# The sign-in device's calls, which the owner's `sign-in` command makes, and its address (decision
+# 0091).
+bramble-sign-in-lease.workspace = true
 # Request heads of the store interface (`src/http.rs`).
 httparse.workspace = true
 # Who signed a request to the store interface, and what they may do (decision 0052).
@@ -61,9 +71,8 @@ wasip3 = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 proptest.workspace = true
-# The owner secret's text and the admissions the owner's tool makes (decision 0064): what the
-# node refuses to be typed, and what it takes.
-bramble-owner.workspace = true
+# Requests signed as the owner and with an app's key, for the node to check.
+bramble-sigv4.workspace = true
 
 # The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
 # wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module

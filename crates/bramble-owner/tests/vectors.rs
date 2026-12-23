@@ -2,11 +2,14 @@
 //! checks its own encoder and derivations against these files, as it checks its box config
 //! against `bramble-box`'s (decision 0057).
 //!
-//! - `secret.txt`: the owner secret `0e`×32 (the made-up key of `bramble-membership`'s
-//!   vectors) and its text.
+//! - `secret.txt`: the owner secret `0e`×32 (the made-up key of the vectors of
+//!   `bramble-membership`, a crate removed since) and its text.
 //! - `derived.txt`: what that secret derives: owner key, mesh nonce, mesh id, mesh mark,
-//!   signaller root, and the admission of the node of secret key `02`×32 (its node id, and the
-//!   grant set's bytes as hex, and as the `enter` line's text).
+//!   signaller root, and the admission of the node of secret key `02`×32 (its node id, the
+//!   access core's seed and the owner's membership grant as hex, and the admission as the
+//!   `enter` line's text); then what a holder that signs elsewhere is given to sign for that
+//!   admission (`to_sign`: the seed's and the grant's `ToBeSigned`) and the secret's signature
+//!   of each, in hex (decision 0081, "The page").
 //! - `passkey.txt`: the PRF output `50`×32, the owner secret it gives, and that secret's text.
 //! - `refused.txt`: one text per line that [`decode`] refuses, after the reason it gives.
 //! - `root.txt`: the signaller root of the secret `0e`×32 and its text (decision 0067), which
@@ -21,11 +24,11 @@
 
 use std::fmt::Write as _;
 
-use bramble_membership::{Members, SecretKey};
+use bramble_keys::SecretKey;
 use bramble_owner::{
     LOCKED_PREFIX, OwnerSecret, PREFIX, ROOT_PREFIX, RootTextError, TextError, admission,
     admission_text, decode, decode_root, encode, encode_root, from_passkey, mesh, mesh_mark,
-    mesh_nonce, signaller_root,
+    mesh_nonce, signaller_root, to_sign,
 };
 
 const FILES: [(&str, &str); 6] = [
@@ -127,7 +130,8 @@ fn build() -> [String; 6] {
     let secret = OwnerSecret::from_bytes(&[0x0e; 32]);
     let owner = secret.owner_key();
     let node = SecretKey::from_bytes(&[0x02; 32]).node_id();
-    let admitted = admission(&secret, node).unwrap();
+    let admitted = admission(&secret, *node.as_bytes()).unwrap();
+    let records: Vec<&[u8]> = admitted.records().collect();
     let prf = [0x50; 32];
     let from = from_passkey(&prf);
     let secret_txt = format!(
@@ -135,16 +139,26 @@ fn build() -> [String; 6] {
         hex(&secret.to_bytes()),
         encode(&secret)
     );
+    // What a holder that signs elsewhere is given to sign, and the signatures the secret makes of
+    // it (decision 0081, "The page"): Ed25519, pure, of each `ToBeSigned`.
+    let asked = to_sign(&owner, *node.as_bytes()).unwrap();
+    let seed_signature = secret.sign_record(&asked.seed);
+    let grant_signature = secret.sign_record(&asked.grant);
     let derived_txt = format!(
-        "owner-key {}\nnonce {}\nmesh {}\nmark {}\nsignaller-root {}\nnode {}\nadmission {}\nadmission-text {}\n",
+        "owner-key {}\nnonce {}\nmesh {}\nmark {}\nsignaller-root {}\nnode {}\nseed {}\ngrant {}\nadmission-text {}\nseed-to-sign {}\nseed-signature {}\ngrant-to-sign {}\ngrant-signature {}\n",
         owner,
         hex(&mesh_nonce(&owner)),
-        mesh(&secret),
+        hex(mesh(&secret).as_bytes()),
         mesh_mark(mesh(&secret)),
         hex(&signaller_root(&secret)),
         node,
-        hex(&admitted.to_bytes()),
-        admission_text(&secret, node).unwrap(),
+        hex(records[0]),
+        hex(records[1]),
+        admission_text(&secret, *node.as_bytes()).unwrap(),
+        hex(&asked.seed),
+        hex(&seed_signature),
+        hex(&asked.grant),
+        hex(&grant_signature),
     );
     let passkey_txt = format!(
         "prf {}\nsecret {}\ntext {}\n",
@@ -267,15 +281,17 @@ fn the_texts_decode_as_recorded() {
     assert_eq!(decode(&text).unwrap().to_bytes(), [0x0e; 32]);
 }
 
-/// The admission in `derived.txt` makes its node, and only it, a member of the mesh recorded.
+/// The admission in `derived.txt` is two records of the mesh recorded, the seed first: what a
+/// core of that mesh takes (the laws insert it).
 #[test]
-fn the_admission_admits_its_node() {
+fn the_admission_is_of_its_mesh() {
     let secret = OwnerSecret::from_bytes(&[0x0e; 32]);
     let node = SecretKey::from_bytes(&[0x02; 32]).node_id();
-    let set = admission(&secret, node).unwrap();
-    assert_eq!(set.mesh(), mesh(&secret));
-    assert_eq!(set.owner(), Some(secret.owner_key()));
-    let members: Members = set.resolve();
-    assert_eq!(members.len(), 1);
-    assert!(members.contains(&node));
+    let admitted = admission(&secret, *node.as_bytes()).unwrap();
+    assert_eq!(admitted.mesh(), mesh(&secret));
+    let records: Vec<&[u8]> = admitted.records().collect();
+    assert_eq!(records.len(), 2);
+    assert_eq!(records[0], &bramble_owner::seed(&secret).1[..]);
+    let text = admission_text(&secret, *node.as_bytes()).unwrap();
+    assert!(text.starts_with(bramble_owner::ADMISSION_PREFIX), "{text}");
 }

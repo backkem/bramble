@@ -1,41 +1,47 @@
-//! Messages on a link: what two nodes say to each other, and its encoding.
+//! Version 3's messages (decision 0081, section 2, "Messages"): what two nodes say to each other
+//! when the access core's records are what they carry, and its encoding.
 //!
-//! Every message starts with a version byte and a kind byte. Integers are fixed-width
-//! big-endian, lists carry a `u16` count, and decoding is strict: one valid encoding per
-//! message, no trailing bytes, nothing longer than [`MAX_MESSAGE`].
+//! Every message starts with version `3` and a kind byte. Integers are fixed-width big-endian,
+//! lists carry a `u16` count, and decoding is strict: one valid encoding per message, no trailing
+//! bytes, nothing longer than [`MAX_MESSAGE`].
 
 use alloc::vec::Vec;
 
-use bramble_membership::{Digest, Grant, GrantId, Invite, MeshId};
-
-use crate::Refusal;
 use crate::codec::{Malformed, Reader, put_u16};
 
-/// The only message format version this crate reads and writes. Version 1 had no beat ages.
-pub(crate) const VERSION: u8 = 2;
+/// This version's byte.
+pub(crate) const VERSION: u8 = 3;
 
 /// The largest message, in bytes, that a node sends or accepts.
 pub(crate) const MAX_MESSAGE: usize = 65_536;
 
+/// The largest record (`spec/records.md`, section 1).
+pub(crate) const MAX_RECORD: usize = 16_384;
+
 const HELLO: u8 = 1;
 const DIGEST: u8 = 2;
-const IDS: u8 = 3;
-const GRANTS: u8 = 4;
+const RANGES: u8 = 3;
+const RECORDS: u8 = 4;
 const HEARTBEAT: u8 = 5;
 const JOIN: u8 = 6;
 const REFUSED: u8 = 7;
 const LEAVING: u8 = 8;
 const INCARNATION: u8 = 9;
+const WANT: u8 = 10;
 
-/// The fixed part of a `Grants` message: version, kind and count.
-pub(crate) const GRANTS_HEADER: usize = 4;
+/// The fixed part of a `records` message: version, kind and count.
+pub(crate) const RECORDS_HEADER: usize = 4;
+
+/// The fixed part of a `want` message, and the most ids one holds.
+const WANT_HEADER: usize = 4;
+pub(crate) const MAX_WANT: usize = (MAX_MESSAGE - WANT_HEADER) / 32;
 
 /// One entry of a heartbeat: a node's beat, and how many ms before the heartbeat was made it
 /// rose, by the sender's clock ([`TOO_OLD`](crate::time::TOO_OLD) for "too old to tell").
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Beat {
     /// The bytes of the node's id, as sent. Decoding does not check them: a node does, before
-    /// it acts on the message, against the ids it knows (see `Node::names_nodes`).
+    /// it acts on the message, against the members its core counts.
     pub(crate) node: [u8; 32],
     pub(crate) incarnation: u64,
     pub(crate) counter: u64,
@@ -44,95 +50,79 @@ pub(crate) struct Beat {
 
 /// A member's signed statement about its own incarnation: that it runs in it (a signed
 /// incarnation, decision 0065), or that it leaves it (a word of leaving, decision 0063). Its id,
-/// the incarnation, and its signature over the mesh, the id and the incarnation
-/// ([`Statement::signed`]), each kind under its own domain.
+/// the incarnation, and its signature over the mesh, the id and the incarnation, each kind under
+/// its own domain; the access core checks it (`Core::said`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Statement {
-    /// The bytes of the node's id, as sent. Decoding does not check them: a node does,
-    /// against the members it knows, before it checks the signature.
+    /// The bytes of the node's id, as sent. Decoding does not check them: the core does.
     pub(crate) node: [u8; 32],
     pub(crate) incarnation: u64,
     pub(crate) signature: [u8; 64],
 }
 
-impl Statement {
-    /// What the signature covers: the mesh id, the node id and the incarnation, 72 bytes.
-    pub(crate) fn signed(mesh: &MeshId, node: &[u8; 32], incarnation: u64) -> [u8; 72] {
-        let mut out = [0u8; 72];
-        let (m, rest) = out.split_at_mut(32);
-        let (n, i) = rest.split_at_mut(32);
-        m.copy_from_slice(mesh.as_bytes());
-        n.copy_from_slice(node);
-        i.copy_from_slice(&incarnation.to_be_bytes());
-        out
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Message {
     /// The first message on a link, in both directions, and again whenever the sender's mesh
-    /// changes. `mesh` is the mesh the sender is in or is joining; `digest` is the digest of
-    /// the grants it holds for that mesh, if any.
+    /// changes: the mesh it is in or is joining, and its record set's digest. A digest without
+    /// a mesh is rejected.
     Hello {
-        mesh: Option<MeshId>,
-        digest: Option<Digest>,
+        mesh: Option<[u8; 32]>,
+        digest: Option<[u8; 32]>,
     },
-    /// The sender's grant set changed; this is its digest now.
-    Digest(Digest),
-    /// Every grant id the sender holds, ascending: "send me what I lack".
-    Ids(Vec<GrantId>),
-    /// Grants, parents first. The one reply to an `Ids`.
-    Grants(Vec<Grant>),
+    /// The sender's record set changed, or answers a digest unequal to its own: its digest now.
+    Digest([u8; 32]),
+    /// A message of the reconciliation (`spec/records.md`, section 5, "The bytes"), whole: the
+    /// core reads and checks it. Not empty.
+    Ranges(Vec<u8>),
+    /// Records, as received, in canonical order (parents first). At least one, none empty or
+    /// longer than a record may be.
+    Records(Vec<Vec<u8>>),
     /// The sender's digest and its heartbeat vector, ascending by node.
-    Heartbeat { digest: Digest, beats: Vec<Beat> },
-    /// An invite, presented by a node that wants to be admitted.
-    Join(Invite),
-    /// The answer to a `Join` that did not lead to an `Add`.
-    Refused(Refusal),
-    /// A member's word that it is leaving (decision 0063), signed by it and relayed by every
-    /// member once.
+    Heartbeat { digest: [u8; 32], beats: Vec<Beat> },
+    /// An invite record (kind 13), presented by a node that wants to be admitted. The receiver
+    /// opens it under its mesh.
+    Join(Vec<u8>),
+    /// A join refused, or (`3`) a hello naming another mesh: the core's code, `1` to `6`.
+    Refused(u8),
+    /// A member's word that it is leaving, signed over the mesh id.
     Leaving(Statement),
-    /// A member's signed incarnation (decision 0065): relayed by every member once, held, and
-    /// handed to new links; no beat of a later incarnation of it is taken.
+    /// A member's signed incarnation, signed over the mesh id.
     Incarnation(Statement),
+    /// Record ids, strictly ascending, at least one: "give me these".
+    Want(Vec<[u8; 32]>),
 }
 
 impl Message {
     pub(crate) fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.push(VERSION);
+        let mut out = alloc::vec![VERSION];
         match self {
             Self::Hello { mesh, digest } => {
                 out.push(HELLO);
-                put_option(&mut out, mesh.as_ref().map(MeshId::as_bytes));
-                put_option(&mut out, digest.as_ref().map(Digest::as_bytes));
+                put_option(&mut out, mesh.as_ref());
+                put_option(&mut out, digest.as_ref());
             }
             Self::Digest(digest) => {
                 out.push(DIGEST);
-                out.extend_from_slice(digest.as_bytes());
+                out.extend_from_slice(digest);
             }
-            Self::Ids(ids) => {
-                out.push(IDS);
-                // A node holds at most `MAX_GRANTS` grants, far fewer than `u16::MAX`.
-                put_u16(&mut out, ids.len());
-                for id in ids {
-                    out.extend_from_slice(id.as_bytes());
-                }
+            Self::Ranges(bytes) => {
+                out.push(RANGES);
+                out.extend_from_slice(bytes);
             }
-            Self::Grants(grants) => {
-                out.push(GRANTS);
-                // The sender fills a `Grants` message only up to `MAX_MESSAGE` bytes, and
-                // leaves out any grant longer than `u16::MAX`.
-                put_u16(&mut out, grants.len());
-                for grant in grants {
-                    put_u16(&mut out, grant.as_bytes().len());
-                    out.extend_from_slice(grant.as_bytes());
+            Self::Records(records) => {
+                out.push(RECORDS);
+                // The sender fills a `records` message only up to `MAX_MESSAGE` bytes
+                // (`split_records`), so its count and each length fit a `u16`.
+                put_u16(&mut out, records.len());
+                for record in records {
+                    put_u16(&mut out, record.len());
+                    out.extend_from_slice(record);
                 }
             }
             Self::Heartbeat { digest, beats } => {
                 out.push(HEARTBEAT);
-                out.extend_from_slice(digest.as_bytes());
-                // One beat per member at most, and members are bounded by grants.
+                out.extend_from_slice(digest);
+                // One beat per member at most; a sender names no more than fit.
                 put_u16(&mut out, beats.len());
                 for beat in beats {
                     out.extend_from_slice(&beat.node);
@@ -141,14 +131,14 @@ impl Message {
                     out.extend_from_slice(&beat.age.to_be_bytes());
                 }
             }
-            Self::Join(invite) => {
+            Self::Join(record) => {
                 out.push(JOIN);
-                put_u16(&mut out, invite.as_bytes().len());
-                out.extend_from_slice(invite.as_bytes());
+                put_u16(&mut out, record.len());
+                out.extend_from_slice(record);
             }
-            Self::Refused(reason) => {
+            Self::Refused(code) => {
                 out.push(REFUSED);
-                out.push(refusal_code(*reason));
+                out.push(*code);
             }
             Self::Leaving(s) | Self::Incarnation(s) => {
                 out.push(if matches!(self, Self::Leaving(_)) {
@@ -159,6 +149,14 @@ impl Message {
                 out.extend_from_slice(&s.node);
                 out.extend_from_slice(&s.incarnation.to_be_bytes());
                 out.extend_from_slice(&s.signature);
+            }
+            Self::Want(ids) => {
+                out.push(WANT);
+                // At most `MAX_WANT` ids: the sender cuts the list.
+                put_u16(&mut out, ids.len());
+                for id in ids {
+                    out.extend_from_slice(id);
+                }
             }
         }
         out
@@ -174,36 +172,38 @@ impl Message {
         }
         let message = match r.u8()? {
             HELLO => {
-                let mesh = option(&mut r)?.map(MeshId::from_bytes);
-                let digest = option(&mut r)?.map(Digest::from_bytes);
+                let mesh = option(&mut r)?;
+                let digest = option(&mut r)?;
                 if mesh.is_none() && digest.is_some() {
                     return Err(Malformed);
                 }
                 Self::Hello { mesh, digest }
             }
-            DIGEST => Self::Digest(Digest::from_bytes(r.array()?)),
-            IDS => {
+            DIGEST => Self::Digest(r.array()?),
+            RANGES => {
+                let rest = r.rest();
+                if rest.is_empty() {
+                    return Err(Malformed);
+                }
+                Self::Ranges(rest.to_vec())
+            }
+            RECORDS => {
                 let count = r.u16()?;
-                let mut ids: Vec<GrantId> = Vec::new();
+                if count == 0 {
+                    return Err(Malformed);
+                }
+                let mut records = Vec::new();
                 for _ in 0..count {
-                    let id = GrantId::from_bytes(r.array()?);
-                    if ids.last().is_some_and(|last| *last >= id) {
+                    let record = r.bytes_u16()?;
+                    if record.is_empty() || record.len() > MAX_RECORD {
                         return Err(Malformed);
                     }
-                    ids.push(id);
+                    records.push(record.to_vec());
                 }
-                Self::Ids(ids)
-            }
-            GRANTS => {
-                let count = r.u16()?;
-                let mut grants = Vec::new();
-                for _ in 0..count {
-                    grants.push(Grant::decode(r.bytes_u16()?)?);
-                }
-                Self::Grants(grants)
+                Self::Records(records)
             }
             HEARTBEAT => {
-                let digest = Digest::from_bytes(r.array()?);
+                let digest = r.array()?;
                 let count = r.u16()?;
                 let mut beats: Vec<Beat> = Vec::new();
                 for _ in 0..count {
@@ -220,15 +220,83 @@ impl Message {
                 }
                 Self::Heartbeat { digest, beats }
             }
-            JOIN => Self::Join(Invite::decode(r.bytes_u16()?)?),
-            REFUSED => Self::Refused(refusal(r.u8()?)?),
+            JOIN => {
+                let record = r.bytes_u16()?;
+                if record.is_empty() || record.len() > MAX_RECORD {
+                    return Err(Malformed);
+                }
+                Self::Join(record.to_vec())
+            }
+            REFUSED => {
+                let code = r.u8()?;
+                if !(1..=6).contains(&code) {
+                    return Err(Malformed);
+                }
+                Self::Refused(code)
+            }
             LEAVING => Self::Leaving(statement(&mut r)?),
             INCARNATION => Self::Incarnation(statement(&mut r)?),
+            WANT => {
+                let count = r.u16()?;
+                if count == 0 {
+                    return Err(Malformed);
+                }
+                let mut ids: Vec<[u8; 32]> = Vec::new();
+                for _ in 0..count {
+                    let id: [u8; 32] = r.array()?;
+                    if ids.last().is_some_and(|last| *last >= id) {
+                        return Err(Malformed);
+                    }
+                    ids.push(id);
+                }
+                Self::Want(ids)
+            }
             _ => return Err(Malformed),
         };
         r.finish()?;
         Ok(message)
     }
+}
+
+/// Whether `bytes` are a hello of version 2: what a peer of the older membership says first
+/// (decision 0081, "Two versions").
+pub(crate) fn is_older_hello(bytes: &[u8]) -> bool {
+    bytes.first() == Some(&2) && bytes.get(1) == Some(&HELLO)
+}
+
+/// `records` in canonical order, cut into `records` messages of at most [`MAX_MESSAGE`] bytes,
+/// the order kept across them. A record that could not go in any message (longer than a record
+/// may be) is left out.
+pub(crate) fn split_records(records: &[&[u8]]) -> Vec<Message> {
+    let mut messages = Vec::new();
+    let mut current: Vec<Vec<u8>> = Vec::new();
+    let mut size = RECORDS_HEADER;
+    for record in records {
+        if record.is_empty() || record.len() > MAX_RECORD {
+            continue;
+        }
+        let len = record.len().saturating_add(2);
+        if size.saturating_add(len) > MAX_MESSAGE || current.len() >= usize::from(u16::MAX) {
+            messages.push(Message::Records(core::mem::take(&mut current)));
+            size = RECORDS_HEADER;
+        }
+        size = size.saturating_add(len);
+        current.push(record.to_vec());
+    }
+    if !current.is_empty() {
+        messages.push(Message::Records(current));
+    }
+    messages
+}
+
+/// `ids`, ascending, cut into `want` messages of at most [`MAX_WANT`] ids.
+pub(crate) fn split_want(ids: &[[u8; 32]]) -> Vec<Message> {
+    let mut ids = ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    ids.chunks(MAX_WANT)
+        .map(|c| Message::Want(c.to_vec()))
+        .collect()
 }
 
 fn statement(r: &mut Reader<'_>) -> Result<Statement, Malformed> {
@@ -255,25 +323,4 @@ fn option(r: &mut Reader<'_>) -> Result<Option<[u8; 32]>, Malformed> {
     } else {
         Ok(None)
     }
-}
-
-fn refusal_code(reason: Refusal) -> u8 {
-    match reason {
-        Refusal::TokenUsed => 1,
-        Refusal::InviterUnknown => 2,
-        Refusal::WrongMesh => 3,
-        Refusal::NotMember => 4,
-        Refusal::Other => 5,
-    }
-}
-
-fn refusal(code: u8) -> Result<Refusal, Malformed> {
-    Ok(match code {
-        1 => Refusal::TokenUsed,
-        2 => Refusal::InviterUnknown,
-        3 => Refusal::WrongMesh,
-        4 => Refusal::NotMember,
-        5 => Refusal::Other,
-        _ => return Err(Malformed),
-    })
 }

@@ -50,3 +50,32 @@ interface websocket {
         subprotocols: list<string>,
     ) -> result<connection, open-error>;
 }
+
+/// A tunnel to one host and port (decision 0091): the bytes of a `CONNECT` the node's out side let
+/// a device open under its tunnel rule, which the device and the far end seal with TLS of their
+/// own. Served by `bramble-http-client` on `brambled` (the name looked up and TCP through the
+/// router's uplink), by `bramble-http-out` in the scenarios (a `CONNECT` to its proxy, the stand-in
+/// for the world), and refused by `bramble-http-fetch` in a tab, which has no TCP.
+interface tunnel {
+    use wasi:http/types@0.3.0.{error-code};
+
+    /// Why a tunnel did not open.
+    variant open-error {
+        /// This host opens no tunnels: a tab's.
+        not-here,
+        /// It did not reach the host, or broke on the way: as `wasi:http`'s.
+        failed(error-code),
+    }
+
+    /// An open tunnel. Dropped, it is closed.
+    resource connection {
+        /// Sends bytes, all of them. Fails once the far end is gone. One call at a time.
+        send: async func(bytes: list<u8>) -> result<_, error-code>;
+        /// The next bytes from the far end; none once it has ended. One call at a time.
+        receive: async func() -> option<list<u8>>;
+    }
+
+    /// Opens a tunnel to `host` (a name, an IPv4 address, or an IPv6 address in brackets) and
+    /// `port`, and nowhere else.
+    open: async func(host: string, port: u16) -> result<connection, open-error>;
+}

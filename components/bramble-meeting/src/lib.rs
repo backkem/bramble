@@ -16,11 +16,13 @@
 pub mod bridge;
 #[cfg(all(target_arch = "wasm32", not(test)))]
 mod component;
+pub mod join;
 mod relay;
 mod rng;
 mod session;
 #[cfg(test)]
 mod tests;
+mod work;
 
 // The tests read the crate by its name, as a user of it would.
 #[cfg(test)]
@@ -34,12 +36,30 @@ use bramble_door::{
 };
 
 use bridge::Bridge;
+pub use join::Join;
+use join::Room;
 pub use relay::{Answer, Request};
 use rng::Rng;
 use session::Meeting;
 
 /// The time, in milliseconds since the Unix epoch: the wall clock the relay checks requests by.
 pub type Millis = u64;
+
+/// The longest a host waits on its monotonic clock before it reads the wall clock again, in ms.
+/// A deadline ([`Place::deadline`]) is a reading of the wall clock, and a machine's monotonic
+/// clock stops while it sleeps (Linux, Android, macOS): a deadline that passed in a sleep is seen
+/// at most this long after the machine wakes, the capability's hour among them (decision 0088).
+pub const WALL_SLICE: Millis = 5_000;
+
+/// How long a host waits, on its monotonic clock, for `deadline` at `now` (both of the wall
+/// clock) before it reads the wall clock again: `None` once the deadline has come, else at most
+/// [`WALL_SLICE`].
+pub fn wait_for(deadline: Millis, now: Millis) -> Option<Millis> {
+    match deadline.saturating_sub(now) {
+        0 => None,
+        left => Some(left.min(WALL_SLICE)),
+    }
+}
 
 /// What happened, for the place to hear.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -121,6 +141,14 @@ pub enum Event {
     /// to each link as it opens. A stopgap of decision 0067 (section 11.11): its host reads it from
     /// the key `held` of the meeting's disk ([`decode_held`]).
     Held(Vec<[u8; 32]>),
+    /// Keep or call a join room (decision 0090). A place has one at a time: a second ends the
+    /// first. Its state comes back as [`Action::JoinSaid`].
+    Join(Join),
+    /// The owner's answer to the join room's question: the phone's admission's text for yes,
+    /// `None` for no. Heard only by a keeper that asked.
+    JoinAnswer(Option<String>),
+    /// End the join room, if there is one: the dialog closed.
+    JoinEnd,
 }
 
 /// What the host is asked to do.
@@ -212,6 +240,10 @@ pub enum Action {
         /// Whether the link is still open.
         open: bool,
     },
+    /// The join room's state changed: one line, its first word for a program ([`join`]'s table).
+    /// The host writes it where its page or tool reads it; never to a journal: an `admitted` line
+    /// holds the phone's admission.
+    JoinSaid(String),
 }
 
 /// What a place was told at its start.
@@ -231,7 +263,11 @@ pub struct Config {
 pub struct Place {
     config: Config,
     root: Option<siggy_passkey::Root>,
+    /// The signaller root's bytes: what a join room's answer hands the phone.
+    root_bytes: Option<[u8; 32]>,
     door: Option<Door>,
+    /// The join room, if one is kept or called.
+    join: Option<Room>,
     contact: Option<String>,
     meetings: BTreeMap<MeetingId, Meeting>,
     next: u64,
@@ -239,6 +275,8 @@ pub struct Place {
     last_status: String,
     rng: Rng,
     bridge: Bridge,
+    /// When each of the place's doorbell listens of the last minute was opened.
+    listens: std::collections::VecDeque<Millis>,
     /// What this place's boxes hold, as last told ([`Event::Held`]).
     held: Option<Vec<[u8; 32]>>,
     /// What each linked place last said it holds, by meeting.
@@ -259,7 +297,9 @@ impl Place {
     pub fn new(config: Config) -> Place {
         Place {
             root: None,
+            root_bytes: None,
             door: None,
+            join: None,
             contact: None,
             meetings: BTreeMap::new(),
             next: 1,
@@ -267,6 +307,7 @@ impl Place {
             last_status: String::new(),
             rng: Rng::new(config.random),
             bridge: Bridge::new(),
+            listens: std::collections::VecDeque::new(),
             held: None,
             heard: BTreeMap::new(),
             config,
@@ -285,6 +326,7 @@ impl Place {
             .and_then(Door::poll_timeout)
             .into_iter()
             .chain(self.meetings.values().filter_map(Meeting::deadline))
+            .chain(self.join.as_ref().and_then(Room::deadline))
             .min()
     }
 
@@ -292,8 +334,13 @@ impl Place {
     pub fn handle(&mut self, now: Millis, event: Event) -> Vec<Action> {
         match event {
             Event::Tick => {
+                // What this instant may spend on proofs of work, every meeting's together.
+                let mut budget = work::SLICE;
+                if let Some(r) = self.join.as_mut() {
+                    r.tick(now, &mut budget);
+                }
                 for m in self.meetings.values_mut() {
-                    m.tick(now);
+                    m.tick(now, &mut budget);
                 }
                 if let Some(d) = self.door.as_mut()
                     && d.poll_timeout().is_some_and(|t| t <= now)
@@ -305,6 +352,7 @@ impl Place {
             Event::Expand(root) => {
                 if self.door.is_none() {
                     self.root = Some(siggy_passkey::Root::from_bytes(root));
+                    self.root_bytes = Some(root);
                     let name = Name(self.config.name);
                     self.out.push(Action::Say(format!("at the door as {name}")));
                     let (door, out) = Door::new(name, now, self.rng.u64());
@@ -353,6 +401,24 @@ impl Place {
                     self.tell_held(None);
                 }
             }
+            Event::Join(join) => self.join_room(now, join),
+            Event::JoinAnswer(answer) => {
+                let root = self.root_bytes;
+                let relay = self.config.relay.clone();
+                if let Some(r) = self.join.as_mut() {
+                    r.answer(now, answer, root.as_ref(), &relay);
+                }
+            }
+            Event::JoinEnd => {
+                if let Some(r) = self.join.as_mut() {
+                    r.end("the room was closed: nothing was sent");
+                }
+            }
+            other if self.join_owns(&other) => {
+                if let Some(r) = self.join.as_mut() {
+                    r.meeting.hear(now, other);
+                }
+            }
             other => {
                 if let Some(id) = self.owner_of(&other)
                     && let Some(m) = self.meetings.get_mut(&id)
@@ -362,6 +428,7 @@ impl Place {
             }
         }
         self.collect(now);
+        self.drain_join(now, None);
         self.status();
         std::mem::take(&mut self.out)
     }
@@ -369,21 +436,72 @@ impl Place {
     /// The meeting an event of the host belongs to: ids are the place's, each given to one
     /// meeting.
     fn owner_of(&self, e: &Event) -> Option<MeetingId> {
-        let id = match e {
-            Event::Answered { call, .. } => *call,
-            Event::SocketOpen(s) | Event::SocketClosed { socket: s, .. } => *s,
-            Event::SocketMessage { socket, .. } => *socket,
-            Event::Description { peer, .. }
-            | Event::Candidate { peer, .. }
-            | Event::ChannelOpen { peer, .. }
-            | Event::ChannelMessage { peer, .. } => *peer,
-            Event::PeerClosed(p) => *p,
-            _ => return None,
-        };
+        let id = event_id(e)?;
         self.meetings
             .iter()
             .find(|(_, m)| m.owns(id))
             .map(|(k, _)| *k)
+    }
+
+    /// Whether `e` is of the join room's meeting.
+    fn join_owns(&self, e: &Event) -> bool {
+        match (self.join.as_ref(), event_id(e)) {
+            (Some(r), Some(id)) => r.meeting.owns(id),
+            _ => false,
+        }
+    }
+
+    /// Keeps or calls a join room; one that was there ends.
+    fn join_room(&mut self, now: Millis, join: Join) {
+        if let Some(mut old) = self.join.take() {
+            old.end("another room was made: this one ended");
+            self.drain_join(now, Some(old));
+        }
+        let refused = match (&join, self.door.is_some(), self.root_bytes.is_some()) {
+            (Join::Call { .. }, true, _) => {
+                Some("this place meets its key's places already: a code is for a box in no mesh")
+            }
+            (Join::Keep { .. }, _, false) => Some("this place holds no key: it offers no code"),
+            _ => None,
+        };
+        if let Some(words) = refused {
+            self.out.push(Action::JoinSaid(format!("ended {words}")));
+            return;
+        }
+        let base = self.next;
+        self.next += 1 << 16;
+        // Both call at the place's own relay. A keeper's code names it; a phone's host starts its
+        // device at the code's relay (the node app), or at the same relay by another URL (a box
+        // whose way to the relay is a front, as in the checks).
+        match Room::new(base, join, &self.config.relay, now, self.rng.fork()) {
+            Ok(room) => self.join = Some(room),
+            Err(e) => self.out.push(Action::JoinSaid(format!(
+                "ended the room could not be made: {e}"
+            ))),
+        }
+    }
+
+    /// What the join room did: its meeting's actions and news, its lines; gone once it ended.
+    fn drain_join(&mut self, now: Millis, room: Option<Room>) {
+        let Some(mut r) = room.or_else(|| self.join.take()) else {
+            return;
+        };
+        loop {
+            let news = std::mem::take(&mut r.meeting.news);
+            for n in news {
+                r.news(now, n);
+            }
+            let actions = std::mem::take(&mut r.meeting.actions);
+            let lines = std::mem::take(&mut r.out);
+            if actions.is_empty() && lines.is_empty() && r.meeting.news.is_empty() {
+                break;
+            }
+            self.out.extend(actions);
+            self.out.extend(lines);
+        }
+        if !r.ended {
+            self.join = Some(r);
+        }
     }
 
     /// Says what this place holds over the owner channel of link `to`, or of every open link.
@@ -454,11 +572,53 @@ impl Place {
     fn collect(&mut self, now: Millis) {
         loop {
             let mut news = Vec::new();
+            let mut held = Vec::new();
             for (id, m) in self.meetings.iter_mut() {
-                self.out.append(&mut m.actions);
+                for a in std::mem::take(&mut m.actions) {
+                    // The doorbell's listens of every meeting of the place, together, at most
+                    // `LISTENS_PER_MINUTE`: each meeting's doorbell backs off on its own, but the
+                    // door makes a meeting for every call, and the relay counts the room's.
+                    if let Action::OpenSocket { socket, url, .. } = &a
+                        && url.ends_with("/listen")
+                    {
+                        while self
+                            .listens
+                            .front()
+                            .is_some_and(|t| now.saturating_sub(*t) >= 60_000)
+                        {
+                            self.listens.pop_front();
+                        }
+                        if self.listens.len() >= LISTENS_PER_MINUTE {
+                            held.push((*id, *socket));
+                            continue;
+                        }
+                        self.listens.push_back(now);
+                    }
+                    self.out.push(a);
+                }
                 for n in m.news.drain(..) {
                     news.push((*id, n));
                 }
+            }
+            if !held.is_empty() {
+                // Refused here, as the relay would refuse one too many (429): the doorbell of
+                // that meeting backs off and tries again later.
+                for (id, socket) in held {
+                    self.out.push(Action::Say(format!(
+                        "meeting {id}: a doorbell's listen held back: {LISTENS_PER_MINUTE} in the last minute"
+                    )));
+                    if let Some(m) = self.meetings.get_mut(&id) {
+                        m.hear(
+                            now,
+                            Event::SocketClosed {
+                                socket,
+                                code: None,
+                                status: Some(429),
+                            },
+                        );
+                    }
+                }
+                continue;
             }
             if news.is_empty() {
                 return;
@@ -487,6 +647,7 @@ impl Place {
                     session::News::Say(s) => {
                         self.out.push(Action::Say(format!("meeting {id}: {s}")))
                     }
+                    session::News::Sas(_) | session::News::Restarted => {}
                 }
             }
         }
@@ -593,6 +754,10 @@ impl Place {
 /// The channel whose messages are the link's frames, carried by port 1's bridge.
 pub const FRAMES: u16 = FRAMES_CHANNEL.id;
 
+/// The most doorbell listens a place opens in a minute, every meeting of it together: the
+/// standalone relay allows six a minute for a room and role.
+const LISTENS_PER_MINUTE: usize = 6;
+
 /// The first line of the meeting disk's `held` value, which names its version.
 const HELD_MAGIC: &str = "bramble-held/1\n";
 
@@ -649,4 +814,19 @@ pub fn decode_held(text: &str) -> Result<Vec<[u8; 32]>, String> {
         Ok(_) => Err("held: not a held line".to_owned()),
         Err(e) => Err(format!("held: {e}")),
     }
+}
+
+/// The id an event of the host carries: ids are the place's, each given to one meeting.
+fn event_id(e: &Event) -> Option<u64> {
+    Some(match e {
+        Event::Answered { call, .. } => *call,
+        Event::SocketOpen(s) | Event::SocketClosed { socket: s, .. } => *s,
+        Event::SocketMessage { socket, .. } => *socket,
+        Event::Description { peer, .. }
+        | Event::Candidate { peer, .. }
+        | Event::ChannelOpen { peer, .. }
+        | Event::ChannelMessage { peer, .. } => *peer,
+        Event::PeerClosed(p) => *p,
+        _ => return None,
+    })
 }

@@ -26,15 +26,19 @@ package = "bramble:client"
 # Response heads.
 httparse.workspace = true
 # Requests signed as the owner or with an app's key (decision 0052).
-bramble-access.workspace = true
-bramble-membership.workspace = true
+bramble-sigv4.workspace = true
+bramble-keys.workspace = true
 # The SHA-256 of what was sent and received, to compare with the node's ETag.
 sha2.workspace = true
+# An image's reference and manifest (decision 0070), as the node reads them.
+bramble-apps.workspace = true
 wit-bindgen = { workspace = true, features = ["macros", "realloc", "async"] }
 # The standard WASI 0.3 bindings: sockets, clocks, stdin and stdout, `wasi:cli/run`.
 wasip3 = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
+# The access core's check of what it signs.
+bramble-access.workspace = true
 proptest.workspace = true
 
 # The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that

@@ -9,7 +9,7 @@ use super::{arb_message, field};
 use crate::{
     Asked, Message, Received, Receiver, RequestTarget, Scheme, Target, accept_for, accept_for_text,
     answer, answer_head, bounds, check_switch, check_upgrade, close_frame, message_frame, request,
-    request_head, server, switch_head, upgrade_head,
+    request_head, request_or_tunnel, server, switch_head, upgrade_head,
 };
 
 fn target(url: &str) -> Target {
@@ -94,6 +94,83 @@ fn what_a_server_refuses_and_with_what() {
     }
     // Past the head's bound before its end: refused without waiting for it.
     assert_eq!(request(&big).unwrap_err().status, 400);
+}
+
+#[test]
+fn a_tunnels_connect_is_read_only_where_asked() {
+    // Read as a tunnel's request by a server that relays tunnels (decision 0091), its name in lower
+    // case; `request` and `request_within` still answer 501.
+    let bytes =
+        b"CONNECT API.Anthropic.com:443 HTTP/1.1\r\nHost: api.anthropic.com:443\r\n\r\nrest";
+    assert_eq!(request(bytes).unwrap_err().status, 501);
+    let (r, used) = request_or_tunnel(bytes, bounds::LARGE_BODY)
+        .unwrap()
+        .unwrap();
+    assert_eq!(&bytes[used..], b"rest");
+    assert_eq!(r.method, "CONNECT");
+    assert_eq!(
+        r.target,
+        RequestTarget::Tunnel {
+            host: "api.anthropic.com".to_owned(),
+            port: 443
+        }
+    );
+    let (r, _) = request_or_tunnel(b"CONNECT [2001:db8::1]:8443 HTTP/1.1\r\n\r\n", 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        r.target,
+        RequestTarget::Tunnel {
+            host: "[2001:db8::1]".to_owned(),
+            port: 8443
+        }
+    );
+    // A request of another method is read as before.
+    let (r, _) = request_or_tunnel(b"GET http://a.example/ HTTP/1.1\r\n\r\n", 0)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        r.target,
+        RequestTarget::Absolute(target("http://a.example/"))
+    );
+    for bad in [
+        &b"CONNECT a.example HTTP/1.1\r\n\r\n"[..],
+        b"CONNECT a.example:0 HTTP/1.1\r\n\r\n",
+        b"CONNECT a.example:0443 HTTP/1.1\r\n\r\n",
+        b"CONNECT a.example:65536 HTTP/1.1\r\n\r\n",
+        b"CONNECT :443 HTTP/1.1\r\n\r\n",
+        b"CONNECT a_b.example:443 HTTP/1.1\r\n\r\n",
+        b"CONNECT http://a.example:443 HTTP/1.1\r\n\r\n",
+        b"CONNECT /a HTTP/1.1\r\n\r\n",
+        b"CONNECT [::ffff:1.2.3.4:443 HTTP/1.1\r\n\r\n",
+        b"connect a.example:443 HTTP/1.1\r\n\r\n",
+        b"CONNECT a.example:443 HTTP/1.1\r\nContent-Length: 1\r\n\r\nx",
+    ] {
+        let got = request_or_tunnel(bad, bounds::LARGE_BODY).map(|_| ());
+        assert_eq!(
+            got.map_err(|r| r.status),
+            Err(400),
+            "{:?}",
+            String::from_utf8_lossy(bad)
+        );
+    }
+}
+
+#[test]
+fn a_tunnels_answer_ends_at_its_head() {
+    // A 2xx to a CONNECT ends at its head: what follows is the tunnel's first bytes.
+    let bytes = b"HTTP/1.1 200 Connection established\r\n\r\n\x16\x03\x01";
+    let (a, used) = answer(bytes, false, Asked::Tunnel).unwrap().unwrap();
+    assert_eq!(a.status, 200);
+    assert_eq!(&bytes[used..], b"\x16\x03\x01");
+    // A refusal is read whole, as any answer.
+    let refused = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\nno";
+    let (a, used) = answer(refused, false, Asked::Tunnel).unwrap().unwrap();
+    assert_eq!(
+        (a.status, a.body.as_slice(), used),
+        (403, &b"no"[..], refused.len())
+    );
+    assert_eq!(answer(&refused[..40], false, Asked::Tunnel), Ok(None));
 }
 
 #[test]

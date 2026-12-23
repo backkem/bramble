@@ -11,7 +11,7 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use common::{BOOT, Host, STEP, booted_id, field, free_port, fresh, health};
+use common::{BOOT, Host, STEP, booted_id, enter, field, free_port, fresh, health};
 
 /// Gossip says a silent member `down` 15 s after it last heard of it (`bramble-gossip`'s
 /// `Config::down`); the reconciler stands in for a placed box it has seen `down` for its stand-in
@@ -60,7 +60,7 @@ fn start(n: u8, dir: &Path, ports: &[u16]) -> Host {
         .collect();
     let dials: Vec<String> = (1..=ports.len())
         .filter(|m| *m != usize::from(n))
-        .flat_map(|m| ["--dial".to_owned(), format!("10.0.0.{m}:7000")])
+        .flat_map(|m| ["--dial".to_owned(), format!("203.0.113.{m}:7000")])
         .collect();
     let extra: Vec<&str> = dials.iter().map(String::as_str).collect();
     Host::start(n, dir, ports[i], &peers, &extra)
@@ -75,7 +75,7 @@ fn invite(on: &mut Host) -> String {
     field(&reply, "invite").expect("invite=").to_owned()
 }
 
-/// Three boxes, a mesh: box 1 claims, boxes 2 and 3 join, each sees the others `up`.
+/// Three boxes, a mesh: box 1 entered by the owner's admission, boxes 2 and 3 join, each sees the others `up`.
 fn mesh(root: &Path) -> (Vec<Host>, Vec<String>, Vec<PathBuf>, Vec<u16>) {
     let ports: Vec<u16> = (0..3).map(|_| free_port()).collect();
     let dirs: Vec<PathBuf> = (1..=3).map(|n| root.join(format!("box{n}"))).collect();
@@ -86,8 +86,7 @@ fn mesh(root: &Path) -> (Vec<Host>, Vec<String>, Vec<PathBuf>, Vec<u16>) {
         b.expect(BOOT, "host ready", |l| l.starts_with("host ready"));
     }
     let ids: Vec<String> = boxes.iter_mut().map(booted_id).collect();
-    boxes[0].send("claim");
-    boxes[0].expect(STEP, "claimed", |l| l.starts_with("reply command=claim"));
+    enter(&mut boxes[0], &ids[0]);
     for k in [1, 2] {
         let token = invite(&mut boxes[0]);
         boxes[k].send(&format!("join {token}"));

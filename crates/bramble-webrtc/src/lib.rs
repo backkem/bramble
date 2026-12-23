@@ -20,7 +20,7 @@
 //! (`<uuid>.local`, a browser's host candidate) are left out: a box cannot resolve them, and
 //! learns the browser's address from its connectivity checks instead (peer-reflexive).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Instant;
@@ -115,6 +115,10 @@ pub struct Peer {
     /// str0m's id of each channel, with ours.
     channels: Vec<(ChannelId, u16)>,
     out: VecDeque<Out>,
+    /// The addresses the peer has sent to: ICE's candidates of the other end.
+    others: BTreeSet<SocketAddr>,
+    /// ICE and DTLS are done: what comes from here on proves itself.
+    up: bool,
     deadline: Instant,
     closed: bool,
 }
@@ -218,6 +222,8 @@ impl Peer {
             answer: None,
             channels: Vec::new(),
             out: VecDeque::new(),
+            others: BTreeSet::new(),
+            up: false,
             deadline: now,
             closed: false,
         })
@@ -314,7 +320,18 @@ impl Peer {
 
     /// A datagram that came to the peer's socket from `from`. One that is not ICE, DTLS or SCTP
     /// is dropped.
+    ///
+    /// Until the connection is up, so is anything but a connectivity check from an address the
+    /// peer has sent nothing to: str0m takes DTLS from any address, and one record of a stranger's
+    /// would end the handshake. A true check is answered, so the other end is heard wherever its
+    /// checks come from. Once up, every record proves itself, and the other end may be heard from a
+    /// new address before its first check from there (a home router's new mapping).
     pub fn receive(&mut self, now: Instant, from: SocketAddr, bytes: &[u8]) -> Result<(), Error> {
+        // RFC 7983: a first byte below 4 is STUN's.
+        let check = bytes.first().is_some_and(|b| *b < 4);
+        if !self.up && !check && !self.others.contains(&from) {
+            return Ok(());
+        }
         let Ok(receive) = Receive::new(Protocol::Udp, from, self.base, bytes) else {
             return Ok(());
         };
@@ -387,10 +404,13 @@ impl Peer {
                     self.deadline = t;
                     return Ok(());
                 }
-                Output::Transmit(t) => self.out.push_back(Out::Transmit {
-                    to: t.destination,
-                    bytes: t.contents.into(),
-                }),
+                Output::Transmit(t) => {
+                    self.others.insert(t.destination);
+                    self.out.push_back(Out::Transmit {
+                        to: t.destination,
+                        bytes: t.contents.into(),
+                    });
+                }
                 Output::Event(e) => self.event(e),
             }
         }
@@ -398,6 +418,7 @@ impl Peer {
 
     fn event(&mut self, e: Event) {
         match e {
+            Event::Connected => self.up = true,
             Event::ChannelOpen(id, _) => {
                 if let Some(c) = self.ours(id) {
                     self.out.push_back(Out::Open(c));
@@ -497,6 +518,167 @@ mod tests {
         assert!(got[1].contains(&(2, vec![7; 1514])));
         assert!(got[1].contains(&(0, b"sig".to_vec())));
         assert!(got[0].contains(&(1, b"{}".to_vec())));
+    }
+
+    /// Two peers, the time in ms, whose datagrams a test may add to and readdress.
+    struct Pair {
+        peers: [Peer; 2],
+        at: [SocketAddr; 2],
+        start: Instant,
+        ms: u64,
+        air: Vec<(usize, SocketAddr, Vec<u8>)>,
+        /// The channels open at each end.
+        open: [usize; 2],
+        got: [Vec<Vec<u8>>; 2],
+    }
+
+    impl Pair {
+        /// The first offers, the second answers: DTLS's server and its client.
+        fn new() -> Pair {
+            Pair::knowing([true; 2])
+        }
+
+        /// The same, each end told of the other's candidates or not (a browser names its own by an
+        /// mDNS name, which is left out): untold, it learns the address from the checks.
+        fn knowing(told: [bool; 2]) -> Pair {
+            let start = Instant::now();
+            let at = ["10.0.0.1:1000", "10.0.0.2:2000"].map(|a| a.parse().unwrap());
+            let mut peers = at.map(|a| Peer::new(start, a).unwrap());
+            let sdp = |told, sdp: String, at: SocketAddr| match told {
+                true => sdp,
+                false => without_candidates_at(&sdp, at.ip()),
+            };
+            let offer = sdp(told[1], peers[0].create_offer().unwrap(), at[0]);
+            peers[1].set_remote(&offer, true).unwrap();
+            let answer = sdp(told[0], peers[1].create_answer().unwrap(), at[1]);
+            peers[0].set_remote(&answer, false).unwrap();
+            Pair {
+                peers,
+                at,
+                start,
+                ms: 0,
+                air: Vec::new(),
+                open: [0; 2],
+                got: [Vec::new(), Vec::new()],
+            }
+        }
+
+        fn now(&self) -> Instant {
+            self.start + Duration::from_millis(self.ms)
+        }
+
+        fn stranger(&mut self, to: usize, bytes: &[u8]) {
+            // What a caller does with an error: nothing, as `bramble-peers` does.
+            let from = "10.0.0.3:3000".parse().unwrap();
+            let _ = self.peers[to].receive(self.now(), from, bytes);
+        }
+
+        /// One millisecond: what was sent in the last arrives, and each end does its work.
+        fn step(&mut self) {
+            self.ms += 1;
+            let now = self.now();
+            for (to, from, bytes) in std::mem::take(&mut self.air) {
+                let _ = self.peers[to].receive(now, from, &bytes);
+            }
+            for i in 0..2 {
+                if self.peers[i].deadline() <= now {
+                    let _ = self.peers[i].timeout(now);
+                }
+                while let Some(out) = self.peers[i].poll() {
+                    match out {
+                        Out::Transmit { to, bytes } if to == self.at[1 - i] => {
+                            self.air.push((1 - i, self.at[i], bytes));
+                        }
+                        Out::Open(_) => self.open[i] += 1,
+                        Out::Message { data, .. } => self.got[i].push(data),
+                        Out::Closed => panic!("closed at {} ms", self.ms),
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        fn is_up(&self) -> bool {
+            self.open == [CHANNELS.len(); 2]
+        }
+    }
+
+    /// What a stranger who knows only an address can send: the first DTLS flight of a client of
+    /// its own, whole and well made.
+    fn a_strangers_hello() -> Vec<u8> {
+        let mut own = Pair::new();
+        while own.ms < 5000 {
+            own.step();
+            let hello = own.air.iter().find(|(to, _, b)| *to == 0 && b[0] == 22);
+            if let Some((_, _, bytes)) = hello {
+                return bytes.clone();
+            }
+        }
+        panic!("no hello");
+    }
+
+    /// A stranger's DTLS neither stops a link that is being set up nor ends one that is up.
+    #[test]
+    fn a_strangers_dtls_does_not_end_a_link() {
+        let hello = a_strangers_hello();
+        let mut pair = Pair::new();
+        while !pair.is_up() {
+            assert!(pair.ms < 5000, "not up: channels open {:?}", pair.open);
+            for to in 0..2 {
+                pair.stranger(to, &hello);
+            }
+            pair.step();
+        }
+        for n in 0..500_u16 {
+            for to in 0..2 {
+                pair.stranger(to, &hello);
+            }
+            if n < 100 {
+                assert!(
+                    pair.peers[0]
+                        .send(0, true, &n.to_be_bytes())
+                        .unwrap_or(false)
+                );
+            }
+            pair.step();
+        }
+        let sent = (0..100_u16).map(|n| n.to_be_bytes().to_vec());
+        assert_eq!(pair.got[1], sent.collect::<Vec<_>>());
+    }
+
+    /// An end that was told no address of the other links all the same, a stranger's DTLS or not:
+    /// what answers a true check is where the other end is.
+    #[test]
+    fn a_peer_known_by_its_checks_alone_links() {
+        let hello = a_strangers_hello();
+        for told in [[true, false], [false, true]] {
+            let mut pair = Pair::knowing(told);
+            while !pair.is_up() {
+                assert!(pair.ms < 5000, "not up, told {told:?}: {:?}", pair.open);
+                for to in 0..2 {
+                    pair.stranger(to, &hello);
+                }
+                pair.step();
+            }
+        }
+    }
+
+    /// The other end's address changes under a link that is up (a home router's new mapping):
+    /// what it sends goes on arriving at once, before any check comes from there.
+    #[test]
+    fn a_link_that_is_up_bears_a_new_address() {
+        let mut pair = Pair::new();
+        while !pair.is_up() {
+            assert!(pair.ms < 5000, "not up");
+            pair.step();
+        }
+        pair.at[1] = "10.0.0.2:2999".parse().unwrap();
+        // The channel for frames: nothing is sent twice there.
+        assert!(pair.peers[1].send(2, true, b"moved").unwrap());
+        for _ in 0..5 {
+            pair.step();
+        }
+        assert_eq!(pair.got[0], [b"moved".to_vec()]);
     }
 
     /// A socket at a link-local address offers no candidate of its own, and none at the dummy

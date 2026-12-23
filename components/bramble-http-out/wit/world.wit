@@ -14,4 +14,5 @@ world http-out {
     export wasi:http/types@0.3.0;
     export wasi:http/client@0.3.0;
     export bramble:http/websocket@0.1.0;
+    export bramble:http/tunnel@0.1.0;
 }

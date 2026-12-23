@@ -28,7 +28,7 @@ package = "bramble:app-noticeboard"
 # Request and response heads.
 httparse.workspace = true
 # Its store requests signed with the key its box issued it (decision 0052).
-bramble-access.workspace = true
+bramble-sigv4.workspace = true
 # The SHA-256 a note's `ETag` names, to see that its key still names the note it follows.
 sha2.workspace = true
 wit-bindgen = { workspace = true, features = ["macros", "realloc", "async"] }
@@ -36,6 +36,8 @@ wit-bindgen = { workspace = true, features = ["macros", "realloc", "async"] }
 wasip3 = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
+# The access core's check of what it signs.
+bramble-access.workspace = true
 proptest.workspace = true
 
 # The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that

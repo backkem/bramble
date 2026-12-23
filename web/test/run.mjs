@@ -11,7 +11,8 @@
 //      front-take gave; the replicas at the addresses their replica-start gave; a box's app subnet
 //      as its appnet-net said; a pair tunnel wherever a box's path line says it reaches the other
 //      place. In shed's console, `members` (not one of its commands) and `map` are typed and
-//      answered by the node, each an action of the run; `claim` is refused by the page. Every file
+//      answered by the node, each an action of the run; the owner's `invite` is refused by the
+//      page. Every file
 //      the Components list has the SHA-256 of the bytes xtask staged and the page serves, and the
 //      composed node's interface and plugs are those staged.
 //   2. A note is written and added at home: the board shows it, copied, and the shelf shows it on
@@ -45,8 +46,11 @@
 //      of the same seed and the same actions, in a Worker of its own, gives the same journal (its
 //      digest at the same step) and types the machine room's lines at the same steps, answered
 //      the same; a box started again 1 ms after a whole even second boots, at
-//      each instant one faulted at (decision 0032, finding 8); and replayed on to 305 s the
-//      boxes' clock still moves. The replays run last, after the live run is ended.
+//      each instant one faulted at (decision 0032, finding 8), in a page of its own (each start
+//      booted, or refused in the simulator's words, or not booted when the replay ended); a start
+//      the simulator refuses (made to fail in a page of its own) shows the box off with its words
+//      and the refusal in the console, and plugged in again the box boots; and replayed on to 305 s
+//      the boxes' clock still moves. The replays run last, after the live run is ended.
 //
 // Before the replays, with REST_S set, the Terminal is opened and used once and the page is left
 // alone that many wall seconds at the default pace with the shelf on screen and the machine room
@@ -489,7 +493,7 @@ let typed = { members: null, map: null };
   await drawn();
   check((await drawerState()).tab === 'con' && (await drawerState()).box === 0, '“Open its console” opens the box’s console');
   const at0 = (await view()).now;
-  for (const line of ['members', 'map', 'claim']) {
+  for (const line of ['members', 'map', 'invite']) {
     await page.fill('#mrIn', line);
     await page.press('#mrIn', 'Enter');
   }
@@ -513,14 +517,21 @@ let typed = { members: null, map: null };
   check(!!typed.members && log.includes('> members') && log.includes(typed.members.answer.text), 'a typed members is answered by the node itself, in its console: not one of its commands, and its own list of them', `(${typed.members?.answer.text.slice(0, 90)}…)`);
   check(!!typed.map && log.includes(typed.map.answer.text), 'a typed map is answered by the node, with its map’s digest', `(${typed.map?.answer.text})`);
   const applied = (await view()).applied.filter((a) => a.action.kind === 'type');
-  check(applied.map((a) => a.action.line).join(',') === 'members,map' && /did not type “claim”/.test(log), 'each typed line is an action of the run, recorded with its step; the owner’s claim is refused by the page and not typed', `(${JSON.stringify(applied)})`);
+  check(applied.map((a) => a.action.line).join(',') === 'members,map' && /did not type “invite”/.test(log), 'each typed line is an action of the run, recorded with its step; the owner’s invite is refused by the page and not typed', `(${JSON.stringify(applied)})`);
 
   // Components: every listed file's SHA-256 is that of the bytes `xtask web` staged, and of the file the page serves.
   await openDrawer('cmp');
   const stage = JSON.parse(fs.readFileSync(path.join(web, 'inputs', 'stage.json'), 'utf8'));
   const rows = await page.evaluate(() => [...document.querySelectorAll('#mrCmp tr[data-k]')].map((r) => ({ file: r.cells[0].textContent, bytes: Number(r.cells[1].textContent.replace(/,/g, '')), sha256: r.cells[2].dataset.sha256 })));
   const sha = (b) => createHash('sha256').update(b).digest('hex');
-  const wanted = [...Object.entries(stage.files).map(([key, file]) => ({ file, path: path.join(web, 'inputs', 'components', `${key}.wasm`), served: `files/${file}` })), { file: 'wasmnet_disk_page.wasm', path: path.join(web, 'inputs', 'simulator.wasm'), served: 'simulator.wasm' }];
+  const wanted = [
+    ...Object.entries(stage.files).map(([key, file]) => ({ file, path: path.join(web, 'inputs', 'components', `${key}.wasm`), served: `files/${file}` })),
+    { file: 'wasmnet_disk_page.wasm', path: path.join(web, 'inputs', 'simulator.wasm'), served: 'simulator.wasm' },
+    // The owner key's admission component (decision 0081), run by the page, not the run.
+    { file: 'bramble-admission.wasm', path: path.join(web, 'inputs', 'admission', 'bramble-admission.wasm'), served: 'files/bramble-admission.wasm' },
+    // A join code's QR code (decision 0090, section 8), drawn by the page likewise.
+    { file: 'bramble-qr-modules.wasm', path: path.join(web, 'inputs', 'qr', 'bramble-qr-modules.wasm'), served: 'files/bramble-qr-modules.wasm' },
+  ];
   const bad = [];
   for (const f of wanted) {
     const bytes = fs.readFileSync(f.path);
@@ -1059,11 +1070,18 @@ const restarts = [
   { step: RESTARTS[0][2], action: { kind: 'type', box: RESTARTS[0][0], line: 'objects' } },
 ].sort((a, b) => a.step - b.step);
 const RESTARTS_END = 3_620;
+// In a page of its own, its live run stopped: the instances of this one's live run take no room
+// from the replay's eleven starts.
+const own = await browser.newPage();
+await own.goto(url);
+await own.waitForFunction(() => document.body.dataset.state !== 'loading', null, { timeout: 300_000 });
+await own.evaluate(() => window.bramble.stop());
 const r2 = performance.now();
 const restarted = await Promise.race([
-  page.evaluate(([s, a, n, g]) => window.bramble.replay(s, a, n, 600_000, undefined, g), ['1', restarts, RESTARTS_END, '^objects$|^reply command=objects |^booted ']),
+  own.evaluate(([s, a, n, g]) => window.bramble.replay(s, a, n, 600_000, undefined, g), ['1', restarts, RESTARTS_END, '^objects$|^reply command=objects |^booted ']),
   new Promise((r) => setTimeout(() => r({ error: 'no answer in 300 s' }), 300_000)),
 ]);
+await own.close();
 {
   const [box, , on] = RESTARTS[0];
   const s = (restarted.said ?? []).filter((x) => x.box === box && x.at >= on * 50);
@@ -1073,13 +1091,72 @@ const restarted = await Promise.race([
   const answer = s.find((x) => x.rec === 'out' && x.text.startsWith('reply command=objects '));
   check(!!held && !!boot && !!sent && !!answer && held.at <= boot.at && sent.at >= boot.at && answer.at >= sent.at, 'a line typed to a box in the step it is started again is held until it says booted, then typed and answered', `(${held ? `held at ${held.at} ms` : 'not held'}; booted at ${boot?.at} ms; typed at ${sent?.at} ms; ${answer?.text ?? 'no answer'})`);
 }
-// Each start: when the box said `booted` after it (within 5 s), or null.
-const bootedAfter = RESTARTS.map(([box, , on]) => restarted.booted?.find((b) => b.device === `n${box}` && b.at >= on * 50 && b.at < on * 50 + 5_000)?.at ?? null);
+// Each start: when the box said `booted` after it (within 5 s); else the simulator's refusal of the
+// start, in its words; else that it had not booted when the replay ended.
+const bootedAfter = RESTARTS.map(([box, , on]) => {
+  const at = restarted.booted?.find((b) => b.device === `n${box}` && b.at >= on * 50 && b.at < on * 50 + 5_000)?.at;
+  const refused = restarted.refused?.find((r) => r.box === box && r.at >= on * 50 && r.at < on * 50 + 5_000);
+  return at !== undefined ? at : refused ? `start refused: ${refused.why.split('\n')[0]}` : `not booted by step ${restarted.step}`;
+});
 check(
-  restarted.step === RESTARTS_END && !restarted.error && bootedAfter.every((at) => at !== null),
+  restarted.step === RESTARTS_END && !restarted.error && bootedAfter.every((at) => typeof at === 'number'),
   'a box started again at a whole even second (+ 1 ms) boots: eleven instants, one replay',
   `(${restarted.error ? `${restarted.error} at step ${restarted.step}` : `step ${restarted.step}`} in ${Math.round(performance.now() - r2)} ms wall; booted at ${JSON.stringify(bootedAfter)} ms)`,
 );
+{
+  // A start the simulator refuses: in a page of its own whose run's Worker has its next
+  // instantiation fail when the check arms it, once the Worker has instantiated nothing for 3 s
+  // (a replica started elsewhere would take it otherwise), just before the box is plugged in:
+  // the first time as when the tab is out of memory, the second for another reason. The box shows
+  // off, in words that say out of memory only for the first; the simulator's words go to the
+  // console; plugged in again, it boots.
+  const failing = await browser.newPage();
+  const warned = [];
+  failing.on('console', (m) => m.type() === 'warning' && warned.push(m.text()));
+  await failing.route('**/run.js', async (route) => {
+    const body = await (await route.fetch()).text();
+    const arm = `{ const real = WebAssembly.instantiate; globalThis.checkInstances = 0; globalThis.checkArmed = null;
+      WebAssembly.instantiate = function (...a) { globalThis.checkInstances++; const e = globalThis.checkArmed; if (!e) return real.apply(this, a); globalThis.checkArmed = null;
+        return Promise.reject(e === 'memory' ? new RangeError('WebAssembly.instantiate(): Out of memory: made to fail by the check') : new Error('no instance: made to fail by the check')); }; }\n`;
+    await route.fulfill({ body: arm + body, contentType: 'text/javascript' });
+  });
+  await failing.goto(url);
+  await failing.waitForFunction(() => document.body.dataset.state !== 'loading', null, { timeout: 300_000 });
+  const status = () => failing.evaluate(() => window.bramble.view().boxes[2].status);
+  const waitStatus = async (pred, ms) => {
+    for (const end = performance.now() + ms; performance.now() < end; await new Promise((r) => setTimeout(r, 200))) if (pred(await status())) return true;
+    return false;
+  };
+  const up = (s) => !s.startsWith('off') && s !== 'starting up';
+  const booted = await waitStatus(up, 120_000);
+  const worker = () => failing.workers().find((w) => w.url().endsWith('/run.js'));
+  const quiet = async () => {
+    let last = -1;
+    for (const end = performance.now() + 60_000; performance.now() < end; await new Promise((r) => setTimeout(r, 3_000))) {
+      const n = await worker()?.evaluate(() => globalThis.checkInstances);
+      if (n !== undefined && n === last) return true;
+      last = n ?? -1;
+    }
+    return false;
+  };
+  const once = async (words, raw, why) => {
+    await failing.evaluate(() => window.bramble.act({ kind: 'unplug', box: 2 }));
+    const off = (await waitStatus((s) => s.startsWith('off'), 30_000)) && (await quiet());
+    await worker()?.evaluate((e) => (globalThis.checkArmed = e), why);
+    await failing.evaluate(() => window.bramble.act({ kind: 'plug', box: 2 }));
+    const refused = await waitStatus((s) => s === `off · ${words}`, 30_000);
+    const said = warned.some((w) => w.includes(`${words}: `) && w.includes(raw));
+    await failing.evaluate(() => window.bramble.act({ kind: 'plug', box: 2 }));
+    const again = await waitStatus(up, 60_000);
+    return { off, refused, said, again, now: await status() };
+  };
+  const memory = await once('could not start: this tab is out of memory', 'Out of memory: made to fail by the check', 'memory');
+  const other = await once('could not start', 'no instance: made to fail by the check', 'other');
+  const ok = (r) => r.off && r.refused && r.said && r.again;
+  check(booted && ok(memory), 'a start the simulator refuses for memory shows the box off, “this tab is out of memory”, the refusal in the console; plugged in again, it boots', `(booted ${booted}; ${JSON.stringify(memory)})`);
+  check(ok(other), 'a start refused for another reason says “could not start” alone, the refusal in the console; plugged in again, it boots', `(${JSON.stringify(other)})`);
+  await failing.close();
+}
 const LONG_STEP = 6_100;
 const r1 = performance.now();
 const long = await Promise.race([

@@ -4,8 +4,10 @@
 //!
 //! The exports are `bramble-http-exports`', the same code `bramble-http-client` exports with, over
 //! `bramble-http-wire`'s bytes; this crate says only where a request's connection goes
-//! (`component.rs`, compiled for wasm only): to the proxy at `app.bramble-http-out.proxy`. It
-//! imports only `wasi:sockets`, a clock, randomness and that setting.
+//! (`component.rs`, compiled for wasm only): to the proxy at `app.bramble-http-out.proxy`, or in an
+//! app's replica, when that is not set, at `app.bramble.out`, where its node takes an app's
+//! requests out (decision 0075; the replica signs them itself). It imports only `wasi:sockets`, a
+//! clock, randomness and those settings.
 
 #![no_std]
 

@@ -301,9 +301,25 @@ dependencies = [
 name = "bramble-access"
 version = "0.0.0"
 dependencies = [
- "bramble-membership",
+ "bramble-keys",
+ "bramble-out-rules",
+ "bramble-sigv4",
+ "chacha20poly1305",
+ "curve25519-dalek 5.0.0",
+ "ed25519-dalek 3.0.0",
  "proptest",
  "sha2 0.11.1",
+ "zeroize",
+]
+
+[[package]]
+name = "bramble-admission"
+version = "0.0.0"
+dependencies = [
+ "bramble-keys",
+ "bramble-owner",
+ "proptest",
+ "wit-bindgen 0.61.1",
 ]
 
 [[package]]
@@ -311,6 +327,7 @@ name = "bramble-app-noticeboard"
 version = "0.0.0"
 dependencies = [
  "bramble-access",
+ "bramble-sigv4",
  "httparse",
  "proptest",
  "sha2 0.11.1",
@@ -322,7 +339,7 @@ dependencies = [
 name = "bramble-app-pages"
 version = "0.0.0"
 dependencies = [
- "bramble-access",
+ "bramble-sigv4",
  "httparse",
  "proptest",
  "wasip3",
@@ -333,7 +350,7 @@ dependencies = [
 name = "bramble-appnet"
 version = "0.0.0"
 dependencies = [
- "bramble-membership",
+ "bramble-keys",
  "bramble-state",
  "proptest",
  "sha2 0.11.1",
@@ -343,7 +360,7 @@ dependencies = [
 name = "bramble-apps"
 version = "0.0.0"
 dependencies = [
- "bramble-membership",
+ "bramble-keys",
  "bramble-state",
  "proptest",
  "sha2 0.11.1",
@@ -361,7 +378,9 @@ name = "bramble-client"
 version = "0.0.0"
 dependencies = [
  "bramble-access",
- "bramble-membership",
+ "bramble-apps",
+ "bramble-keys",
+ "bramble-sigv4",
  "httparse",
  "proptest",
  "sha2 0.11.1",
@@ -398,9 +417,19 @@ dependencies = [
 name = "bramble-facts"
 version = "0.0.0"
 dependencies = [
- "bramble-membership",
+ "bramble-keys",
  "bramble-state",
  "proptest",
+]
+
+[[package]]
+name = "bramble-federation"
+version = "0.0.0"
+dependencies = [
+ "bramble-out-rules",
+ "p256",
+ "proptest",
+ "sha2 0.11.1",
 ]
 
 [[package]]
@@ -418,8 +447,10 @@ dependencies = [
 name = "bramble-gossip"
 version = "0.0.0"
 dependencies = [
- "bramble-membership",
+ "bramble-access",
+ "bramble-keys",
  "proptest",
+ "sha2 0.11.1",
 ]
 
 [[package]]
@@ -440,7 +471,11 @@ dependencies = [
 name = "bramble-http-edge"
 version = "0.0.0"
 dependencies = [
+ "bramble-federation",
  "bramble-http-wire",
+ "bramble-out-rules",
+ "bramble-sign-in-lease",
+ "proptest",
  "wasip3",
  "wasmnet-app-kit",
  "wit-bindgen 0.61.1",
@@ -483,6 +518,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "bramble-keys"
+version = "0.0.0"
+dependencies = [
+ "ed25519-dalek 3.0.0",
+]
+
+[[package]]
+name = "bramble-localhost"
+version = "0.0.0"
+dependencies = [
+ "bramble-appnet",
+ "bramble-http-wire",
+ "wasip3",
+ "wasmnet-app-kit",
+ "wit-bindgen 0.61.1",
+]
+
+[[package]]
 name = "bramble-mdns"
 version = "0.0.0"
 dependencies = [
@@ -521,7 +574,12 @@ dependencies = [
 name = "bramble-meeting-probe"
 version = "0.0.0"
 dependencies = [
+ "bramble-federation",
  "bramble-http-wire",
+ "bramble-provider-standin",
+ "bramble-sign-in-lease",
+ "rustls",
+ "rustls-rustcrypto",
  "wasip3",
  "wasmnet-app-kit",
  "wit-bindgen 0.61.1",
@@ -543,12 +601,15 @@ dependencies = [
 ]
 
 [[package]]
-name = "bramble-membership"
+name = "bramble-native-host"
 version = "0.0.0"
 dependencies = [
- "ed25519-dalek 3.0.0",
- "proptest",
+ "bramble-box",
+ "getrandom 0.4.3",
  "sha2 0.11.1",
+ "socket2",
+ "wasmnet-disk",
+ "wasmnet-host",
 ]
 
 [[package]]
@@ -562,8 +623,11 @@ dependencies = [
  "bramble-facts",
  "bramble-gossip",
  "bramble-http-wire",
- "bramble-membership",
+ "bramble-keys",
+ "bramble-out-rules",
  "bramble-owner",
+ "bramble-sign-in-lease",
+ "bramble-sigv4",
  "bramble-state",
  "bramble-store",
  "httparse",
@@ -572,16 +636,25 @@ dependencies = [
  "karyon_net",
  "karyon_p2p",
  "proptest",
+ "sha2 0.11.1",
  "tokio",
  "wasip3",
  "wit-bindgen 0.61.1",
 ]
 
 [[package]]
+name = "bramble-out-rules"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "bramble-owner"
 version = "0.0.0"
 dependencies = [
- "bramble-membership",
+ "bramble-access",
+ "bramble-keys",
  "proptest",
  "sha2 0.11.1",
 ]
@@ -597,10 +670,52 @@ dependencies = [
 ]
 
 [[package]]
+name = "bramble-provider-standin"
+version = "0.0.0"
+dependencies = [
+ "bramble-federation",
+ "bramble-out-rules",
+ "p256",
+ "serde_json",
+]
+
+[[package]]
+name = "bramble-qr"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
+name = "bramble-qr-modules"
+version = "0.0.0"
+dependencies = [
+ "bramble-qr",
+ "wit-bindgen 0.61.1",
+]
+
+[[package]]
+name = "bramble-sign-in-lease"
+version = "0.0.0"
+dependencies = [
+ "bramble-out-rules",
+ "proptest",
+]
+
+[[package]]
+name = "bramble-sigv4"
+version = "0.0.0"
+dependencies = [
+ "bramble-keys",
+ "proptest",
+ "sha2 0.11.1",
+]
+
+[[package]]
 name = "bramble-state"
 version = "0.0.0"
 dependencies = [
- "bramble-membership",
+ "bramble-keys",
  "proptest",
  "sha2 0.11.1",
 ]
@@ -609,7 +724,7 @@ dependencies = [
 name = "bramble-store"
 version = "0.0.0"
 dependencies = [
- "bramble-membership",
+ "bramble-keys",
  "bramble-state",
  "proptest",
  "sha2 0.11.1",
@@ -633,6 +748,7 @@ name = "bramble-way-out-probe"
 version = "0.0.0"
 dependencies = [
  "bramble-http-wire",
+ "bramble-sigv4",
  "proptest",
  "wasip3",
  "wasmnet-app-kit",
@@ -651,17 +767,21 @@ dependencies = [
 name = "brambled"
 version = "0.0.0"
 dependencies = [
+ "bramble-access",
  "bramble-box",
+ "bramble-federation",
  "bramble-http-wire",
  "bramble-meeting-relay",
- "bramble-membership",
+ "bramble-native-host",
+ "bramble-out-rules",
  "bramble-owner",
+ "bramble-provider-standin",
+ "bramble-sign-in-lease",
+ "bramble-sigv4",
  "getrandom 0.4.3",
  "rustls",
  "sha2 0.11.1",
  "siggy-binding",
- "socket2",
- "wasmnet-disk",
  "wasmnet-host",
 ]
 
@@ -2014,7 +2134,7 @@ name = "karyon-wasi"
 version = "0.0.0"
 dependencies = [
  "async-trait",
- "bramble-membership",
+ "bramble-keys",
  "karyon_core",
  "karyon_net",
  "proptest",
@@ -3862,7 +3982,7 @@ dependencies = [
 [[package]]
 name = "wasmnet-app-kit"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmnet?rev=ac5ac23fccb421e4f2a7cfbe3fe03dbffabaf031#ac5ac23fccb421e4f2a7cfbe3fe03dbffabaf031"
+source = "git+https://github.com/backkem/wasmnet?rev=7429d5eb602c61596198cb2a7b4fc49f8d464cc3#7429d5eb602c61596198cb2a7b4fc49f8d464cc3"
 dependencies = [
  "wasip3",
  "wasmnet-wire",
@@ -3872,7 +3992,7 @@ dependencies = [
 [[package]]
 name = "wasmnet-core"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmnet?rev=ac5ac23fccb421e4f2a7cfbe3fe03dbffabaf031#ac5ac23fccb421e4f2a7cfbe3fe03dbffabaf031"
+source = "git+https://github.com/backkem/wasmnet?rev=7429d5eb602c61596198cb2a7b4fc49f8d464cc3#7429d5eb602c61596198cb2a7b4fc49f8d464cc3"
 dependencies = [
  "rand_core 0.10.1",
  "sha2 0.10.9",
@@ -3885,12 +4005,12 @@ dependencies = [
 [[package]]
 name = "wasmnet-det-cbor"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmnet?rev=ac5ac23fccb421e4f2a7cfbe3fe03dbffabaf031#ac5ac23fccb421e4f2a7cfbe3fe03dbffabaf031"
+source = "git+https://github.com/backkem/wasmnet?rev=7429d5eb602c61596198cb2a7b4fc49f8d464cc3#7429d5eb602c61596198cb2a7b4fc49f8d464cc3"
 
 [[package]]
 name = "wasmnet-disk"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmnet?rev=ac5ac23fccb421e4f2a7cfbe3fe03dbffabaf031#ac5ac23fccb421e4f2a7cfbe3fe03dbffabaf031"
+source = "git+https://github.com/backkem/wasmnet?rev=7429d5eb602c61596198cb2a7b4fc49f8d464cc3#7429d5eb602c61596198cb2a7b4fc49f8d464cc3"
 dependencies = [
  "sha2 0.10.9",
  "thiserror",
@@ -3901,7 +4021,7 @@ dependencies = [
 [[package]]
 name = "wasmnet-host"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmnet?rev=ac5ac23fccb421e4f2a7cfbe3fe03dbffabaf031#ac5ac23fccb421e4f2a7cfbe3fe03dbffabaf031"
+source = "git+https://github.com/backkem/wasmnet?rev=7429d5eb602c61596198cb2a7b4fc49f8d464cc3#7429d5eb602c61596198cb2a7b4fc49f8d464cc3"
 dependencies = [
  "async-trait",
  "bytes",
@@ -3919,7 +4039,7 @@ dependencies = [
 [[package]]
 name = "wasmnet-host-macros"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmnet?rev=ac5ac23fccb421e4f2a7cfbe3fe03dbffabaf031#ac5ac23fccb421e4f2a7cfbe3fe03dbffabaf031"
+source = "git+https://github.com/backkem/wasmnet?rev=7429d5eb602c61596198cb2a7b4fc49f8d464cc3#7429d5eb602c61596198cb2a7b4fc49f8d464cc3"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -3931,7 +4051,7 @@ dependencies = [
 [[package]]
 name = "wasmnet-sites"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmnet?rev=ac5ac23fccb421e4f2a7cfbe3fe03dbffabaf031#ac5ac23fccb421e4f2a7cfbe3fe03dbffabaf031"
+source = "git+https://github.com/backkem/wasmnet?rev=7429d5eb602c61596198cb2a7b4fc49f8d464cc3#7429d5eb602c61596198cb2a7b4fc49f8d464cc3"
 dependencies = [
  "thiserror",
  "wasmnet-core",
@@ -3941,7 +4061,7 @@ dependencies = [
 [[package]]
 name = "wasmnet-wire"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmnet?rev=ac5ac23fccb421e4f2a7cfbe3fe03dbffabaf031#ac5ac23fccb421e4f2a7cfbe3fe03dbffabaf031"
+source = "git+https://github.com/backkem/wasmnet?rev=7429d5eb602c61596198cb2a7b4fc49f8d464cc3#7429d5eb602c61596198cb2a7b4fc49f8d464cc3"
 dependencies = [
  "thiserror",
 ]
@@ -3985,7 +4105,7 @@ dependencies = [
 [[package]]
 name = "wasmshim-aarch64"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
+source = "git+https://github.com/backkem/wasmshim?rev=e2d141656182af4a342f609f5802a8855b72c60b#e2d141656182af4a342f609f5802a8855b72c60b"
 dependencies = [
  "libm",
  "wasmshim-cpu",
@@ -3994,7 +4114,7 @@ dependencies = [
 [[package]]
 name = "wasmshim-aarch64-engine"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
+source = "git+https://github.com/backkem/wasmshim?rev=e2d141656182af4a342f609f5802a8855b72c60b#e2d141656182af4a342f609f5802a8855b72c60b"
 dependencies = [
  "wasmshim-aarch64",
  "wasmshim-aarch64-translate",
@@ -4007,7 +4127,7 @@ dependencies = [
 [[package]]
 name = "wasmshim-aarch64-translate"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
+source = "git+https://github.com/backkem/wasmshim?rev=e2d141656182af4a342f609f5802a8855b72c60b#e2d141656182af4a342f609f5802a8855b72c60b"
 dependencies = [
  "sha2 0.10.9",
  "wasm-encoder 0.258.3",
@@ -4018,17 +4138,17 @@ dependencies = [
 [[package]]
 name = "wasmshim-cbor"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
+source = "git+https://github.com/backkem/wasmshim?rev=e2d141656182af4a342f609f5802a8855b72c60b#e2d141656182af4a342f609f5802a8855b72c60b"
 
 [[package]]
 name = "wasmshim-cpu"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
+source = "git+https://github.com/backkem/wasmshim?rev=e2d141656182af4a342f609f5802a8855b72c60b#e2d141656182af4a342f609f5802a8855b72c60b"
 
 [[package]]
 name = "wasmshim-cpu-remote"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
+source = "git+https://github.com/backkem/wasmshim?rev=e2d141656182af4a342f609f5802a8855b72c60b#e2d141656182af4a342f609f5802a8855b72c60b"
 dependencies = [
  "wasmshim-cpu",
 ]
@@ -4036,7 +4156,7 @@ dependencies = [
 [[package]]
 name = "wasmshim-debuginfo"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
+source = "git+https://github.com/backkem/wasmshim?rev=e2d141656182af4a342f609f5802a8855b72c60b#e2d141656182af4a342f609f5802a8855b72c60b"
 dependencies = [
  "gimli",
  "object",
@@ -4046,7 +4166,7 @@ dependencies = [
 [[package]]
 name = "wasmshim-image-pack"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
+source = "git+https://github.com/backkem/wasmshim?rev=e2d141656182af4a342f609f5802a8855b72c60b#e2d141656182af4a342f609f5802a8855b72c60b"
 dependencies = [
  "anyhow",
  "flate2",
@@ -4061,7 +4181,7 @@ dependencies = [
 [[package]]
 name = "wasmshim-kernel"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
+source = "git+https://github.com/backkem/wasmshim?rev=e2d141656182af4a342f609f5802a8855b72c60b#e2d141656182af4a342f609f5802a8855b72c60b"
 dependencies = [
  "wasmshim-cpu",
 ]
@@ -4069,7 +4189,7 @@ dependencies = [
 [[package]]
 name = "wasmshim-linux"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
+source = "git+https://github.com/backkem/wasmshim?rev=e2d141656182af4a342f609f5802a8855b72c60b#e2d141656182af4a342f609f5802a8855b72c60b"
 dependencies = [
  "thiserror",
  "wasmshim-cpu",
@@ -4083,12 +4203,12 @@ dependencies = [
 [[package]]
 name = "wasmshim-linux-abi"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
+source = "git+https://github.com/backkem/wasmshim?rev=e2d141656182af4a342f609f5802a8855b72c60b#e2d141656182af4a342f609f5802a8855b72c60b"
 
 [[package]]
 name = "wasmshim-linux-elf"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
+source = "git+https://github.com/backkem/wasmshim?rev=e2d141656182af4a342f609f5802a8855b72c60b#e2d141656182af4a342f609f5802a8855b72c60b"
 dependencies = [
  "wasmshim-cpu",
  "wasmshim-linux-abi",
@@ -4097,7 +4217,7 @@ dependencies = [
 [[package]]
 name = "wasmshim-linux-node"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
+source = "git+https://github.com/backkem/wasmshim?rev=e2d141656182af4a342f609f5802a8855b72c60b#e2d141656182af4a342f609f5802a8855b72c60b"
 dependencies = [
  "wasip3",
  "wasmshim-aarch64",
@@ -4113,7 +4233,7 @@ dependencies = [
 [[package]]
 name = "wasmshim-snapshot"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
+source = "git+https://github.com/backkem/wasmshim?rev=e2d141656182af4a342f609f5802a8855b72c60b#e2d141656182af4a342f609f5802a8855b72c60b"
 dependencies = [
  "miniz_oxide",
  "wasmshim-cbor",
@@ -4122,7 +4242,7 @@ dependencies = [
 [[package]]
 name = "wasmshim-translate"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmshim?rev=a3a89089d089571c6eda0088635c519d07a970cb#a3a89089d089571c6eda0088635c519d07a970cb"
+source = "git+https://github.com/backkem/wasmshim?rev=e2d141656182af4a342f609f5802a8855b72c60b#e2d141656182af4a342f609f5802a8855b72c60b"
 dependencies = [
  "sha2 0.10.9",
  "wasm-encoder 0.258.3",

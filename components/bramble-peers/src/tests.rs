@@ -475,6 +475,88 @@ fn the_machines_loopback_is_offered_and_heard_as_the_machine_names_it() {
     );
 }
 
+/// A box and a page of one machine link: the box's link reaches the page at the inside address and
+/// hears it from there, the page sees the box at `127.0.0.1` (the uplink's socket). A stranger's
+/// first DTLS flight, sent to both from the start, stops neither.
+#[test]
+fn a_box_and_a_page_of_one_machine_link_past_a_strangers_dtls() {
+    let hello = one_machine(None);
+    assert_eq!(hello.first(), Some(&22));
+    one_machine(Some(&hello));
+}
+
+/// Links a box's link and a page's on one machine, a stranger sending both `stranger` all the
+/// while; the first DTLS datagram the box's link was sent by the page's.
+fn one_machine(stranger: Option<&[u8]>) -> Vec<u8> {
+    let at = |a: &str| a.parse::<SocketAddr>().unwrap();
+    let uplink = at("10.255.255.2:3478");
+    let (page_inside, page) = (at("198.51.100.1:6000"), at("127.0.0.1:6000"));
+    let (box_inside, box_outer) = (at("198.51.100.1:40000"), at("127.0.0.1:40000"));
+    let mut now = Instant::now();
+    let mut a = Link::new(now, at("169.254.1.2:5000"), &[uplink], [3; 12]).unwrap();
+    a.loopback_at("198.51.100.1".parse().unwrap());
+    let mut b = Link::new(now, page, &[], [4; 12]).unwrap();
+    a.describe(true);
+    let end = now + Duration::from_secs(10);
+    let mut opened = [0; 2];
+    let mut hello = Vec::new();
+    while opened != [3, 3] {
+        assert!(now < end, "no link in 10 s: channels open {opened:?}");
+        if let Some(bytes) = stranger {
+            a.receive(now, at("203.0.113.9:9"), bytes);
+            b.receive(now, at("203.0.113.9:9"), bytes);
+        }
+        let mut moved = true;
+        while moved {
+            moved = false;
+            while let Some((to, bytes)) = a.poll_transmit() {
+                moved = true;
+                if to == uplink {
+                    a.receive(now, uplink, &answer(&bytes, box_inside).unwrap());
+                } else if to == page_inside {
+                    b.receive(now, box_outer, &bytes);
+                }
+            }
+            while let Some((to, bytes)) = b.poll_transmit() {
+                moved = true;
+                if to == box_outer {
+                    if hello.is_empty() && bytes.first() == Some(&22) {
+                        hello.clone_from(&bytes);
+                    }
+                    a.receive(now, page_inside, &bytes);
+                }
+            }
+            for (i, opened) in opened.iter_mut().enumerate() {
+                let (from, to) = match i {
+                    0 => (&mut a, &mut b),
+                    _ => (&mut b, &mut a),
+                };
+                while let Some(e) = from.poll_event() {
+                    moved = true;
+                    match e {
+                        Event::Description { offer, sdp } => {
+                            to.set_remote(offer, &sdp);
+                            if offer {
+                                to.describe(false);
+                            }
+                        }
+                        Event::Candidate(line) => to.add_candidate(&line),
+                        Event::ChannelOpen(_) => *opened += 1,
+                        Event::Message { .. } => {}
+                    }
+                }
+            }
+        }
+        now = a
+            .deadline()
+            .min(b.deadline())
+            .max(now + Duration::from_millis(1));
+        a.timeout(now);
+        b.timeout(now);
+    }
+    hello
+}
+
 /// A link not told where the machine's loopback is (its box's grant does not name the
 /// loopback): a peer's `127.0.0.1` is taken as given, and nothing goes to the inside alias.
 #[test]

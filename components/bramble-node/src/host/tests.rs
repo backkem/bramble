@@ -44,6 +44,8 @@ enum Happening {
     Started(usize, String, Result<(), String>),
     /// The fake fabric lists what it runs.
     Polled(usize, Vec<(String, apphost::Phase)>),
+    /// The fake fabric answers an image's hand-over.
+    Supplied(usize, String, Result<(), String>),
 }
 
 /// One client connection of a box's store interface, as the test's client sees it.
@@ -115,6 +117,12 @@ struct Net {
     /// The key each box issued each replica it started (decision 0052): by box and key id, the
     /// secret and the app.
     keys: BTreeMap<(usize, String), (String, String)>,
+    /// Whether each box's fabric may supply images by reference (decision 0070).
+    supply: Vec<bool>,
+    /// The images by reference the fake fabric keeps for each box.
+    images: Vec<BTreeSet<String>>,
+    /// The app grant every box is started with (decision 0077).
+    grant: Option<bramble_access::AppGrant>,
 }
 
 /// How long a dial of an address that answers nothing takes to fail, in ms: karyon's handshake
@@ -171,6 +179,9 @@ impl Net {
             routers: vec![None; n],
             fabric: vec![BTreeMap::new(); n],
             keys: BTreeMap::new(),
+            supply: vec![true; n],
+            images: vec![BTreeSet::new(); n],
+            grant: None,
         };
         for i in 0..n {
             net.start(i);
@@ -184,6 +195,7 @@ impl Net {
             peers: (0..self.hosts.len()).map(addr).collect(),
             low_power: self.low_power[i],
             ephemeral: false,
+            runs_images: self.appnet && self.supply[i],
             site: self.sites[i].clone(),
             http: Some(SocketAddr::new(addr(i).ip(), 8080)),
             ingress: self.appnet.then(|| SocketAddr::new(addr(i).ip(), 80)),
@@ -197,9 +209,13 @@ impl Net {
             contact: None,
             own: Vec::new(),
             discovery: false,
+            memory: None,
             http_out: None,
             http_edge: None,
             meeting: None,
+            sign_in: None,
+            out_rules: vec![],
+            app_grant: self.grant.clone(),
             meet: false,
         };
         let entropy = Counter(1000 * (i as u64 + 1) + self.now);
@@ -231,11 +247,23 @@ impl Net {
         }
     }
 
+    /// Every box started again, at once, with the app grant `grant` (decision 0077).
+    fn granted(mut self, grant: &str) -> Net {
+        self.grant = Some(bramble_access::AppGrant::decode(grant).unwrap());
+        for i in 0..self.hosts.len() {
+            self.stop(i);
+            self.start(i);
+        }
+        self
+    }
+
     /// Powers box `i` off: its memory is gone, its store stays, nobody is told.
     fn stop(&mut self, i: usize) {
         if let Some(host) = self.hosts[i].take() {
             self.stores[i] = host.store;
         }
+        // What its fabric kept is gone with it.
+        self.images[i].clear();
         // Its replicas are gone with it.
         for (_, (at, _)) in std::mem::take(&mut self.fabric[i]) {
             self.replicas.remove(&at);
@@ -440,7 +468,8 @@ impl Net {
                 Effect::Tunnel(_)
                 | Effect::ListTunnels
                 | Effect::Front(_)
-                | Effect::StartDevice(_) => {}
+                | Effect::StartDevice(_)
+                | Effect::SignIn { .. } => {}
                 Effect::ReplicaStart(spec) => {
                     // An image called `broken` does not resolve; every other one runs, and
                     // answers at its address once started.
@@ -469,6 +498,12 @@ impl Net {
                     assert!(secret.len() == 64 && secret.bytes().all(|b| b.is_ascii_hexdigit()));
                     let app = fact("app.bramble.app").unwrap();
                     self.keys.insert((i, spec.name.clone()), (secret, app));
+                    if spec.image.starts_with("sha256:") {
+                        assert!(
+                            self.images[i].contains(&spec.image),
+                            "an image not supplied"
+                        );
+                    }
                     let result = if spec.image == "broken" {
                         Err(format!("no image {}", spec.image))
                     } else {
@@ -481,6 +516,24 @@ impl Net {
                         Ok(())
                     };
                     self.at(self.now, Happening::Started(i, spec.name, result));
+                }
+                Effect::ImageSupply { image, bytes } => {
+                    // The fake host checks the bytes against the name, and refuses an image
+                    // that starts with `ext:` as one that imports what it does not admit.
+                    let result = if !self.supply[i] {
+                        Err("denied: no grant".to_owned())
+                    } else if bramble_apps::ImageRef::of(&bytes).as_str() != image {
+                        Err("invalid: digest mismatch".to_owned())
+                    } else if bytes.starts_with(b"ext:") {
+                        Err("denied: imports wasi:keyvalue/store, which is not admitted".to_owned())
+                    } else {
+                        self.images[i].insert(image.clone());
+                        Ok(())
+                    };
+                    self.at(self.now, Happening::Supplied(i, image, result));
+                }
+                Effect::ImageRelease(image) => {
+                    self.images[i].remove(&image);
                 }
                 Effect::ReplicaStop { name, .. } => {
                     if let Some((at, _)) = self.fabric[i].remove(&name) {
@@ -637,6 +690,7 @@ impl Net {
             | Happening::Written(i, _)
             | Happening::Upstream(i, ..)
             | Happening::Started(i, ..)
+            | Happening::Supplied(i, ..)
             | Happening::Polled(i, _) => *i,
         };
         let id = |j: usize| self.ids[j].expect("a box that started");
@@ -685,6 +739,9 @@ impl Net {
             Happening::Polled(_, listed) => self.hosts[i]
                 .as_mut()
                 .map(|h| h.replicas_polled(now, Ok(listed))),
+            Happening::Supplied(_, image, result) => self.hosts[i]
+                .as_mut()
+                .map(|h| h.image_supplied(now, &image, result)),
         };
         if let Some(fx) = fx {
             self.apply(i, fx);
@@ -950,7 +1007,8 @@ fn a_split_heals_into_one_digest_and_one_map() {
     // Boxes 0 to 2 form a mesh; box 3 is new.
     let mut net = Net::new(4);
     net.run_until(500);
-    net.command(0, "claim");
+    let enter = enter_owned(&net.id(0));
+    net.command(0, &enter);
     for i in 1..3 {
         let invite = net.invite(0);
         net.command(i, &format!("join {invite}"));
@@ -1000,7 +1058,7 @@ fn a_split_heals_into_one_digest_and_one_map() {
 #[test]
 fn a_non_member_speaks_only_gossip_and_bad_frames_end_the_link() {
     let mut net = form(2);
-    let stranger = bramble_membership::SecretKey::from_bytes(&[9; 32]).node_id();
+    let stranger = bramble_keys::SecretKey::from_bytes(&[9; 32]).node_id();
     let member = net.hosts[1].as_ref().unwrap().node_id();
     let now = net.now();
     let host = net.host(0);
@@ -1068,15 +1126,22 @@ fn commands_go_to_the_consumer_of_their_first_word() {
     net.command(0, "put %61 b");
     assert!(net.last(0, "command-error").unwrap()["reason"].contains("canonical"));
     net.command(0, "claim");
-    // The claim's reply, then the facts the new member wrote.
+    // `claim` is gone (decision 0081): a mesh is entered by the owner's admission.
+    let error = net.last(0, "command-error").unwrap()["reason"].clone();
+    assert!(error.starts_with("claim: not a command"), "{error}");
+    assert!(error.contains("enter"), "{error}");
+    let enter = enter_owned(&net.id(0));
+    net.command(0, &enter);
+    // The enter's reply, then the facts the new member wrote.
     let replies = net.all(0, "reply");
-    let [.., claim, facts] = &replies[..] else {
+    let [.., entered, facts] = &replies[..] else {
         panic!("{replies:?}")
     };
-    assert!(claim.contains_key("mesh"));
+    assert_eq!(entered["command"], "enter");
+    assert!(entered.contains_key("mesh"));
     assert_eq!(facts["command"], "facts");
     let text = net.invite(0);
-    assert!(text.starts_with(crate::invite_text::PREFIX));
+    assert!(text.starts_with("BRAMBLE-INVITE:"));
     // Now a member: its facts are written, and so is what the owner puts.
     let id = net.id(0);
     let facts = net.ask(0, &format!("get @{id}/facts"));
@@ -1103,12 +1168,18 @@ fn commands_go_to_the_consumer_of_their_first_word() {
     assert_eq!(stats[3]["channel"], "store");
     assert_eq!(stats[4]["channel"], "net");
     assert_eq!(stats[5]["channel"], "apps");
-    // The store holds gossip's blob and the map's entries, under their prefixes.
+    // The store holds the mesh's records (the seed and the box's grant), gossip's blob and the
+    // map's entries (decision 0081, section 3).
     let host = net.hosts[0].as_mut().unwrap();
     let keys: Vec<&[u8]> = host.store.0.keys().map(Vec::as_slice).collect();
-    assert_eq!(keys.len(), 7, "{keys:?}");
-    assert_eq!(keys[0], b"gossip/stored");
-    assert!(keys[1..].iter().all(|k| k.starts_with(b"state/")));
+    assert_eq!(keys.len(), 9, "{keys:?}");
+    assert!(
+        keys[..2]
+            .iter()
+            .all(|k| k.starts_with(b"access/r/") && k.len() == 41)
+    );
+    assert_eq!(keys[2], b"gossip/held");
+    assert!(keys[3..].iter().all(|k| k.starts_with(b"state/")));
 }
 
 #[test]
@@ -1302,7 +1373,7 @@ fn a_box_that_is_no_member_refuses_object_commands() {
     net.command(0, "object-put a b");
     assert_eq!(net.last(0, "reply").unwrap()["refused"], "not a member");
     net.command(0, "object-make a 2000000 1");
-    assert!(net.last(0, "command-error").unwrap()["reason"].contains("at most"));
+    assert_eq!(net.last(0, "reply").unwrap()["refused"], "not a member");
     net.command(0, "objects");
     assert_eq!(net.last(0, "reply").unwrap()["held"], "0");
 }
@@ -1459,28 +1530,62 @@ fn bare(method: &str, path: &str) -> Vec<u8> {
 /// The owner key of these tests' meshes.
 const OWNER: [u8; 32] = [0x0e; 32];
 
-/// `enter` with an admission [`OWNER`]'s key signed for the box `node` (hex): the box is the
-/// first member of a mesh rooted at that key (decision 0059).
+/// `enter` with an admission [`OWNER`]'s key signed for the box `node` (hex): the box is a
+/// member of the mesh of that key's seed (decision 0081).
 fn enter_owned(node: &str) -> String {
-    let owner = bramble_membership::OwnerSecret::from_bytes(&OWNER);
-    let bytes: Vec<u8> = (0..32)
+    format!(
+        "enter {}",
+        admission(&bramble_keys::OwnerSecret::from_bytes(&OWNER), node)
+    )
+}
+
+/// The owner's secret as the core's signer, as the owner's tool holds it.
+struct OwnerSign<'a>(&'a bramble_keys::OwnerSecret);
+
+impl bramble_access::hook::Sign for OwnerSign<'_> {
+    fn public(&self) -> [u8; 32] {
+        *self.0.owner_key().as_bytes()
+    }
+    fn sign(&self, to_be_signed: &[u8]) -> [u8; 64] {
+        self.0.sign_record(to_be_signed)
+    }
+}
+
+/// The owner's seed of these tests' meshes: one mesh per owner secret.
+fn seed_of(owner: &bramble_keys::OwnerSecret) -> (bramble_access::hook::MeshId, Vec<u8>) {
+    bramble_access::hook::seed(&OwnerSign(owner), [0x6e; 32])
+}
+
+/// The text of the admission the owner's tool makes off the box for the node `node` (hex): the
+/// seed and the owner's membership grant naming it.
+fn admission(owner: &bramble_keys::OwnerSecret, node: &str) -> String {
+    let key: [u8; 32] = (0..32)
         .map(|k| u8::from_str_radix(&node[2 * k..2 * k + 2], 16).unwrap())
-        .collect();
-    let node = bramble_membership::NodeId::from_bytes(bytes.try_into().unwrap()).unwrap();
-    let grants = bramble_membership::GrantSet::admission(&owner, [0x6e; 32], node).unwrap();
-    format!("enter {}", crate::admission_text::encode(&grants))
+        .collect::<Vec<u8>>()
+        .try_into()
+        .unwrap();
+    let (mesh, seed) = seed_of(owner);
+    let parent = bramble_access::hook::record_id(mesh, &seed).unwrap();
+    let grant = bramble_access::hook::Issuer::owner(mesh, &OwnerSign(owner)).membership(
+        key,
+        None,
+        &[parent],
+    );
+    bramble_access::hook::Admission::new(vec![seed, grant])
+        .unwrap()
+        .text()
 }
 
 /// The owner's signature of a request to `n0`, as header lines, each ending in CRLF; signed
 /// within the window of the tests' wall clock, which stays at 0 ms.
 fn auth(method: &str, path: &str, body: &[u8]) -> String {
-    let owner = bramble_membership::OwnerSecret::from_bytes(&OWNER);
+    let owner = bramble_keys::OwnerSecret::from_bytes(&OWNER);
     // A second of its own for every signature, so that two equal requests are two signatures
     // (a box takes each once); all within the window of the box's clock at 0.
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let at = 1_000 * (1 + n % 800);
-    let s = bramble_access::sign_as_owner(&owner, method, path, "n0", body, at).unwrap();
+    let s = bramble_sigv4::sign_as_owner(&owner, method, path, "n0", body, at).unwrap();
     s.fields()
         .iter()
         .map(|(n, v)| format!("{n}: {v}\r\n"))
@@ -1514,9 +1619,9 @@ fn only_the_owner_writes_from_the_lan() {
     assert_eq!((reply.status, reply.body.len()), (200, 100));
 
     // Signed with a key the seed does not name.
-    let stranger = bramble_membership::OwnerSecret::from_bytes(&[0x0f; 32]);
+    let stranger = bramble_keys::OwnerSecret::from_bytes(&[0x0f; 32]);
     let s =
-        bramble_access::sign_as_owner(&stranger, "DELETE", "/board/n1", "n0", b"", 1_000).unwrap();
+        bramble_sigv4::sign_as_owner(&stranger, "DELETE", "/board/n1", "n0", b"", 1_000).unwrap();
     let fields: String = s
         .fields()
         .iter()
@@ -1530,9 +1635,9 @@ fn only_the_owner_writes_from_the_lan() {
     );
 
     // The owner's, but sixteen minutes from the box's clock.
-    let owner = bramble_membership::OwnerSecret::from_bytes(&OWNER);
+    let owner = bramble_keys::OwnerSecret::from_bytes(&OWNER);
     let late = 16 * 60 * 1_000;
-    let s = bramble_access::sign_as_owner(&owner, "DELETE", "/board/n1", "n0", b"", late).unwrap();
+    let s = bramble_sigv4::sign_as_owner(&owner, "DELETE", "/board/n1", "n0", b"", late).unwrap();
     let fields: String = s
         .fields()
         .iter()
@@ -1546,7 +1651,7 @@ fn only_the_owner_writes_from_the_lan() {
     );
 
     // Signed for another box's address.
-    let s = bramble_access::sign_as_owner(&owner, "DELETE", "/board/n1", "n9", b"", 1_000).unwrap();
+    let s = bramble_sigv4::sign_as_owner(&owner, "DELETE", "/board/n1", "n9", b"", 1_000).unwrap();
     let fields: String = s
         .fields()
         .iter()
@@ -1562,7 +1667,7 @@ fn only_the_owner_writes_from_the_lan() {
     // Signed for an address, and sent with it, to a box that does not have it: a request signed
     // for one box is not taken by another.
     let s =
-        bramble_access::sign_as_owner(&owner, "DELETE", "/board/n1", "10.9.9.9:8080", b"", 2_000)
+        bramble_sigv4::sign_as_owner(&owner, "DELETE", "/board/n1", "10.9.9.9:8080", b"", 2_000)
             .unwrap();
     let fields: String = s
         .fields()
@@ -1582,13 +1687,10 @@ fn only_the_owner_writes_from_the_lan() {
     assert_eq!(reply.status, 404);
 }
 
-/// A mesh claimed without an owner key takes no owner's signature: nothing writes through its
-/// interfaces from the LAN.
+/// A box in no mesh knows no owner key: nothing writes through its interfaces from the LAN.
 #[test]
-fn a_mesh_without_an_owner_takes_no_writes_from_the_lan() {
+fn a_box_in_no_mesh_takes_no_writes_from_the_lan() {
     let mut net = Net::new(1);
-    net.run_until(500);
-    net.command(0, "claim");
     net.run_until(5_000);
     let (_, reply) = net.request(0, &put_request("/board/n1", b"abc", ""), 100);
     assert_eq!(
@@ -1721,12 +1823,14 @@ fn unavailable_is_not_absent() {
 #[test]
 fn oversized_malformed_and_slow_requests_are_answered_and_closed() {
     let mut net = form(1);
+    // A body over a chunk that names no SHA-256 (decision 0072); the owner signs with one, so
+    // this put is unsigned: refused before its body either way.
     let head = "PUT /big/a HTTP/1.1\r\nHost: n0\r\nContent-Length: 1048577\r\n\
                 Expect: 100-continue\r\n\r\n";
     let (client, reply) = net.request(0, head.as_bytes(), 10);
     assert_eq!(
         (reply.status, reply.code()),
-        (400, "EntityTooLarge".to_owned())
+        (403, "AccessDenied".to_owned())
     );
     assert_eq!(reply.field("connection"), Some("close"));
     assert_eq!(net.responses(0, client, &[]).len(), 1, "no 100 Continue");
@@ -1923,7 +2027,7 @@ fn routes_and_the_layer_7_router_follow_the_map() {
     net.run_until(9_000);
     let bodies: Vec<String> = (0..6)
         .map(|_| {
-            let got = net.via_ingress(0, "web.example:80");
+            let got = net.via_ingress(0, "web.home.arpa:80");
             assert_eq!(got.status, 200);
             assert_eq!(
                 got.field("x-bramble-replica"),
@@ -1941,9 +2045,12 @@ fn routes_and_the_layer_7_router_follow_the_map() {
         .map(|_| String::from_utf8(net.via_ingress(1, "web").body).unwrap())
         .collect();
     assert_eq!(other.len(), 2);
-    // Unknown apps and hosts that name none.
+    // Unknown apps, hosts that name none, and a name a web site points here (DNS rebinding).
     assert_eq!(net.via_ingress(0, "nope").status, 404);
-    assert_eq!(net.via_ingress(0, "Not_A.Name").status, 400);
+    assert_eq!(net.via_ingress(0, "not_a_name").status, 400);
+    let rebound = net.via_ingress(0, "web.evil.example");
+    assert_eq!(rebound.status, 421);
+    assert_eq!(rebound.body, b"not a name this box serves\n");
     // web-1 stops answering: a request that meets it is tried on web-2, and web-1 is left out.
     net.replicas.get_mut(&at[0]).unwrap().1 = false;
     for _ in 0..4 {
@@ -2124,6 +2231,159 @@ fn the_owner_applies_over_http() {
     );
 }
 
+/// A made app's Deployment as an app writes it (decision 0077): the closed shape, image `granted`.
+fn made_deployment(name: &str, replicas: u16) -> Vec<u8> {
+    format!(
+        r#"{{"apiVersion": "apps/v1", "kind": "Deployment",
+  "metadata": {{"name": "{name}", "labels": {{"app": "{name}"}}}},
+  "spec": {{"replicas": {replicas}, "selector": {{"matchLabels": {{"app": "{name}"}}}},
+    "template": {{"metadata": {{"labels": {{"app": "{name}"}}}},
+      "spec": {{"containers": [{{"name": "{name}", "image": "granted",
+        "env": [{{"name": "app.bramble-app-script.listen", "value": "[::]:8080"}}],
+        "ports": [{{"containerPort": 8080}}]}}]}}}}}}}}"#
+    )
+    .into_bytes()
+}
+
+/// An app applies apps of its own under the box's grant (decision 0077): its replica's key, at
+/// its own box's store interface, applies one, is told its status with the mark, is refused a
+/// second over the count (`403`, the words in `bramble-refused`, the grant's line), is refused
+/// the owner's own app and its own Deployment, and deletes what it made. Without the grant, the
+/// same apply is refused as before.
+#[test]
+fn an_app_applies_an_app_of_its_own_within_its_grant() {
+    let grant = "app-grant 1 app=web prefix=web-made- count=1 replicas=2 image=pages:1";
+    let mut net = form_on(Net::build(3, None, vec![false; 3], true).granted(grant), 3);
+    net.run_until(8_000);
+    for (name, image) in [("web", "pages:1"), ("board", "board:1")] {
+        let reply = net.ask(0, &format!("app-apply {}", deployment(name, 2, image)));
+        assert_eq!(reply.get("applied").map(String::as_str), Some("yes"));
+    }
+    net.run_until(10_000);
+    let b = *running(&net, "web").iter().next().unwrap();
+    let own = host_in(&mut net, b, 0x1_0005);
+    let name = net.fabric[b]
+        .keys()
+        .find(|n| n.starts_with("web-"))
+        .unwrap()
+        .clone();
+    let (secret, _) = net.keys[&(b, name.clone())].clone();
+    let mut port = 41_000;
+    let mut ask = |net: &mut Net, method: &str, path: &str, body: &[u8]| {
+        let host = format!("{}:8080", addr(b).ip());
+        let s =
+            bramble_sigv4::sign_with_key(&name, &secret, method, path, &host, body, 1_000).unwrap();
+        let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n");
+        if method == "PUT" {
+            head.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        for (n, v) in s.fields() {
+            head.push_str(&format!("{n}: {v}\r\n"));
+        }
+        let request = [head.into_bytes(), b"\r\n".to_vec(), body.to_vec()].concat();
+        port += 1;
+        let now = net.now();
+        let (c, fx) = net
+            .host(b)
+            .client_accepted(now, SocketAddr::new(own.into(), port));
+        net.clients.entry((b, c)).or_default();
+        net.apply(b, fx);
+        net.send(b, c, &request);
+        net.run_until(net.now + 1_000);
+        net.answer(b, c)
+    };
+    // Applied: the map holds it with the mark and the grant's image, and it runs.
+    let reply = ask(
+        &mut net,
+        "PUT",
+        "/_apps/web-made-a",
+        &made_deployment("web-made-a", 2),
+    );
+    let body = String::from_utf8_lossy(&reply.body).into_owned();
+    assert_eq!(reply.status, 200, "{body}");
+    assert!(body.contains("applied=yes"), "{body}");
+    let line = net.last(b, "app-grant").expect("the grant's line");
+    assert_eq!(
+        (
+            line["applied"].as_str(),
+            line["name"].as_str(),
+            line["made"].as_str()
+        ),
+        ("yes", "web-made-a", "1/1")
+    );
+    net.run_until(net.now + 3_000);
+    assert_eq!(running(&net, "web-made-a").len(), 2, "{:?}", net.fabric);
+    let status = net.ask(0, "app-status web-made-a");
+    assert_eq!(
+        status.get("made-by").map(String::as_str),
+        Some("web"),
+        "{status:?}"
+    );
+    let reply = ask(&mut net, "GET", "/_apps/web-made-a", b"");
+    let body = String::from_utf8_lossy(&reply.body).into_owned();
+    assert!(
+        reply.status == 200 && body.contains("made-by=web"),
+        "{body}"
+    );
+    // Bounds: a second app (the count), the owner's app, its own Deployment, a name outside.
+    for (method, path, body, words) in [
+        (
+            "PUT",
+            "/_apps/web-made-b",
+            made_deployment("web-made-b", 1),
+            "web has made 1 apps, its grant's count",
+        ),
+        (
+            "DELETE",
+            "/_apps/board",
+            Vec::new(),
+            "board is not one web made",
+        ),
+        (
+            "GET",
+            "/_apps/board",
+            Vec::new(),
+            "board is not one web made",
+        ),
+        (
+            "PUT",
+            "/_apps/other",
+            made_deployment("other", 1),
+            "a made app's name starts with web-made-",
+        ),
+    ] {
+        let reply = ask(&mut net, method, path, &body);
+        assert_eq!(
+            (reply.status, reply.field("bramble-refused")),
+            (403, Some(words)),
+            "{method} {path}: {}",
+            String::from_utf8_lossy(&reply.body)
+        );
+        let line = net.last(b, "app-grant").unwrap();
+        assert_eq!(
+            line.get("refused").map(String::as_str),
+            Some("yes"),
+            "{line:?}"
+        );
+    }
+    let reply = ask(&mut net, "DELETE", "/_apps/web", b"");
+    assert_eq!(
+        reply.field("bramble-refused"),
+        Some("web is not one web made")
+    );
+    assert_eq!(running(&net, "board").len(), 2);
+    // Deleted by its maker: nothing of it runs.
+    let reply = ask(&mut net, "DELETE", "/_apps/web-made-a", b"");
+    assert_eq!(
+        reply.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&reply.body)
+    );
+    net.run_until(net.now + 3_000);
+    assert!(running(&net, "web-made-a").is_empty());
+}
+
 /// The boxes that run a replica of `app` in the fake fabric.
 fn running(net: &Net, app: &str) -> BTreeSet<usize> {
     (0..net.fabric.len())
@@ -2213,8 +2473,7 @@ fn an_applied_app_runs_on_its_boxes_is_routed_to_and_heals() {
     let (id, secret) = key(&net, b);
     let signed = |method: &str, path: &str, body: &[u8], (id, secret): &(String, String)| {
         let host = format!("{}:8080", addr(b).ip());
-        let s =
-            bramble_access::sign_with_key(id, secret, method, path, &host, body, 1_000).unwrap();
+        let s = bramble_sigv4::sign_with_key(id, secret, method, path, &host, body, 1_000).unwrap();
         let mut head = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\n");
         if method == "PUT" {
             head.push_str(&format!("Content-Length: {}\r\n", body.len()));
@@ -2353,6 +2612,181 @@ fn replicas_are_told_their_boxs_site() {
     assert_eq!(running(&net, "web").len(), 3, "every box runs one");
 }
 
+/// The record ids of a reply's field, written as `membership` writes them.
+fn record_ids(list: &str) -> Vec<bramble_access::hook::RecordId> {
+    list.split(',')
+        .filter(|s| !s.is_empty())
+        .map(|hex| {
+            let bytes: Vec<u8> = (0..32)
+                .map(|k| u8::from_str_radix(&hex[2 * k..2 * k + 2], 16).unwrap())
+                .collect();
+            bramble_access::hook::RecordId::from_bytes(bytes.try_into().unwrap())
+        })
+        .collect()
+}
+
+/// A record made on a box takes one path (decision 0081): inserted into its core, kept under
+/// `access/r/`, gossiped. Box 0, which answered every join, takes box 3 back; box 1, which
+/// admitted no one, is refused in the core's words; box 2 leaves for good; the owner's tool takes
+/// box 1 back off the box, typed as records. Every box left counts the same members and holds
+/// the same records, the boxes taken back are told so, and box 0 started again from its store
+/// holds them all.
+#[test]
+fn records_made_on_a_box_are_kept_and_gossiped() {
+    let mut net = form(4);
+    net.run_until(8_000);
+    assert_one_mesh(&net, &[0, 1, 2, 3]);
+    let records = |net: &Net, i: usize| net.last(i, "digest").unwrap()["records"].clone();
+    // The seed, the owner's grant of box 0, and box 0's grant of each other box.
+    assert_eq!(records(&net, 0), "5");
+    let ids: Vec<String> = (0..4).map(|i| net.id(i)).collect();
+    let member = |net: &Net, i: usize, of: usize| {
+        let id = &ids[of];
+        let added = net
+            .all(i, "member-added")
+            .iter()
+            .filter(|f| &f["node"] == id)
+            .count();
+        let removed = net
+            .all(i, "member-removed")
+            .iter()
+            .filter(|f| &f["node"] == id)
+            .count();
+        added > removed
+    };
+    let one = net.ask(0, &format!("membership {}", ids[3]));
+    assert_eq!(record_ids(&one["records"]).len(), 1, "{one:?}");
+
+    // Box 0's grant is the owner's, which only the owner takes back: box 1's taking back of it
+    // is refused by its core, in the core's line and word, and nothing is kept or sent.
+    let refused = net.ask(1, &format!("remove {}", ids[0]));
+    assert!(refused.contains_key("refused"), "{refused:?}");
+    assert!(
+        net.lines[1].iter().any(|(_, l)| l.starts_with("access ")),
+        "box 1 wrote no line of the core's"
+    );
+    net.run_until(10_000);
+    for i in 0..4 {
+        assert!(member(&net, i, 0), "box {i} no longer counts box 0");
+        assert_eq!(records(&net, i), "5", "box {i}");
+    }
+    // The member that answered box 3's join made its grant, and its taking back ends it on
+    // every box. Which box that was is the run's: each box is asked in turn, a refusal keeping
+    // nothing, until one ends it.
+    let (by, taken) = (0..3)
+        .map(|i| (i, net.ask(i, &format!("remove {}", ids[3]))))
+        .find(|(_, r)| r.get("member").map(String::as_str) == Some("no"))
+        .expect("a box ends box 3's grant");
+    assert!(taken.contains_key("record"), "{taken:?}");
+    net.run_until(12_000);
+    // Box 3 is told which record ended its key, and whose.
+    let told = net.last(3, "removed").expect("box 3 is told");
+    assert_eq!(
+        (told["record"].as_str(), told["by"].as_str()),
+        (taken["record"].as_str(), ids[by].as_str()),
+        "{told:?}"
+    );
+    for i in 0..3 {
+        assert!(!member(&net, i, 3), "box {i} still counts box 3");
+        assert_eq!(records(&net, i), "6", "box {i}");
+    }
+    // Started again from its store, box 3 says so again, and stays out.
+    let before = net.all(3, "removed").len();
+    net.stop(3);
+    net.start(3);
+    net.run_until(13_000);
+    let again = net.all(3, "removed");
+    assert_eq!(
+        again.len(),
+        before + 1,
+        "box 3 says it was removed at its start"
+    );
+    assert_eq!(again.last().unwrap()["record"], taken["record"]);
+    for i in 0..3 {
+        assert!(!member(&net, i, 3), "box {i} counts box 3 again");
+    }
+
+    // Box 2 leaves for good: a taking back of its own key.
+    let left = net.ask(2, "leave for-good");
+    assert_eq!(left["member"], "no", "{left:?}");
+    net.run_until(16_000);
+    let told = net.last(2, "removed").expect("box 2 is told");
+    assert_eq!(
+        (told["record"].as_str(), told["by"].as_str()),
+        (left["record"].as_str(), ids[2].as_str()),
+        "{told:?}"
+    );
+    for i in 0..2 {
+        assert!(!member(&net, i, 2), "box {i} still counts box 2");
+        assert_eq!(records(&net, i), "7", "box {i}");
+    }
+
+    // The owner's tool takes box 1 back off the box: it asks box 0 what binds box 1 and the
+    // heads, signs, and types the records.
+    let asked = net.ask(0, &format!("membership {}", ids[1]));
+    let owner = bramble_keys::OwnerSecret::from_bytes(&OWNER);
+    let (mesh, _) = seed_of(&owner);
+    let back = bramble_access::hook::Issuer::owner(mesh, &OwnerSign(&owner))
+        .taking_back(&record_ids(&asked["records"]), &record_ids(&asked["heads"]));
+    let text = bramble_access::hook::Records::new(mesh, vec![back.clone()])
+        .unwrap()
+        .text();
+    let typed = net.ask(0, &format!("records {text}"));
+    assert_eq!(
+        (typed["taken"].as_str(), typed["refused"].as_str()),
+        ("1", "0"),
+        "{typed:?}"
+    );
+    // The same again is held already: nothing new.
+    let again = net.ask(0, &format!("records {text}"));
+    assert_eq!(again["held"], "1", "{again:?}");
+    net.run_until(20_000);
+    let told = net.last(1, "removed").expect("box 1 is told");
+    assert_eq!(told["by"], "owner", "{told:?}");
+    assert_eq!(
+        record_ids(&told["record"]),
+        [bramble_access::hook::record_id(mesh, &back).unwrap()]
+    );
+    assert!(!member(&net, 0, 1));
+    assert_eq!(records(&net, 0), "8");
+    assert_eq!(records(&net, 1), "8");
+
+    // An admission to another owner's mesh: box 0 is a member of this one, so its machine refuses
+    // it, and the core made for that mesh goes with its records: nothing of them is kept.
+    let stranger = bramble_keys::OwnerSecret::from_bytes(&[0x0f; 32]);
+    let other = net.ask(0, &format!("enter {}", admission(&stranger, &ids[0])));
+    assert_eq!(
+        other.get("refused").map(String::as_str),
+        Some("a member of another mesh"),
+        "{other:?}"
+    );
+
+    // Box 0 again from its store: every record is on its disk, one key each, and its core holds
+    // them all once more.
+    let digest = net.last(0, "digest").unwrap()["value"].clone();
+    let host = net.hosts[0].as_ref().unwrap();
+    let kept = host
+        .store
+        .0
+        .keys()
+        .filter(|k| k.starts_with(b"access/r/"))
+        .count();
+    assert_eq!(kept, 8);
+    net.stop(0);
+    net.run_until(21_000);
+    net.start(0);
+    net.run_until(22_000);
+    assert_eq!(net.last(0, "booted").unwrap()["stored"], "yes");
+    assert_eq!(net.last(0, "digest").unwrap()["value"], digest);
+    assert_eq!(records(&net, 0), "8");
+    assert!(
+        !net.lines[0]
+            .iter()
+            .any(|(_, l)| l.starts_with("access restore")),
+        "box 0 restored every record"
+    );
+}
+
 /// Two boxes, each given its admission by the owner's tool from one owner secret (decision
 /// 0064): the tool asks each box its id (`id`), makes the admission off the box, and types it.
 /// Both are of the secret's mesh, and are one mesh. A box typed the secret itself refuses it,
@@ -2361,18 +2795,16 @@ fn replicas_are_told_their_boxs_site() {
 fn boxes_admitted_from_one_owner_secret_are_one_mesh_and_never_see_it() {
     let mut net = Net::new(2);
     net.run_until(500);
-    let secret = bramble_membership::OwnerSecret::from_bytes(&[0x42; 32]);
+    let secret = bramble_keys::OwnerSecret::from_bytes(&[0x42; 32]);
     let text = bramble_owner::encode(&secret);
-    let mesh = bramble_owner::mesh(&secret).to_string();
+    let mesh: String = (seed_of(&secret).0.as_bytes().iter())
+        .map(|b| format!("{b:02x}"))
+        .collect();
     for i in 0..2 {
         let id = net.ask(i, "id");
         assert_eq!(id["node"], net.id(i), "{id:?}");
         assert_eq!(id["mesh"], "none", "{id:?}");
-        let bytes: Vec<u8> = (0..32)
-            .map(|k| u8::from_str_radix(&id["node"][2 * k..2 * k + 2], 16).unwrap())
-            .collect();
-        let node = bramble_membership::NodeId::from_bytes(bytes.try_into().unwrap()).unwrap();
-        let admission = bramble_owner::admission_text(&secret, node).unwrap();
+        let admission = admission(&secret, &id["node"]);
         net.command(i, &format!("enter {admission}"));
         let replies = net.all(i, "reply");
         let entered = replies.iter().find(|r| r["command"] == "enter");
@@ -2409,4 +2841,679 @@ fn boxes_admitted_from_one_owner_secret_are_one_mesh_and_never_see_it() {
             }
         }
     }
+}
+
+// ---- Images by reference: read from the store, checked, handed to the fabric (decision 0070). ----
+
+/// A unit of these tests' image sizes.
+const P: usize = 64 << 10;
+/// A chunk of the store: an image larger than it is read in parts.
+const MIB: usize = 1 << 20;
+
+/// An image of `size` bytes that starts with `head`, deterministic.
+fn image_bytes(head: &[u8], size: usize) -> Vec<u8> {
+    let mut bytes = head.to_vec();
+    bytes.extend((0..size - head.len()).map(|n| (n * 7 % 251) as u8));
+    bytes
+}
+
+/// The path of `name`'s one object, `/_images/<hex>` (decision 0072).
+fn image_path(name: &bramble_apps::ImageRef) -> String {
+    format!("/{}", String::from_utf8(name.key()).unwrap())
+}
+
+/// The owner puts `bytes`, the image `name`, through box `i`'s store interface: one `PUT`.
+fn put_image(net: &mut Net, i: usize, name: &bramble_apps::ImageRef, bytes: &[u8]) {
+    let path = image_path(name);
+    let (_, reply) = net.request(i, &put_request(&path, bytes, ""), 5_000);
+    assert_eq!(reply.status, 200, "{path}: {reply:?}");
+}
+
+/// An app by reference: every box that runs it reads the image from the store once, checks it
+/// and hands it over; two boxes serve it; when the app goes, the fabric is told to let go.
+#[test]
+fn an_app_by_reference_runs_from_the_store() {
+    let mut net = form_on(Net::build(3, None, vec![false; 3], true), 3);
+    net.run_until(8_000);
+    // More than two chunks: read as its head and then its parts.
+    let bytes = image_bytes(b"\0asm", 5 * MIB / 2);
+    let name = bramble_apps::ImageRef::of(&bytes);
+    put_image(&mut net, 0, &name, &bytes);
+    net.run_until(net.now + 2_000);
+    let reply = net.ask(
+        0,
+        &format!("app-apply {}", deployment("web", 2, name.as_str())),
+    );
+    assert_eq!(
+        reply.get("applied").map(String::as_str),
+        Some("yes"),
+        "{reply:?}"
+    );
+    net.run_until(net.now + 5_000);
+    let on = running(&net, "web");
+    assert_eq!(on.len(), 2, "two boxes run it: {:?}", net.fabric);
+    for &i in &on {
+        let fetch = net.all(i, "image-fetch");
+        assert_eq!(fetch.len(), 1, "read once: {fetch:?}");
+        assert_eq!(fetch[0]["image"], name.as_str());
+        assert_eq!(fetch[0]["size"], bytes.len().to_string());
+        let supplied = net.last(i, "image-supplied").expect("supplied");
+        assert_eq!(supplied["size"], bytes.len().to_string());
+        assert!(net.images[i].contains(name.as_str()));
+        assert!(net.last(i, "replica-ready").is_some());
+    }
+    let spare = (0..3).find(|i| !on.contains(i)).unwrap();
+    assert!(
+        net.all(spare, "image-fetch").is_empty(),
+        "a box not asked reads nothing"
+    );
+    assert_eq!(net.via_ingress(spare, "web").status, 200);
+    // The app goes: its boxes stop its replicas and let go of the image.
+    net.command(0, "app-delete web");
+    net.run_until(net.now + 3_000);
+    assert!(running(&net, "web").is_empty());
+    for i in 0..3 {
+        assert!(
+            net.images[i].is_empty(),
+            "box {i} keeps {:?}",
+            net.images[i]
+        );
+    }
+}
+
+/// What a box says when the image is not there or not taken by the host: each the replica's
+/// failure, and after three the app cannot run. (One larger than the node can hold:
+/// `apphost`'s own test, and the images scenario under a memory limit.)
+#[test]
+fn an_image_that_is_absent_or_refused_fails_its_replicas() {
+    let mut net = form_on(Net::build(3, None, vec![false; 3], true), 3);
+    net.run_until(8_000);
+    let failures = |net: &Net, app: &str| -> Vec<String> {
+        (0..3)
+            .flat_map(|i| net.all(i, "replica-failed"))
+            .filter(|f| f["app"] == app)
+            .map(|f| f["reason"].clone())
+            .collect()
+    };
+    // Absent: nothing under its name.
+    let absent = bramble_apps::ImageRef::of(b"never put");
+    net.command(
+        0,
+        &format!("app-apply {}", deployment("absent", 1, absent.as_str())),
+    );
+    // Refused: the host does not admit what it imports.
+    let ext = image_bytes(b"ext:", 6 * P / 5);
+    let refused = bramble_apps::ImageRef::of(&ext);
+    put_image(&mut net, 1, &refused, &ext);
+    net.run_until(net.now + 2_000);
+    net.command(
+        0,
+        &format!("app-apply {}", deployment("refused", 1, refused.as_str())),
+    );
+    net.run_until(net.now + 15_000);
+    for (app, reason) in [("absent", "image-absent"), ("refused", "image-refused")] {
+        let reasons = failures(&net, app);
+        assert!(reasons.len() >= 3, "{app}: {reasons:?}");
+        assert!(reasons.iter().all(|r| r == reason), "{app}: {reasons:?}");
+        assert!(running(&net, app).is_empty(), "{app} runs");
+        let cannot = (0..3).any(|i| net.all(i, "app-cannot-run").iter().any(|l| l["app"] == app));
+        assert!(cannot, "{app}: no app-cannot-run");
+    }
+    let why = (0..3)
+        .flat_map(|i| net.all(i, "replica-failed"))
+        .find(|f| f["app"] == "refused")
+        .unwrap();
+    assert!(why["why"].contains("wasi:keyvalue/store"), "{why:?}");
+
+    for i in 0..3 {
+        assert!(
+            net.images[i].is_empty(),
+            "box {i} keeps {:?}",
+            net.images[i]
+        );
+    }
+}
+
+/// A box whose fabric may not supply states no runs images fact and is never asked to run an
+/// app by reference (it still runs apps by catalog name); with no member able, the app is
+/// placed nowhere and every box says so.
+#[test]
+fn an_app_by_reference_is_placed_only_where_images_run() {
+    let mut net = Net::build(3, None, vec![false; 3], true);
+    net.supply[2] = false;
+    net.stop(2);
+    net.start(2);
+    let mut net = form_on(net, 3);
+    net.run_until(8_000);
+    let bytes = image_bytes(b"\0asm", 2 * P);
+    let name = bramble_apps::ImageRef::of(&bytes);
+    put_image(&mut net, 2, &name, &bytes);
+    net.run_until(net.now + 2_000);
+    net.command(
+        0,
+        &format!("app-apply {}", deployment("web", 3, name.as_str())),
+    );
+    net.command(0, &format!("app-apply {}", deployment("cat", 3, "pages:1")));
+    net.run_until(net.now + 5_000);
+    assert_eq!(running(&net, "web"), BTreeSet::from([0, 1]));
+    assert_eq!(running(&net, "cat"), BTreeSet::from([0, 1, 2]));
+    assert!(net.all(2, "image-fetch").is_empty());
+    assert!(
+        (0..3).all(|i| net.all(i, "app-cannot-run").is_empty()),
+        "two of three can run it"
+    );
+    // A box that is down still states the fact: the app waits for it, and none says it cannot.
+    net.stop(0);
+    net.run_until(net.now + 40_000);
+    assert_eq!(running(&net, "web"), BTreeSet::from([1]));
+    assert!(net.all(2, "app-cannot-run").is_empty());
+
+    // A mesh in which no member may supply: nothing is placed, and every box says so, once.
+    let mut net = Net::build(2, None, vec![false; 2], true);
+    net.supply = vec![false; 2];
+    for i in 0..2 {
+        net.stop(i);
+        net.start(i);
+    }
+    let mut net = form_on(net, 2);
+    net.run_until(8_000);
+    put_image(&mut net, 0, &name, &bytes);
+    net.command(
+        0,
+        &format!("app-apply {}", deployment("web", 1, name.as_str())),
+    );
+    net.run_until(net.now + 10_000);
+    assert!(running(&net, "web").is_empty());
+    for i in 0..2 {
+        let said = net.all(i, "app-cannot-run");
+        assert_eq!(said.len(), 1, "said once: {said:?}");
+        assert_eq!(said[0]["reason"], "no-member-runs-images");
+        assert!(net.all(i, "image-fetch").is_empty());
+    }
+}
+
+/// Under `_images/` a node takes only an image under its name, however the put comes (decision
+/// 0072, part B): through the store interface whole and in parts, by the owner's `object-put` and
+/// by `object-put-start`; a key under `_images/` that is not an image's is refused too. Nothing is
+/// named after any of them, and the image put under its own name is taken.
+#[test]
+fn an_image_is_never_wrong_whichever_way_it_comes() {
+    let mut net = form(3);
+    net.run_until(8_000);
+    let bytes = image_bytes(b"\0asm", 3 * P / 2);
+    let large = image_bytes(b"\0asm", MIB + 5);
+    let other = bramble_apps::ImageRef::of(b"another image");
+    let path = image_path(&other);
+    let key = &path[1..];
+    for (what, request) in [
+        ("whole", put_request(&path, &bytes, "")),
+        ("in parts", put_request(&path, &large, "")),
+        (
+            "not an image's key",
+            put_request("/_images/abc", &bytes, ""),
+        ),
+    ] {
+        let (_, reply) = net.request(0, &request, 3_000);
+        assert_eq!(reply.status, 400, "{what}: {reply:?}");
+        assert_eq!(reply.code(), "XAmzContentSHA256Mismatch", "{what}");
+    }
+    // A console line is at most 64 KiB: a few bytes of the image.
+    let put = net.ask(
+        1,
+        &format!(
+            "object-put {key} {}",
+            crate::text::value_text(&bytes[..4096])
+        ),
+    );
+    assert!(put["refused"].starts_with("not the bytes"), "{put:?}");
+    let start = net.ask(
+        2,
+        &format!(
+            "object-put-start {key} {} {}",
+            bytes.len(),
+            ObjectHash::of(&bytes)
+        ),
+    );
+    assert!(start["refused"].starts_with("not the bytes"), "{start:?}");
+    let start = net.ask(2, &format!("object-put-start _images/x 3 {}", other.hex()));
+    assert!(
+        start["refused"].starts_with("not an image's key"),
+        "{start:?}"
+    );
+    net.run_until(net.now + 1_000);
+    for i in 0..3 {
+        let (_, reply) = net.request(i, &bare("HEAD", &path), 2_000);
+        assert_eq!(reply.status, 404, "box {i}");
+    }
+    // Under its own name, in pieces from the owner's console: taken.
+    let name = bramble_apps::ImageRef::of(&large);
+    let key = String::from_utf8(name.key()).unwrap();
+    net.command(
+        0,
+        &format!("object-put-start {key} {} {}", large.len(), name.hex()),
+    );
+    for piece in large.chunks(16 << 10) {
+        net.command(
+            0,
+            &format!("object-put-more {}", crate::text::value_text(piece)),
+        );
+    }
+    net.run_until(net.now + 100);
+    let stored = net.last(0, "stored").unwrap();
+    assert_eq!(stored["key"], key, "{stored:?}");
+    assert_eq!(stored["hash"], name.hex(), "{stored:?}");
+    net.run_until(net.now + 2_000);
+    let (_, reply) = net.request(1, &bare("GET", &image_path(&name)), 3_000);
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body, large);
+}
+
+/// The owner's put in pieces (decision 0072, part B): one at a time on a node; one that gets no
+/// bytes for 30 s is given up, leaving nothing named and nothing held, and the next start is
+/// taken and answered once its bytes all came.
+#[test]
+fn the_owners_put_in_pieces_is_given_up_after_30_s_of_silence() {
+    let mut net = form(3);
+    net.run_until(8_000);
+    let bytes = made(b"site/big", 1, 2 * MIB as u32 + 7);
+    let hash = ObjectHash::of(&bytes);
+    let held = |net: &mut Net| net.ask(0, "objects")["held"].clone();
+    let before = held(&mut net);
+    let start = format!("object-put-start site/big {} {hash}", bytes.len());
+    net.command(0, &start);
+    let piece = 16 << 10;
+    // More than a chunk, so that the box keeps a chunk before the silence.
+    for p in bytes[..MIB + piece].chunks(piece) {
+        net.command(
+            0,
+            &format!("object-put-more {}", crate::text::value_text(p)),
+        );
+    }
+    net.run_until(net.now + 100);
+    assert_ne!(held(&mut net), before, "a chunk kept before the silence");
+    let again = net.ask(0, &start);
+    assert_eq!(
+        again["refused"], "a put in pieces is under way",
+        "{again:?}"
+    );
+    net.run_until(net.now + crate::objects::OWNER_PUT_SILENCE + 1_000);
+    let given_up = net.last(0, "reply").unwrap();
+    assert_eq!(given_up["command"], "object-put", "{given_up:?}");
+    assert_eq!(given_up["refused"], "no bytes for 30 s: given up");
+    let late = net.ask(0, "object-put-more abc");
+    assert_eq!(late["refused"], "no put in pieces is under way", "{late:?}");
+    let (_, reply) = net.request(1, &bare("HEAD", "/site/big"), 2_000);
+    assert_eq!(reply.status, 404);
+    assert_eq!(held(&mut net), before, "its chunks dropped");
+    // The next start is taken.
+    net.command(0, &start);
+    for p in bytes.chunks(piece) {
+        net.command(
+            0,
+            &format!("object-put-more {}", crate::text::value_text(p)),
+        );
+    }
+    net.run_until(net.now + 100);
+    let stored = net.last(0, "stored").unwrap();
+    assert_eq!(stored["hash"], hash.to_string(), "{stored:?}");
+    assert_eq!(stored["size"], bytes.len().to_string());
+    net.run_until(net.now + 2_000);
+    let (_, reply) = net.request(2, &bare("GET", "/site/big"), 3_000);
+    assert_eq!(reply.status, 200);
+    assert_eq!(reply.body, bytes);
+}
+
+/// An object of more than a chunk over HTTP (decision 0072): its body is handed to the store as
+/// it arrives and its answer streamed a part at a time; every box reads it whole, its length
+/// and hash as stated; the owner's `object-get` counts its parts; a put whose body does not
+/// match its hash is refused at its end, and leaves nothing named.
+#[test]
+fn an_object_of_several_chunks_goes_through_http_in_pieces() {
+    let mut net = form(3);
+    net.run_until(8_000);
+    let bytes = made(b"film/a", 1, 3 * 1_048_576 + 5);
+    let hash = ObjectHash::of(&bytes);
+    let request = put_request("/film/a", &bytes, "x-bramble-wait: safe\r\n");
+    let (_, reply) = net.request(0, &request, 3_000);
+    assert_eq!(reply.status, 200, "{reply:?}");
+    assert_eq!(reply.field("x-bramble-ack"), Some("safe"));
+    assert_eq!(
+        net.last(0, "stored").unwrap()["size"],
+        bytes.len().to_string()
+    );
+    for i in 0..3 {
+        let (_, reply) = net.request(i, &bare("GET", "/film/a"), 3_000);
+        assert_eq!(reply.status, 200, "box {i}");
+        assert_eq!(
+            reply.field("content-length"),
+            Some(bytes.len().to_string().as_str())
+        );
+        assert!(reply.body == bytes, "box {i}: {} bytes", reply.body.len());
+    }
+    net.command(2, "object-get film/a");
+    let line = got(&net, 2, "film/a");
+    assert_eq!(line["hash"], hash.to_string());
+    assert_eq!(line["size"], bytes.len().to_string());
+    // The same length, other bytes: signed for what it sends, which is not what it names.
+    let mut wrong = put_request("/film/b", &bytes, "");
+    let at = wrong.len() - 1;
+    wrong[at] ^= 1;
+    let (_, reply) = net.request(1, &wrong, 3_000);
+    assert_eq!(
+        (reply.status, reply.code()),
+        (400, "XAmzContentSHA256Mismatch".to_owned())
+    );
+    let (_, reply) = net.request(0, &bare("GET", "/film/b"), 1_000);
+    assert_eq!(reply.status, 404);
+}
+
+/// `object-make` of more than a chunk streams the bytes it makes (decision 0072): stored and
+/// read back by another box with the hash `made` gives.
+#[test]
+fn object_make_of_several_chunks_is_stored_whole() {
+    let mut net = form(2);
+    net.run_until(8_000);
+    let size = 2 * 1_048_576 + 77;
+    net.command(0, &format!("object-make big {size} 3"));
+    net.run_until(11_000);
+    let hash = ObjectHash::of(&made(b"big", 3, size));
+    assert_eq!(net.last(0, "stored").unwrap()["hash"], hash.to_string());
+    net.command(1, "object-get big");
+    net.run_until(13_000);
+    let line = got(&net, 1, "big");
+    assert_eq!(line["hash"], hash.to_string());
+    assert_eq!(line["size"], size.to_string());
+}
+
+/// A grant set as the old release stored it (`docs/protocol.md`, "The old release's stored
+/// blob"): its seed, then admissions on the seed in ascending order of id. Version 2's crate went
+/// with slice 5; its signatures are zeros here, since the crossing's reader checks none.
+struct OldSet {
+    mesh: [u8; 32],
+    grants: Vec<Vec<u8>>,
+}
+
+impl OldSet {
+    /// A grant of `kind` (1 a claimed seed, 4 a rooted seed, 5 an owner's admission) and its id.
+    fn grant(
+        kind: u8,
+        mesh: Option<&[u8; 32]>,
+        issuer: &[u8; 32],
+        tail: &[u8],
+    ) -> ([u8; 32], Vec<u8>) {
+        use sha2::{Digest as _, Sha256};
+        let mut body = vec![1, kind];
+        if let Some(mesh) = mesh {
+            body.extend_from_slice(mesh);
+        }
+        body.extend_from_slice(issuer);
+        match mesh {
+            Some(seed) => {
+                body.extend_from_slice(&1u16.to_be_bytes());
+                body.extend_from_slice(seed);
+            }
+            None => body.extend_from_slice(&0u16.to_be_bytes()),
+        }
+        body.extend_from_slice(tail);
+        let id: [u8; 32] = Sha256::new()
+            .chain_update(b"bramble-membership grant id\0")
+            .chain_update(&body)
+            .finalize()
+            .into();
+        body.extend_from_slice(&[0; 64]);
+        (id, body)
+    }
+
+    /// A mesh the owner rooted with `nonce` and admitted `nodes` to.
+    fn rooted(
+        owner: &bramble_keys::OwnerKey,
+        nonce: [u8; 32],
+        nodes: &[bramble_keys::NodeId],
+    ) -> OldSet {
+        let (mesh, seed) = Self::grant(4, None, owner.as_bytes(), &nonce);
+        let mut adds: Vec<_> = nodes
+            .iter()
+            .map(|n| Self::grant(5, Some(&mesh), owner.as_bytes(), n.as_bytes()))
+            .collect();
+        adds.sort();
+        let mut grants = vec![seed];
+        grants.extend(adds.into_iter().map(|(_, g)| g));
+        OldSet { mesh, grants }
+    }
+
+    /// A mesh `node` claimed with `nonce`.
+    fn claimed(node: &bramble_keys::NodeId, nonce: [u8; 32]) -> OldSet {
+        let (mesh, seed) = Self::grant(1, None, node.as_bytes(), &nonce);
+        OldSet {
+            mesh,
+            grants: vec![seed],
+        }
+    }
+}
+
+/// A version 2 stored blob (`gossip/stored`, version 1 of its bytes): the node key, its
+/// incarnation, and the grant set.
+fn version_2_blob(key: &bramble_keys::SecretKey, incarnation: u64, set: &OldSet) -> Vec<u8> {
+    let mut grants = vec![1];
+    grants.extend_from_slice(&u32::try_from(set.grants.len()).unwrap().to_be_bytes());
+    for g in &set.grants {
+        grants.extend_from_slice(&u32::try_from(g.len()).unwrap().to_be_bytes());
+        grants.extend_from_slice(g);
+    }
+    let mut out = vec![1];
+    out.extend_from_slice(&key.to_bytes());
+    out.extend_from_slice(&incarnation.to_be_bytes());
+    out.push(1);
+    out.extend_from_slice(&u32::try_from(grants.len()).unwrap().to_be_bytes());
+    out.extend_from_slice(&grants);
+    out.push(0);
+    out
+}
+
+/// The crossing (decision 0081, section 4): four boxes whose state holds only version 2's
+/// membership of one rooted mesh start, keep their keys and await the owner's seed; the owner's
+/// records typed at one box (the seed and grants for three, the fourth left out) reach the others,
+/// which say `crossed`; the fourth says it was left out, and at its next start awaits and says
+/// so again once in step, and crosses when its owner enters it. Every prefix of a following box's
+/// writes is one it crosses from. The old blob stays as it was, and a crossed box says nothing
+/// of the crossing at its next start.
+#[test]
+fn boxes_of_version_2_cross_by_the_owners_records_at_one_box() {
+    use bramble_keys::{OwnerSecret, SecretKey};
+    let owner = OwnerSecret::from_bytes(&OWNER);
+    let keys: Vec<SecretKey> = (0..4u8)
+        .map(|i| SecretKey::from_bytes(&[0x40 + i; 32]))
+        .collect();
+    let nonce = bramble_owner::mesh_nonce(&owner.owner_key());
+    let nodes: Vec<_> = keys.iter().map(SecretKey::node_id).collect();
+    let set = OldSet::rooted(&owner.owner_key(), nonce, &nodes);
+    let old = hex(&set.mesh);
+    let new = hex(bramble_owner::mesh(&owner).as_bytes());
+    let blobs: Vec<Vec<u8>> = keys.iter().map(|k| version_2_blob(k, 5, &set)).collect();
+
+    let mut net = Net::new(4);
+    for (i, blob) in blobs.iter().enumerate() {
+        net.stop(i);
+        let mut store = Memory::default();
+        store.0.insert(b"gossip/stored".to_vec(), blob.clone());
+        net.stores[i] = store;
+        net.lines[i].clear();
+    }
+    for i in 0..4 {
+        net.start(i);
+    }
+    // A crossing box's first write is `gossip/held`, alone.
+    let journal = &net.hosts[1].as_ref().unwrap().journal;
+    let first = journal
+        .iter()
+        .position(|l| l.starts_with("write "))
+        .unwrap();
+    assert_eq!(journal[first], "write gossip/held", "{journal:#?}");
+    assert!(!journal[first + 1].starts_with("write "), "{journal:#?}");
+    net.run_until(3_000);
+    for (i, k) in keys.iter().enumerate() {
+        assert_eq!(net.id(i), k.node_id().to_string(), "box {i} keeps its key");
+        let waits = net.last(i, "crossing-awaiting").expect("awaiting");
+        assert_eq!(
+            (
+                waits["mesh"].as_str(),
+                waits["from"].as_str(),
+                waits["members"].as_str()
+            ),
+            (new.as_str(), old.as_str(), "4"),
+            "box {i}"
+        );
+        assert!(net.last(i, "crossed").is_none());
+    }
+    let asked = net.ask(0, "old-members");
+    assert_eq!(asked["owner"], hex(owner.owner_key().as_bytes()));
+    assert_eq!(
+        (asked["from"].as_str(), asked["mesh"].as_str()),
+        (old.as_str(), new.as_str())
+    );
+    let mut members: Vec<String> = keys.iter().map(|k| k.node_id().to_string()).collect();
+    members.sort();
+    assert_eq!(asked["members"], members.join(","));
+
+    // The owner's crossing, typed at box 0: the seed and grants for boxes 0 to 2.
+    let (mesh, seed) = bramble_owner::seed(&owner);
+    let parent = bramble_access::hook::record_id(mesh, &seed).unwrap();
+    let signer = OwnerSign(&owner);
+    let issuer = bramble_access::hook::Issuer::owner(mesh, &signer);
+    let mut records = vec![seed];
+    for k in &keys[..3] {
+        records.push(issuer.membership(*k.node_id().as_bytes(), None, &[parent]));
+    }
+    let text = bramble_access::hook::Records::new(mesh, records)
+        .unwrap()
+        .text();
+    net.command(0, &format!("records {text}"));
+    let reply = net
+        .all(0, "reply")
+        .into_iter()
+        .find(|r| r["command"] == "records")
+        .unwrap();
+    assert_eq!(
+        (reply["taken"].as_str(), reply["refused"].as_str()),
+        ("4", "0")
+    );
+    net.run_until(15_000);
+    for i in 0..3 {
+        let crossed = net
+            .last(i, "crossed")
+            .unwrap_or_else(|| panic!("box {i} crossed"));
+        assert_eq!(
+            (crossed["mesh"].as_str(), crossed["from"].as_str()),
+            (new.as_str(), old.as_str())
+        );
+        assert!(net.last(i, "crossing-left-out").is_none(), "box {i}");
+    }
+    let left = net
+        .last(3, "crossing-left-out")
+        .expect("box 3 was left out");
+    assert_eq!(left["mesh"], new);
+    assert!(net.last(3, "crossed").is_none());
+
+    // At the next start: a crossed box says nothing of it; the box left out says so again.
+    net.stop(1);
+    net.stop(3);
+    assert_eq!(
+        net.stores[1].0.get(b"gossip/stored".as_slice()),
+        Some(&blobs[1])
+    );
+    net.lines[1].clear();
+    net.lines[3].clear();
+    net.start(1);
+    net.start(3);
+    net.run_until(20_000);
+    assert!(net.last(1, "crossing-awaiting").is_none() && net.last(1, "crossed").is_none());
+    assert_eq!(net.id(1), keys[1].node_id().to_string());
+    // The box left out awaits at its start (what it holds may be a part), and says it was left
+    // out once it is in step with a member.
+    assert!(net.last(3, "crossing-awaiting").is_some());
+    assert!(net.last(3, "crossing-left-out").is_some());
+
+    // Entered by its owner, the box left out crosses.
+    let admission = bramble_owner::admission_text(&owner, *keys[3].node_id().as_bytes()).unwrap();
+    net.command(3, &format!("enter {admission}"));
+    net.run_until(25_000);
+    assert_eq!(net.last(3, "crossed").unwrap()["mesh"], new);
+    assert_one_mesh(&net, &[0, 1, 2, 3]);
+
+    // Every prefix of a following box's writes at its crossing is one it crosses from (the
+    // module docs of `gossip`): none (the old blob alone), `gossip/held` alone, and
+    // `gossip/held` with any one of the records it was given.
+    net.stop(2);
+    let full = net.stores[2].clone();
+    let gossip_only = |extra: Option<&Vec<u8>>| {
+        let mut store = full.clone();
+        store
+            .0
+            .retain(|k, _| k.starts_with(b"gossip/") || Some(k) == extra);
+        store
+    };
+    let mut prefixes = vec![("none", {
+        let mut store = Memory::default();
+        store.0.insert(b"gossip/stored".to_vec(), blobs[2].clone());
+        store
+    })];
+    prefixes.push(("held", gossip_only(None)));
+    for k in full.0.keys().filter(|k| k.starts_with(b"access/r/")) {
+        prefixes.push(("held and one record", gossip_only(Some(k))));
+    }
+    assert_eq!(prefixes.len(), 2 + 5, "the seed and four grants");
+    for (what, store) in prefixes {
+        net.stores[2] = store;
+        net.lines[2].clear();
+        net.start(2);
+        let until = net.now + 5_000;
+        net.run_until(until);
+        assert!(net.last(2, "crossing-awaiting").is_some(), "{what}");
+        assert_eq!(net.last(2, "crossed").expect(what)["mesh"], new, "{what}");
+        assert!(net.last(2, "crossing-left-out").is_none(), "{what}");
+        assert_eq!(net.id(2), keys[2].node_id().to_string(), "{what}");
+        net.stop(2);
+    }
+}
+
+/// A box of a claimed mesh does not cross by itself and says so; `old-members` refuses it, and
+/// a box of no mesh in version 2 says nothing and keeps its key.
+#[test]
+fn a_claimed_mesh_does_not_cross_by_itself() {
+    use bramble_keys::SecretKey;
+    let a = SecretKey::from_bytes(&[0x51; 32]);
+    let b = SecretKey::from_bytes(&[0x52; 32]);
+    let claimed = OldSet::claimed(&a.node_id(), [3; 32]);
+    let mut net = Net::new(2);
+    for i in 0..2 {
+        net.stop(i);
+        net.lines[i].clear();
+    }
+    let mut store = Memory::default();
+    store
+        .0
+        .insert(b"gossip/stored".to_vec(), version_2_blob(&a, 1, &claimed));
+    net.stores[0] = store;
+    let mut blob = version_2_blob(&b, 1, &claimed);
+    // No grant set: a box of no mesh.
+    blob.truncate(1 + 32 + 8);
+    blob.extend_from_slice(&[0, 0]);
+    let mut store = Memory::default();
+    store.0.insert(b"gossip/stored".to_vec(), blob);
+    net.stores[1] = store;
+    net.start(0);
+    net.start(1);
+    net.run_until(2_000);
+    let said = net.last(0, "crossing-claimed").expect("claimed");
+    assert_eq!(said["from"], hex(&claimed.mesh));
+    let reply = net.ask(0, "old-members");
+    assert_eq!(reply["refused"], "claimed");
+    assert_eq!(net.id(1), b.node_id().to_string());
+    assert!(net.all(1, "crossing-claimed").is_empty());
+    assert!(net.all(1, "crossing-awaiting").is_empty());
+    assert_eq!(net.ask(1, "old-members")["refused"], "no-old-membership");
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

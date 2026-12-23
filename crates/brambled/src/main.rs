@@ -2,21 +2,43 @@
 //! process, paced by the wall clock, the node's disks kept as files, its edge a tunnel of frames
 //! to other hosts over UDP (decisions 0051 and 0053).
 //!
+//! The host itself is the library `bramble-native-host` (decision 0086); this program is what is
+//! a program's: its arguments, its release's components, the per-user compile cache, stdin, the
+//! signals, the ctl server and the owner's tools, and the words that name its commands.
+//!
 //! ```text
 //! brambled --components <dir> --dir <box dir> --box <N> [--listen <ip:port>]
-//!          [--peer <ip:port>]... [--dial <10.0.0.M:7000>]... [--hello <port>|off] [--lan <ip>]
+//!          [--peer <ip:port>]... [--dial <203.0.113.M:7000>]... [--hello <port>|off] [--lan <ip>]
 //!          [--discovery mdns|off] [--image <image>=<value>]... [--ctl <ip:port>] [--daemon]
 //!          [--way-out any|loopback|none|<address>/<length>,...] [--relay <URL>]
+//!          [--allow '<out rule>']... [--grant '<app grant>']
 //!          [--roots <PEM file>] [--meet <relay URL> [--stun <host>:<port>]]
+//!          [--compile-cache <dir>|off] [--sign-in sha256:<hex> --sign-in-host <host>:<port>]
 //! brambled ctl <box dir>
 //! brambled ctl <box dir> enter <key file>
+//! brambled ctl <box dir> join [<code>|-] [--name <name>]
+//! brambled ctl <box dir> remove <node id> [<key file>]
+//! brambled ctl <box dir> leave --for-good
+//! brambled ctl <box dir> image <key file> <file> [--name sha256:<hex>] [--apply <deployment file>]
+//! brambled ctl <box dir> put <key file> <file> <bucket>/<key> [--type <content type>]
+//! brambled ctl <box dir> made <app> <key file> [--prefix <prefix>] [--remove]
+//! brambled ctl <box dir> secret <name> <file>|-|--remove
+//! brambled ctl <box dir> lease <name> new federation --issuer <url> [--subject <subject>]
+//! brambled ctl <box dir> lease <name> set <setting>=<value>...|show|--remove
+//! brambled ctl <box dir> sign-in <lease> [--workspace <id>] [--remove]
+//! brambled ctl jwks <box dir>...
 //! brambled key new <key file>
+//! brambled admit [--meet <relay URL>] <key file> <node id>
 //! brambled --version
 //! ```
 //!
 //! `--components` defaults to `components/` beside the executable for a release's binary,
 //! checked against the manifest the release was built with, and to `target/components` for a
-//! build tree's (`components`, decision 0066).
+//! build tree's (`components`, decision 0066). An app's own image is not a file of the box's: it
+//! reaches the box through the store, by its hash (decision 0070), and the node hands it to the
+//! fabric, which supplies it to wasmnet (`components.supply`, granted to the node alone, admitted
+//! as an ordinary device's imports are; wasmnet's bounds: 16 MiB a component, 8 at once).
+//! The box's sign-in device is supplied the same way (`--sign-in`, decision 0091: `sign_in`).
 //!
 //! The box is what `bramble-box` says a box is (decision 0057): its node at `10.0.0.<N>/24`
 //! with its store interface, its layer 7 router and its app space, its system and app
@@ -26,7 +48,7 @@
 //! multicast group (`--hello`, on by default, on the interface `--lan`: loopback only), and the
 //! node says itself there by mDNS and hears the other boxes (decision 0054). Its disks are
 //! directories in the box's directory (`files`). The owner's console is
-//! stdin and stdout, and any `ctl` client (`ctl`): a line in is a line for the node (`claim`,
+//! stdin and stdout, and any `ctl` client (`ctl`): a line in is a line for the node (`enter`,
 //! `invite`, `join <invite>`, ...), each line the node writes comes out as it is, and `host stats`
 //! and `host quit` speak to the host. The end of stdin stops the host, unless it runs with
 //! `--daemon`, which reads no stdin. The host prints `host ready ...` once the box is built.
@@ -54,6 +76,16 @@
 //! console makes a device that tries the way out from the meeting device's address, for checks
 //! (`bramble-way-out-probe`, not in a release).
 //!
+//! **A visitor** (decision 0068, `visit`): `host visit <line>` hands `<line>` to a device that
+//! asks a box's layer 7 router for an app's pages (`bramble-client`'s commands, as
+//! `get g1 10.0.0.1:80 / host=web body=head`), made at the first, its answers said as
+//! `host v<i> response ...`; it stands on the box's LAN at `10.0.0.<100 + N>` and
+//! `fd00:1a::100:<N>`. `host visit-frame <k>` through `ctl` hands it a frame of the `k` bytes
+//! that follow (decision 0072, part B); `host visit owner` is refused. Its component,
+//! `node-bramble-client.wasm`, is in a release's components, read and checked when the box
+//! starts, compiled at the first `host visit`. A stopgap: host code that goes when decision
+//! 0055's forward exists.
+//!
 //! **Meeting** (decision 0067, section 11.9), off by default. `--meet <relay URL>` is `--relay`
 //! with that URL and, unless `--way-out` is given, `--way-out any` (every public address and
 //! names; a relay on a private address needs `--way-out <address>/<length>`, one on this machine
@@ -68,56 +100,401 @@
 //! the uplink (section 11.10): what a box or a tab at another home reaches. The meeting device's
 //! own lines (`peers-gathered`, `peers-unlinked`, ...) come out as `host m<i> <line>`.
 //!
+//! **The compile cache** (decision 0069). What wasmtime compiles from a component is kept, by the
+//! SHA-256 of the bytes the box read and checked, in the user's own cache directory
+//! (`<the platform's per-user cache>/bramble/compile-cache`, never in the box's directory), so a
+//! box's next start, and a replica of an image compiled before, loads it instead of compiling
+//! it. `--compile-cache <dir>` names another directory, `--compile-cache off` keeps nothing. A
+//! directory the host cannot make or write, or on Unix one that is not the user's or that others
+//! may write, is not used: the host says `host compile-cache-unusable` with the reason and runs
+//! without one. `host ready` and `host stats` end with `compile-cache=<dir>|off compiled=<n>
+//! cached=<n>` (`compile`).
+//!
 //! What the host provides, item by item, is decision 0053's table.
 //!
 //! `brambled ctl <box dir> enter <key file>` is the owner's tool, not the host: it reads an owner
 //! secret text from the file, asks the box its node id, makes the box's admission off the box
 //! and types `enter` with it (decision 0064). The secret never reaches the box's process; the tool
 //! reads it on the box's machine. Once the box entered it writes the key's signaller root, never the
-//! secret, to `<dir>/meeting/signaller-root` (decision 0067, section 1).
+//! secret, to `<dir>/meeting/signaller-root` (decision 0067, section 1). The admission is the
+//! access core's (decision 0081): the mesh's seed and the owner's membership grant of the node.
+//!
+//! `brambled admit <key file> <node id>` makes the same admission for a box `ctl` cannot reach (a
+//! phone's app, decision 0086), the node id as its screen shows it, and prints `enter <admission>`
+//! alone on standard output, the node's short id and the mesh's mark on standard error, for the
+//! owner to compare with the box's screen. The line is no secret and admits that node alone
+//! (`ctl::admit`). With `--meet <relay URL>` a second line follows, `meet <signaller root>
+//! relay=<URL>`, for the box to meet its key's places there (decision 0089): the root is that
+//! line's secret, never the key.
+//!
+//! `brambled ctl <box dir> remove <node id> <key file>` is the owner's removal of a box (decision
+//! 0081, section 6): the tool asks the box what binds the node's key, signs the taking back with
+//! the key here, off the box, and types it; the box's core takes it or refuses it, in its words.
+//! Without a key file it is the box's own act, its node signing: taken only for a box it admitted
+//! (it took the join and signed the membership) or invited (the join presented its invite,
+//! whoever took it), or one admitted or invited by a box it admitted, and so on down (the owner's
+//! answer of 2026-12-15). `brambled ctl <box dir> leave --for-good` takes back the box's own key:
+//! it can never be a member again (`ctl::remove`, `ctl::leave_for_good`).
+//!
+//! `brambled ctl <box dir> image <key file> <file>` is the owner's tool that puts an app's image
+//! into the store by its hash (decision 0070), and with `--apply <file>` applies the Deployment in
+//! the file, `{image}` in it replaced by the image's reference. It signs its one `PUT` itself
+//! and pipes one line carrying that signature, then the file in frames, to the visitor, whose
+//! `bramble-client` does the rest (`ctl::image`). As with `enter`, the owner's key never reaches
+//! the box's process (decision 0072, part B); no size of ours bounds the file.
+//!
+//! `brambled ctl <box dir> put <key file> <file> <bucket>/<key>` is the owner's write of one
+//! file at one key, waiting for `safe` (decision 0073: what a script app's build and deploy write):
+//! the same pipe as `image`'s, with one `put` line in place of the `image` line (`ctl::put`).
+//!
+//! `--allow '<out rule>'` is one of the owner's out rules (decision 0074), its fields as
+//! `bramble-out-rules` writes them without `out-rule 1` before them; a start with one that does
+//! not decode is refused, naming the field. `brambled ctl <box dir> secret <name> <file>` (or `-`,
+//! piped in; or `--remove`) writes the secret a rule names to `<dir>/secrets/<name>`, the HTTP
+//! edge device's own disk: the tool writes the file itself, so the value never reaches the box's
+//! process over `ctl`, in an argument or in a line (`secrets.rs`).
+//!
+//! An out rule may name a lease in place of a secret (`lease=<name>`, decision 0078): a value made
+//! for the occasion that the edge device gets and renews itself. `brambled ctl <box dir> lease
+//! <name> new federation --issuer <url> [--subject <subject>]` draws the box's own federation key
+//! and writes it, with the issuer and the subject, to `<dir>/leases/<name>`, the edge device's
+//! other disk; `... set organization=<uuid> rule=<fdrl_...> [account=...] [workspace=...]
+//! [token-url=...]` sets the provider's ids once the owner has made them, `... show` prints the
+//! settings, the key id and the public key, and `... --remove` deletes it. `brambled ctl jwks
+//! <box dir>...` prints the `keys` array of those boxes' public keys, for the issuer the owner
+//! registers in the provider's Console (`leases.rs`). No private key is printed or sent.
+//!
+//! `--grant '<app grant>'` (decision 0077, a shortcut) lets one app apply apps of its own within
+//! bounds: `app=agent prefix=agent-made- count=3 replicas=2 image=sha256:<hex>`, the fields of
+//! `bramble-access`'s app grant. One a box; refused at the start, naming the field, when it does
+//! not decode, and naming the rule when its prefix covers an app an `--allow` rule names. Its
+//! node alone reads it; a restart without it takes it back, and what was made stays (`grant.rs`).
+//! `brambled ctl <box dir> made <app> <key file>` is the owner's one command over what was made
+//! (`ctl/made.rs`): it lists each name under the prefix (the box's grant's, which `host grant`
+//! says, or `--prefix`) with its state and bytes, and with `--remove` deletes them, every request
+//! signed by the tool as `ctl put` signs its one.
 
-mod components;
+mod cache;
 mod ctl;
-mod edge;
-mod fabric;
-mod files;
+mod grant;
 mod key;
-mod meet;
-mod pace;
-#[cfg(feature = "probe")]
-mod probe;
+mod leases;
+mod release;
+mod secrets;
+mod sign_in;
 mod signals;
-mod way_out;
 
-use std::collections::hash_map::RandomState;
-use std::hash::BuildHasher as _;
-use std::io::BufRead as _;
+use std::cell::OnceCell;
+use std::io::{BufRead as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::mpsc;
-use std::time::Instant;
 
-use crate::pace::Input;
+use bramble_native_host::{self as host, Console, Handle, Ready, edge, way_out};
+
+/// `ctl <dir> image <key file> <file>` and its options.
+/// `ctl <dir> join`'s arguments: `--name <name>` anywhere, the code's words (its text has a
+/// space: quoted or not), or `-` or nothing for standard input.
+fn join_args(
+    dir: &str,
+    a: Option<String>,
+    b: Option<String>,
+    rest: impl Iterator<Item = String>,
+) -> Result<(), String> {
+    let mut words = Vec::new();
+    let mut name = None;
+    let mut all = [a, b].into_iter().flatten().chain(rest);
+    while let Some(w) = all.next() {
+        if w == "--name" {
+            name = Some(all.next().ok_or("--name needs a name")?);
+        } else {
+            words.push(w);
+        }
+    }
+    let code = words.join(" ");
+    let code = (!code.is_empty()).then_some(code);
+    ctl::join(&PathBuf::from(dir), code.as_deref(), name.as_deref())
+}
+
+fn image_args(
+    dir: &str,
+    key: &str,
+    file: &str,
+    mut rest: impl Iterator<Item = String>,
+) -> Result<(), String> {
+    let (mut name, mut apply) = (None, None);
+    while let Some(flag) = rest.next() {
+        let value = rest.next().ok_or(format!("{flag}: a value"))?;
+        match flag.as_str() {
+            "--name" => name = Some(value),
+            "--apply" => apply = Some(PathBuf::from(value)),
+            _ => return Err(format!("{flag}: not an option of ctl image")),
+        }
+    }
+    let path = PathBuf::from;
+    ctl::image(
+        &path(dir),
+        &path(key),
+        &path(file),
+        name.as_deref(),
+        apply.as_deref(),
+    )
+}
+
+/// `ctl <dir> put <key file> <file> <bucket>/<key>` and its option.
+fn put_args(
+    dir: &str,
+    key: &str,
+    file: &str,
+    mut rest: impl Iterator<Item = String>,
+) -> Result<(), String> {
+    let at = rest
+        .next()
+        .ok_or("ctl put: <bucket>/<key> after the file")?;
+    let mut content_type = None;
+    while let Some(flag) = rest.next() {
+        let value = rest.next().ok_or(format!("{flag}: a value"))?;
+        match flag.as_str() {
+            "--type" => content_type = Some(value),
+            _ => return Err(format!("{flag}: not an option of ctl put")),
+        }
+    }
+    let path = PathBuf::from;
+    ctl::put(
+        &path(dir),
+        &path(key),
+        &path(file),
+        &at,
+        content_type.as_deref(),
+    )
+}
+
+/// `ctl <dir> made <app> <key file>` and its options.
+fn made_args(
+    dir: &str,
+    app: &str,
+    key: &str,
+    mut rest: impl Iterator<Item = String>,
+) -> Result<(), String> {
+    let (mut prefix, mut remove) = (None, false);
+    while let Some(flag) = rest.next() {
+        match flag.as_str() {
+            "--remove" => remove = true,
+            "--prefix" => prefix = Some(rest.next().ok_or("--prefix: a value")?),
+            _ => return Err(format!("{flag}: not an option of ctl made")),
+        }
+    }
+    ctl::made(
+        &PathBuf::from(dir),
+        app,
+        &PathBuf::from(key),
+        prefix.as_deref(),
+        remove,
+    )
+}
+
+/// What `brambled ctl` says when its arguments are none of its commands.
+const USAGE: &str = "usage: brambled ctl <box dir>, brambled ctl <box dir> enter <key file>, \
+     brambled ctl <box dir> remove <node id> [<key file>] (with the owner's key file, the owner \
+     removes any box; without, the box removes one it admitted or invited), \
+     brambled ctl <box dir> leave --for-good (the box's key is taken back for good), \
+     brambled ctl <box dir> cross <key file> \
+     [--leave-out <node id>]... (a mesh of membership version 2 crosses to the key's mesh), \
+     brambled ctl <box dir> image <key file> <file> [--name sha256:<hex>] \
+     [--apply <deployment file>], brambled ctl <box dir> put <key file> <file> \
+     <bucket>/<key> [--type <content type>], brambled ctl <box dir> made <app> <key file> \
+     [--prefix <prefix>] [--remove], brambled ctl <box dir> secret <name> \
+     <file>, - (piped in) or --remove, brambled ctl <box dir> lease <name> new \
+     federation --issuer <url> [--subject <subject>], set <setting>=<value>..., show \
+     or --remove, brambled ctl <box dir> sign-in <lease> [--workspace <id>] [--remove], \
+     or brambled ctl jwks <box dir>...";
+
+/// `ctl <dir> cross <key file> [--leave-out <node id>]...`'s arguments.
+fn cross_args(dir: &str, key: &str, mut rest: impl Iterator<Item = String>) -> Result<(), String> {
+    let mut leave_out = Vec::new();
+    while let Some(flag) = rest.next() {
+        match (flag.as_str(), rest.next()) {
+            ("--leave-out", Some(node)) => leave_out.push(node),
+            _ => return Err(USAGE.to_owned()),
+        }
+    }
+    ctl::cross(&PathBuf::from(dir), &PathBuf::from(key), &leave_out)
+}
+
+/// What a box of membership version 2 says while it waits for its owner's crossing, and after
+/// (decision 0081, section 4): the node's `crossing-…` and `crossed` lines as the owner's words,
+/// with what to type at this box.
+pub(crate) fn crossing_line(line: &str, dir: &std::path::Path) -> Option<String> {
+    let field = |key: &str| {
+        line.split(' ')
+            .find_map(|w| w.trim_end().strip_prefix(key)?.strip_prefix('='))
+            .map(|v| v.get(..8).unwrap_or(v).to_owned())
+            .unwrap_or_default()
+    };
+    let dir = dir.display();
+    let kind = line.split(' ').next()?.trim_end();
+    Some(match kind {
+        "crossing-awaiting" => format!(
+            "host crossing awaiting: this box was a member of mesh {} in membership version 2 \
+             ({} members) and waits for its owner to cross it to mesh {}; at this box or another \
+             of the mesh, type: brambled ctl <box dir> cross <owner key file> (here: brambled ctl \
+             {dir} cross <owner key file>); the other boxes follow",
+            field("from"),
+            field("members"),
+            field("mesh")
+        ),
+        "crossing-claimed" => format!(
+            "host crossing claimed: this box was a member of mesh {}, which a box claimed in \
+             membership version 2 and no owner key roots; it does not cross by itself: make an \
+             owner key once (brambled key new <key file>) and enter each box (brambled ctl {dir} \
+             enter <key file>)",
+            field("from")
+        ),
+        "crossing-left-out" => format!(
+            "host crossing left-out: mesh {} crossed to mesh {} without this box; if it is to be \
+             a member, its owner enters it: brambled ctl {dir} enter <owner key file>",
+            field("from"),
+            field("mesh")
+        ),
+        "crossed" => format!(
+            "host crossed: this box is a member of mesh {}, crossed from mesh {} of membership \
+             version 2; what it held it holds",
+            field("mesh"),
+            field("from")
+        ),
+        _ => return None,
+    })
+}
+
+/// What a new box says once it is ready (decision 0081): what its owner types to make it a
+/// member, as the release's first five minutes do.
+fn new_box_line(dir: &std::path::Path) -> String {
+    format!(
+        "host new-box: this box is in no mesh. Its owner enters it: brambled key new <key file> \
+         (once, for a new mesh), then brambled ctl {} enter <key file>; or a member's invite is \
+         typed to it: join <invite>",
+        dir.display()
+    )
+}
+
+/// What `brambled --help` prints: the commands, and who may remove a box.
+const HELP: &str = "\
+brambled --components <dir> --dir <box dir> --box <N> [--listen <ip:port>] [--peer <ip:port>]...
+         [--dial <203.0.113.M:7000>]... [--hello <port>|off] [--lan <ip>] [--discovery mdns|off]
+         [--image <image>=<value>]... [--ctl <ip:port>] [--daemon]
+         [--way-out any|loopback|none|<address>/<length>,...] [--relay <URL>]
+         [--allow '<out rule>']... [--grant '<app grant>'] [--roots <PEM file>]
+         [--meet <relay URL> [--stun <host>:<port>]] [--compile-cache <dir>|off]
+         [--sign-in sha256:<hex> --sign-in-host <host>:<port>]
+brambled key new <key file>
+brambled admit [--meet <relay URL>] <key file> <node id>
+                                              the line that enters a box out of ctl's reach (a phone):
+                                              `enter <admission>`, for that node alone; with
+                                              --meet, `meet <root> relay=<URL>` after it
+brambled ctl <box dir>                        the box's console
+brambled ctl <box dir> enter <key file>       enter the box into the mesh of the key
+brambled ctl <box dir> join [<code>|-] [--name <name>]
+                                              join a mesh by the code a tab of its owner
+                                              shows (from standard input for - or none)
+brambled ctl <box dir> remove <node id> <key file>
+                                              the owner removes a box of the mesh
+brambled ctl <box dir> remove <node id>       the box removes a box it admitted (it took
+                                              the join) or invited (the join was on its
+                                              invite), or one admitted or invited by a box
+                                              it admitted, and so on down
+brambled ctl <box dir> leave --for-good       the box's key is taken back: it can never be a
+                                              member again
+brambled ctl <box dir> cross <key file> [--leave-out <node id>]...
+                                              cross a mesh of membership version 2 to the
+                                              key's mesh: at one box, the others follow
+brambled ctl <box dir> image <key file> <file> [--name sha256:<hex>] [--apply <deployment file>]
+brambled ctl <box dir> put <key file> <file> <bucket>/<key> [--type <content type>]
+brambled ctl <box dir> made <app> <key file> [--prefix <prefix>] [--remove]
+brambled ctl <box dir> secret <name> <file>|-|--remove
+brambled ctl <box dir> lease <name> new federation --issuer <url> [--subject <subject>]
+brambled ctl <box dir> lease <name> set <setting>=<value>...|show|--remove
+brambled ctl <box dir> sign-in <lease> [--workspace <id>] [--remove]
+brambled ctl jwks <box dir>...
+brambled --version
+A removed box, and one that left for good, can never be a member again under its key: start it
+with a new directory and enter it, and it is a new node.";
 
 fn main() {
     let mut argv = std::env::args().skip(1);
     let result = match argv.next().as_deref() {
         Some("ctl") => match (argv.next(), argv.next(), argv.next(), argv.next()) {
+            (Some(jwks), a, b, c) if jwks == "jwks" => {
+                leases::jwks([a, b, c].into_iter().flatten().chain(argv))
+            }
             (Some(dir), None, None, None) => ctl::client(&PathBuf::from(dir)),
             (Some(dir), Some(enter), Some(file), None) if enter == "enter" => {
                 ctl::enter(&PathBuf::from(dir), &PathBuf::from(file))
             }
-            _ => Err(
-                "usage: brambled ctl <box dir>, or brambled ctl <box dir> enter <key file>"
-                    .to_owned(),
-            ),
+            (Some(dir), Some(join), code, name) if join == "join" => {
+                join_args(&dir, code, name, argv)
+            }
+            (Some(dir), Some(remove), Some(node), key) if remove == "remove" => {
+                match (key, argv.next()) {
+                    (key, None) => ctl::remove(
+                        &PathBuf::from(dir),
+                        &node,
+                        key.map(PathBuf::from).as_deref(),
+                    ),
+                    _ => Err(USAGE.to_owned()),
+                }
+            }
+            (Some(dir), Some(cross), Some(key), first) if cross == "cross" => {
+                cross_args(&dir, &key, first.into_iter().chain(argv))
+            }
+            (Some(dir), Some(leave), Some(flag), None)
+                if leave == "leave" && flag == "--for-good" =>
+            {
+                ctl::leave_for_good(&PathBuf::from(dir))
+            }
+            (Some(dir), Some(image), Some(key), Some(file)) if image == "image" => {
+                image_args(&dir, &key, &file, argv)
+            }
+            (Some(dir), Some(put), Some(key), Some(file)) if put == "put" => {
+                put_args(&dir, &key, &file, argv)
+            }
+            (Some(dir), Some(made), Some(app), Some(key)) if made == "made" => {
+                made_args(&dir, &app, &key, argv)
+            }
+            (Some(d), Some(s), Some(n), Some(f)) if s == "secret" => {
+                secrets::secret(&d, &n, &f, argv)
+            }
+            (Some(d), Some(l), Some(n), Some(verb)) if l == "lease" => {
+                leases::lease(&d, &n, &verb, argv)
+            }
+            (Some(d), Some(s), Some(lease), fourth) if s == "sign-in" => {
+                sign_in::ctl(&d, &lease, fourth.into_iter().chain(argv))
+            }
+            _ => Err(USAGE.to_owned()),
         },
+        Some("admit") => {
+            let rest: Vec<String> = argv.collect();
+            match rest
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .as_slice()
+            {
+                [key, node] => ctl::admit(&PathBuf::from(key), node, None),
+                ["--meet", relay, key, node] => ctl::admit(&PathBuf::from(key), node, Some(relay)),
+                _ => Err(
+                    "usage: brambled admit [--meet <relay URL>] <key file> <node id>".to_owned(),
+                ),
+            }
+        }
         Some("key") => match (argv.next().as_deref(), argv.next(), argv.next()) {
             (Some("new"), Some(file), None) => key::new(&PathBuf::from(file)),
             _ => Err("usage: brambled key new <key file>".to_owned()),
         },
+        Some("--help" | "-h") => {
+            println!("{HELP}");
+            Ok(())
+        }
         Some("--version") if argv.next().is_none() => {
-            println!("{}", components::version());
+            println!("{}", release::version());
             Ok(())
         }
         _ => run(),
@@ -151,12 +528,22 @@ struct Args {
     way_out: Option<way_out::Grant>,
     /// `--relay`: the out side's one rule.
     relay: Option<String>,
+    /// `--allow`: the owner's out rules, each written whole (decision 0074).
+    allow: Vec<String>,
+    /// `--grant`: the owner's app grant, written whole (decision 0077, a shortcut).
+    grant: Option<String>,
     /// `--roots`: a PEM file of certificate authorities for the box's HTTP client.
     roots: Option<PathBuf>,
     /// `--meet`: the box meets its key's other places at this relay.
     meet: Option<String>,
     /// `--stun`: the STUN server its peers ask besides the uplink.
     stun: Option<bramble_box::Stun>,
+    /// `--compile-cache`: where compiled components are kept (decision 0069).
+    compile_cache: cache::Choice,
+    /// `--sign-in`: the sign-in device's image by reference (decision 0091).
+    sign_in: Option<String>,
+    /// `--sign-in-host`: the host and port its one tunnel reaches, which `--sign-in` needs.
+    sign_in_host: Option<String>,
 }
 
 fn args() -> Result<Args, String> {
@@ -176,9 +563,14 @@ fn args() -> Result<Args, String> {
         images: Vec::new(),
         way_out: None,
         relay: None,
+        allow: Vec::new(),
+        grant: None,
         roots: None,
         meet: None,
         stun: None,
+        compile_cache: cache::Choice::Default,
+        sign_in: None,
+        sign_in_host: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -191,7 +583,18 @@ fn args() -> Result<Args, String> {
             "--peer" => args
                 .peers
                 .push(value()?.parse().map_err(|_| "--peer: ip:port")?),
-            "--dial" => args.dial.push(value()?),
+            "--dial" => {
+                let address = value()?;
+                // The boxes' LAN moved out of the ranges homes use (decision 0089).
+                if let Some(rest) = address.strip_prefix("10.0.0.") {
+                    let lan = lan_prefix();
+                    return Err(format!(
+                        "--dial {address}: the boxes' LAN is {lan}.0/24 since decision 0089; \
+                         --dial {lan}.{rest}"
+                    ));
+                }
+                args.dial.push(address);
+            }
             "--hello" => {
                 args.hello = match value()?.as_str() {
                     "off" => None,
@@ -210,9 +613,14 @@ fn args() -> Result<Args, String> {
             }
             "--way-out" => args.way_out = Some(way_out::grant(&value()?)?),
             "--relay" => args.relay = Some(value()?),
+            "--allow" => args.allow.push(secrets::allow(&value()?)?),
+            "--grant" => args.grant = Some(grant::parse(&value()?, args.grant.as_ref())?),
             "--roots" => args.roots = Some(PathBuf::from(value()?)),
             "--meet" => args.meet = Some(value()?),
             "--stun" => args.stun = Some(way_out::stun(&value()?)?),
+            "--compile-cache" => args.compile_cache = cache::Choice::parse(&value()?),
+            "--sign-in" => args.sign_in = Some(sign_in::image(&value()?)?),
+            "--sign-in-host" => args.sign_in_host = Some(sign_in::host(&value()?)?),
             "--discovery" => {
                 args.discovery = match value()?.as_str() {
                     "mdns" => true,
@@ -223,16 +631,8 @@ fn args() -> Result<Args, String> {
             other => return Err(format!("unknown argument {other}")),
         }
     }
-    // The box's address on the hosts' shared LAN: given by the owner until a component owns the
-    // address plan (decision 0053, question 4, assumed).
-    if !(1..=99).contains(&args.n) {
-        return Err("--box: 1 to 99".to_owned());
-    }
-    // The tunnel is not authenticated (decision 0053): loopback only until it is.
-    if !args.listen.ip().is_loopback() || args.peers.iter().any(|p| !p.ip().is_loopback()) {
-        return Err("--listen and --peer: the loopback address only".to_owned());
-    }
-    // Nor is the hello: any host that can send to the group becomes a peer (decision 0054).
+    // The hello is not authenticated: any host that can send to the group becomes a peer (decision
+    // 0054). Refused here, as before, with or without a hello; the edge refuses it with one.
     if !args.lan.is_loopback() {
         return Err("--lan: the loopback address only".to_owned());
     }
@@ -246,111 +646,189 @@ fn args() -> Result<Args, String> {
         if args.way_out.is_none() {
             args.way_out = Some(way_out::grant("any")?);
         }
-        // The STUN server is granted with the rest (an address: that address and port alone).
-        if let Some(g) = args.way_out.as_mut() {
-            g.stun = args.stun.clone();
-        }
     } else if args.stun.is_some() {
         return Err("--stun is for a box that meets: give --meet <relay URL> too".to_owned());
+    }
+    match (&args.sign_in, &args.sign_in_host) {
+        (None, Some(_)) => {
+            return Err(
+                "--sign-in-host is for a box with a sign-in device: give --sign-in too".to_owned(),
+            );
+        }
+        // No host is assumed: the device reaches the one its owner names (decision 0091).
+        (Some(_), None) => {
+            return Err(
+                "--sign-in needs --sign-in-host <host>:<port>, the one host the sign-in \
+                 device's tunnel reaches (its provider's)"
+                    .to_owned(),
+            );
+        }
+        _ => {}
+    }
+    // A grant never widens what a rule gives (decision 0077).
+    if let Some(g) = &args.grant {
+        grant::check(g, &args.allow)?;
     }
     Ok(args)
 }
 
-/// 64 bits from the operating system's randomness, through the standard library's hash keys:
-/// the network's root seed, for the streams the network derives for itself. The devices' random
-/// bytes do not come from it but from the operating system (`system_random`, decision 0053).
-fn os_seed() -> u64 {
-    RandomState::new().hash_one(std::process::id())
-}
-
 fn run() -> Result<(), String> {
     let args = args()?;
+    let roots = args.roots.as_deref().map(way_out::roots).transpose()?;
+    let settings = host::Settings {
+        dir: args.dir.ok_or("--dir: the box's directory is needed")?,
+        n: args.n,
+        dial: args.dial,
+        discovery: args.discovery,
+        images: args.images,
+        way_out: args.way_out,
+        relay: args.relay,
+        allow: args.allow,
+        grant: args.grant.map(|text| host::AppGrant {
+            line: grant::line(&text),
+            text,
+        }),
+        sign_in: args
+            .sign_in
+            .zip(args.sign_in_host)
+            .map(|(image, host)| sign_in::device(image, host, roots.as_deref())),
+        roots,
+        meet: args.meet.map(|relay| host::Meet {
+            relay,
+            stun: args.stun,
+        }),
+        // A new box draws its system address; one that ran keeps `::<N>` (decision 0089).
+        system: host::Draw::IfNew,
+    };
+    settings.check()?;
     // The components first: a release whose components are not its own refuses before anything
     // else is made (decision 0066).
-    let components = components::Components::open(args.components)?;
-    let dir = args.dir.ok_or("--dir: the box's directory is needed")?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("making {}: {e}", dir.display()))?;
-    let started = Instant::now();
-    let (inputs, receiver) = mpsc::channel();
+    let components = release::components(args.components)?;
+    let (inputs, handle) = host::Inputs::new();
     // A signal to stop is an orderly stop, as `host quit` is: the node says `leave` first
     // (decision 0063). Ctrl-C and Ctrl-Break on Windows; SIGINT, SIGTERM and SIGHUP on Unix,
     // caught before the host starts any thread (`signals`), and before the loop runs a stop ends
     // the process at once. A console closed on Windows is not held, and a kill that cannot be
     // caught is a box that vanished.
-    signals::watch(inputs.clone())?;
+    signals::watch(handle.clone())?;
 
     let hello = args.hello.map(|port| edge::Hello {
         port,
         interface: args.lan,
     });
-    let edge = edge::Edge::open(args.listen, args.peers.clone(), hello, inputs.clone())
-        .map_err(|e| format!("binding {}: {e}", args.listen))?;
-
-    let roots = args.roots.as_deref().map(way_out::roots).transpose()?;
-    // A box that meets: its ground, and the words a person reads before anything leaves.
-    let ground = match &args.meet {
-        Some(relay) => {
-            let ground = meet::ground(&dir)?;
-            for line in meet::said(relay, args.stun.as_ref()) {
-                println!("{line}");
-            }
-            if let Some(waiting) = meet::waiting(&dir) {
-                println!("{waiting}");
-            }
-            Some(ground)
-        }
-        None => None,
+    let edge = edge::Edge::open(args.listen, args.peers.clone(), hello, &handle)?;
+    let console = Program {
+        n: settings.n,
+        dir: settings.dir.clone(),
+        daemon: args.daemon,
+        handle,
+        listen: args.ctl,
+        edge: &edge,
+        peers: args.peers.len(),
+        hello: hello.map_or_else(
+            || "off".to_owned(),
+            |h| format!("{}:{}", h.interface, h.port),
+        ),
+        manifest: components.manifest(),
+        ctl: OnceCell::new(),
     };
-    let host = fabric::host(args.way_out.is_some())?;
-    let parts = fabric::load(&host, &components)?;
-    let loaded = started.elapsed();
-    let spec = fabric::Spec {
-        n: args.n,
-        dial: args.dial,
-        edges: edge.ports(),
-        dir: dir.clone(),
-        seed: os_seed(),
-        discovery: args.discovery,
-        images: args.images,
-        way_out: args.way_out,
-        relay: args.relay,
-        roots,
-        meet: ground,
-    };
-    let mut box_ = fabric::build(&host, &parts, &spec)?;
-
-    if !args.daemon {
-        let lines = inputs.clone();
-        std::thread::Builder::new()
-            .name("stdin".to_owned())
-            .spawn(move || {
-                for line in std::io::stdin().lock().lines() {
-                    let Ok(line) = line else { break };
-                    if lines.send(Input::Line(line)).is_err() {
-                        return;
-                    }
-                }
-                let _ = lines.send(Input::Closed);
-            })
-            .map_err(|e| format!("stdin thread: {e}"))?;
-    }
-    let ctl = ctl::Ctl::open(args.ctl, &dir, inputs.clone())?;
-    // From here a stop waits for the loop, which takes it first; before, it ended the process.
-    signals::running();
-
-    println!(
-        "host ready box={} listen={} peers={} hello={} ctl={} load-ms={} components={} manifest={}",
-        args.n,
-        edge.local(),
-        args.peers.len(),
-        args.hello
-            .map_or_else(|| "off".to_owned(), |p| format!("{}:{p}", args.lan)),
-        ctl.address(),
-        loaded.as_millis(),
-        box_.catalog.join(","),
-        components.manifest(),
+    let result = host::run(
+        &settings,
+        &host::Embedder {
+            components: &components,
+            machine: std::rc::Rc::new(args.compile_cache.compiler()),
+            engine: None,
+            edge: Some(&edge),
+            console: &console,
+        },
+        inputs,
     );
-    let result = pace::run(&mut box_, &edge, &ctl, &receiver, &inputs);
-    ctl.close();
+    if let Some(ctl) = console.ctl.get() {
+        ctl.close();
+    }
     result
+}
+
+/// The program's console: stdout, the owner's stdin unless `--daemon`, and the `ctl` clients
+/// once the box is ready.
+struct Program<'a> {
+    n: u8,
+    dir: PathBuf,
+    daemon: bool,
+    handle: Handle,
+    /// Where the ctl server listens (`--ctl`).
+    listen: SocketAddr,
+    edge: &'a edge::Edge,
+    peers: usize,
+    hello: String,
+    manifest: String,
+    ctl: OnceCell<ctl::Ctl>,
+}
+
+impl Program<'_> {
+    /// One line on stdout, and to every `ctl` client.
+    fn line(&self, line: &str) {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{line}");
+        let _ = out.flush();
+        if let Some(ctl) = self.ctl.get() {
+            ctl.say(line);
+        }
+    }
+}
+
+impl Console for Program<'_> {
+    fn say(&self, line: &str) {
+        self.line(line);
+        if let Some(words) = crossing_line(line, &self.dir) {
+            self.line(&words);
+        }
+    }
+
+    fn ready(&self, ready: &Ready) -> Result<(), String> {
+        if !self.daemon {
+            let lines = self.handle.clone();
+            std::thread::Builder::new()
+                .name("stdin".to_owned())
+                .spawn(move || {
+                    for line in std::io::stdin().lock().lines() {
+                        let Ok(line) = line else { break };
+                        if !lines.line(line) {
+                            return;
+                        }
+                    }
+                    let _ = lines.closed();
+                })
+                .map_err(|e| format!("stdin thread: {e}"))?;
+        }
+        let store = format!("[fd00:1a::{:x}]:{}", self.n, bramble_box::HTTP_PORT);
+        let ctl = ctl::Ctl::open(self.listen, &self.dir, &store, self.handle.clone())?;
+        let address = ctl.address();
+        let _ = self.ctl.set(ctl);
+        // From here a stop waits for the loop, which takes it first; before, it ended the process.
+        signals::running();
+
+        println!(
+            "host ready box={} listen={} peers={} hello={} ctl={} load-ms={} components={} manifest={} {}",
+            self.n,
+            self.edge.local(),
+            self.peers,
+            self.hello,
+            address,
+            ready.load.as_millis(),
+            ready.catalog.join(","),
+            self.manifest,
+            ready.machine,
+        );
+        if ready.new_box {
+            println!("{}", new_box_line(&self.dir));
+        }
+        Ok(())
+    }
+}
+
+/// The first three octets of the boxes' LAN (`bramble_box::Inner::NATIVE`), as text.
+fn lan_prefix() -> String {
+    let [a, b, c] = bramble_box::Inner::NATIVE.lan;
+    format!("{a}.{b}.{c}")
 }

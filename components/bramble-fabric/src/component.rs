@@ -10,8 +10,8 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use crate::tunnel::{self, Change, Phase};
 use crate::{
-    DEVICE_LABEL, FRONT_LABEL, FRONT_NAMED, Front, LABEL, Prefix, Replica, Router, Wiring,
-    front_named,
+    DEVICE_LABEL, FRONT_LABEL, FRONT_NAMED, Front, LABEL, PROBE_DIGEST, Prefix, Replica, Router,
+    Wiring, front_named,
 };
 
 mod bindings {
@@ -24,7 +24,7 @@ mod bindings {
 
 use bindings::exports::bramble::node::fabric;
 use bindings::wasi::config::store;
-use bindings::wasmnet::infra::{changes, devices, events, types};
+use bindings::wasmnet::infra::{changes, components, devices, events, types};
 
 struct Fabric;
 
@@ -152,6 +152,31 @@ impl fabric::Guest for Fabric {
         devices::apply(None, &device, &wiring.replica_labels(), &spec)
             .map(|_| ())
             .map_err(error)
+    }
+
+    fn may_supply() -> bool {
+        // The ask (`docs/wasmnet-needs.md`): a question for the caller's own grant. Until wasmnet
+        // has one, a release of a digest nobody holds: answered from a device granted `supply`
+        // (it held nothing, and nothing is journalled), denied from one that is not.
+        components::release(PROBE_DIGEST).is_ok()
+    }
+
+    fn supply_image(image: String, content: Vec<u8>) -> Result<(), String> {
+        components::supply(Some(&image), &content)
+            .map(|_| ())
+            .map_err(error)
+    }
+
+    fn release_image(image: String) -> Result<(), String> {
+        components::release(&image).map(|_| ()).map_err(error)
+    }
+
+    fn images() -> Result<Vec<String>, String> {
+        Ok(components::list()
+            .into_iter()
+            .filter(|c| c.held)
+            .map(|c| c.digest)
+            .collect())
     }
 
     fn stop_replica(name: String, grace_ms: u32) -> Result<(), String> {

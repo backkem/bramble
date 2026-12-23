@@ -123,7 +123,7 @@ pub(crate) fn decode_body(text: &str, prefix: &str, domain: &[u8]) -> Result<[u8
     result
 }
 
-fn check(domain: &[u8], version: u8, bytes: &[u8]) -> [u8; 4] {
+pub(crate) fn check(domain: &[u8], version: u8, bytes: &[u8]) -> [u8; 4] {
     let digest = Sha256::new()
         .chain_update(domain)
         .chain_update([version])

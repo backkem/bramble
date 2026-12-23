@@ -1,0 +1,22 @@
+[package]
+name = "bramble-provider-standin"
+version = "0.0.0"
+description = "A stand-in for the model provider's token endpoint and its check of a token, for checks: it verifies a box's assertion as the provider's documentation says and gives tokens, and stands in for the sign-in its own command-line tool makes."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The verifying half of the crates the box signs with: acceptable for a stand-in (decision 0078).
+# Its JSON is serde_json's, and its base64url its own, not the box's.
+p256.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+# The box's side, driven against it.
+bramble-federation.workspace = true
+bramble-out-rules.workspace = true
+
+[lints]
+workspace = true

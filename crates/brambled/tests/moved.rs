@@ -8,7 +8,7 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use common::{BOOT, Host, STEP, booted_id, copy_dir, field, free_port, fresh, health};
+use common::{BOOT, Host, STEP, booted_id, copy_dir, enter, field, free_port, fresh, health};
 
 /// Starts box `n`, listening on `ports[slot]`, with every other port as a peer host and the
 /// boxes `dial` as nodes to dial.
@@ -21,7 +21,7 @@ fn start(n: u8, dir: &Path, ports: &[u16], slot: usize, dial: &[u8]) -> Host {
         .collect();
     let dials: Vec<String> = dial
         .iter()
-        .flat_map(|m| ["--dial".to_owned(), format!("10.0.0.{m}:7000")])
+        .flat_map(|m| ["--dial".to_owned(), format!("203.0.113.{m}:7000")])
         .collect();
     let extra: Vec<&str> = dials.iter().map(String::as_str).collect();
     Host::start(n, dir, ports[slot], &peers, &extra)
@@ -49,8 +49,8 @@ fn a_box_moved_by_copying_its_directory_is_the_same_node() {
         b.expect(BOOT, "host ready", |l| l.starts_with("host ready"));
     }
     let id2 = booted_id(&mut b2);
-    b1.send("claim");
-    b1.expect(STEP, "claimed", |l| l.starts_with("reply command=claim"));
+    let id1 = booted_id(&mut b1);
+    enter(&mut b1, &id1);
     for b in [&mut b2, &mut b3] {
         let from = b1.mark();
         b1.send("invite");
