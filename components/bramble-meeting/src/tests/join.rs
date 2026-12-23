@@ -375,3 +375,127 @@ fn the_rooms_secret_is_in_no_line_and_no_request_but_the_code() {
         }
     }
 }
+
+/// Runs until `p`'s room ended: its last words, and how long after `from`.
+fn until_ended(sim: &mut Sim, p: usize, from: u64) -> (String, u64) {
+    sim.run_until(from + 8 * 60_000, |s| has(s, p, "ended "));
+    (last(sim, p), sim.now - from)
+}
+
+#[test]
+fn a_clock_the_relay_refuses_is_said_at_once_on_the_side_it_is_wrong() {
+    // Ten minutes, the 4 min 20 s of a real machine, and less than a minute, either way.
+    for (ahead_s, how) in [
+        (-600i64, "10 minutes behind"),
+        (600, "10 minutes ahead of"),
+        (-260, "4 minutes behind"),
+        (260, "4 minutes ahead of"),
+        (-45, "45 seconds behind"),
+        (20, "20 seconds ahead of"),
+    ] {
+        let words = format!(
+            "ended this device's clock is {how} the relay's, and the relay refuses its requests: \
+             set the clock right{}",
+            if ahead_s > 0 {
+                ", and if this is said again, start Bramble again"
+            } else {
+                ""
+            }
+        );
+        for keeper_wrong in [true, false] {
+            let mut sim = Sim::new(siggy_admission::Policy::default());
+            sim.ahead
+                .insert(usize::from(!keeper_wrong), ahead_s * 1_000);
+            let (k, code) = keeper(&mut sim, 60);
+            let p = phone(&mut sim, 61, &code, "Pixel 10a");
+            let (wrong, right) = if keeper_wrong { (k, p) } else { (p, k) };
+            let (said, after) = until_ended(&mut sim, wrong, T0);
+            // The relay's `Date` counts whole seconds, so a short difference may read one off.
+            if ahead_s.abs() >= 60 {
+                assert_eq!(said, words, "{ahead_s} {keeper_wrong}");
+            } else {
+                assert!(said.contains(" seconds "), "{said}");
+            }
+            assert!(after <= 5_000, "{ahead_s} {keeper_wrong}: {after} ms");
+            // The other side's clock is right: it hears nothing of a clock.
+            let (said, _) = until_ended(&mut sim, right, T0);
+            assert!(!said.contains("clock"), "{said}");
+        }
+    }
+}
+
+#[test]
+fn a_clock_a_little_off_joins_as_any() {
+    let mut sim = Sim::new(siggy_admission::Policy::default());
+    sim.ahead.insert(0, -20_000);
+    sim.ahead.insert(1, 8_000);
+    let (k, code) = keeper(&mut sim, 62);
+    let p = phone(&mut sim, 63, &code, "Pixel 10a");
+    let (asked, _, check) = until_asked(&mut sim, k, p);
+    assert_eq!(asked, check);
+}
+
+#[test]
+fn a_relay_out_of_reach_is_said_as_that_and_not_as_an_empty_room() {
+    // Either side with no way to the relay says so within half a minute.
+    for (offline, words) in [
+        (0, crate::join::KEEPER_NO_RELAY),
+        (1, crate::join::PHONE_NO_RELAY),
+    ] {
+        let mut sim = Sim::new(siggy_admission::Policy::default());
+        sim.offline.insert(offline);
+        let (_, code) = keeper(&mut sim, 64);
+        phone(&mut sim, 65, &code, "Pixel 10a");
+        let (said, after) = until_ended(&mut sim, offline, T0);
+        assert_eq!(said, format!("ended {words}"));
+        assert!(after <= 30_000, "{after}");
+    }
+    // A phone whose connection comes back in that time joins.
+    let mut sim = Sim::new(siggy_admission::Policy::default());
+    sim.offline.insert(1);
+    let (k, code) = keeper(&mut sim, 66);
+    let p = phone(&mut sim, 67, &code, "Pixel 10a");
+    sim.run_until(T0 + 8_000, |_| false);
+    sim.offline.clear();
+    let (asked, _, check) = until_asked(&mut sim, k, p);
+    assert_eq!(asked, check);
+}
+
+#[test]
+fn a_side_that_leaves_before_the_link_is_heard_at_once() {
+    // Answered, and no link yet: the page goes back, or the phone gives up. The other side is told
+    // through the relay, also by one that asks proof of work of each message.
+    for policy in [siggy_admission::Policy::default(), super::pow::pow(12)] {
+        for keeper_leaves in [true, false] {
+            let mut sim = Sim::new(policy.clone());
+            sim.unreachable = true;
+            let (k, code) = keeper(&mut sim, 68);
+            let p = phone(&mut sim, 69, &code, "Pixel 10a");
+            sim.run_until(T0 + 60_000, |s| {
+                has(s, k, "answered") && has(s, p, "answered")
+            });
+            let from = sim.now;
+            let (leaves, stays) = if keeper_leaves { (k, p) } else { (p, k) };
+            sim.deliver(leaves, Event::JoinEnd);
+            assert_eq!(
+                last(&sim, leaves),
+                "ended the room was closed: nothing was sent"
+            );
+            let (said, after) = until_ended(&mut sim, stays, from);
+            assert_eq!(
+                said,
+                if keeper_leaves {
+                    "ended the owner's side closed before it answered; ask for a new code"
+                } else {
+                    "ended the phone left before the answer: the room ended"
+                }
+            );
+            assert!(after <= 3_000, "{after} ms");
+            // The one that left sent its goodbye and is done.
+            sim.run_until(from + 10_000, |_| false);
+            if !keeper_leaves {
+                assert!(sim.places[p].as_ref().unwrap().deadline().is_none());
+            }
+        }
+    }
+}

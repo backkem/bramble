@@ -240,18 +240,22 @@ impl Kept {
         if mutated!(TakingBackIgnored) {
             return;
         }
-        // Its footing, judged with the takings back applied before it: where that says no and
-        // one of them is tied with it (its rank, unseen), judged again without those (both fall).
-        // A taking back set apart only adds what is effective, so a yes here is a yes there.
-        if h.deps.iter().any(|d| self.gone_for(set, *d, t))
-            && !(crate::resolve::any_tied(set, &self.res.applied, h) && {
+        // Its footing, judged with the takings back applied before it but those tied with it (its
+        // rank, unseen). This state counts the tied ones too, and neither its yes nor its no is the
+        // answer without them: one of them may have ended the footing, or be the only one that saw
+        // a record the footing stands on ("seen stays") where another ended what is under it. So
+        // with one tied it is judged again without them, unless nothing under it was ever taken.
+        let holds =
+            if !self.untouched(set, h) && crate::resolve::any_tied(set, &self.res.applied, h) {
                 let records: Vec<&Held> = set
                     .canonical()
                     .filter(|r| within.has(&r.record.id))
                     .collect();
                 crate::resolve::applies_apart(set, &records, &self.res.applied, h)
-            })
-        {
+            } else {
+                !h.deps.iter().any(|d| self.gone_for(set, *d, t))
+            };
+        if !holds {
             return;
         }
         self.res.applied.push(t);
@@ -436,6 +440,25 @@ impl Kept {
                 .is_some_and(|ts| ts.iter().any(saw)),
             None => false,
         }
+    }
+
+    /// Whether no applied taking back took anything `h` stands on, at any depth: then all of it
+    /// is effective, with these takings back or with fewer.
+    fn untouched(&self, set: &RecordSet, h: &Held) -> bool {
+        let mut under: Vec<RecordId> = h.deps.clone();
+        let mut seen: BTreeSet<RecordId> = BTreeSet::new();
+        while let Some(d) = under.pop() {
+            if !seen.insert(d) {
+                continue;
+            }
+            if self.taken.contains_key(&d) || self.res.ended_by.contains_key(&d) {
+                return false;
+            }
+            if let Some(dh) = set.get(&d) {
+                under.extend(dh.deps.iter().chain(&dh.about).copied());
+            }
+        }
+        true
     }
 
     /// Whether `d` is gone for `r`: not effective, and not taken by a taking back that saw `r`.

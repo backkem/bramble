@@ -77,6 +77,8 @@ pub(crate) struct Spec {
     pub(crate) seed: u64,
     /// The node says itself on its LAN and hears the others (decision 0054).
     pub(crate) discovery: bool,
+    /// The name the box gives itself, if it is given one (`--name`, decision 0093).
+    pub(crate) name: Option<String>,
     /// Images beyond the tree's (`bramble_box::images`), `(image, value)`: `--image`.
     pub(crate) images: Vec<(String, String)>,
     /// The box's way out and what the host grants it (`--way-out`).
@@ -96,6 +98,18 @@ pub(crate) struct Spec {
     /// The box's sign-in device (`--sign-in`, decision 0091): its node reads its image from the
     /// store and starts it, and the host serves it its disk `<dir>/sign-in/`.
     pub(crate) sign_in: Option<bramble_box::SignIn>,
+    /// The port of the loopback, not 0, that leads this machine's browser to the box's layer 7 router
+    /// (`--localhost`, decision 0092).
+    pub(crate) localhost: Option<u16>,
+}
+
+impl Spec {
+    /// What the box's router is granted of the host's sockets, if it is granted any: what
+    /// `--way-out` names; and for a port of the loopback alone, nothing out.
+    fn sockets(&self) -> Option<Grant> {
+        let grant = self.way_out.clone();
+        grant.or_else(|| self.localhost.map(|_| Grant::default()))
+    }
 }
 
 /// The switch and the node, compiled; the directory the rest is read from, and the compiler
@@ -137,6 +151,8 @@ pub(crate) struct Fabric<'h> {
     pub(crate) host: &'h Host,
     /// The node device's name: the console's lines go to it, its lines come from it.
     pub(crate) node: String,
+    /// The box's router's name.
+    pub(crate) router: String,
     /// The devices of the box's own ([`OwnDevices`]).
     pub(crate) own: OwnDevices,
     /// Each edge device's port, by peer.
@@ -261,6 +277,7 @@ fn wiring(spec: &Spec) -> Result<bramble_box::Wiring, String> {
                 grant: spec.grant.as_ref().map(|g| g.text.clone()),
             }),
             discovery: spec.discovery,
+            name: spec.name.clone(),
             peers: spec.dial.clone(),
             // The layer 7 way out (decision 0067): the out side with its rule, and on a box with a
             // way out the edge device, its client the real one; the layer 4 way out under it. The
@@ -281,10 +298,11 @@ fn wiring(spec: &Spec) -> Result<bramble_box::Wiring, String> {
                     sign_in: spec.sign_in.clone(),
                 },
             ),
-            uplink: spec.way_out.as_ref().map(|g| bramble_box::Uplink {
+            uplink: spec.sockets().map(|g| bramble_box::Uplink {
                 host_loopback: g.host_loopback(),
                 peers_at_loopback: g.peers_at_loopback(),
                 stun: g.stun.clone(),
+                browser: spec.localhost,
             }),
             // The place's two outsides (decision 0067): its node starts the meeting device and the
             // home router, on the switch's last port.
@@ -354,10 +372,10 @@ pub(crate) fn build<'h>(host: &'h Host, parts: &Parts, spec: &Spec) -> Result<Fa
     network.add_extension(Files::new(spec.dir.clone(), wiring.node.clone()));
     // The host's sockets, as `--way-out` grants them, to the router the node makes, and to no
     // other device (decision 0067, section 12.2a).
-    if let Some(grant) = &spec.way_out {
+    if let Some(grant) = spec.sockets() {
         network.add_extension(ToRouter {
             router: wiring.router.clone(),
-            sockets: grant.sockets(),
+            sockets: grant.sockets(spec.localhost),
         });
     }
     let notes = Notes::default();
@@ -479,7 +497,8 @@ pub(crate) fn build<'h>(host: &'h Host, parts: &Parts, spec: &Spec) -> Result<Fa
         host: spec.n,
         made: None,
     };
-    let mut devices = vec![wiring.router];
+    let router = wiring.router;
+    let mut devices = vec![router.clone()];
     devices.extend(wiring.edge);
     if let Some((meeting, home)) = wiring.meet {
         devices.extend([meeting, home]);
@@ -489,6 +508,7 @@ pub(crate) fn build<'h>(host: &'h Host, parts: &Parts, spec: &Spec) -> Result<Fa
         devices,
     };
     Ok(Fabric {
+        router,
         network,
         host,
         node: wiring.node,
@@ -498,7 +518,7 @@ pub(crate) fn build<'h>(host: &'h Host, parts: &Parts, spec: &Spec) -> Result<Fa
         notes,
         catalog,
         compiler: Rc::clone(&parts.compiler),
-        sockets: spec.way_out.is_some(),
+        sockets: spec.sockets().is_some(),
         #[cfg(feature = "probe")]
         probe,
         visitor,
@@ -690,6 +710,7 @@ mod tests {
             dir: PathBuf::new(),
             seed: 0,
             discovery: true,
+            name: None,
             images: Vec::new(),
             way_out,
             relay: Some("https://relay.example".to_owned()),
@@ -698,6 +719,7 @@ mod tests {
             roots: None,
             meet: meet.then(|| bramble_box::Ground::draw([7; 8])),
             sign_in: None,
+            localhost: None,
             system: None,
         };
         // The visitor, which the owner's `ctl image` needs, is read when the box starts.
@@ -742,6 +764,7 @@ mod tests {
                 dir: PathBuf::new(),
                 seed: 0,
                 discovery: true,
+                name: None,
                 images: Vec::new(),
                 way_out: Some(crate::way_out::grant(value).unwrap()),
                 relay: Some("https://relay.example".to_owned()),
@@ -750,6 +773,7 @@ mod tests {
                 roots: None,
                 meet: Some(bramble_box::Ground::draw([7; 8])),
                 sign_in: None,
+                localhost: None,
                 system: None,
             })
             .expect("box 1's wiring");

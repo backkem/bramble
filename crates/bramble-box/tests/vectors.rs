@@ -57,6 +57,7 @@ fn site_home_host_2() -> (Place, Parts) {
             home_router: true,
             front: Some("lan0:13".into()),
             site: Some("home".into()),
+            name: None,
             reach: Reach::Contact(
                 "0101010101010101010101010101010101010101010101010101010101010101\
                  @[fd62:7261:6d00::1]:7000 via 203.0.113.1:6081"
@@ -149,6 +150,8 @@ fn tab_box_0_meets() -> (Place, Parts) {
     place.router_port = Some(1);
     place.home_port = Some(6);
     parts.front = Some("lan0:12".into());
+    // What the page calls the first box of a tab (decision 0093, `web/src/name.ts`).
+    parts.name = Some("Chrome on Windows · shed".into());
     parts.reach = Reach::Lan;
     parts.out = Some(WayOut {
         edge: Some(("bramble-http-edge-page".into(), Vec::new())),

@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use bramble_box::Ground;
 
 /// The ground's file in the box's directory.
-const GROUND_FILE: &str = "ground";
+pub(crate) const GROUND_FILE: &str = "ground";
 
 /// The file of the signaller root: the key [`bramble_box::MEETING_ROOT_KEY`] on the meeting
 /// device's disk [`bramble_box::MEETING_DISK`], a directory of the box's directory.

@@ -1,8 +1,9 @@
 # brambled
 
 The native host of a [Bramble](https://github.com/backkem/bramble) box: one process per box, the
-composed node in it. This is a preview: boxes talk over the loopback address only, so every box
-is on this machine, and the links between them are not encrypted.
+composed node in it. This is a preview: by itself a box talks over the loopback address only, to
+the other boxes on this machine, and those links are not encrypted. With `--meet` it also links,
+through a relay, to the tabs and boxes of its key elsewhere.
 
 - `brambled` (`brambled.exe`): the program. `brambled --version` prints its release, its commit
   and the SHA-256 of `components/SHA256SUMS`.

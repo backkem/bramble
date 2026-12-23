@@ -10,7 +10,11 @@
 //!   router with one route per other box: that box's subnet via that box's router. A box is
 //!   routed to while it is a member, has a network record, is not `down` as gossip sees it, and
 //!   its subnet overlaps no other box's. The router is programmed through `bramble:node/fabric`
-//!   (`Request::Program`), at most once per [`PROGRAM_GAP`]: a table that changes faster waits.
+//!   (`Request::Program`), first when the node has said whether it is a member (gossip says so
+//!   within the boot), so a member's first router has its segment's address and stays; then at
+//!   most once per [`PROGRAM_GAP`]: a table that changes faster waits. A segment's address that
+//!   comes or goes (a box that joined, or left) waits for no gap: it makes another router, which
+//!   ends every connection through the old one, so the sooner the fewer.
 //! - **Which replica, at layer 7.** Every box publishes its app replicas as endpoints, under
 //!   owned keys `ep/<app>/<replica>`: the reconciler's under `ep/<app>/managed`, with their
 //!   template (`apps.rs`), and replicas placed by hand with `endpoint-put`. The layer 7 router
@@ -19,11 +23,13 @@
 //!   this box's site** if there is any, else of all (decision 0034). A box's site is the label
 //!   its facts state; boxes that state none are one site, so without labels every live
 //!   endpoint is taken in turn as before. An endpoint is live while
-//!   1. its owner is a member seen `up` (or is this node), and has a network record whose
-//!      subnet holds the endpoint's address and overlaps no other's;
+//!   1. its owner is a member seen `up` (or is this node), has a network record whose subnet
+//!      holds the endpoint's address and overlaps no other's, and this box's router was
+//!      programmed with the way to that subnet: until then a request to it has nowhere to go;
 //!   2. it was written in the incarnation gossip knows its owner to be in now (a record from an
 //!      earlier boot names a replica gone with that boot);
-//!   3. it has not failed here in the last [`EJECT_MS`];
+//!   3. it has not failed here in the last [`EJECT_MS`]. A request is still sent to one that has
+//!      while no other is live, as its first try: leaving it out would cost every answer;
 //!   4. if it names a template: the app is wanted (this box's map holds a valid Deployment of
 //!      it), and either it names the Deployment's template, or no endpoint of the app naming
 //!      that template is live by rules 1 to 3. So during a new version the old replicas take
@@ -57,6 +63,7 @@ use crate::consumer::{Consumer, Note, Request};
 use crate::front::{Fronts, View};
 use crate::lines::event_line;
 use crate::link::Channel;
+use crate::text::item_text;
 use crate::tunnels::{Remote, TunnelPage, TunnelState, Tunnels};
 
 /// The app network's prefix in the state store (it keeps nothing there).
@@ -115,6 +122,12 @@ enum Asked {
     Claim(Option<Vec<u8>>),
 }
 
+/// What an app of the map wants.
+struct Wanted {
+    template: TemplateId,
+    replicas: u16,
+}
+
 /// The app network as a consumer.
 pub(crate) struct Net {
     id: NodeId,
@@ -122,12 +135,15 @@ pub(crate) struct Net {
     transit: Option<(Ipv6Addr, u8)>,
     mesh: Option<MeshId>,
     member: bool,
+    /// Whether gossip has said who the members are, as it does within the boot: until then this
+    /// node cannot say what its router is.
+    told: bool,
     members: BTreeSet<NodeId>,
     health: BTreeMap<NodeId, Health>,
     /// Every member's incarnation as gossip knows it now, this node's own among them.
     incarnations: BTreeMap<NodeId, u64>,
-    /// The template of every app the map wants (a valid Deployment), by name.
-    desired: BTreeMap<Name, TemplateId>,
+    /// Every app the map wants (a valid Deployment), by name.
+    desired: BTreeMap<Name, Wanted>,
     /// Every box's network record, as the map holds it.
     nets: BTreeMap<NodeId, NetRecord>,
     endpoints: BTreeMap<EpKey, Endpoint>,
@@ -178,6 +194,7 @@ impl Net {
             transit,
             mesh: None,
             member: false,
+            told: false,
             members: BTreeSet::new(),
             health: BTreeMap::new(),
             incarnations: BTreeMap::new(),
@@ -265,6 +282,22 @@ impl Net {
         self.fronts
             .app_of_lan_name(label)
             .and_then(|a| Name::new(&a))
+    }
+
+    /// The app a name under `.localhost` leads to (decision 0092): the app whose LAN name it is,
+    /// as under `.local`; else the app of that name.
+    pub(crate) fn app_of_localhost(&self, label: &str) -> Option<Name> {
+        self.app_of_lan_name(label).or_else(|| Name::new(label))
+    }
+
+    /// The label a browser on the machine opens `app` by: its LAN name, or its own if another app
+    /// has that one; `None` if other apps have both, or it serves no HTTP.
+    fn localhost_label(&self, app: &Name) -> Option<String> {
+        let lan = self.fronts.lan_name(app.as_str())?;
+        [lan, app.as_str()]
+            .into_iter()
+            .find(|label| self.app_of_localhost(label).as_ref() == Some(app))
+            .map(str::to_owned)
     }
 
     /// What the router said happened to its tunnels, or why the fabric could not say.
@@ -378,21 +411,32 @@ impl Net {
 
     /// The next live HTTP replica of `app` in turn, leaving out those in `tried`: of those at
     /// this box's site if any is, else of all (decision 0034).
+    /// While none is live, a request sent to none yet takes its turn of those left out for a
+    /// failure here: another try costs less than an answer that there is no replica.
     pub(crate) fn pick(&mut self, now: Time, app: &Name, tried: &[(NodeId, Name)]) -> Option<Pick> {
         let now = now.as_millis();
-        let mut live: Vec<Pick> = self
+        let live: Vec<(bool, Pick)> = self
             .endpoints
             .iter()
             .filter(|((a, ..), e)| a == app && e.kind() == Kind::Http)
-            .filter(|(k, e)| self.usable(k, e, now))
+            .filter(|(k, e)| self.reason(k, e, now).is_none())
             .filter(|((_, owner, replica), _)| {
                 !tried.iter().any(|t| t.0 == *owner && t.1 == *replica)
             })
-            .map(|((_, owner, replica), e)| Pick {
-                owner: *owner,
-                replica: replica.clone(),
-                to: SocketAddr::new(e.address().into(), e.port()),
+            .map(|(k, e)| {
+                let pick = Pick {
+                    owner: k.1,
+                    replica: k.2.clone(),
+                    to: SocketAddr::new(e.address().into(), e.port()),
+                };
+                (self.is_ejected(k, e, now), pick)
             })
+            .collect();
+        let again = tried.is_empty() && live.iter().all(|(failed, _)| *failed);
+        let mut live: Vec<Pick> = live
+            .into_iter()
+            .filter(|(failed, _)| again || !failed)
+            .map(|(_, pick)| pick)
             .collect();
         if live.iter().any(|p| self.fronts.at_this_site(&p.owner)) {
             live.retain(|p| self.fronts.at_this_site(&p.owner));
@@ -408,7 +452,7 @@ impl Net {
     }
 
     /// The replica `replica` of `app` on `owner` failed a request here: it is left out of the
-    /// turn for [`EJECT_MS`].
+    /// turn for [`EJECT_MS`], while another is live.
     pub(crate) fn eject(
         &mut self,
         now: Time,
@@ -444,9 +488,9 @@ impl Net {
         let template = e.template()?;
         match self.desired.get(&key.0) {
             None => Some("not-wanted"),
-            Some(current)
-                if current.as_bytes() != &template && self.current_live(&key.0, current, now) =>
-            {
+            Some(Wanted {
+                template: current, ..
+            }) if current.as_bytes() != &template && self.current_live(&key.0, current, now) => {
                 Some("replaced")
             }
             Some(_) => None,
@@ -467,12 +511,23 @@ impl Net {
         match self.nets.get(owner) {
             None => return Some("no-network"),
             Some(n) if !n.subnet().contains(e.address()) => return Some("outside-its-subnet"),
+            Some(n) if *owner != self.id && !self.routed(&n.subnet()) => return Some("no-route"),
             Some(_) => {}
         }
         match self.incarnations.get(owner) {
             Some(i) if *i == e.incarnation() => None,
             _ => Some("other-incarnation"),
         }
+    }
+
+    /// Whether this box's router was programmed with a way to `subnet`, on the LAN or over a
+    /// tunnel. A box given no address between boxes programs none, and cannot say.
+    fn routed(&self, subnet: &Prefix) -> bool {
+        self.transit.is_none()
+            || self.programmed.as_ref().is_some_and(|(p, _)| {
+                p.routes.iter().any(|(to, _)| to == subnet)
+                    || p.tunnel_routes.iter().any(|(to, _)| to == subnet)
+            })
     }
 
     /// Whether an endpoint of `app` naming `template` is live by rules 1 to 3.
@@ -485,11 +540,11 @@ impl Net {
         })
     }
 
-    /// What the router should be now; `None` before this node can say. A box that keeps a
-    /// tunnel, or goes out through its router's uplink, has a router before it is a member,
-    /// without its segment's address and routes.
+    /// What the router should be now; `None` before this node can say. A box in no mesh that
+    /// keeps a tunnel, or goes out through its router's uplink, has a router without its segment's
+    /// address and routes.
     fn plan(&self) -> Option<(RouterPlan, Vec<NodeId>)> {
-        let transit = self.transit?;
+        let transit = self.transit.filter(|_| self.told)?;
         let Some(subnet) = self.subnet().filter(|_| self.member) else {
             return (self.tunnels.wants_router() || self.way_out).then(|| {
                 let plan = RouterPlan {
@@ -628,9 +683,14 @@ impl Net {
         if let Some((plan, owners)) = self.plan()
             && self.programmed.as_ref().map(|p| &p.0) != Some(&plan)
         {
-            let ready = self
-                .last_program
-                .is_none_or(|last| ms >= last.saturating_add(PROGRAM_GAP));
+            // Another segment is another router, whose gap would only let more connections begin
+            // through the old one, to end with it (decision 0015).
+            let another =
+                (self.programmed.as_ref()).is_some_and(|(p, _)| p.segment != plan.segment);
+            let ready = another
+                || self
+                    .last_program
+                    .is_none_or(|last| ms >= last.saturating_add(PROGRAM_GAP));
             if ready {
                 out.extend(self.program(ms, plan, owners));
             } else {
@@ -862,7 +922,11 @@ impl Net {
                     );
                     match parsed {
                         Some(d) if d.name() == name.as_str() => {
-                            self.desired.insert(name, d.template().id());
+                            let wanted = Wanted {
+                                template: d.template().id(),
+                                replicas: d.replicas(),
+                            };
+                            self.desired.insert(name, wanted);
                         }
                         _ => {
                             self.desired.remove(&name);
@@ -1140,6 +1204,65 @@ impl Net {
         fields.push(("live", live.to_string()));
         vec![Request::Print(event_line("reply", &fields))]
     }
+
+    /// `overview`: the apps the map wants and the boxes, as this box sees them (decision 0092),
+    /// for a host that shows them; `placed`, the boxes the reconciler places an app on. Nothing is
+    /// asked of another box.
+    pub(crate) fn overview(&self, now: Time, placed: &dyn Fn(&str) -> Vec<NodeId>) -> Request {
+        let ms = now.as_millis();
+        let some = |items: Vec<String>| match items.is_empty() {
+            true => "none".to_owned(),
+            false => items.join(","),
+        };
+        let (mut apps, mut boxes) = (Vec::new(), Vec::new());
+        if self.member {
+            for (app, wanted) in &self.desired {
+                let on: BTreeSet<&NodeId> = self
+                    .endpoints
+                    .iter()
+                    .filter(|((a, ..), e)| a == app && e.kind() == Kind::Http)
+                    .filter(|(k, e)| self.usable(k, e, ms))
+                    .map(|((_, owner, _), _)| owner)
+                    .collect();
+                let list = |nodes: Vec<String>| nodes.join("+");
+                let on = list(on.into_iter().map(NodeId::to_string).collect());
+                let placed = placed(app.as_str());
+                let placed = list(placed.iter().map(NodeId::to_string).collect());
+                let label = self.localhost_label(app);
+                apps.push(format!(
+                    "{app}/{}/{}/{on}/{placed}",
+                    label.as_deref().unwrap_or("-"),
+                    wanted.replicas,
+                ));
+            }
+            let others = self.members.iter().filter(|m| **m != self.id);
+            for node in std::iter::once(&self.id).chain(others) {
+                let state = match self.health.get(node) {
+                    _ if *node == self.id => "up",
+                    Some(Health::Up) => "up",
+                    Some(Health::Suspect) => "suspect",
+                    _ => "down",
+                };
+                let reserve = match self.fronts.in_reserve(node) {
+                    true => "/reserve",
+                    false => "",
+                };
+                let name = match self.fronts.name_of(node) {
+                    Some(name) => format!("/name={}", item_text(name.as_bytes())),
+                    None => String::new(),
+                };
+                boxes.push(format!("{node}/{state}{reserve}{name}"));
+            }
+        }
+        Request::Print(event_line(
+            "reply",
+            &[
+                ("command", "overview".to_owned()),
+                ("boxes", some(boxes)),
+                ("apps", some(apps)),
+            ],
+        ))
+    }
 }
 
 impl Consumer for Net {
@@ -1203,6 +1326,7 @@ impl Consumer for Net {
             }
             Note::Members(members) => {
                 self.members = members.iter().copied().collect();
+                self.told = true;
                 self.member = self.members.contains(&self.id);
                 self.refresh(now)
             }
@@ -1369,8 +1493,15 @@ mod tests {
             .collect()
     }
 
-    /// Box 1 of three, a member, knowing the mesh and every box up.
+    /// Box 1 of three, a member, knowing the mesh and every box up, its router programmed long ago.
     fn three() -> Net {
+        let mut net = three_now();
+        net.last_program = None;
+        net
+    }
+
+    /// The same, its router programmed at 0 ms.
+    fn three_now() -> Net {
         let mut net = Net::new(id(1), Some((transit(1), 64)));
         net.hear(t(0), &Note::Mesh(mesh()));
         net.hear(t(0), &Note::Members(vec![id(1), id(2), id(3)]));
@@ -1387,15 +1518,62 @@ mod tests {
     fn a_box_with_a_way_out_has_its_router_before_it_is_a_member() {
         // A box in no mesh has no router to program, unless it goes out through its uplink: a
         // box that joins by a code meets at its relay before it is a member (decision 0090).
-        let alone = Net::new(id(1), Some((transit(1), 64)));
-        assert_eq!(alone.plan(), None);
-        let out = Net::new(id(1), Some((transit(1), 64))).with_way_out(true);
-        let (plan, owners) = out.plan().expect("a router");
+        let no_mesh = Note::Members(Vec::new());
+        let mut alone = Net::new(id(1), Some((transit(1), 64)));
+        assert!(programs(&alone.hear(t(0), &no_mesh)).is_empty());
+        let mut out = Net::new(id(1), Some((transit(1), 64))).with_way_out(true);
+        // As soon as the node has said that it is in none, and not before.
+        assert_eq!(out.plan(), None);
+        let plan = programs(&out.hear(t(0), &no_mesh)).pop().expect("a router");
         assert_eq!(plan.transit, (transit(1), 64));
         assert_eq!(plan.segment, None);
-        assert!(plan.routes.is_empty() && plan.tunnel_routes.is_empty() && owners.is_empty());
+        assert!(plan.routes.is_empty() && plan.tunnel_routes.is_empty());
         // Without the link between boxes it cannot say.
-        assert_eq!(Net::new(id(1), None).with_way_out(true).plan(), None);
+        let mut unlinked = Net::new(id(1), None).with_way_out(true);
+        assert!(programs(&unlinked.hear(t(0), &no_mesh)).is_empty());
+    }
+
+    #[test]
+    fn a_member_with_a_way_out_has_one_router_from_its_start() {
+        let mut net = Net::new(id(1), Some((transit(1), 64))).with_way_out(true);
+        // Whatever comes before the members makes no router that the next instant replaces.
+        let mut all = net.hear(t(0), &Note::Entries(vec![net_entry(1), net_entry(2)]));
+        all.extend(net.hear(t(0), &Note::Mesh(mesh())));
+        assert!(programs(&all).is_empty());
+        all.extend(net.hear(t(0), &Note::Members(vec![id(1), id(2)])));
+        for n in [1, 2] {
+            all.extend(net.hear(t(0), &Note::Incarnation(id(n), 1)));
+        }
+        all.extend(net.hear(t(300), &Note::Health(id(2), Health::Up)));
+        all.extend(net.tick(t(PROGRAM_GAP)));
+        all.extend(net.tick(t(10 * PROGRAM_GAP)));
+        let segment = box_subnet(mesh().as_bytes(), &id(1)).host(1).unwrap();
+        let plans = programs(&all);
+        assert!(!plans.is_empty());
+        for plan in plans {
+            assert_eq!(plan.segment, Some((segment, 96)));
+        }
+    }
+
+    #[test]
+    fn a_box_that_joins_or_leaves_has_its_other_router_at_once() {
+        let mut net = Net::new(id(1), Some((transit(1), 64))).with_way_out(true);
+        assert_eq!(
+            programs(&net.hear(t(0), &Note::Members(Vec::new()))).len(),
+            1
+        );
+        // Entered 20 ms after its start: no gap to wait out, one program.
+        let mut out = net.hear(t(20), &Note::Mesh(mesh()));
+        assert!(programs(&out).is_empty(), "not a member yet");
+        out.extend(net.hear(t(20), &Note::Members(vec![id(1)])));
+        let plans = programs(&out);
+        assert_eq!(plans.len(), 1);
+        assert!(plans[0].segment.is_some());
+        assert!(programs(&net.tick(t(PROGRAM_GAP))).is_empty());
+        // Out of the mesh again: the segment goes as soon as it came.
+        let plans = programs(&net.hear(t(600), &Note::Members(Vec::new())));
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].segment, None);
     }
 
     #[test]
@@ -1522,6 +1700,43 @@ mod tests {
         assert!(!net.knows(&Name::new("nope").unwrap()));
     }
 
+    #[test]
+    fn a_replica_of_another_box_is_live_once_there_is_a_way_to_it() {
+        let mut net = three_now();
+        let web = Name::new("web").unwrap();
+        // The other box's records arrive within the gap of the last program: no way there yet.
+        let entries = vec![net_entry(2), ep_entry(2, "web", "web-1", 0x100)];
+        let out = net.hear(t(100), &Note::Entries(entries));
+        assert!(programs(&out).is_empty());
+        let said = lines(&out, "endpoint-live").concat();
+        assert!(said.contains("live=no") && said.contains("reason=no-route"));
+        assert_eq!(net.pick(t(100), &web, &[]), None);
+        // The router has the route: live in that instant, and said.
+        let out = net.tick(t(PROGRAM_GAP));
+        assert_eq!(programs(&out).len(), 1);
+        assert!(lines(&out, "endpoint-live").concat().contains("live=yes"));
+        assert_eq!(net.pick(t(PROGRAM_GAP), &web, &[]).unwrap().owner, id(2));
+    }
+
+    #[test]
+    fn the_only_replica_is_asked_again_though_it_failed() {
+        let mut net = three();
+        let (web, one) = (Name::new("web").unwrap(), Name::new("web-1").unwrap());
+        let entries = vec![net_entry(2), ep_entry(2, "web", "web-1", 0x100)];
+        net.hear(t(1_000), &Note::Entries(entries));
+        net.eject(t(1_010), &web, id(2), &one);
+        // Not within the request that it failed, but for the next.
+        assert_eq!(net.pick(t(1_010), &web, &[(id(2), one)]), None);
+        assert_eq!(net.pick(t(1_020), &web, &[]).unwrap().owner, id(2));
+        // Another takes every request while it is left out.
+        let entries = vec![net_entry(3), ep_entry(3, "web", "web-2", 0x100)];
+        net.hear(t(2_000), &Note::Entries(entries));
+        assert!((0..4).all(|_| net.pick(t(2_000), &web, &[]).unwrap().owner == id(3)));
+        // A request the other could not answer is not sent on to one that failed.
+        let tried = [(id(3), Name::new("web-2").unwrap())];
+        assert_eq!(net.pick(t(2_000), &web, &tried), None);
+    }
+
     /// Box `n`'s facts, stating `site` if any.
     fn facts_entry(n: u8, site: Option<&str>) -> Entry {
         let mut f = bramble_facts::Facts::new();
@@ -1555,6 +1770,8 @@ mod tests {
         for n in 2..=5u8 {
             entries.push(ep_entry(n, "web", &format!("web-{n}"), 0x100));
         }
+        // Its router was programmed long ago: the routes are there at once.
+        net.last_program = None;
         net.hear(t(10), &Note::Entries(entries));
         net
     }
@@ -1610,6 +1827,8 @@ mod tests {
         }
         entries.push(ep_entry(2, "web", "web-1", 0x100));
         entries.push(ep_entry(3, "web", "web-2", 0x100));
+        // Its router was programmed long ago: the routes are there at once.
+        net.last_program = None;
         net.hear(t(10), &Note::Entries(entries));
         let web = Name::new("web").unwrap();
         let picks: BTreeSet<NodeId> = (0..4)

@@ -19,6 +19,12 @@ fn safe_keys(net: &Net) -> usize {
         .count()
 }
 
+/// How many objects put through box `i` are not safe, and how many it owes a copy of.
+fn owing(net: &Net, i: usize) -> (usize, usize) {
+    let store = net.slots[i].store.as_ref().unwrap();
+    (store.unconfirmed(), store.owed())
+}
+
 #[test]
 fn a_put_is_stored_then_safe_and_settles_on_its_chosen_boxes() {
     let mut net = Net::new(5);
@@ -51,11 +57,14 @@ fn safe_waits_for_a_second_box() {
     net.settle();
     assert!(matches!(net.reply(request), Some(Reply::Stored(_))));
     assert_eq!(safe_keys(&net), 0);
+    assert_eq!(owing(&net, 0), (1, 0));
     // Once the other box is linked, it takes a copy and the object is safe.
     net.connect(0, 1);
     net.settle();
     assert_eq!(safe_keys(&net), 1);
     assert_eq!(net.placement().values().next().unwrap().len(), 2);
+    assert_eq!(owing(&net, 0), (0, 0));
+    assert_eq!(owing(&net, 1), (0, 0));
 }
 
 /// Bytes the boxes already hold safely, put again under another key through a box that is not
@@ -463,6 +472,9 @@ fn a_box_rebuilds_what_it_owes_from_its_disk_and_the_index() {
     net.crash(0);
     net.slots[0].disk.clear();
     net.boot(0);
+    let lost = before.values().filter(|on| on.contains(&0)).count();
+    assert!(lost > 0);
+    assert_eq!(owing(&net, 0), (0, lost), "it knows from the index alone");
     net.connect_all();
     net.settle();
     assert_eq!(net.placement(), before);

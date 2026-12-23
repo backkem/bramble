@@ -1,0 +1,16 @@
+[package]
+name = "bramble-name"
+version = "0.0.0"
+description = "The name a Bramble box gives itself for people to read: the one rule for its text, wherever it is typed, sent, kept or shown."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

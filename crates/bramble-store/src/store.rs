@@ -563,6 +563,27 @@ impl Store {
             .map(|(h, _)| h)
     }
 
+    /// How many objects put here since the start are not safe yet: their wanted copies
+    /// ([`Config::copies`]) were not confirmed by the boxes that hold them.
+    pub fn unconfirmed(&self) -> usize {
+        self.safe_wait.len()
+    }
+
+    /// How many objects this box should hold a copy of and does not hold whole: those it is
+    /// fetching, is about to fetch, or found at no linked peer.
+    pub fn owed(&self) -> usize {
+        let fetching = self.transfers.iter().filter(|(_, t)| t.keep);
+        let filling = self.fills.iter().filter(|(_, f)| f.fetch);
+        let owed: BTreeSet<&ObjectHash> = self
+            .want
+            .iter()
+            .chain(&self.stalled)
+            .chain(fetching.map(|(h, _)| h))
+            .chain(filling.map(|(h, _)| h))
+            .collect();
+        owed.len()
+    }
+
     /// Whether this box refuses the object for room now (decision 0072, section 11): a copy of
     /// it did not fit its disk, and it has not freed as many bytes since. Its linked members
     /// pass it over in that object's placement.

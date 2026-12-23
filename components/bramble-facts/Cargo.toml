@@ -12,6 +12,7 @@ publish.workspace = true
 
 [dependencies]
 bramble-keys.workspace = true
+bramble-name.workspace = true
 bramble-state.workspace = true
 
 [dev-dependencies]

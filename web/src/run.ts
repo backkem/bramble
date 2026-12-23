@@ -73,6 +73,7 @@ import {
   text,
   visitorConfig,
 } from './world.js';
+import { tabBoxName } from './name.js';
 
 declare const self: DedicatedWorkerGlobalScope;
 
@@ -261,7 +262,7 @@ serveRun<Init, Done>(async (init, ctx) => {
     }
     await net.device(segment(i), 'switch', { ports: String(SEGMENT_PORTS) });
     const sys = await net.device(systemSegment(i), 'switch', { ports: String(SYSTEM_PORTS) });
-    const box = await net.device(b.device, 'bramble-node', boxConfig(world, i, node0, ports, reach, meeting && i === 0 ? { relay: meeting.relay, outer: outerIp(0), mac: tabs!.ground.gwMac[0]! } : undefined), {
+    const box = await net.device(b.device, 'bramble-node', boxConfig(world, i, node0, ports, reach, meeting && i === 0 ? { relay: meeting.relay, outer: outerIp(0), mac: tabs!.ground.gwMac[0]! } : undefined, tabBoxName(navigator.userAgent, b.name)), {
       journalStdio: true,
       infra: true,
       // Its node may supply images, so it states that it runs them (decision 0070, section 5).

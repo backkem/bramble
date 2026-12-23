@@ -59,7 +59,7 @@ today's behaviour while the rest is stated.
 | G3 | `members` | `connect` | every node | | links, and tunnels between sites to system addresses (decision 0025) |
 | G4 | `anyone` | `invoke` | the mesh | | a box that is not a member presents an invite (D8: the join, gossip's channel only) |
 | G5 | `anyone` | `read` | every bucket of `default` | `via` the LAN | unsigned reads from the LAN (decision 0052, "Reads") |
-| G6 | `anyone` | `invoke` | every service of `default` | `via` the LAN or a front | every app is open to its site's visitors through the layer 7 router (decisions 0023, 0030) |
+| G6 | `anyone` | `invoke` | every service of `default` | `via` the LAN or a front, or the box's own machine (`loopback`) | every app is open to its site's visitors through the layer 7 router (decisions 0023, 0030), and to the box's own person by a port of its machine's loopback (decision 0092) |
 | G7 | the services of `default` | `connect`, `invoke` | every service of `default` | | every replica reaches every replica on the app network (decision 0015) |
 
 Each member's own membership grant (section 6, "Membership") carries what is particular to one
@@ -450,6 +450,7 @@ carries, the core's view and the time the ask gives.
 | `fresh` (a bound) | condition | when the answering box was last in step with another member (section 10) | M3's freshness lease, not built |
 | `rate` (n per period) | condition | the answering box's count of yeses under this grant | an out rule's cap (decision 0074) |
 | `via` | condition | the network or listener the ask arrived through, as the point knows it | `Reach::Lan`; the out side's second listener (decision 0075) |
+| `page` | condition of every grant, stated by none | what the request says of the page that made it, by its browser's word: `Sec-Fetch-Site` with its mode and destination (Fetch Metadata Request Headers), else `Origin` against `Host` (RFC 6454); an ask through the machine's loopback must state it ([enforcement.md](enforcement.md), section 2) | nothing: the layer 7 router let every page in (decision 0092) |
 | `methods` | condition | the request's method | an out rule's methods |
 | `toward` (a destination selector) | condition | the destination the request goes to | an out rule that names a secret |
 | `invite` | condition of issuing | the invite the record carries: of this mesh, by a member (not always the record's issuer, as version 2's adds: decision 0059), its token used for no other node in the record's causal past (decision 0059's rules) | an `Add`'s invite |
@@ -464,7 +465,7 @@ When several grants let an ask, the answer is yes and carries the widest terms a
 them would let it), counted against that one grant's `rate`; between equals, the grant with the
 lowest record id. Wider is the larger `body`, then the longer `wait`; a term a grant leaves out is
 wider than any it states. When no grant lets an ask, the refusal is the nearest: a grant's first
-condition that fails, in the order `via`, `methods`, `toward`, `image`, `replicas`, `body`,
+condition that fails, in the order `via`, `page`, `methods`, `toward`, `image`, `replicas`, `body`,
 `not-before`, `until`, `fresh`, `count`, `rate` (what the ask is, then its time, then counts);
 across grants, the one whose failing condition comes latest, between equals the lowest record id;
 `not-granted` when no grant's subject, action and target match. A `count` is as exact as the

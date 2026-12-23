@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[dependencies]
+# The rule for the name a phone gives itself in its join line, which a box's facts keep too.
+bramble-name.workspace = true
+
 [dev-dependencies]
 proptest.workspace = true
 

@@ -14,6 +14,7 @@ import type { Translated } from './supply.js';
 import type { TranslateAnswer } from './translator.js';
 import { Drawer, type Machine, type Source, type TerminalSource } from './drawer.js';
 import { Screen } from './term.js';
+import { type Other, drawOthers } from './name.js';
 import { STEP_MS, type Action, type Applied, type Done, type Frame, type FrameBytes, type FromRun, type Init, type Line, type Memory, type Said, type ToRun, type Trip } from './protocol.js';
 import { Reader, T, olderWords, type View, type Visit } from './reader.js';
 import { Room } from './room.js';
@@ -254,7 +255,7 @@ let guarded = false;
  * when it changed; the mark beside the control and its words; closing asks first while objects
  * are only here (decision 0064), as `passkey.ts` does for the page's own door.
  */
-function drawMeeting(mark: HTMLElement, line: HTMLElement): void {
+function drawMeeting(mark: HTMLElement, line: HTMLElement, boxes: HTMLElement): void {
   if (!meetMark || !live) return;
   const mine = heldNow();
   const text = heldText(mine);
@@ -283,8 +284,23 @@ function drawMeeting(mark: HTMLElement, line: HTMLElement): void {
   // the way in the meeting's own words (where the door is stays in `window.bramble.door()`).
   const others = d.links.length === 0 ? 'No other device yet.' : d.links.length === 1 ? '1 other device linked.' : `${d.links.length} other devices linked.`;
   line.textContent = `${others}${d.problem ? ` ${d.problem}` : ''}${olderWords(live.reader.view.older.length)}`;
+  drawOthers(boxes, othersUp(live.reader.view));
   // The control from the same state, in the same turn.
   expand?.draw();
+}
+
+/**
+ * The boxes of other devices and tabs the first member of this tab hears, by what they call themselves
+ * (decision 0093). Not those that are down: a tab that closed leaves its boxes members.
+ */
+function othersUp(v: View): Other[] {
+  const me = v.boxes.find((b) => b.member && b.power === 'on');
+  if (!me) return [];
+  const own = new Set(v.boxes.map((b) => b.node));
+  return [...me.members].flatMap((node) => {
+    const health = me.health.get(node);
+    return own.has(node) || (health !== 'up' && health !== 'suspect') ? [] : [{ node, name: v.names.get(node) ?? null, quiet: health === 'suspect' }];
+  });
 }
 
 /** Where the page itself ends a run that meets: its own question while objects are only here; true to go on. */
@@ -1020,7 +1036,7 @@ async function main(): Promise<void> {
           peers = new Peers((id, event) => live?.send({ type: 'peer', id, event }), stun.length ? [{ urls: stun }] : []);
           tabsInit = { role: 'host', ground, keep: false, alone: true };
           // Its mark from its meeting device's lines, drawn each second (`mark.ts`).
-          if (!meetMark) setInterval(() => drawMeeting(expand!.mark, expand!.line), 1_000);
+          if (!meetMark) setInterval(() => drawMeeting(expand!.mark, expand!.line, expand!.boxes), 1_000);
           meetMark = new MeetingMark();
           meetDoor = null;
           heldSent = null;

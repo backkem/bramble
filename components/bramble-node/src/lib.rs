@@ -156,16 +156,18 @@
 //! | `fill <prefix> <from> <count> <value>` | state | put `count` keys, `prefix` and six-digit numbers from `from`, in one write |
 //! | `get <key>` | state | read one key |
 //! | `map` | state | the map's digest and count |
+//! | `name [<text>]` | state | the box's name for people, stated in its facts (decision 0093): answered `name=<text>`, a value's text (a space as `%20`), so `""` for none, and `name ""` states none |
 //! | `object-put <key> <bytes>` | store | store an object (members only) |
 //! | `object-put-start <key> <size> <sha256>` | store | begin a put of `size` bytes whose SHA-256 is given, fed by `object-put-more` and answered as `object-put` once they all came; one at a time, given up after 30 s without bytes (decision 0072) |
 //! | `object-put-more <bytes>` | store | the next bytes of the put `object-put-start` began |
 //! | `object-make <key> <size> <version>` | store | store an object of `size` bytes (any a `u32` holds) made from the key, the version and the size: a SHA-256 stream, the same bytes `bramble-sim` makes for `PutObject` |
 //! | `object-get <key>` | store | read an object, from this box or another; prints its hash and size |
 //! | `object-delete <key>` | store | delete an object from the index |
-//! | `objects` | store | how many objects this box's disk holds, and their bytes |
+//! | `objects` | store | how many objects this box's disk holds, and their bytes; `unsafe`, how many put through it since it started are not `safe` yet; `owed`, how many it is to hold a copy of and does not hold whole (decision 0092) |
 //! | `endpoint-put <app> <replica> <address> <port> [http\|socket]` | net | publish an app replica on this box's segment (its address in this box's subnet) |
 //! | `endpoint-delete <app> <replica>` | net | withdraw one |
 //! | `appnet` | net | this box's subnet and transit address, its routes, the endpoints it knows and how many are live |
+//! | `overview` | the host | the mesh as this box sees it, for a host that shows it (decision 0092): `boxes`, this one first, each `<node>/<up, suspect or down>` `/reserve` for one that says it comes and goes and `/name=<text>` for one that states a name (as a value's text, `,` and `/` as `%2C` and `%2F`); `apps`, each `<name>/<the label under .localhost that opens it, or ->/<replicas wanted>/<node>+<node>/<node>+<node>`, the boxes whose replica this one would send a request to, then the boxes it is placed on; `none` for a box in no mesh |
 //! | `front-set <site> <a.b.c.d/len>`, `front-delete <site>` | net | set or remove a site's service address in the shared map (`-` for the boxes that state no site; decision 0030) |
 //! | `contact <node id>@[<system address>]:<port> via <outer address>` | net | a box at another place, given at run time and kept as config `contact` keeps one from the boot: its contact tunnel, and a dial of its system address (decision 0059) |
 //! | `front` | net | this box's site, its service address, who holds its front in this box's view, whether this box does, and the names its front holds |
@@ -178,7 +180,7 @@
 //!
 //! | kind | fields |
 //! |---|---|
-//! | `listening` | `address`, and `for=http` for the store interface's |
+//! | `listening` | `address`, and `for=http` for the store interface's, `for=ingress` and `for=ingress-loopback` for the layer 7 router's| `address`, and `for=http` for the store interface's |
 //! | `http` | `client`, `remote`, `method`, `target`, `status`, `ack` (a put's), `close=yes`: one line per answer of the store interface |
 //! | `booted` | `node`, `stored` (`yes`, or `no` for a new key), `entries` (records of the shared map), `objects` (on the object disk) |
 //! | `reply` | `command`, then what it gave: `mesh`, `invite`, `incarnation` and `quiet-ms` (`leave`), `version` and `writer`, `keys` `first` `last`, `value`, `digest` `count` `member`; for objects `key` and `hash` `size` (found), `absent=yes`, `unavailable=<hash>`, `deleted=yes`, or `held` `bytes`; or `refused` |
@@ -196,6 +198,7 @@
 //! | `gossip-older` | `peer`, `version`, `words`: a box that speaks version 2 linked |
 //! | `access …` | the access core's own lines, as it writes them: a record not restored at a start, a record refused, a conflict (`spec/hook.md`) |
 //! | `changed` | `key`, `version`, `writer`, and `deleted=yes` for a delete: one line per key of the shared map whose entry changed |
+//! | `named` | `node`, `name` (`""` for none now): the name for people a box's facts state is another than before (decision 0093); not said at a boot of what the map held |
 //! | `link-up` | `peer`, `dir` (`out`, `in`), `remote`, and `replaced=yes` for a session that replaced the peer's earlier one |
 //! | `link-down` | `peer`, `reason` (`session ended`: karyon ended it, its keep-alive among other causes; `peer closed`, `closed`, `connection`, ...) |
 //! | `link-refused` | `claimed`, `proved`, `remote`: karyon's access control refused a claimed id the transport did not prove; or `peer` (`?` if unknown), `reason=handshake`: karyon's handshake failed |

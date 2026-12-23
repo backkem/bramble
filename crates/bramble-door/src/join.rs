@@ -11,13 +11,13 @@
 //! [`decode_join`] takes nothing else. No string needs an escape: a node is 64 lower-case hex
 //! digits; the admission and the meeting line are printable ASCII without `"` and `\`; a name is
 //! the phone's words for itself, untrusted text a person reads on the owner's screen
-//! ([`name_ok`]).
+//! ([`bramble_name::Name`], whose rule leaves out `"` and `\`).
 
 use alloc::string::{String, ToString as _};
 use core::fmt::{self, Write as _};
 
-/// The most characters (Unicode scalar values) in a phone's name.
-pub const MAX_NAME: usize = 32;
+use bramble_name::Name;
+
 /// The longest admission or meeting line a line carries, in characters.
 pub const MAX_ADMITTED: usize = 4_096;
 
@@ -36,7 +36,7 @@ pub enum JoinLine {
     Join {
         /// The node's id.
         node: [u8; 32],
-        /// The name the phone gives itself ([`name_ok`]).
+        /// The name the phone gives itself ([`Name`]).
         name: String,
     },
     /// The owner said yes: the node's admission and the meeting line, as `brambled admit
@@ -59,7 +59,7 @@ pub enum JoinLineError {
     Shape,
     /// A node that is not 64 lower-case hex digits.
     Node,
-    /// A name that is empty, longer than [`MAX_NAME`], or not plain text ([`name_ok`]).
+    /// A name that is empty, too long, or not plain text ([`Name`]).
     Name,
     /// An admission or meeting line that is empty, too long, or holds a character other than
     /// printable ASCII without `"` and `\`.
@@ -79,36 +79,6 @@ impl fmt::Display for JoinLineError {
 
 impl core::error::Error for JoinLineError {}
 
-/// Whether `name` may be shown as a phone's name, after the owner's yes (decision 0090): 1 to
-/// [`MAX_NAME`] characters, not all white space, none a control character (C0, DEL, C1), a
-/// bidirectional control (U+061C, U+200E, U+200F, U+202A to U+202E, U+2066 to U+2069), a line or
-/// paragraph separator (U+2028, U+2029), an invisible character (U+00AD, U+200B to U+200D,
-/// U+2060, U+FEFF, the tags U+E0000 to U+E007F), `"` or `\`.
-pub fn name_ok(name: &str) -> bool {
-    let n = name.chars().count();
-    (1..=MAX_NAME).contains(&n)
-        && !name.chars().all(char::is_whitespace)
-        && name.chars().all(|c| {
-            !c.is_control()
-                && !matches!(
-                    c,
-                    '"' | '\\'
-                        | '\u{061c}'
-                        | '\u{200e}'
-                        | '\u{200f}'
-                        | '\u{202a}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}'
-                        | '\u{2028}'
-                        | '\u{2029}'
-                        | '\u{00ad}'
-                        | '\u{200b}'..='\u{200d}'
-                        | '\u{2060}'
-                        | '\u{feff}'
-                        | '\u{e0000}'..='\u{e007f}'
-                )
-        })
-}
-
 fn text_ok(t: &str) -> bool {
     !t.is_empty()
         && t.len() <= MAX_ADMITTED
@@ -121,7 +91,7 @@ pub fn encode_join(line: &JoinLine) -> Result<String, JoinLineError> {
     let mut s = String::new();
     match line {
         JoinLine::Join { node, name } => {
-            if !name_ok(name) {
+            if Name::new(name).is_none() {
                 return Err(JoinLineError::Name);
             }
             s.push_str(JOIN_OPEN);
@@ -174,7 +144,7 @@ pub fn decode_join(text: &str) -> Result<JoinLine, JoinLineError> {
     if let Some(rest) = text.strip_prefix(JOIN_OPEN) {
         let (node, name) = two(rest, JOIN_NAME)?;
         let node = hex32(&node).ok_or(JoinLineError::Node)?;
-        if !name_ok(&name) {
+        if Name::new(&name).is_none() {
             return Err(JoinLineError::Name);
         }
         return Ok(JoinLine::Join { node, name });

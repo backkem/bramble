@@ -234,6 +234,11 @@ impl Gossip {
             .is_some_and(|c| c.is_member(peer.as_bytes()))
     }
 
+    /// The mesh's access core, to ask it (`crate::ingress`); `None` while the node names no mesh.
+    pub(crate) fn core_mut(&mut self) -> Option<&mut Core> {
+        self.core.as_mut()
+    }
+
     /// The mesh this node is a member of, for the other consumers and the LAN.
     pub(crate) fn mesh(&self) -> Option<MeshId> {
         self.node.mesh().filter(|_| self.node.is_member())

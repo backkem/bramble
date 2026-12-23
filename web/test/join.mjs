@@ -13,6 +13,11 @@
 //      a second caller of a code another box called first (box S2: nobody keeps the room), a No at
 //      the question (box S1), then a new code at once, which box S1 joins with, a damaged code (before anything is sent), and box P again, which is in
 //      a mesh already (before anything is sent).
+//      Then what is really wrong, said as that: a tab whose clock is 10 minutes slow (in place of its
+//      QR code) and a box whose clock is 10 minutes fast (its process alone: a library loaded before
+//      it, compiled here with `cc`), each told its clock is off and by how much; a box with no way to
+//      the relay told that; and a box the tab answered and no link reaches, told at once when the tab
+//      goes Back.
 //   3. No byte of the owner secret or the signaller root in the relay's traffic (both ways, the
 //      tab's and the boxes'), in a line of a box or the tab, or in a file of a box but the root's own;
 //      no code in a line or, at the end, in a file.
@@ -117,10 +122,10 @@ execFileSync(BRAMBLED, ['key', 'new', keyFile]);
 const keyText = fs.readFileSync(keyFile, 'utf8').trim();
 const boxes = [];
 
-function startBox(n, name) {
+function startBox(n, name, { meet = boxRelay, wayOut = 'loopback', env = {} } = {}) {
   const dir = path.join(tmp, name);
-  const args = ['--components', COMPONENTS, '--dir', dir, '--box', String(n), '--listen', '127.0.0.1:0', '--hello', 'off', '--discovery', 'off', '--meet', boxRelay, '--way-out', 'loopback', '--roots', path.join(TLS, 'ca.pem')];
-  const p = keep(spawn(BRAMBLED, args, { stdio: ['pipe', 'pipe', 'pipe'] }));
+  const args = ['--components', COMPONENTS, '--dir', dir, '--box', String(n), '--listen', '127.0.0.1:0', '--hello', 'off', '--discovery', 'off', '--meet', meet, '--way-out', wayOut, '--roots', path.join(TLS, 'ca.pem')];
+  const p = keep(spawn(BRAMBLED, args, { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, ...env } }));
   const box = { name, dir, p, lines: [], exited: null };
   let rest = '';
   p.stdout.on('data', (d) => {
@@ -424,6 +429,122 @@ await check(rm.exit !== 0 && rm.err.includes('is in mesh') && rm.err.includes('a
   await ctx2.close();
 }
 
+// ---- 2c. what is really wrong is said as that ----
+const codes = [code1, code2, code3, code4];
+const runs = [ru, rl, rs1, rs1b, rs2, rp];
+{
+  // A tab whose clock is 10 minutes slow: the words in place of a QR code no phone could use.
+  const ctx3 = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
+  await ctx3.addInitScript(() => {
+    const real = Date.now;
+    Date.now = () => real() - 600_000;
+  });
+  const slow = await ctx3.newPage();
+  slow.on('pageerror', (e) => errors.push(`slow tab: ${String(e)}`));
+  await slow.goto(`${origin}/bramble/`);
+  await slow.waitForFunction(() => document.body.dataset.state === 'running', null, { timeout: 120_000 });
+  await slow.click('#expand');
+  await slow.waitForFunction(() => document.getElementById('mesh-dialog')?.open === true, null, { timeout: 10_000 });
+  await slow.click('#join-make');
+  const words = await until(() => slow.evaluate(() => (window.bramble.login()?.join?.phase === 'ended' ? (document.getElementById('join-said')?.textContent ?? '') : null)), 120_000);
+  await check(words === 'This device\'s clock is 10 minutes behind the relay\'s, and the relay refuses its requests: set the clock right.', 'a tab whose clock is 10 minutes slow says so where the QR code was', `(“${words}”)`);
+  const left = await slow.evaluate(() => (document.querySelector('#join-qr svg')?.getClientRects().length ?? 0) > 0);
+  await check(!left, 'and shows no QR code');
+  await slow.screenshot({ path: path.join(SHOTS, 'phone-join-4-clock.png') });
+  console.log(`  screenshot: ${path.join(SHOTS, 'phone-join-4-clock.png')}`);
+  await ctx3.close();
+
+  // The clock of one process alone: `clock_gettime` answered by a library loaded before the box's own,
+  // off by the seconds a mapped file holds, so that it can be set right while the box runs.
+  const c = path.join(tmp, 'clock.c');
+  const so = path.join(tmp, 'clock.so');
+  fs.writeFileSync(
+    c,
+    `#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <fcntl.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <time.h>
+static const volatile int32_t *off;
+__attribute__((constructor)) static void map(void) {
+  off = mmap(0, 4, PROT_READ, MAP_SHARED, open(getenv("CLOCK_OFF"), O_RDONLY), 0);
+}
+int clock_gettime(clockid_t id, struct timespec *t) {
+  int (*real)(clockid_t, struct timespec *) = dlsym(RTLD_NEXT, "clock_gettime");
+  int r = real(id, t);
+  if (r == 0 && id == CLOCK_REALTIME && off) t->tv_sec += *off;
+  return r;
+}
+`,
+  );
+  execFileSync('cc', ['-shared', '-fPIC', '-o', so, c, '-ldl']);
+  /** A box whose clock is `s` seconds off, and what sets it right. */
+  const clocked = (n, name, s) => {
+    const file = path.join(tmp, `${name}.off`);
+    const off = Buffer.alloc(4);
+    off.writeInt32LE(s);
+    fs.writeFileSync(file, off);
+    const right = () => {
+      // Written in place: the box has the file mapped.
+      const fd = fs.openSync(file, 'r+');
+      fs.writeSync(fd, Buffer.alloc(4), 0, 4, 0);
+      fs.closeSync(fd);
+    };
+    return [startBox(n, name, { env: { LD_PRELOAD: so, CLOCK_OFF: file } }), right];
+  };
+  const [fast, setFast] = clocked(6, 'fast', 600);
+  const [late, setLate] = clocked(9, 'late', -600);
+  const away = startBox(7, 'away', { meet: `https://198.51.100.1:${await new Promise((r) => {
+    // A port nobody listens at.
+    const s = net.createServer().listen(0, '127.0.0.1', () => {
+      const { port } = s.address();
+      s.close(() => r(port));
+    });
+  })}` });
+  // Granted a LAN that is not this machine's: the relay is reached, and no link to the tab.
+  const far = startBox(8, 'far', { wayOut: 'any,loopback,192.168.77.0/24' });
+  for (const b of [fast, late, away, far]) await boxSays(b, /^host ready/, 120_000);
+  const code5 = await makeCode();
+  codes.push(code5);
+  let at = performance.now();
+  const rfast = join(fast, code5);
+  await ended(rfast, 60_000);
+  await check(rfast.exit !== 0 && rfast.err.includes("this device's clock is 10 minutes ahead of the relay's, and the relay refuses its requests: set the clock right, and if this is said again, start Bramble again"), 'a box whose clock is 10 minutes fast is told so, and to start it again if setting the clock is not enough', `(${Math.round(performance.now() - at)} ms) ${rfast.err.trim()}`);
+  at = performance.now();
+  const raway = join(away, code5);
+  await ended(raway, 60_000);
+  await check(raway.exit !== 0 && raway.err.includes('the relay could not be reached: look at this device\'s connection to the Internet') && !raway.err.includes('nobody keeps'), 'a box with no way to the relay is told that, not that nobody keeps the room', `(${Math.round(performance.now() - at)} ms) ${raway.err.trim()}`);
+  // Set right while they run: the slow box joins at once. The fast one's own clock never goes back.
+  const rlate = join(late, code5);
+  await ended(rlate, 60_000);
+  await check(rlate.exit !== 0 && rlate.err.includes("this device's clock is 10 minutes behind the relay's"), 'a box whose clock is 10 minutes slow is told so', rlate.err.trim());
+  setLate();
+  setFast();
+  await boxSays(late, /^host clock-stepped by-ms=/, 10_000);
+  await boxSays(fast, /^host clock-ahead by-ms=/, 10_000);
+  const rfast2 = join(fast, code5);
+  await ended(rfast2, 60_000);
+  await check(rfast2.exit !== 0 && rfast2.err.includes('if this is said again, start Bramble again'), 'its clock set right while it runs, the fast box is told so again: only a start mends it', rfast2.err.trim());
+  const rlate2 = join(late, code5);
+  await asked();
+  await page.click('#join-no');
+  await ended(rlate2, 60_000);
+  await check(rlate2.err.includes('the owner said no'), 'its clock set right while it runs, the slow box joins as any (the owner says No here)', rlate2.err.trim());
+  const code6 = await makeCode();
+  codes.push(code6);
+  const rfar = join(far, code6);
+  const called = await until(async () => ((await joinState())?.phase === 'called' && rfar.out.includes('answered') ? true : null), 60_000);
+  await check(!!called, 'a box no link reaches: answered on both sides', JSON.stringify(rfar.out));
+  at = performance.now();
+  await page.click('#join-back');
+  await ended(rfar, 90_000);
+  const ms = Math.round(performance.now() - at);
+  await check(rfar.exit !== 0 && rfar.err.includes("the owner's side closed before it answered; ask for a new code") && ms < 10_000, 'the tab goes Back: the box is told at once', `(${ms} ms) ${rfar.err.trim()}`);
+  runs.push(rfast, rfast2, rlate, rlate2, raway, rfar);
+}
+
 // ---- 3. what may not be anywhere ----
 const b32 = (s) => {
   const A = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -452,9 +573,8 @@ for (const [what, s, raw] of secrets) {
   const hit = [raw, ...forms(s, raw).map((f) => Buffer.from(f))].some((f) => all.includes(f));
   await check(!hit, `no byte of ${what} in the relay's traffic, either way`, `(${all.length} bytes)`);
 }
-const codes = [code1, code2, code3, code4];
 const tabLines = JSON.stringify(await page.evaluate(() => window.bramble.lines()));
-const boxLines = boxes.flatMap((b) => b.lines).join('\n') + [ru, rl, rs1, rs1b, rs2, rp].map((r) => r.out.join('\n') + r.err).join('\n');
+const boxLines = boxes.flatMap((b) => b.lines).join('\n') + runs.map((r) => r.out.join('\n') + r.err).join('\n');
 for (const [what, s, raw] of secrets) {
   const hit = forms(s, raw).some((f) => tabLines.includes(f) || boxLines.includes(f) || consoled.join('\n').includes(f));
   await check(!hit, `${what} in no line of a box, the tool or the tab`);

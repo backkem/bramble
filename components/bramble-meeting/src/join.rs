@@ -24,13 +24,15 @@ use bramble_door::{JoinLine, OWNER_CHANNEL, decode_join, encode_join};
 use bramble_owner::{JOIN_LABEL, JoinCode, decode_meet_line, encode_join_code, encode_meet_line};
 
 use crate::rng::Rng;
-use crate::session::{Meeting, News};
+use crate::session::{Meeting, News, Reach};
 use crate::{Action, Millis};
 
 /// How long a keeper keeps a room.
 pub const KEEP_MS: Millis = 5 * 60_000;
 /// How long a phone calls before it says nobody keeps the room.
 pub const NOBODY_MS: Millis = 45_000;
+/// How long either side goes on with a relay it never reached, before it says so.
+const UNREACHED_MS: Millis = 20_000;
 /// How long a phone waits, once the keeper answered, for their link.
 const LINK_MS: Millis = 60_000;
 /// How long a keeper waits, after its answer, for the phone to close the link.
@@ -93,9 +95,26 @@ enum Side {
 /// words say what to try (decision 0090, "Nobody there", and its Open on one Wi-Fi).
 pub(crate) const KEEPER_UNREACHABLE: &str = "your phone answered, but this computer cannot reach \
      it. Put both on the same Wi-Fi and turn off any VPN, then make a new code";
-/// The phone's words for the same: the two screens agree.
+/// The phone's words for the same: the two screens agree. A page closed outright cannot say
+/// goodbye, and looks the same from here.
 pub(crate) const PHONE_UNREACHABLE: &str = "the computer answered, but this phone cannot reach \
-     it. Put both on the same Wi-Fi and turn off any VPN, then make a new code";
+     it. If its page is still open, put both on the same Wi-Fi and turn off any VPN, then make a \
+     new code";
+/// The keeper's words when the relay was not reached.
+pub(crate) const KEEPER_NO_RELAY: &str = "the relay could not be reached: look at this device's \
+     connection to the Internet, then make a new code";
+/// The phone's: the code may still be good.
+pub(crate) const PHONE_NO_RELAY: &str = "the relay could not be reached: look at this device's \
+     connection to the Internet, then try the code again";
+/// Both sides' when the relay answered and let nothing of theirs in, the clock not being why.
+pub(crate) const RELAY_REFUSED: &str = "the relay was reached and refused this device: wait a \
+     few minutes, then make a new code";
+
+/// The keeper's words for a phone that left, by its goodbye or by its link's end.
+const PHONE_LEFT: &str = "the phone left before the answer: the room ended";
+/// The phone's for a keeper that left.
+pub(crate) const KEEPER_LEFT: &str =
+    "the owner's side closed before it answered; ask for a new code";
 
 /// A place's one join room.
 pub(crate) struct Room {
@@ -104,6 +123,8 @@ pub(crate) struct Room {
     /// When the room ends of itself: five minutes for a keeper; for a phone, the end of its call
     /// until the keeper answers.
     until: Millis,
+    /// When a relay never reached is said.
+    unreached_at: Option<Millis>,
     answered: bool,
     open: bool,
     sas: Option<String>,
@@ -156,6 +177,7 @@ impl Room {
             meeting,
             side,
             until,
+            unreached_at: Some(now.saturating_add(UNREACHED_MS)),
             answered: false,
             open: false,
             sas: None,
@@ -174,7 +196,7 @@ impl Room {
         if self.ended {
             return None;
         }
-        [Some(self.until), self.meeting.deadline()]
+        [Some(self.until), self.unreached_at, self.meeting.deadline()]
             .into_iter()
             .flatten()
             .min()
@@ -194,11 +216,39 @@ impl Room {
         self.say(format!("ended {words}"));
     }
 
+    /// Ends the room because this side leaves it: a phone, or a keeper, that answered and is not
+    /// linked yet is told at once ([`Meeting::leave`]; a link's end tells it otherwise).
+    pub(crate) fn leave(&mut self, now: Millis, words: &str) {
+        if !self.ended {
+            self.meeting.leave(now);
+            self.ended = true;
+            self.say(format!("ended {words}"));
+        }
+    }
+
+    /// Why nobody was met: the relay out of reach, or refusing, or `nobody` once it let this
+    /// side in.
+    fn nobody(&self, nobody: &'static str) -> &'static str {
+        match (self.meeting.reach().0, &self.side) {
+            (Reach::Out, Side::Keeper { .. }) => KEEPER_NO_RELAY,
+            (Reach::Out, Side::Phone { .. }) => PHONE_NO_RELAY,
+            (Reach::Answered, _) => RELAY_REFUSED,
+            (Reach::In, _) => nobody,
+        }
+    }
+
     pub(crate) fn tick(&mut self, now: Millis, budget: &mut u64) {
         if self.ended {
             return;
         }
         self.meeting.tick(now, budget);
+        if self.unreached_at.is_some_and(|t| now >= t) {
+            self.unreached_at = None;
+            if self.meeting.reach().1 == Reach::Out {
+                self.end(self.nobody(""));
+                return;
+            }
+        }
         if now >= self.until {
             let words = match &self.side {
                 Side::Keeper {
@@ -207,9 +257,8 @@ impl Room {
                 } => "the answer was sent",
                 Side::Keeper { .. } if self.answered && !self.open => KEEPER_UNREACHABLE,
                 Side::Keeper { .. } => "five minutes passed: the room ended; make a new code",
-                Side::Phone { .. } if !self.answered => {
-                    "nobody keeps this room: the code was used, ended, or its page closed"
-                }
+                Side::Phone { .. } if !self.answered => self
+                    .nobody("nobody keeps this room: the code was used, ended, or its page closed"),
                 Side::Phone { .. } if !self.open => PHONE_UNREACHABLE,
                 Side::Phone { .. } => "no answer came in five minutes: ask for a new code",
             };
@@ -344,16 +393,29 @@ impl Room {
                         ..
                     } => "the answer was sent",
                     Side::Keeper { .. } if self.answered && !self.open => KEEPER_UNREACHABLE,
-                    Side::Keeper { .. } => "the phone left before the answer: the room ended",
-                    Side::Phone { .. } if self.open => {
-                        "the owner's side closed before it answered; ask for a new code"
+                    Side::Keeper { .. } if !self.answered => {
+                        self.nobody("the meeting ended before a phone called; make a new code")
                     }
+                    Side::Keeper { .. } => PHONE_LEFT,
+                    Side::Phone { .. } if self.open => KEEPER_LEFT,
                     Side::Phone { .. } if self.answered => PHONE_UNREACHABLE,
-                    Side::Phone { .. } => "the meeting gave no link; ask for a new code",
+                    Side::Phone { .. } => {
+                        self.nobody("the meeting gave no link; ask for a new code")
+                    }
                 };
                 self.ended = true;
                 self.say(format!("ended {words}"));
             }
+            News::Left => match self.side {
+                Side::Keeper { .. } => self.end(PHONE_LEFT),
+                Side::Phone { .. } => self.end(KEEPER_LEFT),
+            },
+            // Nothing can come of the room until the clock is set: said at once, on either side.
+            News::Clock {
+                words,
+                refused: true,
+            } if !self.answered => self.end(&words),
+            News::Clock { words, .. } => self.out.push(Action::Say(format!("join room: {words}"))),
             News::Say(s) => self.out.push(Action::Say(format!("join room: {s}"))),
         }
     }

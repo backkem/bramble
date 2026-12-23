@@ -286,6 +286,7 @@ Its conditions and terms, each key once, closed:
 conditions = { ? 1: fresh,      unsigned: milliseconds
                ? 2: rate,       [n, period seconds], both at least 1
                ? 3: via,        ascending array of words: "lan", "front", "system", "apps", "link", "console"
+                                (not "loopback", which is a fact only)
                ? 4: methods,    ascending array of upper-case HTTP methods
                ? 5: toward,     a target (a destination, or a path under one)
                ? 7: image,      ascending array of 32-byte image hashes

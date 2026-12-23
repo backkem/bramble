@@ -23,6 +23,10 @@
 //      the door; box C, granted what a visitor types for a browser on the same machine
 //      (`--way-out any,loopback`), entered with the downloaded file, calls: the box offers, the
 //      tab answers. One mesh, a note and a value across, the tab's mark replicated.
+//      And (decision 0092) the tab's noticeboard in this browser through box C's port of the
+//      loopback (`--localhost`), as a phone that joined the page opens it: the tab's note on it, a
+//      note back into the tab, another site's post refused, a followed link let; the tab closed,
+//      box C alone serves both notes.
 //   7. Box D, granted a LAN that is not this machine's, cannot hear the browser: its links never
 //      open, it says so in words (`peers-unlinked`), and its meeting device survives the links it
 //      gives up.
@@ -33,8 +37,16 @@
 //      0081, "Two versions"): the tab's box hears the box speak version 2 (`gossip-older`), never
 //      counts it a member, and the dialog says so in one line. A screenshot of the dialog.
 //
+//   9. Names (decision 0093): tab f, at a phone's width, keeps the door; box F is started with
+//      `--name`, box G is given its name on its console, and, with `BRAMBLED_OLDER` and
+//      `BRAMBLE_COMPONENTS_OLDER` (a release from before the names; skipped, and said so, without
+//      them), box H of that release, which has none. One mesh: the tab's dialog lists the boxes by
+//      name and short id, each box lists the tab's boxes by the names the tab gives them and the
+//      other box by its own; box H stays a member that every box holds up. Screenshots.
+//
 //   node test/meeting-box.mjs   CHROMIUM=<path>  SIGGY_RELAY  BRAMBLED  BRAMBLE_COMPONENTS
-//                               [BRAMBLED_V2  BRAMBLE_COMPONENTS_V2]  SHOTS (default: shots/)
+//                               [BRAMBLED_V2  BRAMBLE_COMPONENTS_V2]
+//                               [BRAMBLED_OLDER  BRAMBLE_COMPONENTS_OLDER]  SHOTS (default: shots/)
 //
 // `BRAMBLED` defaults to the tree's `target/debug/brambled` (`cargo build -p brambled`), and
 // `BRAMBLE_COMPONENTS` to `target/components` (`cargo run -p xtask -- build`). It contacts no STUN
@@ -43,6 +55,7 @@
 import { execFileSync, spawn } from 'node:child_process';
 import { createPrivateKey } from 'node:crypto';
 import fs from 'node:fs';
+import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
@@ -124,11 +137,12 @@ const keyText = fs.readFileSync(keyFile, 'utf8').trim();
 
 /**
  * A `brambled` process that meets at the relay through its TLS front, granted `wayOut`: its lines
- * kept, its console on stdin. `release`: another `brambled` and its components (step 8's).
+ * kept, its console on stdin. `release`: another `brambled` and its components (step 8's). `more`:
+ * further arguments.
  */
-function startBox(n, name, wayOut = 'loopback', release = { program: BRAMBLED, components: COMPONENTS }) {
+function startBox(n, name, wayOut = 'loopback', release = { program: BRAMBLED, components: COMPONENTS }, more = []) {
   const dir = path.join(tmp, name);
-  const args = ['--components', release.components, '--dir', dir, '--box', String(n), '--listen', '127.0.0.1:0', '--hello', 'off', '--discovery', 'off', '--meet', boxRelay, '--way-out', wayOut, '--roots', path.join(TLS, 'ca.pem')];
+  const args = ['--components', release.components, '--dir', dir, '--box', String(n), '--listen', '127.0.0.1:0', '--hello', 'off', '--discovery', 'off', '--meet', boxRelay, '--way-out', wayOut, '--roots', path.join(TLS, 'ca.pem'), ...more];
   const p = keep(spawn(release.program, args, { stdio: ['pipe', 'pipe', 'pipe'] }));
   const box = { name, dir, p, lines: [], at: [], exited: null };
   let rest = '';
@@ -316,6 +330,68 @@ async function acrossBothWays(page, name, box, text, key, value) {
   return { noteKey, storedHash };
 }
 
+/**
+ * The mesh's noticeboard in this machine's own browser (decision 0092), as a phone that joined the
+ * published page opens it: `box`, started with `--localhost`, leads a port of the loopback to its
+ * router, and the board is at the name the page gives it on a LAN, `noticeboard`, its replicas on
+ * the tab's boxes or the box. Then the tab is closed, and the box alone serves the notes.
+ */
+async function inThisMachinesBrowser(page, box) {
+  const B = box.name.toUpperCase();
+  const url = field(await boxSays(box, /^host app name=board .* ready=[1-9]/, 60_000), 'url');
+  await check(/^http:\/\/noticeboard\.localhost:\d+\/$/.test(url ?? ''), `box ${B}: it says where a browser here opens the tab's noticeboard`, url ?? '');
+  if (!url) return;
+  const port = Number(new URL(url).port);
+  // A browser asks ::1 first: another program there would be shown in the app's place, so the box has
+  // the port at both addresses, but on a machine without ::1.
+  const six = net.createServer();
+  const taken = await new Promise((r) => six.once('error', (e) => r(e.code)).listen(port, '::1', () => six.close(() => r(null))));
+  const none = ['EADDRNOTAVAIL', 'EAFNOSUPPORT'].includes(taken);
+  await check(none || taken === 'EADDRINUSE', `box ${B}: another program cannot have the same port of ::1`, none ? 'this machine has no ::1' : String(taken));
+  const ctx = await browser.newContext();
+  const board = await ctx.newPage();
+  errors.board = [];
+  board.on('pageerror', (e) => errors.board.push(String(e)));
+  const holds = (p, text, ms = 60_000) => until(() => p.evaluate((t) => (document.getElementById('notes')?.textContent ?? '').includes(t), text).catch(() => false), ms);
+  const at = (await (await board.goto(url)).serverAddr())?.ipAddress;
+  await check(none || at?.includes('::1'), `the browser asked the box at ${at}`);
+  await check(!!(await holds(board, 'Written in tab c')), `the noticeboard at ${new URL(url).host}, through box ${B}: it shows the note written in the tab`);
+  await board.fill('#text', 'Written through the port');
+  await board.click('#add button');
+  await check(!!(await holds(board, 'Written through the port')), 'a note written in it is on the board');
+  const inTab = await until(async () => JSON.stringify((await view(page)) ?? {}).includes('Written through the port'), 60_000);
+  await check(!!inTab, 'and the tab shows it');
+
+  // Another web site's page, open in the same browser: a post it cannot read the answer of is
+  // refused by the box's access core; a link followed opens the board.
+  const site2 = http.createServer((_, r) => r.writeHead(200, { 'content-type': 'text/html' }).end(`<a id="go" href="${url}">the board</a>`));
+  await new Promise((r) => site2.listen(0, '127.0.0.1', r));
+  const other = await ctx.newPage();
+  await other.goto(`http://127.0.0.1:${site2.address().port}/`);
+  const from = box.lines.length;
+  await other.evaluate((u) => fetch(`${u}notes`, { method: 'POST', mode: 'no-cors', body: 'x' }).catch(() => {}), url);
+  const no = await boxSays(box, /^access no point=ingress .*missing=page/, 10_000, from);
+  await check(!!no, `another site's page posts to it: refused by box ${B}'s access core`, no ?? '');
+  await Promise.all([other.waitForURL(url), other.click('#go')]);
+  await check(!!(await holds(other, 'Written in tab c')), 'a link to it on that page opens the board');
+  await other.close();
+  site2.close();
+
+  // Both notes safe, as the page's mark says; the tab closed; the box runs the board itself.
+  await until(async () => ((await door(page))?.replication?.state === 'replicated' ? true : null), 60_000);
+  const gone = box.lines.length;
+  await leave(page, 'accept');
+  const own = await boxSays(box, /^replica-ready app=board /, 1);
+  const ready = own ?? (await boxSays(box, /^replica-ready app=board /, 120_000, gone));
+  await check(!!ready, `the tab closed: box ${B} runs the noticeboard itself`, ready ?? '');
+  const served = await until(async () => {
+    await board.reload().catch(() => {});
+    return (await holds(board, 'Written in tab c', 3_000)) && (await holds(board, 'Written through the port', 1_000));
+  }, 120_000);
+  await check(!!served, `the noticeboard, box ${B} alone: both notes the page called safe`);
+  await ctx.close();
+}
+
 // ---- 1. box A keeps the door; box O, of another key, keeps its own ----
 const a = startBox(1, 'a');
 const o = startBox(2, 'o');
@@ -413,7 +489,7 @@ await download.saveAs(downloaded);
 await tc.keyboard.press('Escape');
 const cDoor = await until(() => said(tc, /^door keeping/), 90_000);
 await check(!!cDoor, 'tab c: its key made and downloaded, it keeps the door', cDoor ? cDoor.f.words : '');
-const c = startBox(3, 'c', 'any,loopback');
+const c = startBox(3, 'c', 'any,loopback', undefined, ['--localhost', '0']);
 boxes.push(c);
 await check(!!(await boxSays(c, /^host ready/, 120_000)), 'box C starts with --meet and --way-out any,loopback');
 const cId = field(await boxSays(c, /^booted /, 60_000), 'node');
@@ -458,6 +534,7 @@ if (cCalled) {
   const cReplicated = await until(async () => ((await door(tc))?.replication?.state === 'replicated' && (await markOf(tc)) === 'replicated' ? true : null), 120_000);
   await check(!!cReplicated, 'tab c: its mark says replicated, box C having said what it holds', JSON.stringify((await door(tc))?.replication));
   console.log(`  measured: ${JSON.stringify({ boxKeyToLinkedMs: cLinkedMs, boxKeyToOneMeshMs: cMeshMs })}`);
+  await inThisMachinesBrowser(tc, c);
 }
 
 // ---- 7. a box whose grant cannot hear the browser says why, and runs on ----
@@ -521,6 +598,66 @@ if (!V2) {
   await check(!!line, 'tab e: the dialog says, in one line, that a box or tab of this key runs an older release and cannot join until it is updated', line ?? '');
   await (await te.$('#mesh-dialog')).screenshot({ path: path.join(SHOTS, 'phone-5-older.png') });
   console.log(`  screenshot: ${path.join(SHOTS, 'phone-5-older.png')}`);
+}
+
+// ---- 9. every box is called what it calls itself ----
+{
+  const OLDER = process.env.BRAMBLED_OLDER && process.env.BRAMBLE_COMPONENTS_OLDER ? { program: process.env.BRAMBLED_OLDER, components: process.env.BRAMBLE_COMPONENTS_OLDER } : null;
+  if (!OLDER) console.log('[skip] 9. a box from before the names beside them: BRAMBLED_OLDER and BRAMBLE_COMPONENTS_OLDER are not set');
+  const SHOTS = process.env.SHOTS ?? path.join(web, 'shots');
+  fs.mkdirSync(SHOTS, { recursive: true });
+  const tf = await tab('f', { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
+  const openDialog = async () => {
+    await tf.click('#expand');
+    await tf.waitForFunction(() => document.getElementById('mesh-dialog')?.open === true, null, { timeout: 10_000 });
+  };
+  await openDialog();
+  const [fDownload] = await Promise.all([tf.waitForEvent('download', { timeout: 20_000 }), tf.click('#key-download')]);
+  const fKey = path.join(tmp, 'downloaded-f.key');
+  await fDownload.saveAs(fKey);
+  fs.chmodSync(fKey, 0o600);
+  await tf.keyboard.press('Escape');
+  await until(() => said(tf, /^door keeping/), 90_000);
+  // A name with the lists' own marks in it, and one in another script, right to left.
+  const NAMES = { f: 'the attic, 1/2', g: 'Zoë’s טלפון' };
+  const named = [startBox(6, 'f', 'any,loopback', undefined, ['--name', NAMES.f]), startBox(7, 'g', 'any,loopback')];
+  if (OLDER) named.push(startBox(8, 'h', 'any,loopback', OLDER));
+  boxes.push(...named);
+  const ids = [];
+  for (const b of named) {
+    await boxSays(b, /^host ready/, 120_000);
+    ids.push(field(await boxSays(b, /^booted /, 60_000), 'node'));
+    enter(b, fKey, b.name === 'h' ? OLDER.program : BRAMBLED);
+  }
+  await typeOn(named[1], `name ${encodeURIComponent(NAMES.g)}`, /^reply command=name /);
+  const wanted = named.map((b, i) => [NAMES[b.name] ?? 'no name', ids[i].slice(0, 8)]);
+  const rows = () => tf.evaluate(() => [...document.querySelectorAll('#mesh-boxes li')].map((li) => [li.querySelector('bdi')?.textContent ?? '', li.querySelector('code')?.textContent ?? '']));
+  await openDialog();
+  const sorted = (x) => JSON.stringify([...x].sort());
+  const listed = await until(async () => (sorted(await rows()) === sorted(wanted) ? true : null), 180_000);
+  await check(!!listed, `tab f: its dialog lists the ${named.length} boxes by the names they give themselves, each with the start of its id`, JSON.stringify(await rows()));
+  await (await tf.$('#mesh-boxes')).scrollIntoViewIfNeeded();
+  const wide = await tf.evaluate(() => document.getElementById('mesh-dialog').scrollWidth <= document.getElementById('mesh-dialog').clientWidth);
+  await check(wide, 'tab f: the dialog is no wider than the phone');
+  await (await tf.$('#mesh-dialog')).screenshot({ path: path.join(SHOTS, 'phone-6-names.png') });
+  console.log(`  screenshot: ${path.join(SHOTS, 'phone-6-names.png')}`);
+
+  // Each box's own list: the tab's three by what the tab calls them, and every other box.
+  const called = async (b) => {
+    const items = (field(await typeOn(b, 'overview', /^reply command=overview /), 'boxes') ?? '').split(',').map((x) => x.split('/'));
+    return Object.fromEntries(items.map((p) => [p[0], [p[1], decodeURIComponent(p.find((x) => x.startsWith('name='))?.slice(5) ?? '')]]));
+  };
+  const tabs = (await tabBoxes(tf)).map((x) => [x.node, x.name]);
+  for (const b of named) {
+    const older = b.name === 'h';
+    const all = await until(async () => {
+      const c = await called(b);
+      const tabOk = tabs.every(([node, name]) => c[node]?.[0] === 'up' && (older || new RegExp(`^Chrome on .+ · ${name}$`).test(c[node][1])));
+      const boxOk = named.every((o, i) => c[ids[i]]?.[0] === 'up' && c[ids[i]][1] === (older ? '' : (NAMES[o.name] ?? '')));
+      return tabOk && boxOk && Object.keys(c).length === tabs.length + named.length ? c : null;
+    }, 120_000);
+    await check(!!all, older ? 'box H, from before the names: a member, it holds every box up and shows no names' : `box ${b.name.toUpperCase()}: it lists the tab’s boxes and the other boxes by their names, all up`, JSON.stringify(Object.values(all ?? (await called(b)))));
+  }
 }
 
 await finish();

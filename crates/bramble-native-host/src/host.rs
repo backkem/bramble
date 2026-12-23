@@ -17,6 +17,7 @@ use crate::components::Components;
 use crate::edge::Edge;
 use crate::pace::Input;
 use crate::way_out::Grant;
+use bramble_name::Name;
 
 /// What a box is: its directory, its number and what it is set to do.
 pub struct Settings {
@@ -29,6 +30,11 @@ pub struct Settings {
     pub dial: Vec<String>,
     /// The node says itself on its LAN and hears the others (decision 0054).
     pub discovery: bool,
+    /// The name the box gives itself for people to read (decision 0093): every member shows it
+    /// beside the box's node id. `None` states nothing new: the box keeps the name it was given
+    /// before, at a start or by [`Handle::rename`], and a new box has none. A name every member
+    /// is told, so an embedder that gives the machine's own says so to its owner.
+    pub name: Option<Name>,
     /// Images beyond the tree's, `(image, value)`.
     pub images: Vec<(String, String)>,
     /// The box's way out and what the host grants it (decision 0067).
@@ -48,6 +54,13 @@ pub struct Settings {
     pub sign_in: Option<bramble_box::SignIn>,
     /// When the box draws its system address, if its directory keeps none (decision 0089).
     pub system: crate::Draw,
+    /// The port of this machine's loopback, `127.0.0.1` and `::1`, where a browser on it opens the
+    /// mesh's apps, each at `http://<name>.localhost:<port>/` (decision 0092); 0 is any free one, which
+    /// [`Overview::browser`](crate::overview::Overview::browser) says once it is open. `None`: no
+    /// port. Any program on the machine reaches it, as any device of a LAN reaches a box there.
+    pub localhost: Option<u16>,
+    /// The host asks its node how its mesh stands and gives it to [`Console::overview`].
+    pub overview: bool,
 }
 
 /// The owner's app grant (decision 0077, a shortcut): its text, which the node alone reads, and
@@ -103,6 +116,12 @@ pub trait Console {
     /// The box is built and its loop is about to run. An `Err` stops the box before it runs,
     /// and [`run`] returns it.
     fn ready(&self, ready: &Ready) -> Result<(), String>;
+
+    /// How the mesh stands, whole, each time it is another than before, with
+    /// [`Settings::overview`] on: called between two steps of the box's loop, so it must not wait.
+    fn overview(&self, overview: &crate::Overview) {
+        let _ = overview;
+    }
 }
 
 /// What a host says of a box once it is built.
@@ -164,6 +183,25 @@ impl Handle {
         self.0.send(Input::Line(line)).is_ok()
     }
 
+    /// The box's name for people is `name` from now on, or none (decision 0093): its mesh is told,
+    /// and it keeps it over a stop. [`Settings::name`], if given, wins at the next start. For a box
+    /// in no mesh yet, type it before the `enter` it joins by: it is kept with the first facts the
+    /// box writes as a member.
+    pub fn rename(&self, name: Option<&Name>) -> bool {
+        self.line(crate::name::name_line(name))
+    }
+
+    /// The box leaves its mesh for good, as `ctl leave --for-good` (decision 0081, section 6): it
+    /// takes back its own membership, a record its mesh keeps, and its key can never be a member
+    /// again. The node answers `reply command=leave`, with `refused=` and why if it did not, and
+    /// says `removed ...` once it holds the record. A box linked to no other then is, to the
+    /// others, one that went down: the record reaches them only over a link. Give it a moment
+    /// before [`Handle::stop`]; then [`forget`](crate::forget()) makes the directory a new
+    /// box's.
+    pub fn leave_for_good(&self) -> bool {
+        self.line("leave for-good".to_owned())
+    }
+
     /// Bytes for the visitor's stdin as they are (`host visit-frame`).
     pub fn visit(&self, bytes: Vec<u8>) -> bool {
         self.0.send(Input::Visit(bytes)).is_ok()
@@ -222,7 +260,7 @@ pub fn run(settings: &Settings, with: &Embedder<'_>, inputs: Inputs) -> Result<(
         with.console.say(line);
     }
     let host = crate::fabric::host(
-        settings.way_out.is_some(),
+        settings.way_out.is_some() || settings.localhost.is_some(),
         &*with.machine,
         with.engine.as_ref(),
     )?;
@@ -235,6 +273,7 @@ pub fn run(settings: &Settings, with: &Embedder<'_>, inputs: Inputs) -> Result<(
         dir: dir.clone(),
         seed: os_seed(),
         discovery: settings.discovery,
+        name: settings.name.as_ref().map(ToString::to_string),
         images: settings.images.clone(),
         // The STUN server is granted with the rest (an address: that address and port alone).
         way_out: settings.way_out.clone().map(|mut g| {
@@ -248,6 +287,10 @@ pub fn run(settings: &Settings, with: &Embedder<'_>, inputs: Inputs) -> Result<(
         meet: ground,
         sign_in: settings.sign_in.clone(),
         system: None,
+        localhost: match settings.localhost {
+            Some(0) => Some(crate::way_out::free_port()?),
+            port => port,
+        },
     };
     // A directory with no node state yet is a new box: no mesh holds it.
     let new_box = !dir.join("state").is_dir();
@@ -266,5 +309,6 @@ pub fn run(settings: &Settings, with: &Embedder<'_>, inputs: Inputs) -> Result<(
         &inputs.receiver,
         &inputs.sender,
         crate::wall::system,
+        crate::overview::View::new(settings.overview, settings.localhost.is_some()),
     )
 }

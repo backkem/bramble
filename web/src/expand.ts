@@ -99,6 +99,8 @@ export class Expand {
   readonly mark: HTMLSpanElement;
   /** The linked tabs' line and the relay's note, in the dialog; drawn by the door's line. */
   readonly line: HTMLParagraphElement;
+  /** The boxes of other devices and tabs, by what they call themselves (decision 0093, `name.ts`), under the line. */
+  readonly boxes: HTMLUListElement;
   readonly note: HTMLParagraphElement;
   private readonly control: HTMLButtonElement;
   private readonly dialog: HTMLDialogElement;
@@ -194,6 +196,7 @@ export class Expand {
     this.joinDone = el('button', { type: 'button', id: 'join-done', className: 'primary', textContent: 'Done', hidden: true });
     this.joinNew = el('button', { type: 'button', id: 'join-new', textContent: 'New code', hidden: true });
     this.line = el('p', { id: 'mesh-linked', className: 'fine' });
+    this.boxes = el('ul', { id: 'mesh-boxes', className: 'boxes', hidden: true });
     this.note = el('p', { id: 'mesh-relay', className: 'fine' });
     const close = el('button', { type: 'button', id: 'mesh-close', className: 'close', textContent: '×' });
     close.setAttribute('aria-label', 'Close');
@@ -222,6 +225,7 @@ export class Expand {
         el('section', {}, el('h3', { textContent: 'Bring in a key' }), el('div', { className: 'btns' }, this.field, go), el('div', { className: 'btns' }, this.file), this.importSaid),
         el('section', {}, el('h3', { textContent: 'Share this key' }), el('p', { className: 'fine', id: 'key-warning', textContent: 'Whoever holds this key owns this mesh.' }), el('div', { className: 'btns' }, this.copy, this.download), this.shareNote, this.said),
         this.line,
+        this.boxes,
         info,
       )),
       (this.joinView = el(

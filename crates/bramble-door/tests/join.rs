@@ -6,9 +6,8 @@
 //! BRAMBLE_REGENERATE_VECTORS=1 cargo test -p bramble-door --test join
 //! ```
 
-use bramble_door::{
-    JoinLine, JoinLineError, MAX_ADMITTED, MAX_NAME, decode_join, encode_join, name_ok,
-};
+use bramble_door::{JoinLine, JoinLineError, MAX_ADMITTED, decode_join, encode_join};
+use bramble_name::{MAX_CHARS, Name};
 use proptest::prelude::*;
 
 const NODE: [u8; 32] = [0x09; 32];
@@ -66,7 +65,7 @@ fn refused() -> Vec<(JoinLineError, String)> {
         (JoinLineError::Node, join(&"0A".repeat(32), "a")),
         (JoinLineError::Node, join(&"09".repeat(31), "a")),
         (JoinLineError::Name, join(&node, "")),
-        (JoinLineError::Name, join(&node, &"x".repeat(MAX_NAME + 1))),
+        (JoinLineError::Name, join(&node, &"x".repeat(MAX_CHARS + 1))),
         (JoinLineError::Name, join(&node, "a\u{7}")),
         (JoinLineError::Name, join(&node, "a\u{1b}[2J")),
         (JoinLineError::Name, join(&node, "a\u{85}")),
@@ -147,7 +146,7 @@ proptest! {
             Ok(text) => prop_assert_eq!(decode_join(&text), Ok(line)),
             Err(e) => {
                 prop_assert_eq!(e, JoinLineError::Name);
-                prop_assert!(!name_ok(&name));
+                prop_assert!(Name::new(&name).is_none());
             }
         }
     }
@@ -160,7 +159,7 @@ proptest! {
             if let Ok(line) = decode_join(&t) {
                 prop_assert_eq!(encode_join(&line).unwrap(), t);
                 if let JoinLine::Join { name, .. } = line {
-                    prop_assert!(name_ok(&name));
+                    prop_assert!(Name::new(&name).is_some());
                     prop_assert!(!name.chars().any(char::is_control));
                 }
             }

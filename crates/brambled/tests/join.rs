@@ -300,6 +300,10 @@ fn a_box_joins_by_a_code_and_each_refusal_is_said_in_words() {
         l.starts_with("host m0 meeting-say words=door ") && !l.ends_with("links=none")
     });
 
+    // The name typed at the join is the box's own statement now, read by the box that asked.
+    let named = format!("named node={id_p} name=check%207K2M%200QXR");
+    k.host.expect(MEET, "the phone's name", |l| l == named);
+
     // 2. The same box again: in a mesh, refused before anything is sent.
     let mut again = join(&dir("p"), &code, NAME);
     assert_eq!(

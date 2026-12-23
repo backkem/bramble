@@ -15,8 +15,14 @@
 //!
 //! **What it gives back.** Every console line through [`Console::say`], as the node or the host
 //! wrote it; [`Ready`] once the box is built, through [`Console::ready`]; stats as lines
-//! (`host stats` in, `host stats ...` out); and from [`run`], once an orderly stop has ended
+//! (`host stats` in, `host stats ...` out); how the mesh stands, its apps, its boxes and the port
+//! this machine's browser opens them at, through [`Console::overview`] when asked for (decision
+//! 0092); and from [`run`], once an orderly stop has ended
 //! (decision 0063: `leave`, its reply, the grace), whether the box stopped in order.
+//!
+//! **Leaving.** [`Handle::leave_for_good`] takes the box's own membership back; once the node said
+//! `removed` and the run ended, [`forget`] clears what the box kept, and the next run over the
+//! directory is a new box that can join a mesh by a code (decision 0092).
 //!
 //! **What stays the program's.** Arguments, the environment, standard input, signals, the
 //! process's exit, where the executable is, a per-user cache directory, the owner's tools and the
@@ -44,8 +50,11 @@ pub mod components;
 pub mod edge;
 mod fabric;
 mod files;
+mod forget;
 mod host;
 pub mod meet;
+pub mod name;
+pub mod overview;
 mod pace;
 #[cfg(feature = "probe")]
 mod probe;
@@ -55,10 +64,13 @@ mod visit;
 mod wall;
 pub mod way_out;
 
+pub use bramble_name::Name;
 pub use compile::{Compiler, EngineSettings, Machine};
 pub use components::Components;
 pub use edge::Edge;
+pub use forget::forget;
 pub use host::{AppGrant, Console, Embedder, Handle, Inputs, Meet, Ready, Settings, run};
+pub use overview::Overview;
 pub use system::Draw;
 
 /// The runtime the host runs its components on, for an embedder's [`Machine`] and [`EngineSettings`].

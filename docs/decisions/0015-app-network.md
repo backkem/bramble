@@ -133,6 +133,7 @@ byte pipes, told apart by a bit in their ids.
   by gossip's health; its owner's network record holds its address (a box cannot publish
   another box's address); and it has not failed a request here in the last 5 s. No probes:
   gossip already says which boxes are up, and a failed connection says the rest (passive).
+  *2026-12-23:* also this box's router was programmed with the way there (the addendum below).
   *0017:* also its incarnation must be its owner's current one, and a reconciler's endpoint
   counts only while its app is wanted, and not once a replica of the wanted template is live
   if it names another.
@@ -421,3 +422,23 @@ sends the `Host` it likes, and a web site can still make a browser send a reques
 someone needs it; it adds an ending to the list. An IP address, for a mesh of one app: a site's
 name cannot be told from it once the address is what the visitor typed, and no address names an
 app.
+
+## Addendum (2026-12-23): a replica of another box is live once there is a way to it
+
+**What went wrong.** Just after `host app ... ready=1`, an app whose one replica was on the other
+box answered `502` ("no replica could be reached"), and `503` for the 5 s after. The other box's
+records had arrived, so its replica was said live at once; this box's router was programmed with
+the way there up to 500 ms later, since programs are spaced by that much (`PROGRAM_GAP`). A request
+in between failed at once with `net-unreachable`, and the failure left the only replica out for 5 s.
+
+**Now** an endpoint of another box is live once this box's router was programmed with a route to
+its owner's subnet, on the LAN or over a tunnel. Until then its `endpoint-live` line, if one is said,
+is `live=no reason=no-route`, and `live=yes` is said in the instant the program goes out. A node
+given no address between boxes programs no route; the rule does not hold there.
+
+**The only replica is asked again.** Leaving a replica out after a failure sends the next request to
+a better one. With no other live, it only turned one failure into 5 s of `503`. So a request sent to
+no replica yet may go to one left out, while none is live otherwise. A retry never does: a request
+that failed at one replica is not sent on to one that failed before. `endpoint-live` still says
+`live=no reason=failed-here` for the 5 s. The cost: a request to an only replica that is really gone
+waits for its own failure (the connection timeout, 300 ms) where it was refused at once.

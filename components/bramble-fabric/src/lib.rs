@@ -55,6 +55,7 @@
 //! | `way-out.devices` | the addresses on the system segment routed to and from the way out, comma-separated | none |
 //! | `way-out.allow` | the uplink's egress rules, comma-separated (`<any\|tcp\|udp\|dns> [from <prefix>] [to <prefix>] [dport <p>]`), added by its commands when the router is made | none: nothing goes out |
 //! | `way-out.loopback` | the inside address that stands for the host's own loopback (`uplink.host-loopback`) | none |
+//! | `way-out.forwards` | the ways in through the uplink (`uplink.forwards`), comma-separated: `tcp <host address>:<port> to <address on the system segment>:<port>`, each such address routed on the system port as a device's is (decision 0092) | none: nothing comes in |
 //! | `way-out.stun-address` | the address the uplink's STUN answers name (`uplink.stun-address`): the loopback's inside address, for a box whose grant reaches its own machine alone | the uplink's choice |
 //! | `way-out.transit` | the router's IPv4 address on its uplink's port, port 3, the first of a `/30` whose second is the uplink's: the default route's next hop and the name service (decision 0089: a box whose peers are machines of a home takes one in no home's range) | `10.255.255.1` ([`UPLINK_PORT_ADDRESS`]) |
 //!
@@ -80,8 +81,8 @@
 
 #![deny(unsafe_code)]
 
-use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::collections::{BTreeMap, BTreeSet};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 
 use wasmnet_det_cbor::build;
 
@@ -227,7 +228,8 @@ pub struct Wiring {
 /// The router is then wasmnet's `router-uplink` image: port 3 is the uplink's
 /// ([`UPLINK_PORT_ADDRESS`], the uplink at [`UPLINK_ADDRESS`], the IPv4 default route), and the
 /// system port takes [`WayOut::address`] as a `/32` with a route to each of
-/// [`WayOut::devices`] alone, so the node's own address on the segment is never routed. Ports 0
+/// [`WayOut::devices`] alone, so the node's own address on the segment is routed only when a way in leads to it
+/// ([`WayOut::forwards`]). Ports 0
 /// and 1 forward IPv6 only (`any to ::/0`): nothing from the LAN or the app segment reaches the
 /// system segment's IPv4 range through the router. The egress rules start empty in the spec and
 /// are added by the uplink's commands (`uplink-allow-add`) when the router is made.
@@ -247,6 +249,9 @@ pub struct WayOut {
     pub stun_address: Option<Ipv4Addr>,
     /// The router's address on port 3, the first of a `/30`; the uplink is the second.
     pub transit: Ipv4Addr,
+    /// The ways in: a host address the uplink listens on, and where on the system segment each
+    /// connection accepted there is opened (decision 0092).
+    pub forwards: Vec<(SocketAddr, SocketAddrV4)>,
 }
 
 /// The router's address on its uplink's port, port 3, and the port's length.
@@ -255,10 +260,20 @@ pub const UPLINK_PORT_ADDRESS: &str = "10.255.255.1/30";
 /// The uplink's address: the next hop of the IPv4 default route, and the name service.
 pub const UPLINK_ADDRESS: &str = "10.255.255.2";
 
+/// The most connections the ways in hold at once, of the uplink's 256 flows: any program of the
+/// machine can open one, and what is left is the way out's.
+pub const MAX_FORWARDED: u32 = 64;
+
 /// The router's address on port 3 by default ([`UPLINK_PORT_ADDRESS`]'s).
 pub const TRANSIT: Ipv4Addr = Ipv4Addr::new(10, 255, 255, 1);
 
 impl WayOut {
+    /// The addresses on the system segment the ways in lead to, each once.
+    fn forwarded(&self) -> impl Iterator<Item = Ipv4Addr> {
+        let to: BTreeSet<Ipv4Addr> = self.forwards.iter().map(|(_, to)| *to.ip()).collect();
+        to.into_iter()
+    }
+
     /// The uplink's address: the second of the transit `/30`, the default route's next hop.
     pub fn uplink(&self) -> Ipv4Addr {
         Ipv4Addr::from(u32::from(self.transit).wrapping_add(1))
@@ -798,6 +813,23 @@ impl Wiring {
             if let Some(named) = w.stun_address {
                 config.push(("uplink.stun-address", build::text(&named.to_string())));
             }
+            if !w.forwards.is_empty() {
+                // The uplink checks at its start that the router reaches each: so these routes,
+                // which every table keeps, are in the config too.
+                let routes: Vec<String> =
+                    w.forwarded().map(|to| format!("{to}/32 port 2")).collect();
+                let forwards: Vec<String> = w
+                    .forwards
+                    .iter()
+                    .map(|(listen, to)| format!("tcp {listen} to {to}"))
+                    .collect();
+                config.push(("routes", build::text(&routes.join(","))));
+                config.push(("uplink.forwards", build::text(&forwards.join(","))));
+                config.push((
+                    "uplink.max-forwarded",
+                    build::text(&MAX_FORWARDED.to_string()),
+                ));
+            }
         }
         let cable = |port: u64, to: &str| {
             build::map(&[
@@ -839,7 +871,7 @@ impl Wiring {
         }
         if let Some(w) = &self.way_out {
             items.push(format!("default via {}", w.uplink()));
-            for device in &w.devices {
+            for device in w.devices.iter().copied().chain(w.forwarded()) {
                 items.push(format!("{device}/32 port 2"));
             }
         }
@@ -874,9 +906,10 @@ fn way_out(keys: &mut BTreeMap<String, String>) -> Result<Option<WayOut>, String
     let loopback = keys.remove("way-out.loopback");
     let stun_address = keys.remove("way-out.stun-address");
     let transit = keys.remove("way-out.transit");
+    let forwards = keys.remove("way-out.forwards");
     let Some(address) = address else {
-        return match (devices, allow, loopback, stun_address, transit) {
-            (None, None, None, None, None) => Ok(None),
+        return match (devices, allow, loopback, stun_address, transit, forwards) {
+            (None, None, None, None, None, None) => Ok(None),
             _ => Err(format!(
                 "config {PREFIX}way-out.*: set without `way-out.address`"
             )),
@@ -922,6 +955,18 @@ fn way_out(keys: &mut BTreeMap<String, String>) -> Result<Option<WayOut>, String
             t
         }
     };
+    let forwards = forwards
+        .iter()
+        .flat_map(|f| f.split(','))
+        .filter(|f| !f.trim().is_empty())
+        .map(|f| {
+            forward(f).ok_or_else(|| {
+                format!(
+                    "config {PREFIX}way-out.forwards: {f:?}: expected `tcp <host address>:<port> to <address on the system segment>:<port>`"
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     Ok(Some(WayOut {
         address,
         devices,
@@ -929,7 +974,19 @@ fn way_out(keys: &mut BTreeMap<String, String>) -> Result<Option<WayOut>, String
         loopback,
         stun_address,
         transit,
+        forwards,
     }))
+}
+
+/// One way in: `tcp <listen> to <inside>`, inside in the IPv4 link-local range, a port each (the
+/// listener's may be 0: the host's pick).
+fn forward(text: &str) -> Option<(SocketAddr, SocketAddrV4)> {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let ["tcp", listen, "to", to] = words[..] else {
+        return None;
+    };
+    let to: SocketAddrV4 = to.parse().ok()?;
+    (to.ip().is_link_local() && to.port() != 0).then_some((listen.parse().ok()?, to))
 }
 
 /// An image from its config value: `<catalog name> <key>=<value> ...`.
@@ -1287,6 +1344,44 @@ mod tests {
             .is_err()
         );
         assert!(config(&[("app.bramble-fabric.way-out.address", "nowhere")]).is_err());
+        // A way in from the machine's loopback (decision 0092): the uplink's listener, and the
+        // address it leads to routed from the start and in every table.
+        let open = config(&[
+            ("app.bramble-fabric.way-out.address", "169.254.1.254"),
+            (
+                "app.bramble-fabric.way-out.forwards",
+                "tcp 127.0.0.1:47080 to 169.254.1.1:81,tcp [::1]:47080 to 169.254.1.1:81",
+            ),
+        ])
+        .unwrap()
+        .unwrap();
+        let spec = decode(&open.spec(&router(0))).unwrap();
+        let c = spec.get("config").unwrap();
+        let get = |k: &str| c.get(k).and_then(Value::as_text);
+        assert_eq!(
+            get("uplink.forwards"),
+            Some("tcp 127.0.0.1:47080 to 169.254.1.1:81,tcp [::1]:47080 to 169.254.1.1:81")
+        );
+        assert_eq!(get("uplink.max-forwarded"), Some("64"));
+        assert_eq!(get("routes"), Some("169.254.1.1/32 port 2"));
+        assert_eq!(
+            open.routes_command(&router(0), &[]).1,
+            "default via 10.255.255.2,169.254.1.1/32 port 2"
+        );
+        for bad in [
+            "udp 127.0.0.1:1 to 169.254.1.1:81",
+            "tcp 127.0.0.1:1 to 10.0.0.1:81",
+            "tcp 127.0.0.1:1",
+        ] {
+            assert!(
+                config(&[
+                    ("app.bramble-fabric.way-out.address", "169.254.1.254"),
+                    ("app.bramble-fabric.way-out.forwards", bad),
+                ])
+                .is_err(),
+                "{bad}"
+            );
+        }
         // A transit of its own (decision 0089): port 3 and the default route move with it.
         let moved = config(&[
             ("app.bramble-fabric.way-out.address", "169.254.1.254"),

@@ -37,9 +37,7 @@ mod lines;
 pub use door::{
     APP, DOOR_LABEL, Door, FIND_MS, Input, MeetingId, Mesh, Output, Phase, Via, pair_room,
 };
-pub use join::{
-    JoinLine, JoinLineError, MAX_ADMITTED, MAX_NAME, decode_join, encode_join, name_ok,
-};
+pub use join::{JoinLine, JoinLineError, MAX_ADMITTED, decode_join, encode_join};
 pub use lines::{
     Channel, FRAMES_CHANNEL, Line, LineError, MAX_CONTACT, MAX_HELD, MAX_INVITE, MAX_INVITES,
     MAX_LINE, MAX_ROSTER, Name, OWNER_CHANNEL, SIGNALING_CHANNEL, decode, encode,

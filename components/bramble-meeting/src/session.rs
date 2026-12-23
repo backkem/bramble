@@ -34,6 +34,14 @@ const POW_SCHEME: &str = "pow";
 const CAPABILITY_S: u64 = 3_600;
 /// What [`News::Sas`] says for a short code whose exchange the other peer never started.
 pub(crate) const SAS_NOT_STARTED: &str = "not-started";
+/// The relay's window for a request's time, at its narrowest (siggy's spec, section 9: 30 s old by
+/// default, 10 s ahead). A refusal that gives no reason (a browser's socket, a bare `401`) is the
+/// clock's when the clock is outside it.
+const WINDOW_S: std::ops::RangeInclusive<i64> = -30..=10;
+/// The widest window a relay may have (section 9): a clock further off is refused by every relay.
+const WIDEST_WINDOW_S: u64 = 300;
+/// How long a meeting that is left goes on for its goodbye.
+const LEAVE_MS: Millis = 5_000;
 /// How many ids a meeting may give out (its requests, sockets and peer connections).
 const IDS: u64 = 1 << 16;
 
@@ -48,6 +56,11 @@ pub(crate) enum News {
     Line(String),
     /// Over: the meeting gave no link, or its link closed.
     Closed,
+    /// The other peer said goodbye before there was a link: `Closed` follows.
+    Left,
+    /// How far this place's clock is from the relay's, in words; `refused` once the relay refuses
+    /// the place's requests for it, so that nothing of this meeting can work until it is set.
+    Clock { words: String, refused: bool },
     /// Words about it.
     Say(String),
     /// The short authentication string (siggy's spec, section 10.6): its 8 characters in two
@@ -56,6 +69,17 @@ pub(crate) enum News {
     /// The attempt started over after the other peer had answered, or another party holds the
     /// other peer's role (siggy's role contention): for a join room, a second caller (decision 0090).
     Restarted,
+}
+
+/// How the relay was last found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// Not reached.
+    Out,
+    /// It answered, and has let no socket of the meeting in.
+    Answered,
+    /// It let a socket in.
+    In,
 }
 
 /// What a socket of the meeting is.
@@ -144,7 +168,15 @@ pub(crate) struct Meeting {
     answered: bool,
     open: bool,
     ended: bool,
-    clock_said: bool,
+    /// How far this place's clock is from the relay's, in seconds, by its last answer.
+    clock_offset: Option<i64>,
+    /// Whether the clock was said, and whether as refused.
+    clock_said: Option<bool>,
+    reach: Reach,
+    /// The best the relay was found so far.
+    best: Reach,
+    /// Left: only its goodbye goes on, until this instant.
+    leaving: Option<Millis>,
     rng: Rng,
     pub(crate) actions: Vec<Action>,
     pub(crate) news: Vec<News>,
@@ -230,7 +262,11 @@ impl Meeting {
             answered: false,
             open: false,
             ended: false,
-            clock_said: false,
+            clock_offset: None,
+            clock_said: None,
+            reach: Reach::Out,
+            best: Reach::Out,
+            leaving: None,
             rng,
             actions: Vec::new(),
             news: Vec::new(),
@@ -362,6 +398,9 @@ impl Meeting {
         if self.ended {
             return None;
         }
+        if self.leaving.is_some() {
+            return [self.solve_at, self.leaving].into_iter().flatten().min();
+        }
         [
             self.session.poll_timeout(),
             self.bell.poll_timeout(),
@@ -388,6 +427,64 @@ impl Meeting {
         self.ended = true;
     }
 
+    /// Leaves the meeting. The other peer, if it answered and there is no link yet, is told by
+    /// siggy's `close`, through the relay: the meeting goes on for that alone, its other sockets
+    /// and its peer connection closed, for [`LEAVE_MS`] at most ([`Meeting::over`]).
+    pub(crate) fn leave(&mut self, now: Millis) {
+        if self.ended || self.leaving.is_some() {
+            return;
+        }
+        if !self.answered || self.open {
+            return self.stop();
+        }
+        self.leaving = Some(now.saturating_add(LEAVE_MS));
+        self.solving.retain(|s| {
+            matches!(
+                s.then,
+                Then::Call {
+                    what: Call::Send { .. },
+                    ..
+                }
+            )
+        });
+        self.feed(
+            now,
+            Input::Close {
+                code: 0,
+                reason: "left".into(),
+            },
+        );
+        self.close_sockets();
+        if let Some(p) = self.peer.take() {
+            self.actions.push(Action::ClosePeer(p));
+        }
+        self.said_goodbye();
+    }
+
+    /// Whether nothing of it goes on.
+    pub(crate) fn over(&self) -> bool {
+        self.ended
+    }
+
+    /// A meeting that is left is over once all it had to send was sent.
+    fn said_goodbye(&mut self) {
+        if self.leaving.is_some() && !self.sending && self.send_queue.is_empty() {
+            self.stop();
+        }
+    }
+
+    /// How the relay was last found, and the best it was found so far.
+    pub(crate) fn reach(&self) -> (Reach, Reach) {
+        (self.reach, self.best)
+    }
+
+    fn found(&mut self, reach: Reach) {
+        self.reach = reach;
+        if reach == Reach::In || self.best == Reach::Out {
+            self.best = reach;
+        }
+    }
+
     /// A tick at `now`; `budget` is what the place's instant still has for proofs of work.
     pub(crate) fn tick(&mut self, now: Millis, budget: &mut u64) {
         if self.ended {
@@ -395,6 +492,12 @@ impl Meeting {
         }
         if self.solve_at.is_some_and(|t| t <= now) {
             self.solve(now, budget);
+        }
+        if let Some(until) = self.leaving {
+            if now >= until {
+                self.stop();
+            }
+            return;
         }
         if self.bell.poll_timeout().is_some_and(|t| t <= now) {
             self.feed_bell(now, BellInput::Tick);
@@ -519,7 +622,7 @@ impl Meeting {
                 self.execute(now, out);
                 continue;
             }
-            if self.sync_bell(now) {
+            if self.leaving.is_none() && self.sync_bell(now) {
                 continue;
             }
             break;
@@ -741,9 +844,14 @@ impl Meeting {
                 other => other.to_string(),
             }))),
             Output::RoleContention => self.news.push(News::Restarted),
-            Output::PeerClosed { .. } => self.end(),
+            Output::PeerClosed { .. } => {
+                if !self.open {
+                    self.news.push(News::Left);
+                }
+                self.end();
+            }
             Output::Failed(FailReason::Relay(ErrorCode::ClockSkew)) => {
-                self.ask_info();
+                self.clock_words(None, true);
                 self.end();
             }
             Output::Failed(r) => {
@@ -845,7 +953,9 @@ impl Meeting {
     fn close_relay(&mut self) {
         self.generation += 1;
         self.rollover_pending = false;
-        self.send_queue.clear();
+        if self.leaving.is_none() {
+            self.send_queue.clear();
+        }
         // A connect still searching for its proof of work is of the closed generation: dropped.
         self.solving.retain(|s| {
             !matches!(
@@ -895,11 +1005,17 @@ impl Meeting {
                 self.info = None;
                 if let Some(a) = &answer {
                     if let Some(off) = relay::clock_offset(a, now / 1000) {
-                        self.clock_words(off, false);
+                        self.clock_offset = Some(off);
+                        if off.unsigned_abs() >= 60 {
+                            self.clock_words(Some(off), off.unsigned_abs() > WIDEST_WINDOW_S);
+                        }
                     }
                     if a.status == 200
                         && let Ok(info) = Info::decode(&a.body)
                     {
+                        if self.reach == Reach::Out {
+                            self.found(Reach::Answered);
+                        }
                         self.session.set_max_ciphertext(
                             usize::try_from(info.max_ciphertext).unwrap_or(usize::MAX),
                         );
@@ -953,14 +1069,15 @@ impl Meeting {
                             self.send_queue.push_front((envelope, true));
                         }
                         (ErrorCode::ClockSkew, _) => {
-                            if let Some(off) = relay::clock_offset(&a, now / 1000) {
-                                self.clock_words(off, true);
-                            }
+                            self.clock_offset =
+                                relay::clock_offset(&a, now / 1000).or(self.clock_offset);
+                            self.clock_words(self.clock_offset, true);
                         }
                         _ => {}
                     }
                 }
                 self.next_send(now);
+                self.said_goodbye();
             }
             Call::Ring { ring, retried } => {
                 // A Ring refused for its admission is made again once with the offers of the
@@ -995,6 +1112,7 @@ impl Meeting {
                     if let Ok(wspost::ControlFrame::Subscribed { expires_at }) =
                         wspost::ControlFrame::from_json(&t)
                     {
+                        self.found(Reach::In);
                         self.sockets[pos].1 = Sock::Connect {
                             generation: self.generation,
                             rollover,
@@ -1025,6 +1143,7 @@ impl Meeting {
                     let t = String::from_utf8_lossy(&data);
                     match wspost::ListenFrame::from_json(&t) {
                         Ok(wspost::ListenFrame::Subscribed { expires_at }) => {
+                            self.found(Reach::In);
                             Some(TransportEvent::Subscribed { sub, expires_at })
                         }
                         Ok(wspost::ListenFrame::Pong) => {
@@ -1059,6 +1178,21 @@ impl Meeting {
             "{what} (socket {socket}) ended: {}",
             code.map_or_else(|| "no reason given".to_owned(), |c| format!("{c:?}"))
         )));
+        match code {
+            // The clock's refusal, said or plain from how far the clock is off.
+            Some(ErrorCode::ClockSkew) => self.clock_words(self.clock_offset, true),
+            Some(ErrorCode::Unauthorized) | None
+                if (code.is_some() || self.best != Reach::In)
+                    && self.clock_offset.is_some_and(|o| !WINDOW_S.contains(&o)) =>
+            {
+                self.clock_words(self.clock_offset, true);
+            }
+            // Nobody answered the socket, or something on the way did for the relay.
+            None | Some(ErrorCode::AdmissionUnavailable | ErrorCode::Unavailable) => {
+                self.found(Reach::Out);
+            }
+            _ => {}
+        }
         match kind {
             Sock::Listen(sub) => {
                 // Refused for its admission (an upgrade refused carries no offers to a browser):
@@ -1105,31 +1239,56 @@ impl Meeting {
         }
     }
 
-    /// Says how far this place's clock is from the relay's, when it matters.
-    fn clock_words(&mut self, offset_s: i64, refused: bool) {
-        if self.clock_said || (!refused && offset_s.abs() < 60) {
+    /// Says that this place's clock is not the relay's, and by how much if that is known: once,
+    /// and once more when the relay refuses the place's requests for it.
+    fn clock_words(&mut self, offset_s: Option<i64>, refused: bool) {
+        if self.clock_said.is_some_and(|said| said || !refused) {
             return;
         }
-        self.clock_said = true;
-        let minutes = (offset_s.abs() + 30) / 60;
-        let way = if offset_s > 0 { "ahead of" } else { "behind" };
-        let refusing = if refused || offset_s.abs() >= 300 {
+        self.clock_said = Some(refused);
+        let how = match offset_s {
+            Some(off) if off != 0 => {
+                let far = match off.unsigned_abs() {
+                    1 => "1 second".to_owned(),
+                    s @ 2..90 => format!("{s} seconds"),
+                    s => format!("{} minutes", (s + 30) / 60),
+                };
+                let way = if off > 0 { "ahead of" } else { "behind" };
+                format!("{far} {way}")
+            }
+            _ => "wrong by".to_owned(),
+        };
+        let refusing = if refused {
             ", and the relay refuses its requests"
         } else {
             ""
         };
-        self.news.push(News::Say(format!(
-            "this machine's clock is {minutes} minutes {way} the relay's{refusing}: set the clock right"
-        )));
+        // A box follows its machine's clock forward and never back (`bramble-native-host`'s `wall`):
+        // one that was ahead is right again only once it is started again.
+        let again = if offset_s.is_some_and(|off| off < 0) {
+            ""
+        } else {
+            ", and if this is said again, start Bramble again"
+        };
+        self.news.push(News::Clock {
+            words: format!(
+                "this device's clock is {how} the relay's{refusing}: set the clock right{again}"
+            ),
+            refused,
+        });
+    }
+
+    fn close_sockets(&mut self) {
+        for (socket, _) in std::mem::take(&mut self.sockets) {
+            self.actions.push(Action::CloseSocket(socket));
+        }
     }
 
     fn end(&mut self) {
         if !self.ended {
             self.ended = true;
             self.close_relay();
-            for (socket, _) in std::mem::take(&mut self.sockets) {
-                self.actions.push(Action::CloseSocket(socket));
-            }
+            self.close_sockets();
             self.news.push(News::Closed);
         }
     }

@@ -191,6 +191,12 @@ cargo run -p xtask -- build
 # one resend, the lease removed and refused in words; no eight characters of the key or a token
 # in a line or a file but the lease's); `--sign-in` refused without `--sign-in-host` (decision
 # 0091: no host is assumed);
+# the mesh's apps in this machine's browser (decision 0092, `--localhost`): the noticeboard at
+# `noticeboard.localhost` with its replica on the other box, notes both ways, foreign hosts and
+# another site's page refused, `::1` too, the other box killed, no flag no port, a port in use at `::1`
+# said and opened once free, a box that left for good joining anew;
+# the boxes' names (decision 0093, `--name`): each read by the other box, kept over a start without it,
+# a text that is no name refused;
 # `--grant` (decision 0077, a shortcut: `tests/grant.rs`): refused for a malformed field, given
 # twice, or covering an app an `--allow` rule names, and a box started with one saying so; and
 # `ctl made` (section 5) on two boxes given it: the names under its prefix listed with their
@@ -207,7 +213,7 @@ cargo clippy -p brambled --features probe --all-targets -- -D warnings
 cargo test -p brambled --features probe --test way_out --test one_key --test lease --test cross_used
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 # The protocol crates and the components also run their tests as wasm, inside wasmtime:
-for p in bramble-keys bramble-owner bramble-qr bramble-admission bramble-door bramble-access bramble-sigv4 bramble-gossip bramble-state bramble-store bramble-apps \
+for p in bramble-keys bramble-owner bramble-qr bramble-admission bramble-door bramble-name bramble-access bramble-sigv4 bramble-gossip bramble-state bramble-store bramble-apps \
          bramble-facts bramble-appnet bramble-fabric bramble-front bramble-localhost bramble-mdns bramble-disk \
          bramble-http-wire bramble-out-rules bramble-federation bramble-sign-in-lease bramble-provider-standin \
          bramble-meeting \
@@ -265,7 +271,9 @@ pnpm run test:meeting-box
 # `--meet` at the loopback relay's TLS front; the tab makes a code in "Add a phone", a box takes it
 # by `brambled ctl <dir> join -`, the tab asks with the short code alone and the box shows the same;
 # added, entered, one mesh. Refused in words: the used code, a code whose dialog closed, a second
-# caller, a No, a damaged code, a box in a mesh already. No byte of the owner secret or the root in
+# caller, a No, a damaged code, a box in a mesh already; a tab and a box whose clock is 10 minutes
+# off (the box's process alone, by a library `cc` compiles), a box with no way to the relay and a tab
+# that goes Back before the link, each said as that. No byte of the owner secret or the root in
 # the relay's traffic, a line or a file but the root's own. Screenshots at a phone's width.
 pnpm run test:join
 # A tab runs an app's image it was not built with (decision 0071), on the same build, after
@@ -275,10 +283,13 @@ pnpm run test:join
 # wrong bytes under a name refused by the store; the tab's translation equal to the build's, byte
 # for byte.
 pnpm run test:images
+# One box of the page stopped and started 50 times: it boots each time, and the WebAssembly memories
+# alive in the run's Worker do not grow. On any build, half a minute.
+pnpm run test:restarts
 ```
 
-The `ci` workflow runs all of these but `test:tabs`, `test:signaller`, `test:passkey` and
-`test:images`, which are run by hand when the page's link, its key or what runs an image change
+The `ci` workflow runs all of these but `test:tabs`, `test:signaller`, `test:passkey`,
+`test:images` and `test:restarts`, which are run by hand when the page's link, its key or what runs an image change
 (`test:images` needs the components' build); `test:passkey` holds the check that the
 key is never shown on the page. The `pages` workflow, which publishes the page, runs `pnpm test`
 only before it does.

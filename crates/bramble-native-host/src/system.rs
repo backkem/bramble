@@ -8,7 +8,7 @@ use std::path::Path;
 use crate::meet::replace_private;
 
 /// The file in the box's directory.
-const FILE: &str = "system-address";
+pub(crate) const FILE: &str = "system-address";
 
 /// When a box with no drawn address draws one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

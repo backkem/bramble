@@ -7,8 +7,10 @@
 //! | `low-power` | `yes` if the box runs on a battery or is otherwise short of power (a phone), `no` otherwise: a label in its node facts; a box that states a label is in reserve: placement takes it after the boxes of its site that state none (decision 0031) | `no` |
 //! | `ephemeral` | `yes` if the box comes and goes and may come back without what it held (a browser tab), `no` otherwise: a label in its node facts, read as `low-power` is | `no` |
 //! | `site` | this box's **site label**: a DNS label naming the site it is at (`home`), written in its node facts; placement spreads copies and replicas over the sites members state (decision 0026) | none: the box states no site |
+//! | `name` | the box's **name** for people (`Pixel 10a`), a `bramble_name::Name`, stated in its node facts (decision 0093): text for a list on a screen, never what a box is found, addressed or let in by | the name the box's own facts hold, set at an earlier start or by the command `name`; none on a new box |
 //! | `http` | the local socket address of the store interface (HTTP in the shape of S3; `crate::s3`); any device that reaches the address may read every object; a write, a delete or an apply must be signed by the owner key, or by an app's key for its own bucket (decision 0052) | none: no interface |
 //! | `ingress` | the local socket address of the layer 7 router (`crate::ingress`): requests for an app, by `Host`, sent on to its replicas on any box | none: no router |
+//! | `ingress-loopback` | a second listener of the layer 7 router, for what a port of the machine's own loopback leads to (`bramble-box`'s `browser`, decision 0092): the node's address on its system segment and a port (`169.254.1.1:81`). Each request there is asked of the access core; needs `ingress` | none: no such listener |
 //! | `front` | where this box's front passes each visitor's connection: its layer 7 router as a device on its LAN reaches it, an IPv4 address and port (`10.0.0.1:80`). Set, the box says in its node facts that it may hold its site's front, and holds it while it is the first of its site's ranking that is `up` (decision 0030); needs `ingress` | none: the box never holds a front |
 //! | `net-transit` | this box's router's address on the link between boxes, with that link's prefix length (`fd00:1a::1:1/64`): published in the box's network record, and port 0 of the router the node programs (decision 0015) | none: the node publishes no network and programs no router |
 //! | `apps-store` | the socket address at which this box's app replicas reach its store interface (the node's IPv6 address on the LAN and `http`'s port, `[fd00:1a::1]:8080`): told to every replica as `app.bramble.store` (decision 0018); needs `http` | none: replicas are told no store |
@@ -115,6 +117,9 @@ pub struct NodeConfig {
     pub runs_images: bool,
     /// The site the box says it is at, in its node facts.
     pub site: Option<bramble_facts::Site>,
+    /// The box's name for people, in its node facts (decision 0093). `None`: the one its facts
+    /// already hold.
+    pub name: Option<bramble_facts::Name>,
     /// Where the store interface listens, if it is on.
     pub http: Option<SocketAddr>,
     /// Where the layer 7 router listens, if it is on.
@@ -141,6 +146,9 @@ pub struct NodeConfig {
     /// Where the layer 7 router's out side listens for the box's own devices: the node's address
     /// on its system segment (decision 0067, section 13.4).
     pub http_out: Option<std::net::SocketAddrV4>,
+    /// Where the layer 7 router listens for what a port of the machine's loopback leads to: the
+    /// node's address on its system segment (decision 0092).
+    pub ingress_loopback: Option<std::net::SocketAddrV4>,
     /// The box's HTTP edge device, which the node asks its fabric to start: the box's way out.
     pub http_edge: Option<SocketAddr>,
     /// The meeting device and its relay: the out side's one rule (decision 0067, section 13.5).
@@ -228,6 +236,13 @@ impl NodeConfig {
                 )
             })?),
         };
+        let name = match keys.remove("name") {
+            None => None,
+            Some(v) => Some(
+                bramble_facts::Name::new(&v)
+                    .ok_or_else(|| ConfigError::invalid("name", &v, bramble_name::RULE))?,
+            ),
+        };
         let http = match keys.remove("http") {
             None => None,
             Some(v) => {
@@ -255,6 +270,30 @@ impl NodeConfig {
                         "ingress",
                         &v,
                         "an address other than listen's and http's",
+                    ));
+                }
+                Some(at)
+            }
+        };
+        let ingress_loopback = match keys.remove("ingress-loopback") {
+            None => None,
+            Some(v) => {
+                let at: std::net::SocketAddrV4 = v
+                    .parse()
+                    .ok()
+                    .filter(|a: &std::net::SocketAddrV4| a.ip().is_link_local() && a.port() != 0)
+                    .ok_or_else(|| {
+                        ConfigError::invalid(
+                            "ingress-loopback",
+                            &v,
+                            "the node's address on its system segment, in 169.254.0.0/16, and a port, like 169.254.1.1:81",
+                        )
+                    })?;
+                if ingress.is_none_or(|i| i.port() == at.port()) {
+                    return Err(ConfigError::invalid(
+                        "ingress-loopback",
+                        &v,
+                        "a layer 7 router at another port: set `ingress`",
                     ));
                 }
                 Some(at)
@@ -527,6 +566,7 @@ impl NodeConfig {
         match keys.into_keys().next() {
             Some(key) => Err(ConfigError(format!("{key}: not a key of the node"))),
             None => Ok(NodeConfig {
+                ingress_loopback,
                 http_out,
                 http_edge,
                 meeting,
@@ -540,6 +580,7 @@ impl NodeConfig {
                 ephemeral,
                 runs_images: false,
                 site,
+                name,
                 http,
                 ingress,
                 front,
@@ -630,6 +671,7 @@ mod tests {
                 ephemeral: false,
                 runs_images: false,
                 site: None,
+                name: None,
                 http: None,
                 ingress: None,
                 front: None,
@@ -641,6 +683,7 @@ mod tests {
                 own: vec!["10.0.0.1".parse().unwrap()],
                 discovery: false,
                 memory: None,
+                ingress_loopback: None,
                 http_out: None,
                 http_edge: None,
                 meeting: None,
@@ -658,6 +701,7 @@ mod tests {
                     "10.0.0.1:9, 10.0.0.2:9,10.0.0.1:9,"
                 ),
                 ("app.bramble-node.low-power", "yes"),
+                ("app.bramble-node.name", "Zoë’s Pixel"),
                 ("app.bramble-node.site", "cabin-2"),
                 ("app.bramble-node.http", "0.0.0.0:8080"),
                 ("app.bramble-node.ingress", "0.0.0.0:80"),
@@ -671,6 +715,7 @@ mod tests {
                 ephemeral: false,
                 runs_images: false,
                 site: bramble_facts::Site::new("cabin-2"),
+                name: bramble_facts::Name::new("Zoë’s Pixel"),
                 http: Some("0.0.0.0:8080".parse().unwrap()),
                 ingress: Some("0.0.0.0:80".parse().unwrap()),
                 front: None,
@@ -682,6 +727,7 @@ mod tests {
                 own: vec![],
                 discovery: false,
                 memory: None,
+                ingress_loopback: None,
                 http_out: None,
                 http_edge: None,
                 meeting: None,
@@ -891,6 +937,8 @@ mod tests {
             (vec![("app.bramble-node.peers", many.as_str())], "peers="),
             (vec![("app.bramble-node.role", "beacon")], "role: not a key"),
             (vec![("app.bramble-node.ephemeral", "maybe")], "ephemeral="),
+            (vec![("app.bramble-node.name", "")], "name="),
+            (vec![("app.bramble-node.name", "a\u{202e}b")], "name="),
             (vec![("app.bramble-node.site", "Home")], "site="),
             (vec![("app.bramble-node.site", "")], "site="),
             (vec![("app.bramble-node.http", "8080")], "http="),
@@ -904,6 +952,24 @@ mod tests {
                     ("app.bramble-node.front", "[fd00::1]:80"),
                 ],
                 "front=",
+            ),
+            (
+                vec![("app.bramble-node.ingress-loopback", "169.254.1.1:81")],
+                "set `ingress`",
+            ),
+            (
+                vec![
+                    ("app.bramble-node.ingress", "0.0.0.0:80"),
+                    ("app.bramble-node.ingress-loopback", "169.254.1.1:80"),
+                ],
+                "at another port",
+            ),
+            (
+                vec![
+                    ("app.bramble-node.ingress", "0.0.0.0:80"),
+                    ("app.bramble-node.ingress-loopback", "0.0.0.0:81"),
+                ],
+                "ingress-loopback=",
             ),
             (vec![("app.bramble-node.http", "0.0.0.0:7000")], "http="),
             (

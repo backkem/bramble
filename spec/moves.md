@@ -117,6 +117,8 @@ will be.
 | a box removed (`ctl remove`), or leaving for good (`ctl leave --for-good`) | the owner; its admitter or inviter, or one above; the box itself | a taking back | its membership grant | root authority; the chain or the invite (records.md, section 6); its own key (since the flag day) |
 | a frame between sites to a system address (`--test wan`) | the node | `connect` | the other node | G3 |
 | a visitor's page view of Pages (`--test pages`, `--test front`) | anyone, `via` the LAN | `invoke` | `default/service/<Pages' name>` | G6 |
+| the noticeboard in the browser of a box's own machine (`brambled --test localhost`, the page's `test:meeting-box`) | anyone, `via` the loopback, its page the app's own or a link followed | `invoke` | `default/service/board` | G6 |
+| the same, asked by another site's page | anyone, `via` the loopback | `invoke` | `default/service/board` | none: refused `condition`, `page` |
 | Pages' replica reads its bucket | Pages' service (its instance key, `sigv4`) | `read` | `default/bucket/<its name>` | the grant made at its first apply |
 | the noticeboard's replica adds a note (`--test noticeboard`) | the noticeboard's service | `write` | `default/bucket/board`, `notes/<id>` | the grant made at its first apply |
 | a second noticeboard writes the first's bucket (`--test noticeboard`) | the second's service | `write` | `default/bucket/board` | none: refused `not-granted` |

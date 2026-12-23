@@ -88,7 +88,7 @@ use crate::consumer::{Consumer, Note, Request};
 use crate::forward::{self, Forward};
 use crate::front::FrontPlan;
 use crate::gossip::{self, Gossip};
-use crate::ingress::{self, Ingress};
+use crate::ingress::{self, Door, Ingress};
 use crate::lan::{Advert, Change as LanChange, Lan};
 use crate::lines::{event_line, words};
 use crate::link::{self, Channel, Control};
@@ -448,7 +448,7 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         let id = gossip.node().node_id();
         let records = store::scan_all(&mut store, state::PREFIX).map_err(BootError::Store)?;
         let entries = records.len();
-        let mut facts = Facts::new();
+        let mut facts = Facts::new().with_name(config.name.clone());
         if let Some(site) = &config.site {
             facts = facts.with_site(site.clone());
         }
@@ -816,7 +816,8 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
     }
 
     /// A command line from the owner (without its newline). It goes to the consumer that
-    /// answers its first word; `stats` is answered by the host.
+    /// answers its first word; `stats` and `overview` are
+    /// answered by the host.
     pub fn line(&mut self, now: Time, line: &str) -> Vec<Effect> {
         self.advance(now);
         let mut out = Vec::new();
@@ -838,6 +839,12 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         let first = words.first().copied().unwrap_or_default();
         if words == ["stats"] {
             self.stats(&mut out);
+            return out;
+        }
+        if words == ["overview"] {
+            let apps = &self.apps;
+            let said = self.net.overview(self.now, &|app| apps.placed(app));
+            self.serve(vec![(self.net.channel(), said)], &mut out);
             return out;
         }
         if first == "sign-in" {
@@ -869,7 +876,7 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
             known.extend(consumer.words());
         }
         if !found {
-            known.push("stats");
+            known.extend(["overview", "stats"]);
             out.push(command_error(format!(
                 "{first}: not a command; the commands are {}",
                 known.join(", ")
@@ -1093,9 +1100,14 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
 
     /// The layer 7 router accepted a connection from `remote`. Returns the node's name for it.
     /// A node whose router is off, or that stopped, drops it at once.
-    pub fn ingress_accepted(&mut self, now: Time, remote: SocketAddr) -> (ClientId, Vec<Effect>) {
+    pub fn ingress_accepted(
+        &mut self,
+        now: Time,
+        door: Door,
+        remote: SocketAddr,
+    ) -> (ClientId, Vec<Effect>) {
         let mut id = ingress::INGRESS_BIT;
-        let out = self.with_ingress(now, |i, cx| id = i.accepted(cx, remote));
+        let out = self.with_ingress(now, |i, cx| id = i.accepted(cx, door, remote));
         if id == ingress::INGRESS_BIT {
             return (id, vec![Effect::ClientDrop { client: id }]);
         }
@@ -1269,6 +1281,8 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         };
         let mut cx = ingress::Ctx {
             now: self.now,
+            wall: (self.wall)(),
+            core: self.gossip.core_mut(),
             net: &mut self.net,
             effects: Vec::new(),
             requests: Vec::new(),
@@ -1790,6 +1804,8 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         if let Some(ingress) = self.ingress.as_mut() {
             let mut cx = ingress::Ctx {
                 now: self.now,
+                wall: (self.wall)(),
+                core: None,
                 net: &mut self.net,
                 effects: Vec::new(),
                 requests: Vec::new(),

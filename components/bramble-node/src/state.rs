@@ -1,7 +1,7 @@
 //! The second consumer of links: the shared map, `bramble-state`'s [`Replica`].
 //!
 //! Channel 2, the store prefix `state/` (one record per entry: `state/` and the entry's key),
-//! and the commands `put`, `delete`, `get`, `map` and `fill`. It hears, besides links,
+//! and the commands `put`, `delete`, `get`, `map`, `fill` and `name`. It hears, besides links,
 //! messages and time, the members gossip tells, and writes other consumers ask for
 //! ([`Note::Write`]; the object store's index). It tells the entries that changed after every
 //! call that changed any, and every entry at boot ([`Note::Entries`]), and answers each asked
@@ -16,8 +16,17 @@
 //! **Node facts.** Under its owned key `facts`, in the encoding of `bramble-facts`. Written
 //! when the node counts itself a member and what the map holds under that key differs from
 //! what it would write (so not again at every boot).
+//!
+//! **The box's name** (decision 0093) is one of its facts, and the one that may change while the
+//! node runs: `name <text>` states it (the text as a value's, a space as `%20`), `name ""` states
+//! none, `name` answers it. A node that boots with no name in its config states the one its own
+//! record in the map holds, so the map is where the name is kept. Whenever a box's name is
+//! another than before, this node says so in a line: `named node=<id> name=<text>`, the text as it
+//! is typed, so `""` for a box that has none now. The names are read for these lines alone.
 
-use bramble_facts::Facts;
+use std::collections::BTreeMap;
+
+use bramble_facts::{Facts, Name};
 use bramble_gossip::Time;
 use bramble_keys::NodeId;
 use bramble_state::{
@@ -39,6 +48,9 @@ pub(crate) struct State {
     member: bool,
     /// What this node says about itself.
     facts: Facts,
+    /// The name each box's facts in the map state, for the boxes that state one: what the
+    /// `named` lines are told apart by.
+    names: BTreeMap<NodeId, Name>,
     /// Reads the box's wall clock, in ms since the Unix epoch: each write is dated by it.
     wall: fn() -> u64,
 }
@@ -59,21 +71,29 @@ impl State {
     pub(crate) fn boot(
         id: NodeId,
         records: Vec<(Vec<u8>, Vec<u8>)>,
-        facts: Facts,
+        mut facts: Facts,
         wall: fn() -> u64,
         now: Time,
     ) -> Result<(State, Vec<Request>), Error> {
         let (replica, outputs) = Replica::boot(Config::default(), id, records, at(now))?;
-        let state = State {
+        let all: Vec<Entry> = replica.entries().cloned().collect();
+        let names: BTreeMap<NodeId, Name> = all
+            .iter()
+            .filter_map(|e| Some((bramble_facts::owner_of(e.key())?, stated_name(e)?)))
+            .collect();
+        if facts.name().is_none() {
+            facts = facts.with_name(names.get(&id).cloned());
+        }
+        let mut state = State {
             wall,
             replica,
             id,
             member: false,
             facts,
+            names,
         };
         let mut requests = state.carry(outputs, None);
         // The other consumers learn the whole map once; changes follow.
-        let all: Vec<Entry> = state.replica.entries().cloned().collect();
         if !all.is_empty() {
             requests.push(Request::Tell(Note::Entries(all)));
         }
@@ -143,11 +163,11 @@ impl State {
     /// The replica's outputs as requests, in order: stores and forgets, the reply (a line, or
     /// the answer to an asked write), sends, events; then the entries that changed, told. The
     /// event lines read the entries as they are after the call.
-    fn carry(&self, outputs: Vec<Output>, asked: Option<Asked>) -> Vec<Request> {
+    fn carry(&mut self, outputs: Vec<Output>, asked: Option<Asked>) -> Vec<Request> {
         let mut requests = Vec::with_capacity(outputs.len() + 1);
         let mut changed = Vec::new();
         for output in outputs {
-            requests.push(match output {
+            let request = match output {
                 Output::Store { key, bytes } => Request::Store { key, value: bytes },
                 Output::Forget(key) => Request::Forget(key),
                 Output::Send { peer, bytes } => Request::Send { peer, bytes },
@@ -160,17 +180,60 @@ impl State {
                     _ => Request::Print(reply_line(asked.as_ref(), reply)),
                 },
                 Output::Event(Event::Changed(key)) => {
-                    if let Some(entry) = self.replica.get(&key) {
-                        changed.push(entry.clone());
+                    requests.push(Request::Print(self.changed_line(&key)));
+                    let Some(entry) = self.replica.get(&key).cloned() else {
+                        continue;
+                    };
+                    let named = self.renamed(&entry);
+                    changed.push(entry);
+                    match named {
+                        Some(line) => Request::Print(line),
+                        None => continue,
                     }
-                    Request::Print(self.changed_line(&key))
                 }
                 other => Request::Print(event_line("output", &[("text", format!("{other:?}"))])),
-            });
+            };
+            requests.push(request);
         }
         if !changed.is_empty() {
             requests.push(Request::Tell(Note::Entries(changed)));
         }
+        requests
+    }
+
+    /// The `named` line, if `entry` is a box's facts and they state another name than before.
+    fn renamed(&mut self, entry: &Entry) -> Option<String> {
+        let node = bramble_facts::owner_of(entry.key())?;
+        let now = stated_name(entry);
+        if self.names.get(&node) == now.as_ref() {
+            return None;
+        }
+        let text = name_text(now.as_ref());
+        match now {
+            Some(name) => self.names.insert(node, name),
+            None => self.names.remove(&node),
+        };
+        Some(event_line(
+            "named",
+            &[("node", node.to_string()), ("name", text)],
+        ))
+    }
+
+    /// `name`: states `to`, or none; then, or asked nothing, says the name the box states.
+    fn name(&mut self, now: Time, to: Option<Option<Name>>) -> Vec<Request> {
+        let mut requests = Vec::new();
+        if let Some(name) = to {
+            self.facts = self.facts.clone().with_name(name);
+            // A box in no mesh writes its facts when it is a member.
+            if self.member {
+                requests = self.write_facts(now);
+            }
+        }
+        let said = name_text(self.facts.name());
+        requests.push(Request::Print(event_line(
+            "reply",
+            &[("command", "name".to_owned()), ("name", said)],
+        )));
         requests
     }
 
@@ -223,7 +286,7 @@ impl Consumer for State {
     }
 
     fn words(&self) -> &'static [&'static str] {
-        &["put", "delete", "get", "map", "fill"]
+        &["put", "delete", "get", "map", "fill", "name"]
     }
 
     fn command(
@@ -237,6 +300,7 @@ impl Consumer for State {
                 "command-error",
                 &[("reason", reason)],
             ))],
+            Ok(Command::Name(to)) => self.name(now, to),
             Ok(Command::Get(key)) => vec![Request::Print(self.get_line(&key))],
             Ok(Command::Map) => vec![Request::Print(event_line(
                 "reply",
@@ -357,6 +421,16 @@ fn refusal(e: &Error) -> String {
     e.to_string()
 }
 
+/// A name on a line, as it is typed: `""` for none.
+fn name_text(name: Option<&Name>) -> String {
+    value_text(name.map_or(&[], Name::as_bytes))
+}
+
+/// The name `entry` states, if it is facts that state one.
+fn stated_name(entry: &Entry) -> Option<Name> {
+    Facts::decode(entry.value()?).ok()?.name().cloned()
+}
+
 /// A command of the shared map, as typed.
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
@@ -364,6 +438,8 @@ enum Command {
     Delete(Vec<u8>),
     Get(Vec<u8>),
     Map,
+    /// The box's name: none to only say it, `Some(None)` to state none.
+    Name(Option<Option<Name>>),
     Fill {
         prefix: Vec<u8>,
         from: u32,
@@ -387,6 +463,16 @@ fn parse(words: &[&str]) -> Result<Command, String> {
         ["delete", k] => Ok(Command::Delete(key(k)?)),
         ["get", k] => Ok(Command::Get(key(k)?)),
         ["map"] => Ok(Command::Map),
+        ["name"] => Ok(Command::Name(None)),
+        ["name", text] => {
+            let bytes = parse_value(text).map_err(|e| format!("the name: {e}"))?;
+            if bytes.is_empty() {
+                return Ok(Command::Name(Some(None)));
+            }
+            let name = Name::from_bytes(&bytes)
+                .ok_or_else(|| format!("the name: expected {}", bramble_name::RULE))?;
+            Ok(Command::Name(Some(Some(name))))
+        }
         ["fill", prefix, from, count, v] => {
             let count = number(count)?;
             if count == 0 || count > MAX_FILL {
@@ -410,6 +496,7 @@ fn usage(word: &str) -> &'static str {
         "delete" => "`delete <key>`",
         "get" => "`get <key>`",
         "map" => "`map`",
+        "name" => "`name`, `name <text>` (a space as %20) or `name \"\"` for none",
         _ => "`fill <prefix> <from> <count> <value>`",
     }
 }
@@ -429,6 +516,12 @@ mod tests {
             Ok(Command::Put(b"a".to_vec(), Vec::new()))
         );
         assert_eq!(parse(&["map"]), Ok(Command::Map));
+        assert_eq!(parse(&["name"]), Ok(Command::Name(None)));
+        assert_eq!(parse(&["name", "\"\""]), Ok(Command::Name(Some(None))));
+        assert_eq!(
+            parse(&["name", "Pixel%2010a"]),
+            Ok(Command::Name(Some(Name::new("Pixel 10a"))))
+        );
         assert_eq!(
             parse(&["fill", "obj/", "0", "3", "x"]),
             Ok(Command::Fill {
@@ -444,6 +537,9 @@ mod tests {
             &["delete"],
             &["get", "a", "b"],
             &["map", "x"],
+            &["name", "Pixel", "10a"],
+            &["name", "a%0Ab"],
+            &["name", "%20"],
             &["fill", "a", "0", "0", "x"],
             &["fill", "a", "x", "1", "x"],
         ] {

@@ -247,6 +247,21 @@ impl Fronts {
         names.get(asked).cloned()
     }
 
+    /// The LAN name `app` states, if it serves HTTP.
+    pub(crate) fn lan_name(&self, app: &str) -> Option<&str> {
+        self.lan.get(app).map(String::as_str)
+    }
+
+    /// The name `node`'s facts state, for a list a person reads (decision 0093).
+    pub(crate) fn name_of(&self, node: &NodeId) -> Option<&bramble_facts::Name> {
+        self.facts.get(node)?.name()
+    }
+
+    /// Whether `node`'s facts say that it comes and goes (decision 0031).
+    pub(crate) fn in_reserve(&self, node: &NodeId) -> bool {
+        self.facts.get(node).is_some_and(Facts::reserve)
+    }
+
     /// The name this box's front holds for each app, by app: empty while it holds none.
     pub(crate) fn held_by_app(&self) -> BTreeMap<String, String> {
         self.names()

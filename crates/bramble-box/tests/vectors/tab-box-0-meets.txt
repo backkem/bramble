@@ -27,6 +27,7 @@ app.bramble-node.ingress=0.0.0.0:80
 app.bramble-node.listen=0.0.0.0:7000
 app.bramble-node.meet=on
 app.bramble-node.meeting=169.254.1.2 https://relay.example
+app.bramble-node.name=Chrome on Windows · shed
 app.bramble-node.net-transit=fd00:1a::1:1/64
 app.bramble-node.outer=198.18.4.7:6081
 app.bramble-node.site=home

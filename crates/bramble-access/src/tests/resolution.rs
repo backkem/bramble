@@ -1752,6 +1752,41 @@ fn an_inviter_and_an_admitter_of_one_rank_take_each_other_back() {
     );
 }
 
+/// A tied taking back is set apart whole, also where it is what keeps the other's footing: node d
+/// admits e, w (under e's invite), x (under w's invite), and x admits y. The owner takes w back
+/// having not seen x, which falls with its inviter; e takes w back too, having seen x, which so
+/// stays ("seen stays"). x's taking back of y is of e's rank and neither saw the other: it is
+/// judged without e's, under which x has fallen, and ends nothing, whatever the ids.
+#[test]
+fn a_tied_taking_back_props_up_nothing() {
+    let mut orders = BTreeSet::new();
+    for tag in 0..8 {
+        let mut m = Mesh::fixed();
+        let mesh = m.id();
+        let key = |n: &str| Key::of(&format!("node {n}, propped {tag}"));
+        let (d, e, w, x, y) = (key("d"), key("e"), key("w"), key("x"), key("y"));
+        let [by_d, by_e, by_w, by_x] = [&d, &e, &w, &x].map(|k| Issuer::node(mesh, k));
+        let gd = m.add(m.owner().membership(d.public(), None, &m.heads()));
+        let ge = m.add(by_d.membership(e.public(), Some(by_d.invite([1; 16], &[gd])), &[gd]));
+        let gw = m.add(by_d.membership(w.public(), Some(by_e.invite([2; 16], &[ge])), &[ge]));
+        let gx = m.add(by_d.membership(x.public(), Some(by_w.invite([3; 16], &[gw])), &[gw]));
+        let gy = m.add(by_x.membership(y.public(), Some(by_x.invite([4; 16], &[gx])), &[gx]));
+        let by_owner = m.add(m.owner().taking_back(&[gw], &[gw]));
+        let t_e = m.add(by_e.taking_back(&[gw], &[gx]));
+        let t_x = m.add(by_x.taking_back(&[gy], &[gy]));
+        orders.insert(t_e < t_x);
+        assert_eq!(m.set.get(&t_e).unwrap().rank, m.set.get(&t_x).unwrap().rank);
+        let res = m.set.resolution();
+        assert_eq!(res.applied, alloc::vec![by_owner, t_e], "tag {tag}");
+        assert!(
+            res.effective.contains(&gx) && res.effective.contains(&gy),
+            "tag {tag}"
+        );
+        assert_eq!(resolve(&m.set, None), res);
+    }
+    assert_eq!(orders.len(), 2, "both orders of the ids were tried");
+}
+
 /// Drawn record sets of nodes: the owner admits nodes 0 to 2; node 1 admits node 3 under node 0's
 /// invite, node 0 admits node 4 under node 2's, node 3 admits node 5 under node 4's; then takings
 /// back of drawn membership grants by drawn nodes (or the owner), admissions again of drawn nodes

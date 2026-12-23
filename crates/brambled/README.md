@@ -162,6 +162,36 @@ sent in frames, of any size), and exits 0 only once the store says the object is
 `get g1 203.0.113.1:80 / host=web body=head` (box 1's layer 7 router, the app by its Deployment's
 name), and the answer comes back as `host v<i> response id=g1 ... status=200 ...`.
 
+## The mesh's apps in this machine's browser
+
+```sh
+brambled --dir boxes/one --box 1 --localhost 47080
+```
+
+opens port 47080 of `127.0.0.1` and `::1`, and no other address, onto the box's own layer 7 router (decision
+0092). Every app of the mesh is then at `http://<name>.localhost:47080/` in a browser on this
+machine, whichever box runs it: `<name>` is the name the app states for people (its LAN name), or
+its own. The box says each: `host app name=board url=http://noticeboard.localhost:47080/ ready=1
+wanted=2`. Port 0 is any free one. A port that another program has, at either
+address, is said (`host localhost refused: port 47080 is in use by another program`), and the box
+runs on without it and tries again by itself, at most a minute later each time; the lines with the
+addresses follow once it is open. A machine without IPv6 has `127.0.0.1` alone. Every program of this machine can use the port, as every device
+of a LAN can use a box there; a page of another web site open in your browser cannot. It needs no
+way out.
+
+## The box's name
+
+```sh
+brambled --dir boxes/one --box 1 --name "the attic"
+```
+
+gives the box a name for people to read: every box of the mesh, the page and the phone's app show it
+beside the box's id (decision 0093). It is 1 to 32 characters of plain text. A box has none until
+you give it one, and keeps it without `--name` at the next start. On the console, `name
+the%20kitchen` changes it, `name ""` takes it away, `name` says it, and `named node=<id>
+name=<text>` says each box's when it is another. Nobody checks a name and two boxes may have one, so
+tell boxes apart by their ids.
+
 ## A way out
 
 A box reaches nothing beyond its fabric unless it is given a way out (decision 0067):
@@ -392,7 +422,9 @@ For one LAN, add `--way-out any,<prefix>` on both.
 A box can also join by the code a tab of the key shows in "Expand this mesh", "Add a phone"
 (decision 0090), with no key file: start it with `--meet <the code's relay>`, then
 `brambled ctl <dir> join` and paste the code (or pipe it in). It prints the short code to compare
-with the tab's; once the owner adds it there, it enters and writes the root as `ctl enter` does. A
+with the tab's; once the owner adds it there, it enters and writes the root as `ctl enter` does.
+`--name <name>` gives the box the name the owner is shown; without it the box's own is sent, or `a
+brambled box`, never the machine's host name. A
 box in a mesh already is refused before anything is sent.
 
 Its outer address on the key's shared Internet (in `198.18.0.0/15`) and its home router's MAC are

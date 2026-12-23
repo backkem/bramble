@@ -55,8 +55,9 @@ pub const SEGMENT_PORTS: u32 = 16;
 pub const SYSTEM_PORTS: u32 = 8;
 
 /// The system segment's own IPv4 range (decision 0067): link-local (RFC 3927), which no router
-/// forwards and the box's router does not carry, so that only the box's own devices on the
-/// segment reach what listens there.
+/// forwards and the box's router does not carry, but for the machine's own browser to
+/// [`BROWSER_PORT`] ([`Uplink::browser`]), so that only the box's own devices on the segment
+/// reach what else listens there.
 pub const SEGMENT_RANGE: &str = "169.254.1.0/24";
 
 /// The node's address on its system segment, in [`SEGMENT_RANGE`]: where the layer 7 router's
@@ -212,6 +213,9 @@ pub struct Parts {
     pub front: Option<String>,
     /// The site label it states in its facts (decision 0026).
     pub site: Option<String>,
+    /// The name it gives itself for people, a `bramble_name::Name`'s text, which its node checks
+    /// (decision 0093). `None`: the one its facts already hold.
+    pub name: Option<String>,
     /// How it is reached from other sites (decision 0019).
     pub reach: Reach,
     /// It says itself on its LAN by mDNS and hears the other boxes (decision 0054).
@@ -233,7 +237,7 @@ pub struct Parts {
 ///
 /// The router takes [`ROUTER_ON_SEGMENT`] on the system segment, as a `/32`, and routes only the
 /// meeting device and the HTTP edge device there, so the node's own address on the segment is
-/// never routed; the router's LAN and app ports forward IPv6 only. The uplink's egress rules are
+/// routed only for the machine's browser ([`Uplink::browser`]); the router's LAN and app ports forward IPv6 only. The uplink's egress rules are
 /// [`UPLINK_RULES`] and nothing more: the edge device may ask the uplink's name service and open
 /// TCP, the meeting device may send UDP. The edge device, when the box has one, takes the router
 /// as its IPv4 gateway and the uplink as its name service; so does the meeting device, for its
@@ -257,6 +261,11 @@ pub struct Uplink {
     /// meeting device given the name service ([`MEETING_NAMES_RULE`]). One on the machine's
     /// loopback needs `host_loopback`.
     pub stun: Option<Stun>,
+    /// The port of the machine's loopback, `127.0.0.1` and `::1`, that leads to the box's layer 7
+    /// router, for the machine's own browser (decision 0092; `brambled --localhost`). Not 0: each of
+    /// the two addresses would be given a port of its own. The host's grant must let the router
+    /// listen at both. Needs `apps`.
+    pub browser: Option<u16>,
 }
 
 /// A STUN server of a box (decision 0067, section 11.10): an IPv4 address and a port, or a name
@@ -314,6 +323,10 @@ pub const MEETING_NAMES_RULE: &str = "dns from 169.254.1.2/32";
 /// The UDP port of the uplink's STUN answers, at [`Inner::uplink`]: the meeting device's STUN
 /// server on a box with an uplink.
 pub const UPLINK_STUN_PORT: u16 = 3478;
+
+/// The port of the layer 7 router's listener, at [`NODE_ON_SEGMENT`], that [`Uplink::browser`] leads
+/// to: apart from the LAN's ([`INGRESS_PORT`]), so that the node knows which a visitor came through.
+pub const BROWSER_PORT: u16 = 81;
 
 /// The router's address on the system segment when the box has an [`Uplink`]: the IPv4 gateway of
 /// the box's own devices there.
@@ -661,6 +674,8 @@ pub enum Refused {
     Meet(&'static str),
     /// A sign-in device needs an HTTP edge device that keeps secrets: the edge asks it.
     SignInWithoutEdge,
+    /// A port for the machine's browser needs the app space: it leads to the layer 7 router.
+    BrowserWithoutApps,
     /// A drawn group of the system address is below `1000` (decision 0058: four hex digits, never 0).
     System(u16),
     /// The inner transit's first address is not the first host of a `/30` ([`Inner`]).
@@ -679,6 +694,9 @@ impl fmt::Display for Refused {
             Refused::Meet(why) => write!(f, "a box that meets needs {why}"),
             Refused::SignInWithoutEdge => {
                 f.write_str("a sign-in device needs a way out whose edge keeps secrets")
+            }
+            Refused::BrowserWithoutApps => {
+                f.write_str("a port for the machine's browser needs the app space")
             }
             Refused::System(g) => write!(f, "system address group {g:x}: 1000 to ffff"),
             Refused::Transit([a, b, c, d]) => {
@@ -842,6 +860,9 @@ pub fn wiring(place: &Place, parts: &Parts) -> Result<Wiring, Refused> {
     if let Some(site) = &parts.site {
         set(node_key("site"), site.clone());
     }
+    if let Some(name) = &parts.name {
+        set(node_key("name"), name.clone());
+    }
     match &parts.reach {
         Reach::Lan => {}
         Reach::Outer(outer) => set(node_key("outer"), outer.clone()),
@@ -980,6 +1001,28 @@ pub fn wiring(place: &Place, parts: &Parts) -> Result<Wiring, Refused> {
         set(fabric_key("way-out.allow"), rules.join(","));
         if inner.transit != Inner::SHARED.transit {
             set(fabric_key("way-out.transit"), inner.router_transit());
+        }
+        // The machine's browser (decision 0092): the uplink listens on the loopback and opens each
+        // connection, from its own address, to the node's second listener for visitors.
+        if let Some(port) = uplink.browser {
+            if parts.apps.is_none() {
+                return Err(Refused::BrowserWithoutApps);
+            }
+            let to = format!("{NODE_ON_SEGMENT}:{BROWSER_PORT}");
+            // A browser asks `::1` first for a name under `localhost`.
+            set(
+                fabric_key("way-out.forwards"),
+                format!("tcp 127.0.0.1:{port} to {to},tcp [::1]:{port} to {to}"),
+            );
+            set(node_key("ingress-loopback"), to);
+            set("port1.ipv4".into(), format!("{NODE_ON_SEGMENT}/24"));
+            set(
+                "routes".into(),
+                format!(
+                    "{routed} via {SYSTEM_LINK_LOCAL} port 1,{}/32 via {ROUTER_ON_SEGMENT} port 1",
+                    inner.uplink()
+                ),
+            );
         }
         if uplink.host_loopback {
             set(fabric_key("way-out.loopback"), HOST_LOOPBACK.into());
@@ -1490,6 +1533,7 @@ mod tests {
                 host_loopback: true,
                 peers_at_loopback: false,
                 stun: None,
+                browser: None,
             }),
             ..Parts::default()
         };
@@ -1558,12 +1602,62 @@ mod tests {
     }
 
     #[test]
+    fn the_machines_browser_is_led_to_a_listener_of_its_own() {
+        let on = |port| Parts {
+            apps: Some(Apps::default()),
+            uplink: Some(Uplink {
+                browser: Some(port),
+                ..Uplink::default()
+            }),
+            ..Parts::default()
+        };
+        let native = Place {
+            inner: Inner::NATIVE,
+            ..place(0, 1)
+        };
+        let w = wiring(&native, &on(47_080)).unwrap();
+        let get = |k: &str| w.config.get(k).map(String::as_str);
+        assert_eq!(
+            get("app.bramble-fabric.way-out.forwards"),
+            Some("tcp 127.0.0.1:47080 to 169.254.1.1:81,tcp [::1]:47080 to 169.254.1.1:81")
+        );
+        assert_eq!(
+            get("app.bramble-node.ingress-loopback"),
+            Some("169.254.1.1:81")
+        );
+        assert_eq!(get("port1.ipv4"), Some("169.254.1.1/24"));
+        assert_eq!(
+            get("routes"),
+            Some("fd00::/8 via fe80::1 port 1,192.0.2.254/32 via 169.254.1.254 port 1")
+        );
+        // Not asked for: no such listener, no way in.
+        let off = Parts {
+            uplink: Some(Uplink::default()),
+            ..on(0)
+        };
+        let w = wiring(&native, &off).unwrap();
+        for key in [
+            "app.bramble-fabric.way-out.forwards",
+            "app.bramble-node.ingress-loopback",
+            "port1.ipv4",
+        ] {
+            assert!(!w.config.contains_key(key), "{key}");
+        }
+        let bare = Parts {
+            apps: None,
+            ..on(0)
+        };
+        assert_eq!(wiring(&native, &bare), Err(Refused::BrowserWithoutApps));
+    }
+
+    #[test]
     fn a_box_that_meets_with_an_uplink_sends_its_udp_by_the_router() {
         let parts = Parts {
             uplink: Some(Uplink {
                 host_loopback: true,
                 peers_at_loopback: true,
                 stun: None,
+                browser: None,
             }),
             ..meeting_parts()
         };
@@ -1612,6 +1706,7 @@ mod tests {
                     host_loopback: true,
                     peers_at_loopback: false,
                     stun: Stun::parse(stun),
+                    browser: None,
                 }),
                 ..meeting_parts()
             };

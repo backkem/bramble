@@ -72,7 +72,7 @@ jobs:
         env:
           CARGO_TARGET_WASM32_WASIP2_RUNNER: wasmtime
         run: |
-          for p in bramble-keys bramble-owner bramble-qr bramble-admission bramble-door bramble-access bramble-sigv4 \
+          for p in bramble-keys bramble-owner bramble-qr bramble-admission bramble-door bramble-name bramble-access bramble-sigv4 \
                    bramble-gossip bramble-state bramble-store bramble-apps \
                    bramble-facts bramble-appnet bramble-fabric bramble-front bramble-localhost bramble-mdns bramble-disk \
                    bramble-http-wire bramble-out-rules bramble-federation bramble-sign-in-lease bramble-provider-standin \

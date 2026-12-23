@@ -795,3 +795,92 @@ fn a_fresh_grant_is_refused_on_a_box_cut_off_past_its_bound() {
     let ctx = Context::of(Caller::Principal(alice));
     assert!(crate::eval::evaluate(&durable, &ctx, &read, &moment).allowed());
 }
+
+/// Through the machine's own loopback (decision 0092) a visitor reaches an app as from the LAN,
+/// and no page of another site does, but for a link followed.
+#[test]
+fn an_app_is_for_its_own_pages_through_the_loopback() {
+    use crate::hook::Page;
+
+    let view = View::rooted(MESH);
+    let asked = |action: &'static str, on: Named<'static>, facts: &[Fact<'_>]| {
+        let a = judge(
+            &view,
+            Caller::Anyone,
+            &ask(Point::Ingress, action, on, facts),
+        );
+        verdict(&a)
+    };
+    let visit = |method, page: Page<'_>| {
+        let facts = [
+            Fact::Via(Via::Loopback),
+            Fact::Method(method),
+            Fact::Page(page),
+        ];
+        asked("invoke", service("default", "board"), &facts)
+    };
+    let host = Page {
+        host: b"noticeboard.localhost:47080",
+        ..Page::default()
+    };
+    let by = |site: &'static str| Page {
+        site: Some(site.as_bytes()),
+        ..host
+    };
+    let from = |origin: &'static str| Page {
+        origin: Some(origin.as_bytes()),
+        ..host
+    };
+
+    // A program, which says nothing of a page; the person's own opening; the app's own page.
+    assert_eq!(visit("POST", host), "yes");
+    assert_eq!(visit("GET", by("none")), "yes");
+    assert_eq!(visit("POST", by("same-origin")), "yes");
+    assert_eq!(
+        visit("POST", from("http://noticeboard.localhost:47080")),
+        "yes"
+    );
+    // Another site's page: a form's post, whatever its browser says of it, and a frame.
+    for site in ["cross-site", "same-site", "", "same-origin, none"] {
+        assert_eq!(visit("POST", by(site)), "condition page", "{site}");
+        assert_eq!(visit("GET", by(site)), "condition page", "{site}");
+    }
+    for origin in [
+        "null",
+        "https://noticeboard.localhost:47080",
+        "http://noticeboard.localhost",
+        "http://pages.localhost:47080",
+        "http://noticeboard.localhost:47080.example.org",
+    ] {
+        assert_eq!(visit("POST", from(origin)), "condition page", "{origin}");
+    }
+    let navigate = |dest: &'static str| Page {
+        mode: Some(b"navigate"),
+        dest: Some(dest.as_bytes()),
+        ..by("cross-site")
+    };
+    assert_eq!(visit("GET", navigate("document")), "yes", "a link followed");
+    assert_eq!(visit("GET", navigate("iframe")), "condition page");
+    assert_eq!(visit("POST", navigate("document")), "condition page");
+
+    // The router must say what it knows of a page, wherever the loopback is; and the loopback
+    // opens nothing but the apps.
+    let bare = [Fact::Via(Via::Loopback)];
+    assert_eq!(
+        asked("invoke", service("default", "board"), &bare),
+        "condition page"
+    );
+    let facts = [Fact::Via(Via::Loopback), Fact::Page(host)];
+    assert_eq!(
+        asked("read", bucket("default", "board"), &facts),
+        "condition via"
+    );
+    // From the LAN nothing is asked of a page yet; what is stated counts.
+    let lan = [Fact::Via(Via::Lan)];
+    assert_eq!(asked("invoke", service("default", "board"), &lan), "yes");
+    let lan = [Fact::Via(Via::Lan), Fact::Page(by("cross-site"))];
+    assert_eq!(
+        asked("invoke", service("default", "board"), &lan),
+        "condition page"
+    );
+}

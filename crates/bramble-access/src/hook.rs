@@ -23,6 +23,7 @@ pub use crate::local::{
 };
 pub use crate::make::Issuer;
 pub use crate::model::{MeshId, RecordId};
+pub use crate::page::Page;
 pub use crate::sealed::{Sealed, SecretVersion};
 pub use crate::text::{Admission, BadText, Invite, JOIN_TAG, Records, join_tag};
 
@@ -120,10 +121,13 @@ pub enum Via {
     Link,
     /// A box's console.
     Console,
+    /// The loopback address of the machine the box runs on: its person's browser, and any other
+    /// program there (decision 0092). A fact only: no record names it (`spec/records.md`, section 4).
+    Loopback,
 }
 
 impl Via {
-    /// Its word: `lan`, `front`, `system`, `apps`, `link`, `console`.
+    /// Its word: `lan`, `front`, `system`, `apps`, `link`, `console`, `loopback`.
     pub fn word(self) -> &'static str {
         match self {
             Via::Lan => "lan",
@@ -132,10 +136,12 @@ impl Via {
             Via::Apps => "apps",
             Via::Link => "link",
             Via::Console => "console",
+            Via::Loopback => "loopback",
         }
     }
 
-    /// The listener a word names.
+    /// The listener a record's word names: not `loopback`, which a box before decision 0092 would
+    /// refuse, so that two boxes would hold different records.
     pub(crate) fn from_word(word: &str) -> Option<Via> {
         [
             Via::Lan,
@@ -220,6 +226,8 @@ pub enum Fact<'a> {
     Port(Port),
     /// The request's method, as sent.
     Method(&'a str),
+    /// What a request says of the page that made it ([`Page`]).
+    Page(Page<'a>),
     /// The request body's length, when it is stated before the body.
     BodyLength(u64),
     /// Where a request out goes.
@@ -419,6 +427,8 @@ pub enum Which {
     Rate,
     /// Not through a listener the grant names.
     Via,
+    /// Another site's page made the request, by its browser's word ([`Page`]).
+    Page,
     /// Not with a method the grant names.
     Methods,
     /// Not toward a destination the grant names.
@@ -444,6 +454,7 @@ impl Which {
             Which::Fresh => "fresh",
             Which::Rate => "rate",
             Which::Via => "via",
+            Which::Page => "page",
             Which::Methods => "methods",
             Which::Toward => "toward",
             Which::Body => "body",

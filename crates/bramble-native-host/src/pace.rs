@@ -15,7 +15,7 @@
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, PoisonError};
 use std::task::Waker;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use wasmnet_host::sim::{Op, Placement};
 use wasmnet_host::{Nanos, Record, Stream};
@@ -23,6 +23,7 @@ use wasmnet_host::{Nanos, Record, Stream};
 use crate::edge::Edge;
 use crate::fabric::Fabric;
 use crate::host::Console;
+use crate::overview::{Heard, View};
 use crate::wall::Watch;
 use crate::way_out::Woken;
 
@@ -149,6 +150,7 @@ pub(crate) fn run(
     inputs: &Receiver<Input>,
     ticks: &Sender<Input>,
     real_wall: fn() -> Option<Duration>,
+    mut view: View,
 ) -> Result<(), String> {
     let start = Instant::now();
     let clock = || -> Nanos { u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX) };
@@ -258,6 +260,7 @@ pub(crate) fn run(
                     }
                     "" => {}
                     line => {
+                        view.typed(line);
                         net.add_op(
                             Op::stdin_named(fabric.node.clone(), format!("{line}\n").into_bytes()),
                             Placement::StartOf(t),
@@ -309,6 +312,16 @@ pub(crate) fn run(
             let said = fabric.start_probe(&settings);
             console.say(&said);
         }
+        // What the host asks its node for its embedder (decision 0092).
+        for line in view.look(Instant::now()) {
+            fabric
+                .network
+                .add_op(
+                    Op::stdin_named(fabric.node.clone(), format!("{line}\n").into_bytes()),
+                    Placement::StartOf(t),
+                )
+                .map_err(|e| format!("a line for the node: {e}"))?;
+        }
         let net = &mut fabric.network;
         net.run_until(t)
             .map_err(|e| format!("the network failed: {e}"))?;
@@ -338,7 +351,9 @@ pub(crate) fn run(
                     {
                         s.replied.get_or_insert_with(Instant::now);
                     }
-                    console.say(line);
+                    if view.heard(line, SystemTime::now()) == Heard::Say {
+                        console.say(line);
+                    }
                 }
                 // The box's own devices' lines (the meeting device's peers: what each STUN
                 // server saw, a link that never opened), and the visitor's,
@@ -352,6 +367,9 @@ pub(crate) fn run(
                     console.say(&format!("host {} {line}", e.device));
                 }
                 Record::Event { kind, fields } => {
+                    if e.device == fabric.router {
+                        view.router(kind, fields);
+                    }
                     let said: Vec<String> =
                         fields.iter().map(|(k, v)| format!("{k}={v}")).collect();
                     console.say(&format!("host {} {kind} {}", e.device, said.join(" ")));
@@ -369,6 +387,9 @@ pub(crate) fn run(
 
         for note in fabric.notes.take() {
             console.say(&note);
+        }
+        if let Some(overview) = view.changed() {
+            console.overview(overview);
         }
 
         if now_stop || stopping.as_ref().is_some_and(Stopping::done) {

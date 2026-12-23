@@ -220,8 +220,9 @@ export const contact = (node0: string) => `${node0}@[${systemAddress(0)}]:${LINK
  * node id. In a linked tab that joins a mesh another tab runs (decisions 0058 and 0062), box 0 is
  * given that mesh's contact as well (`reach`): it joins through it and is still its own place's
  * reachable box; the tab's other boxes join through their box 0, as the founding tab's do.
+ * `name` is what the box calls itself for people (decision 0093, `name.ts`).
  */
-export function boxConfig(world: World, i: number, node0: string | null, ports: [node: number, router: number] = [nodePort(world, i), routerPort(world, i)], reach?: string, meet?: Meet): Record<string, string> {
+export function boxConfig(world: World, i: number, node0: string | null, ports: [node: number, router: number] = [nodePort(world, i), routerPort(world, i)], reach?: string, meet?: Meet, name?: string): Record<string, string> {
   const h = hostOf(world, i);
   const site = world.sites[world.boxes[i]!.site]!;
   const transit = `fd00:1a::1:${h.toString(16)}`;
@@ -260,6 +261,7 @@ export function boxConfig(world: World, i: number, node0: string | null, ports: 
   if (i === 0) config['app.bramble-node.outer'] = `${outerIp(0)}:${TUNNEL_PORT}`;
   if (reach !== undefined) config['app.bramble-node.contact'] = reach;
   else if (i !== 0 && node0 !== null) config['app.bramble-node.contact'] = contact(node0);
+  if (name !== undefined) config['app.bramble-node.name'] = name;
   if (meet) Object.assign(config, meetConfig(i, h, site.lan, meet));
   return config;
 }

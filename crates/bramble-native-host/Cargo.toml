@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 # What a box is made of: its devices, cables and config from its number (decision 0057).
 bramble-box.workspace = true
+# The rule of the name a box gives itself, for the embedder that types one.
+bramble-name.workspace = true
 # The fabric, its paced run and the wasmtime host that runs the components.
 wasmnet-host.workspace = true
 # The typed adapter that links the node's disk imports to the host's file server, and the

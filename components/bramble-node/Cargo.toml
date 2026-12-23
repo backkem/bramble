@@ -35,6 +35,8 @@ bramble-owner.workspace = true
 # The second consumer: a replica of the shared map, and the node facts it holds.
 bramble-state.workspace = true
 bramble-facts.workspace = true
+# The rule of the box's name for people, in words for the owner who typed another text.
+bramble-name.workspace = true
 # The third consumer: the object store.
 bramble-store.workspace = true
 # SHA-256 a piece at a time: the hash of an object `object-make` streams (decision 0072).

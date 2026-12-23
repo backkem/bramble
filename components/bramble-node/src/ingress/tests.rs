@@ -5,6 +5,19 @@ use super::*;
 /// The app a request goes to, or its refusal.
 type Named<A> = Result<A, (u16, &'static str)>;
 
+/// A map in which the app `noticeboard` states the LAN name `board`, and `web` none.
+struct Board;
+
+impl AppNames for Board {
+    fn local(&self, label: &str) -> Option<Name> {
+        (label == "board").then(|| Name::new("noticeboard").unwrap())
+    }
+
+    fn localhost(&self, label: &str) -> Option<Name> {
+        self.local(label).or_else(|| Name::new(label))
+    }
+}
+
 /// The app `hosts` (one `Host` field each) name on a box whose one LAN name, `board`, is the app
 /// `noticeboard`'s; or the refusal's status and words.
 fn app(hosts: &[&[u8]]) -> Named<String> {
@@ -15,9 +28,8 @@ fn app(hosts: &[&[u8]]) -> Named<String> {
         head.extend_from_slice(b"\r\n");
     }
     head.extend_from_slice(b"\r\n");
-    let lan = |label: &str| (label == "board").then(|| Name::new("noticeboard").unwrap());
     let from = SocketAddr::from(([10, 0, 0, 9], 4000));
-    read_request(&head, from, &lan).map(|(asked, ..)| asked.app.to_string())
+    read_request(&head, from, &Board).map(|(asked, ..)| asked.app.to_string())
 }
 
 #[test]
@@ -26,7 +38,7 @@ fn a_host_names_an_app() {
     const NO_APP: (u16, &str) = (400, "the Host field names no app");
     const NOT_OURS: (u16, &str) = (421, "not a name this box serves");
     const ONE: (u16, &str) = (400, "one Host field names the app");
-    let table: [(&[&[u8]], Named<&str>); 33] = [
+    let table: [(&[&[u8]], Named<&str>); 37] = [
         // An app's own name, alone, on the device itself or in a home's domain (decision 0015).
         (&[b"web"], Ok("web")),
         (&[b"web:80"], Ok("web")),
@@ -34,6 +46,11 @@ fn a_host_names_an_app() {
         (&[b"web:abc"], Ok("web")),
         (&[b"web.localhost:47080"], Ok("web")),
         (&[b"web.home.arpa"], Ok("web")),
+        // On the machine itself, a LAN name first (decision 0092).
+        (&[b"board.localhost:47080"], Ok("noticeboard")),
+        (&[b"BOARD.Localhost."], Ok("noticeboard")),
+        (&[b"board.home.arpa"], Ok("board")),
+        (&[b"not_a_name.localhost"], Err(NO_APP)),
         (&[b"WEB.Home.Arpa.:80"], Ok("web")),
         (&[b"localhost"], Ok("localhost")),
         (&[b"local"], Ok("local")),
@@ -72,4 +89,63 @@ fn a_host_names_an_app() {
         let shown: Vec<_> = hosts.iter().map(|h| h.escape_ascii().to_string()).collect();
         assert_eq!(app(hosts), want.map(str::to_owned), "{shown:?}");
     }
+}
+
+/// The router on its own, of a box in no mesh, at `ms`.
+fn at<R>(
+    ingress: &mut Ingress,
+    ms: u64,
+    f: impl FnOnce(&mut Ingress, &mut Ctx<'_>) -> R,
+) -> (R, Vec<Effect>) {
+    let key = bramble_keys::SecretKey::from_bytes(&[7; 32]);
+    let mut net = Net::new(key.node_id(), None);
+    let mut cx = Ctx {
+        now: Time::from_millis(ms),
+        wall: ms,
+        core: None,
+        net: &mut net,
+        effects: Vec::new(),
+        requests: Vec::new(),
+    };
+    let r = f(ingress, &mut cx);
+    (r, cx.effects)
+}
+
+/// What the machine's own programs may hold open leaves the LAN's visitors theirs (decision 0092).
+#[test]
+fn the_loopbacks_connections_are_bounded_apart() {
+    let mut i = Ingress::default();
+    let from = SocketAddr::from(([192, 0, 2, 254], 50_000));
+    let open = |i: &mut Ingress, door| {
+        let (id, effects) = at(i, 0, |i, cx| i.accepted(cx, door, from));
+        (id, matches!(effects[..], [Effect::ClientRead { .. }]))
+    };
+    for _ in 0..MAX_LOOPBACK {
+        assert!(open(&mut i, Door::Loopback).1);
+    }
+    let (past, taken) = open(&mut i, Door::Loopback);
+    assert!(!taken, "answered 503 and closed");
+    at(&mut i, 0, |i, cx| i.written(cx, past));
+    for _ in 0..MAX_CONNECTIONS - MAX_LOOPBACK {
+        assert!(open(&mut i, Door::Lan).1);
+    }
+    assert!(!open(&mut i, Door::Lan).1);
+}
+
+/// A client that never takes the end of its answer is let go.
+#[test]
+fn a_reader_that_stops_is_let_go() {
+    let mut i = Ingress::default();
+    let from = SocketAddr::from(([192, 0, 2, 254], 50_000));
+    let (id, _) = at(&mut i, 0, |i, cx| i.accepted(cx, Door::Loopback, from));
+    let ((), said) = at(&mut i, 5, |i, cx| {
+        i.bytes(cx, id, b"GET / HTTP/1.1\r\n\r\n")
+    });
+    assert!(matches!(said[..], [Effect::ClientWrite { .. }]), "400");
+    assert_eq!(i.next_deadline(), Some(Time::from_millis(5 + RELAY_IDLE)));
+    let ((), early) = at(&mut i, 4 + RELAY_IDLE, |i, cx| i.tick(cx));
+    assert!(early.is_empty());
+    let ((), late) = at(&mut i, 5 + RELAY_IDLE, |i, cx| i.tick(cx));
+    assert!(matches!(late[..], [Effect::ClientDrop { client }] if client == id));
+    assert_eq!(i.next_deadline(), None);
 }

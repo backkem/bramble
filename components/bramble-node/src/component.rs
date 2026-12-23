@@ -40,6 +40,7 @@ use crate::clients::{ClientId, MAX_CLIENTS};
 use crate::config::MAX_PEERS;
 use crate::config::NodeConfig;
 use crate::host::Dialed;
+use crate::ingress::Door;
 use crate::lan::{self, Heard};
 use crate::lines::{MAX_LINE, event_line};
 use crate::links::{self, Admission, Bramble, Dials, Event, Events, Links};
@@ -134,7 +135,7 @@ enum Io {
     /// The out side's listener for this box's apps accepted a connection (decision 0075).
     ForwardAppAccepted(TcpSocket, SocketAddr),
     /// The layer 7 router accepted a connection.
-    IngressAccepted(TcpSocket, SocketAddr),
+    IngressAccepted(Door, TcpSocket, SocketAddr),
     /// A connection the router asked for is up.
     ClientConnected(ClientId, TcpSocket),
     /// A connection the router asked for could not be made.
@@ -316,7 +317,29 @@ async fn serve(executor: Executor, lines: Lines) -> Result<(), String> {
                     ("for", "ingress".to_owned()),
                 ],
             ));
-            let accepted = |socket, remote| Io::IngressAccepted(socket, remote);
+            let accepted = |socket, remote| Io::IngressAccepted(Door::Lan, socket, remote);
+            Some((
+                socket,
+                executor.spawn(accept_clients(incoming, io.clone(), accepted)),
+            ))
+        }
+    };
+    // The layer 7 router's second listener, which the box's router leads a port of the machine's
+    // loopback to (decision 0092).
+    let _loopback = match config.ingress_loopback {
+        None => None,
+        Some(at) => {
+            let at = SocketAddr::V4(at);
+            let (socket, incoming, local) =
+                listen_http(at).map_err(|e| format!("listen on {at}: {e}"))?;
+            let _ = lines.send(event_line(
+                "listening",
+                &[
+                    ("address", local.to_string()),
+                    ("for", "ingress-loopback".to_owned()),
+                ],
+            ));
+            let accepted = |socket, remote| Io::IngressAccepted(Door::Loopback, socket, remote);
             Some((
                 socket,
                 executor.spawn(accept_clients(incoming, io.clone(), accepted)),
@@ -509,8 +532,8 @@ async fn serve(executor: Executor, lines: Lines) -> Result<(), String> {
                 glue.closing.remove(&client);
                 Vec::new()
             }
-            Some(Io::IngressAccepted(socket, remote)) => {
-                let (client, effects) = host.ingress_accepted(now, remote);
+            Some(Io::IngressAccepted(door, socket, remote)) => {
+                let (client, effects) = host.ingress_accepted(now, door, remote);
                 glue.open_client(client, socket);
                 effects
             }

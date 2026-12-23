@@ -32,6 +32,7 @@ fn parts(apps: bool, home_router: bool, front: bool, discovery: bool) -> Parts {
         home_router,
         front: (apps && front).then(|| "lan0".to_owned()),
         site: Some("home".to_owned()),
+        name: Some("shed".to_owned()),
         reach: Reach::Lan,
         discovery,
         peers: vec!["10.0.0.9:7000".to_owned()],
@@ -67,7 +68,7 @@ fn held(w: &Wiring) -> BTreeSet<String> {
 }
 
 /// The keys a box's config may hold beyond images.
-const KEYS: [&str; 31] = [
+const KEYS: [&str; 32] = [
     "mac",
     "ipv4",
     "ipv6",
@@ -83,6 +84,7 @@ const KEYS: [&str; 31] = [
     "app.bramble-node.http",
     "app.bramble-node.apps-store",
     "app.bramble-node.ingress",
+    "app.bramble-node.name",
     "app.bramble-node.site",
     "app.bramble-node.outer",
     "app.bramble-node.contact",

@@ -123,6 +123,9 @@ struct Net {
     images: Vec<BTreeSet<String>>,
     /// The app grant every box is started with (decision 0077).
     grant: Option<bramble_access::AppGrant>,
+    /// Every box started from now on goes out through its router's uplink and meets there
+    /// (`meet`, decision 0067).
+    meet: bool,
 }
 
 /// How long a dial of an address that answers nothing takes to fail, in ms: karyon's handshake
@@ -182,6 +185,7 @@ impl Net {
             supply: vec![true; n],
             images: vec![BTreeSet::new(); n],
             grant: None,
+            meet: false,
         };
         for i in 0..n {
             net.start(i);
@@ -197,6 +201,7 @@ impl Net {
             ephemeral: false,
             runs_images: self.appnet && self.supply[i],
             site: self.sites[i].clone(),
+            name: None,
             http: Some(SocketAddr::new(addr(i).ip(), 8080)),
             ingress: self.appnet.then(|| SocketAddr::new(addr(i).ip(), 80)),
             front: None,
@@ -210,13 +215,14 @@ impl Net {
             own: Vec::new(),
             discovery: false,
             memory: None,
+            ingress_loopback: None,
             http_out: None,
             http_edge: None,
             meeting: None,
             sign_in: None,
             out_rules: vec![],
             app_grant: self.grant.clone(),
-            meet: false,
+            meet: self.meet,
         };
         let entropy = Counter(1000 * (i as u64 + 1) + self.now);
         let (host, effects) = Host::boot(
@@ -230,6 +236,9 @@ impl Net {
         )
         .unwrap();
         let dials = host.boot_dials();
+        // What it asks its fabric for within its boot: one router, or none (decision 0015).
+        let routers = |e: &&Effect| matches!(e, Effect::ProgramRouter(_));
+        assert!(effects.iter().filter(routers).count() <= 1);
         self.ids[i] = Some(host.node_id());
         self.hosts[i] = Some(host);
         // A box that comes back: the far ends' stale sessions with it end, as its new
@@ -829,16 +838,18 @@ impl Net {
 
     /// One `GET /` for app host `host` through box `i`'s layer 7 router, run for 1 s; its answer.
     fn via_ingress(&mut self, i: usize, host: &str) -> Got {
+        let head = format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: keep-alive\r\n\r\n");
+        self.at_door(i, Door::Lan, &head)
+    }
+
+    /// One request at one of box `i`'s layer 7 router's listeners, run for 1 s; its answer.
+    fn at_door(&mut self, i: usize, door: Door, head: &str) -> Got {
         let now = self.now();
         let remote = SocketAddr::from(([10, 0, 1, 1], 40_001));
-        let (client, fx) = self.host(i).ingress_accepted(now, remote);
+        let (client, fx) = self.host(i).ingress_accepted(now, door, remote);
         self.clients.entry((i, client)).or_default();
         self.apply(i, fx);
-        self.send(
-            i,
-            client,
-            format!("GET / HTTP/1.1\r\nHost: {host}\r\nConnection: keep-alive\r\n\r\n").as_bytes(),
-        );
+        self.send(i, client, head.as_bytes());
         let until = self.now + 1_000;
         self.run_until(until);
         assert_eq!(
@@ -1111,6 +1122,28 @@ fn a_non_member_speaks_only_gossip_and_bad_frames_end_the_link() {
     assert!(!host.links.contains_key(&stranger));
     let fx = host.frame(now, member, &[0, 0x09]);
     assert!(fx.contains(&Effect::Close { peer: member }), "{fx:?}");
+}
+
+#[test]
+fn a_box_that_meets_has_its_router_whole_within_its_boot() {
+    let mut net = Net::build(1, None, vec![false], true);
+    net.meet = true;
+    let segment = |net: &Net| net.routers[0].as_ref().map(|r| r.segment.is_some());
+    // In no mesh: a router for its way out, with no segment to state (decision 0090).
+    net.stop(0);
+    net.start(0);
+    assert_eq!(segment(&net), Some(false));
+    // A member since 20 ms after its start: the router with its segment, in the same instant.
+    net.run_until(20);
+    let enter = enter_owned(&net.id(0));
+    net.command(0, &enter);
+    assert_eq!(segment(&net), Some(true));
+    // Started again as a member: its first router, all `start` lets a boot ask for, has it.
+    net.run_until(5_000);
+    net.stop(0);
+    net.routers[0] = None;
+    net.start(0);
+    assert_eq!(segment(&net), Some(true));
 }
 
 #[test]
@@ -2143,6 +2176,162 @@ fn deployment(name: &str, replicas: u16, image: &str) -> String {
         "ports": [{{"containerPort": 8080}}]}}]}}}}}}}}"#
     );
     crate::text::value_text(json.as_bytes())
+}
+
+/// The apps of the mesh for a browser on the box's own machine (decision 0092): through the
+/// loopback's listener by the app's LAN name, wherever its replicas are, each request asked of
+/// the access core; and `overview`, what a host that shows the mesh is answered.
+#[test]
+fn the_machines_browser_opens_the_meshs_apps() {
+    let mut net = form_on(Net::build(3, None, vec![false; 3], true), 3);
+    assert_eq!(net.ask(0, "overview")["apps"], "none");
+    net.run_until(8_000);
+    let named = deployment("board", 2, "pages:1").replacen(
+        "%22board%22}",
+        "%22board%22,%22annotations%22:{%22bramble/lan-name%22:%22noticeboard%22}}",
+        1,
+    );
+    assert!(named.contains("noticeboard"), "{named}");
+    for app in [named, deployment("web", 1, "pages:1")] {
+        let reply = net.ask(0, &format!("app-apply {app}"));
+        assert_eq!(reply.get("applied").map(String::as_str), Some("yes"));
+    }
+    net.run_until(10_000);
+    let on = running(&net, "board");
+    let spare = (0..3).find(|i| !on.contains(i)).unwrap();
+
+    // What each box answers: itself first, both apps, the name each opens by, where it runs.
+    for i in 0..3 {
+        let o = net.ask(i, "overview");
+        let boxes: Vec<&str> = o["boxes"].split(',').collect();
+        assert_eq!(boxes.len(), 3, "{o:?}");
+        assert_eq!(boxes[0], format!("{}/up", net.id(i)));
+        assert!(boxes.iter().all(|b| b.ends_with("/up")), "{o:?}");
+        let apps: Vec<&str> = o["apps"].split(',').collect();
+        let ready: BTreeSet<String> = on.iter().map(|&i| net.id(i)).collect();
+        let ready: Vec<String> = ready.into_iter().collect();
+        let ready = ready.join("+");
+        assert_eq!(
+            apps[0],
+            format!("board/noticeboard/2/{ready}/{ready}"),
+            "by node id"
+        );
+        assert!(apps[1].starts_with("web/web/1/"), "{o:?}");
+    }
+
+    let get = |host: &str, more: &str| format!("GET / HTTP/1.1\r\nHost: {host}\r\n{more}\r\n");
+    let at = |net: &mut Net, head: &str| net.at_door(spare, Door::Loopback, head);
+    let own = "noticeboard.localhost:47080";
+    // By its LAN name and by its own; an app that states none by its own.
+    for host in [own, "board.localhost:47080", "web.localhost:47080"] {
+        assert_eq!(at(&mut net, &get(host, "")).status, 200, "{host}");
+    }
+    let line = |net: &Net| {
+        let access = |l: &&(u64, String)| l.1.starts_with("access ");
+        let last = net.lines[spare].iter().rev().find(access);
+        last.map(|(_, l)| l.trim_end().to_owned())
+            .unwrap_or_default()
+    };
+    assert_eq!(
+        line(&net).split(" by=").next().unwrap_or(""),
+        "access yes point=ingress principal=anyone action=invoke resource=default/service/web"
+    );
+    // What the browser says of another site's page is refused in the core's words; the LAN's
+    // listener asks nothing yet.
+    let cross = get(
+        own,
+        "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: no-cors\r\n",
+    );
+    let got = at(&mut net, &cross);
+    assert_eq!(got.status, 403);
+    let words = String::from_utf8(got.body).unwrap();
+    assert!(words.contains("not for a page of another site"), "{words}");
+    assert!(line(&net).ends_with("code=condition missing=page"));
+    assert_eq!(net.at_door(spare, Door::Lan, &cross).status, 200);
+    // A field given twice is no word for the app's own page.
+    let twice = get(
+        own,
+        "Sec-Fetch-Site: same-origin\r\nSec-Fetch-Site: none\r\n",
+    );
+    assert_eq!(at(&mut net, &twice).status, 403);
+    // A name a web site points at the machine.
+    assert_eq!(at(&mut net, &get("board.evil.example", "")).status, 421);
+    assert_eq!(at(&mut net, &get("127.0.0.1:47080", "")).status, 421);
+
+    // A box that runs one is unplugged: the app opens still, and the overview says who is down.
+    let victim = *on.iter().next().unwrap();
+    net.stop(victim);
+    net.run_until(net.now + 20_000);
+    assert_eq!(at(&mut net, &get(own, "")).status, 200);
+    let o = net.ask(spare, "overview");
+    assert!(o["boxes"].contains(&format!("{}/down", net.id(victim))));
+    // None is ready there; it is still where they are placed, until it is long down.
+    let ready = |app: &str| app.split('/').nth(3).unwrap_or_default().to_owned();
+    let on_it = o["apps"]
+        .split(',')
+        .any(|a| ready(a).contains(&net.id(victim)));
+    assert!(!on_it, "{o:?}");
+}
+
+/// A box's name for people (decision 0093): stated by the box in its own facts, shown by every
+/// other beside its id, kept over a restart with the map, taken back; and nothing told apart by it.
+#[test]
+fn a_box_states_a_name() {
+    let mut net = Net::build(3, None, vec![false; 3], true);
+    // Typed to a box in no mesh, as at a join: stated once the box is a member.
+    let said = net.ask(1, "name Pixel%2010a");
+    assert_eq!(said["name"], "Pixel%2010a");
+    let mut net = form_on(net, 3);
+    net.run_until(net.now + 2_000);
+    let boxes = |net: &mut Net, i: usize| -> BTreeMap<String, String> {
+        let o = net.ask(i, "overview");
+        let items = o["boxes"].split(',');
+        items
+            .map(|b| b.split_once('/').unwrap())
+            .map(|(node, rest)| (node.to_owned(), rest.to_owned()))
+            .collect()
+    };
+    let (a, b, c) = (net.id(0), net.id(1), net.id(2));
+    for i in 0..3 {
+        let seen = boxes(&mut net, i);
+        assert_eq!(seen[&b], "up/name=Pixel%2010a", "box {i}");
+        assert_eq!((seen[&a].as_str(), seen[&c].as_str()), ("up", "up"));
+    }
+    let named = |net: &Net, i: usize| -> Vec<String> {
+        let lines = net.lines[i].iter().map(|(_, l)| l.trim_end());
+        let named = lines.filter(|l| l.starts_with("named "));
+        named.map(str::to_owned).collect()
+    };
+    assert_eq!(named(&net, 2), [format!("named node={b} name=Pixel%2010a")]);
+
+    // Another box takes the same name, and one with the list's own marks in it: both are text.
+    net.ask(0, "name Pixel%2010a");
+    net.ask(2, "name a/b,c/reserve");
+    net.run_until(net.now + 2_000);
+    let seen = boxes(&mut net, 1);
+    assert_eq!(seen.len(), 3);
+    assert_eq!(seen[&a], "up/name=Pixel%2010a");
+    assert_eq!(seen[&c], "up/name=a%2Fb%2Cc%2Freserve");
+
+    // Started again with no name in its config, the box states the one it had, and says nothing.
+    let before = named(&net, 0).len();
+    net.stop(1);
+    net.start(1);
+    net.run_until(net.now + 12_000);
+    assert_eq!(net.ask(1, "name")["name"], "Pixel%2010a");
+    assert_eq!(boxes(&mut net, 0)[&b], "up/name=Pixel%2010a");
+    assert_eq!(named(&net, 0).len(), before);
+
+    // Taken back: no name anywhere, and no name field in the record.
+    assert_eq!(net.ask(1, "name \"\"")["name"], "\"\"");
+    net.run_until(net.now + 2_000);
+    assert_eq!(boxes(&mut net, 0)[&b], "up");
+    assert_eq!(
+        named(&net, 0).last().unwrap(),
+        &format!("named node={b} name=\"\"")
+    );
+    let facts = net.ask(0, &format!("get @{b}/facts"));
+    assert_eq!(facts["value"], "%02%01%05%00%00", "runs images, as before");
 }
 
 /// Desired state over HTTP (decision 0052): the owner applies, asks the status and deletes an app

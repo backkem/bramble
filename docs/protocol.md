@@ -1491,6 +1491,12 @@ writes, stops, starts, replies, events. A host:
   `refused=<why>`, or for a status `replicas`, `template`, `placed`, `ready`, `older` (node ids,
   separated by commas) and `lan-name` (decision 0030: the name this box's front holds for the app,
   else the LAN name its desired state gives, with `.local`; for an app with an HTTP endpoint).
+- **`overview`** (decision 0092), for a host that shows the mesh: `reply command=overview boxes=…
+  apps=…`, what this box knows, asked of no other. `boxes`: this one first, then the members by
+  node id, each `<node>/<up|suspect|down>`, with `/reserve` for one that comes and goes. `apps`, by
+  name: `<name>/<the label that opens it under .localhost, or ->/<replicas wanted>/<ready>/<placed>`,
+  the last two node ids joined by `+`: the boxes whose replica this one would send a request to, and
+  those the app is placed on. `none` for either when empty, or for a box in no mesh.
 - **A replica** is a device `<segment>-<app>-<incarnation>-<n>` on the box's app segment, at an
   address of the box's subnet from host `0x1_0000` to `0x1_ffff`, handed out in turn; at most 8
   at once. Its image names a component and its settings that the box's fabric declares; its

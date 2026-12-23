@@ -9,14 +9,19 @@
 //!         ◀── answer head, then its bytes as they come, until the replica closes ◀──
 //! ```
 //!
-//! - **The app** is what the `Host` field names: `web`, `web.localhost` and `web.home.arpa`
-//!   (RFC 8375) are the app `web`, which must be an app name ([`Name`]). A `Host` of one label and
+//! - **The app** is what the `Host` field names: `web` and `web.home.arpa` (RFC 8375) are the app
+//!   `web`, which must be an app name ([`Name`]). A `Host` of one label and
 //!   `.local` is a **LAN name** (decision 0030): the app whose desired state gives that name, or
 //!   whose name this box's front holds for it on the LAN (`noticeboard-2.local` after a conflict);
-//!   a LAN name no app has is `404`. Case, port and the root's dot make no difference. Any other
+//!   a LAN name no app has is `404`. One label and `.localhost` is the app whose LAN name it is,
+//!   else the app of that name (decision 0092). Case, port and the root's dot make no difference. Any other
 //!   host, an IP address too, is `421`: a web site may point a name of its own at a box
 //!   (DNS rebinding; decision 0015, addendum of 2026-12-21). An app no box publishes is `404`; one
 //!   with no live replica now is `503`.
+//! - **Who may** is asked of the access core for a request at the loopback's listener
+//!   ([`Door::Loopback`], decision 0092): `invoke` on the app, with what the request says of the
+//!   page that made it. A no is answered in the core's status and words, and each answer's line is
+//!   written. The LAN's listener asks nothing yet (`spec/enforcement.md`, section 4).
 //! - **The replica** is the next in turn of the app's live replicas (`Net::pick`): round
 //!   robin per app on each box, over the replicas in key order, so a run replays and the shares
 //!   are equal within one request; only those at this box's site while any of them is live and
@@ -42,6 +47,7 @@
 //! | what | bound | past it |
 //! |---|---|---|
 //! | client connections at once | [`MAX_CONNECTIONS`] | `503`, closed |
+//! | of them, at the loopback's listener | [`MAX_LOOPBACK`] | `503`, closed |
 //! | a request head | [`MAX_HEAD`] bytes, [`http::MAX_HEADERS`] fields | `400`, closed |
 //! | a request body | [`MAX_BODY`] | `413` before it is read |
 //! | `Transfer-Encoding`, `Upgrade`, `CONNECT` | none | `501` |
@@ -51,6 +57,7 @@
 //! | an answer head, from the request's end | [`ANSWER_TIME`] | `504` |
 //! | an answer head | [`MAX_HEAD`] bytes, 32 fields | `502` |
 //! | nothing moving while an answer is relayed | [`RELAY_IDLE`] | both connections dropped |
+//! | an answer's last bytes not taken | [`RELAY_IDLE`] | the client's connection dropped |
 //!
 //! So the router holds at most [`MAX_CONNECTIONS`] requests of at most 1 MiB and 8 KiB each, and
 //! one read of [`RELAY_CHUNK`] per answer in flight.
@@ -58,6 +65,7 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
+use bramble_access::hook::{Ask, Core, Fact, Millis, Named, NamedId, Page, Point, Refusal, Via};
 use bramble_appnet::Name;
 use bramble_gossip::Time;
 use bramble_http_wire::{Ending, Host, Picked};
@@ -75,6 +83,9 @@ use crate::net::{Net, Pick};
 pub const INGRESS_BIT: ClientId = 1 << 62;
 /// The most client connections at once.
 pub const MAX_CONNECTIONS: usize = 64;
+/// The most of them through the machine's own loopback: the rest is the LAN's, whatever a program on
+/// the machine opens.
+pub const MAX_LOOPBACK: usize = 32;
 /// The largest request body.
 pub const MAX_BODY: usize = 1 << 20;
 /// How long a request head may take from its first byte, in ms.
@@ -94,15 +105,15 @@ pub const RELAY_CHUNK: u32 = 64 * 1024;
 
 /// A LAN name (`noticeboard.local`, decision 0030): the app that has it.
 const LAN: Ending = Ending::Under("local");
-/// The names it takes, and no other: a LAN name, and the app's own name alone, on the device
-/// itself (RFC 6761, section 6.3) or in a home's domain (RFC 8375). None is a name a stranger can
+/// A name on the machine itself (RFC 6761, section 6.3): the app whose LAN name it is, as under
+/// `.local`, else the app of that name (decision 0092).
+const LOCALHOST: Ending = Ending::Under("localhost");
+/// The refusal of a label that is no app's name.
+const NO_APP: (u16, &str) = (400, "the Host field names no app");
+/// The names it takes, and no other: those two, and the app's own name alone or in a home's domain
+/// (RFC 8375). None is a name a stranger can
 /// have resolved to a box's address.
-const NAMES: [Ending; 4] = [
-    LAN,
-    Ending::Bare,
-    Ending::Under("localhost"),
-    Ending::Under("home.arpa"),
-];
+const NAMES: [Ending; 4] = [LAN, Ending::Bare, LOCALHOST, Ending::Under("home.arpa")];
 
 /// Fields that belong to one connection, never sent on.
 const HOP_BY_HOP: [&str; 6] = [
@@ -114,10 +125,117 @@ const HOP_BY_HOP: [&str; 6] = [
     "upgrade",
 ];
 
+/// Which of the router's listeners a client came to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Door {
+    /// The LAN's (config `ingress`), where a front brings its visitors too.
+    Lan,
+    /// The one a port of the machine's loopback leads to (config `ingress-loopback`, decision
+    /// 0092): the machine's own browser and programs.
+    Loopback,
+}
+
+/// The apps a request's host names, under each ending that the map gives names under.
+pub(crate) trait AppNames {
+    /// The app of `<label>.local`.
+    fn local(&self, label: &str) -> Option<Name>;
+    /// The app of `<label>.localhost`.
+    fn localhost(&self, label: &str) -> Option<Name>;
+}
+
+impl AppNames for Net {
+    fn local(&self, label: &str) -> Option<Name> {
+        self.app_of_lan_name(label)
+    }
+
+    fn localhost(&self, label: &str) -> Option<Name> {
+        self.app_of_localhost(label)
+    }
+}
+
+/// What a request says of the page that made it, as the access core is told it.
+#[derive(Default)]
+struct Sender {
+    host: Vec<u8>,
+    origin: Option<Vec<u8>>,
+    site: Option<Vec<u8>>,
+    mode: Option<Vec<u8>>,
+    dest: Option<Vec<u8>>,
+}
+
+impl Sender {
+    fn of(h: &http::Head) -> Sender {
+        let field = |name: &str| {
+            let values: Vec<&[u8]> = h.all(name).collect();
+            (!values.is_empty()).then(|| values.join(&b","[..]))
+        };
+        Sender {
+            host: field("host").unwrap_or_default(),
+            origin: field("origin"),
+            site: field("sec-fetch-site"),
+            mode: field("sec-fetch-mode"),
+            dest: field("sec-fetch-dest"),
+        }
+    }
+
+    fn page(&self) -> Page<'_> {
+        Page {
+            host: self.host.trim_ascii(),
+            origin: self.origin.as_deref(),
+            site: self.site.as_deref(),
+            mode: self.mode.as_deref(),
+            dest: self.dest.as_deref(),
+        }
+    }
+}
+
+/// Asks the access core whether the request `asked` through the machine's loopback may reach its
+/// app, and writes the core's line. The LAN's listener asks nothing yet (rung W8).
+fn may_visit(cx: &mut Ctx<'_>, asked: &Asked) -> Result<(), (u16, String)> {
+    let Some(core) = cx.core.as_deref_mut() else {
+        return Err((503, "this box is in no mesh".to_owned()));
+    };
+    let resource = Named {
+        scope: Some("default"),
+        kind: "service",
+        id: NamedId::Text(asked.app.as_str()),
+        subresource: None,
+    };
+    let facts = [
+        Fact::Via(Via::Loopback),
+        Fact::Method(&asked.method),
+        Fact::Page(asked.sender.page()),
+    ];
+    let answer = core.ask(
+        cx.wall,
+        &Ask {
+            point: Point::Ingress,
+            evidence: &[],
+            handed: None,
+            action: "invoke",
+            resource,
+            facts: &facts,
+        },
+    );
+    if let Some(line) = answer.line() {
+        cx.requests.push(Request::Print(line.to_owned()));
+    }
+    let refused = |r: Refusal| (r.status(), r.words().to_owned());
+    let permit = answer.permit().map_err(refused)?;
+    permit
+        .spend("invoke", &resource, cx.wall)
+        .map(|_| ())
+        .map_err(refused)
+}
+
 /// What the router asks of the host in one call: effects for the glue, and requests (lines,
 /// mostly) served as the app network consumer's.
 pub(crate) struct Ctx<'a> {
     pub(crate) now: Time,
+    /// The box's wall clock, for what is asked of the access core.
+    pub(crate) wall: Millis,
+    /// The access core of the box's mesh, if it is in one.
+    pub(crate) core: Option<&'a mut Core>,
     pub(crate) net: &'a mut Net,
     pub(crate) effects: Vec<Effect>,
     pub(crate) requests: Vec<Request>,
@@ -127,6 +245,7 @@ pub(crate) struct Ctx<'a> {
 struct Asked {
     method: String,
     app: Name,
+    sender: Sender,
     /// The request as it goes to a replica: the rewritten head and the body.
     bytes: Vec<u8>,
     idempotent: bool,
@@ -140,11 +259,12 @@ enum DownPhase {
     Body(Asked, usize),
     /// With replica connection `up`.
     Up(Asked, ClientId),
-    /// An answer of the router's own is being written; then the connection closes.
+    /// The last of an answer is being written; then the connection closes.
     Answering,
 }
 
 struct Down {
+    door: Door,
     remote: SocketAddr,
     buf: Vec<u8>,
     scanned: usize,
@@ -191,13 +311,19 @@ impl Ingress {
         id & INGRESS_BIT != 0
     }
 
-    /// A client connected from `remote`.
-    pub(crate) fn accepted(&mut self, cx: &mut Ctx<'_>, remote: SocketAddr) -> ClientId {
+    /// A client connected from `remote` at `door`.
+    pub(crate) fn accepted(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        door: Door,
+        remote: SocketAddr,
+    ) -> ClientId {
         let id = self.id();
         let ms = cx.now.as_millis();
         self.downs.insert(
             id,
             Down {
+                door,
                 remote,
                 buf: Vec::new(),
                 scanned: 0,
@@ -206,7 +332,10 @@ impl Ingress {
                 writes: 0,
             },
         );
-        if self.downs.len() > MAX_CONNECTIONS {
+        let here = self.downs.values().filter(|d| d.door == Door::Loopback);
+        if self.downs.len() > MAX_CONNECTIONS
+            || (door == Door::Loopback && here.count() > MAX_LOOPBACK)
+        {
             self.answer(cx, id, 503, "too many connections", None);
             return id;
         }
@@ -264,6 +393,7 @@ impl Ingress {
                 cx.effects.push(Effect::ClientDrop { client: id });
                 if let Some(d) = self.downs.get_mut(&down) {
                     d.phase = DownPhase::Answering;
+                    d.since = cx.now.as_millis();
                     if d.writes == 0 {
                         self.downs.remove(&down);
                         cx.effects.push(Effect::ClientClose { client: down });
@@ -353,12 +483,18 @@ impl Ingress {
             .filter_map(|(id, d)| match d.phase {
                 DownPhase::Head => Some((*id, d.since + HEAD_TIME)),
                 DownPhase::Body(..) => Some((*id, d.since + BODY_TIME)),
-                _ => None,
+                DownPhase::Answering => Some((*id, d.since + RELAY_IDLE)),
+                DownPhase::Up(..) => None,
             })
             .collect();
         for (id, at) in downs {
-            if ms >= at {
-                self.answer(cx, id, 408, "the request took too long", None);
+            if ms < at {
+                continue;
+            }
+            match self.downs.get(&id).map(|d| &d.phase) {
+                // It does not take the end of its answer.
+                Some(DownPhase::Answering) => self.drop_down(cx, id),
+                _ => self.answer(cx, id, 408, "the request took too long", None),
             }
         }
         let ups: Vec<(ClientId, &'static str)> = self
@@ -399,7 +535,8 @@ impl Ingress {
         let downs = self.downs.values().filter_map(|d| match d.phase {
             DownPhase::Head => Some(d.since + HEAD_TIME),
             DownPhase::Body(..) => Some(d.since + BODY_TIME),
-            _ => None,
+            DownPhase::Answering => Some(d.since + RELAY_IDLE),
+            DownPhase::Up(..) => None,
         });
         let ups = self.ups.values().map(|u| {
             u.since
@@ -444,12 +581,18 @@ impl Ingress {
                 };
                 let head_bytes: Vec<u8> = d.buf.drain(..end).collect();
                 let remote = d.remote;
-                let lan = |label: &str| cx.net.app_of_lan_name(label);
-                let read = read_request(&head_bytes, remote, &lan);
+                let door = d.door;
+                let read = read_request(&head_bytes, remote, &*cx.net);
                 match read {
                     Err((status, why)) => self.answer(cx, id, status, why, None),
                     Ok((mut asked, length, expect)) => {
                         asked.started = cx.now.as_millis();
+                        if door == Door::Loopback
+                            && let Err((status, why)) = may_visit(cx, &asked)
+                        {
+                            self.answer_for(cx, id, status, &why, &asked, None);
+                            return;
+                        }
                         if !cx.net.knows(&asked.app) {
                             self.answer_for(cx, id, 404, "no such app", &asked, None);
                             return;
@@ -782,6 +925,7 @@ impl Ingress {
         );
         r.close = true;
         d.phase = DownPhase::Answering;
+        d.since = cx.now.as_millis();
         d.writes += 1;
         cx.effects.push(Effect::ClientWrite {
             client: id,
@@ -806,7 +950,7 @@ impl Ingress {
 fn read_request(
     head: &[u8],
     remote: SocketAddr,
-    lan: &dyn Fn(&str) -> Option<Name>,
+    names: &dyn AppNames,
 ) -> Result<(Asked, usize, bool), (u16, &'static str)> {
     let h = match http::parse(head) {
         Parsed::Complete(h, _) => h,
@@ -827,8 +971,9 @@ fn read_request(
     };
     let host = host.without_root();
     let app = match host.pick(&NAMES) {
-        Picked::Label(name, LAN) => lan(name).ok_or((404, "no app has this LAN name"))?,
-        Picked::Label(name, _) => Name::new(name).ok_or((400, "the Host field names no app"))?,
+        Picked::Label(name, LAN) => names.local(name).ok_or((404, "no app has this LAN name"))?,
+        Picked::Label(name, LOCALHOST) => names.localhost(name).ok_or(NO_APP)?,
+        Picked::Label(name, _) => Name::new(name).ok_or(NO_APP)?,
         _ => return Err((421, "not a name this box serves")),
     };
     let length = match h.one("content-length") {
@@ -864,6 +1009,7 @@ fn read_request(
     );
     Ok((
         Asked {
+            sender: Sender::of(&h),
             method: h.method,
             app,
             bytes,

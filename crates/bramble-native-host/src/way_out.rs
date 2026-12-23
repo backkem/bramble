@@ -23,7 +23,8 @@
 //! only when its prefix is named (`any,192.168.1.0/24`); the loopback only by name.
 //! `--stun <host>:<port>` adds that server: at an address, that address and port alone.
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::io::ErrorKind;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener};
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -146,15 +147,38 @@ pub fn grant(value: &str) -> Result<Grant, String> {
     Ok(g)
 }
 
+/// A port no program listens at on `127.0.0.1` nor on `::1`, for `--localhost 0`: the box's router
+/// asks for the same port of both, which the system's own choice, made for one, does not give. It
+/// is let go here and taken by the router a moment later.
+pub(crate) fn free_port() -> Result<u16, String> {
+    let any = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    for _ in 0..16 {
+        let four = TcpListener::bind(any).map_err(|e| format!("no free port: {e}"))?;
+        let port = four.local_addr().map_err(|e| e.to_string())?.port();
+        let six = TcpListener::bind((Ipv6Addr::LOCALHOST, port));
+        // A machine without `::1` has nobody there.
+        if !matches!(six, Err(e) if e.kind() == ErrorKind::AddrInUse) {
+            return Ok(port);
+        }
+    }
+    Err("no port free on both 127.0.0.1 and ::1".to_owned())
+}
+
 impl Grant {
-    /// The grant as wasmnet's host takes it.
-    pub(crate) fn sockets(&self) -> HostSockets {
+    /// The grant as wasmnet's host takes it, and for `browser` a listener at that port of
+    /// `127.0.0.1` and of `::1`, which take connections from the loopback alone (decision 0092).
+    pub(crate) fn sockets(&self, browser: Option<u16>) -> HostSockets {
         let mut sockets = self
             .allow
             .iter()
             .fold(HostSockets::new(), |s, (net, len)| s.allow(*net, *len));
         if let Some(bramble_box::Stun::At(a)) = &self.stun {
             sockets = sockets.allow_ports(IpAddr::V4(*a.ip()), 32, a.port()..=a.port());
+        }
+        if let Some(port) = browser {
+            sockets = sockets
+                .listen((Ipv4Addr::LOCALHOST, port).into())
+                .listen((Ipv6Addr::LOCALHOST, port).into());
         }
         sockets.name_lookup(self.names)
     }
@@ -271,6 +295,14 @@ impl Wake for Woken {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_free_port_is_free_at_both_addresses() {
+        let port = free_port().expect("a port");
+        let _four = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).expect("free");
+        let six = TcpListener::bind((Ipv6Addr::LOCALHOST, port));
+        assert!(!matches!(six, Err(e) if e.kind() == ErrorKind::AddrInUse));
+    }
+
     fn v4(a: &str) -> u32 {
         u32::from(a.parse::<Ipv4Addr>().unwrap())
     }
@@ -366,7 +398,7 @@ mod tests {
     #[test]
     fn any_and_loopback_is_the_relay_the_loopback_and_no_lan() {
         let g = grant("any,loopback").unwrap();
-        let reaches = |to: &str| g.sockets().allows(to.parse().unwrap());
+        let reaches = |to: &str| g.sockets(None).allows(to.parse().unwrap());
         assert!(g.names);
         assert!(reaches("203.0.113.7:443") && reaches("[2001:db8::7]:443"));
         assert!(reaches("127.0.0.1:40000"));
@@ -397,7 +429,7 @@ mod tests {
         let reaches = |value: &str, stun: Option<&str>, to: &str| {
             let mut g = grant(value).unwrap();
             g.stun = stun.map(|s| super::stun(s).unwrap());
-            g.sockets().allows(to.parse().unwrap())
+            g.sockets(None).allows(to.parse().unwrap())
         };
         // `--meet` alone: public addresses, not the LAN, not the loopback.
         assert!(reaches("any", None, "203.0.113.7:50000"));

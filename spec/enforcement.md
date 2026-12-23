@@ -41,7 +41,8 @@ The **facts** a point may state, each only when it knows it for certain:
 | Fact | What it is | Stated by, for example |
 |---|---|---|
 | `point` | which enforcement point asks (a fixed name) | every point |
-| `via` | the listener or network the thing arrived through: the system segment, the app segment, the LAN, a link, a console | the out side; the store interface |
+| `via` | the listener or network the thing arrived through: the system segment, the app segment, the LAN, a link, a console, the machine's loopback (a fact only: no record names it) | the out side; the store interface; the layer 7 router |
+| `page` | what a request says of the page that made it: `Host`, `Origin` and the `Sec-Fetch-` fields, as they arrived | the layer 7 router, for a request through the machine's loopback |
 | `port` | the fabric port or the address on a segment its box binds to one device | the out side's system listener; the layer 7 router for a replica |
 | `method` | the request's method | layer 7 points |
 | `body-length` | the request body's length, when it is stated before the body | layer 7 points |
@@ -221,7 +222,7 @@ grants), its compile cache.
 | Between sites | the tunnels' filters (`bramble-fabric`) | `connect` on a node, at its system address | the tunnel and outer address, as facts | the frame is dropped; one line per peer and interval | 0025: TCP to system addresses, built in |
 | Layers 3 and 4 | the box router, per device (`bramble-node` programs it through `bramble-fabric`) | `connect` on a service or replica | `port` | no route or no filter for it; the table is programmed from answers and asked again at their `until` | 0015: every replica reaches every replica |
 | Layer 4 out | the router's uplink (`router-uplink`; the node's `UPLINK_RULES`) | `connect` on a destination | `port` | dropped; `host-denied` | the node's egress list and the host's ceiling |
-| Layer 7 in | the layer 7 router (`ingress.rs`); the front relays bytes and decides nothing | `invoke` on the service a request names | none today (`anyone` `via` the LAN); `bearer` later | `403`, in the core's form; the replica is handed the context the core made, any identity field the visitor sent dropped | every app open to the LAN |
+| Layer 7 in | the layer 7 router (`ingress.rs`); the front relays bytes and decides nothing | `invoke` on the service a request names | none today (`anyone`, `via` the LAN or the machine's loopback, with the fact `page`: decision 0092); `bearer` later | `403`, in the core's form; the replica is handed the context the core made, any identity field the visitor sent dropped | every app open to the LAN; the loopback's requests are asked, the LAN's not yet (W8) |
 | Layer 7 between services | the layer 7 router, for a replica's request to another app | `invoke` on the service | `port`, and the context handed on | `403` | none |
 | Layer 7 out | the node's out side (`forward`) | `invoke` on a destination; with a secret, `invoke` on the secret `toward` it | `port` (system segment); `sigv4` (its second listener) | `403`, `413`, `429` | out rules (decisions 0067, 0074, 0075, 0078) |
 | Layer 7 out | the out side, for a `CONNECT` | `connect` on a destination | `port` | `403`, `429` | tunnel rules (decision 0091) |
@@ -279,7 +280,7 @@ frame, an image refused); the words and the line are the core's.
 
 | Part | What it says |
 |---|---|
-| `code` | one of a closed list: `no-credential`, `bad-credential` (with why: malformed, unknown key, signature, clock, taken once, before the box started), `not-granted`, `condition` (with which: `until`, `not-before`, `fresh`, `rate`, `via`, `methods`, `toward`, `body`, `image`, `replicas`, `count`, `ceiling`), `ambiguous`, `asked` (with the asking's outcome), `no-such-action`, `incomplete` (the box lacks records it was given; records.md, section 5) |
+| `code` | one of a closed list: `no-credential`, `bad-credential` (with why: malformed, unknown key, signature, clock, taken once, before the box started), `not-granted`, `condition` (with which: `until`, `not-before`, `fresh`, `rate`, `via`, `page`, `methods`, `toward`, `body`, `image`, `replicas`, `count`, `ceiling`), `ambiguous`, `asked` (with the asking's outcome), `no-such-action`, `incomplete` (the box lacks records it was given; records.md, section 5) |
 | `principal` | who asked, as the core made it (or `anyone`) |
 | `action`, `resource` | what was asked, the resource as a reference |
 | `missing` | what would have let it: a credential; a grant of that action on that resource; the condition that failed; and, where a person could give it, who |

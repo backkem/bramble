@@ -9,6 +9,8 @@ use std::io::{BufRead as _, Read as _};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use bramble_native_host::Name;
+
 use super::{field, members, unhex32};
 
 /// How long the tool waits for the room to end: the keeper's five minutes and a margin.
@@ -44,25 +46,23 @@ fn read_code(arg: Option<&str>) -> Result<(String, bramble_owner::JoinCode), Str
     Ok((text, code))
 }
 
-/// The name the box gives itself: `--name`, or the machine's, or `a brambled box`.
-fn default_name() -> String {
-    ["COMPUTERNAME", "HOSTNAME"]
-        .iter()
-        .find_map(|v| std::env::var(v).ok())
-        .map(|n| n.trim().to_owned())
-        .filter(|n| !n.is_empty() && n.chars().count() <= 32)
-        .unwrap_or_else(|| "a brambled box".to_owned())
-}
+/// What the owner is asked about when the box has no name: said once and kept nowhere. Not the
+/// machine's host name, which would tell what nobody chose to tell (decision 0093).
+const NO_NAME: &str = "a brambled box";
 
 /// Joins the box of `dir` by a code.
-pub(crate) fn join(dir: &Path, code: Option<&str>, name: Option<&str>) -> Result<(), String> {
+pub(crate) fn join(dir: &Path, code: Option<&str>, name: Option<Name>) -> Result<(), String> {
     let (text, code) = read_code(code)?;
-    let name = name.map_or_else(default_name, str::to_owned);
-    if name.contains(['\n', '\r']) {
-        return Err("the name is one line".to_owned());
-    }
     let mut console = members::Console::open(dir)?;
     let id = console.ask("id", "id")?.reply?;
+    // The name typed here, which the box takes as its own once it is admitted; or the one it has.
+    let asked = match &name {
+        Some(name) => name.to_string(),
+        None => (console.ask("name", "name")?.reply.ok())
+            .and_then(|l| Name::new(&bramble_native_host::name::said(field(&l, "name")?)))
+            .map(|name| name.to_string())
+            .unwrap_or_else(|| NO_NAME.to_owned()),
+    };
     console.done();
     let node = field(&id, "node")
         .and_then(unhex32)
@@ -90,7 +90,7 @@ pub(crate) fn join(dir: &Path, code: Option<&str>, name: Option<&str>) -> Result
     let hex: String = node.iter().map(|b| format!("{b:02x}")).collect();
     bramble_native_host::meet::replace_private(
         &disk.join("join"),
-        &format!("call {hex}\n{text}\n{name}\n"),
+        &format!("call {hex}\n{text}\n{asked}\n"),
     )
     .map_err(|e| format!("asking the meeting device: {e}"))?;
     drop(text);
@@ -114,7 +114,7 @@ pub(crate) fn join(dir: &Path, code: Option<&str>, name: Option<&str>) -> Result
                 let _ = std::fs::remove_file(&said_file);
                 let taken =
                     bramble_owner::take_join_answer(&code, rest).map_err(|e| e.to_string())?;
-                return enter(dir, &taken);
+                return enter(dir, &taken, name.as_ref());
             } else if let Some(words) = line.strip_prefix("ended ") {
                 let _ = std::fs::remove_file(&said_file);
                 return Err(words.to_owned());
@@ -127,9 +127,15 @@ pub(crate) fn join(dir: &Path, code: Option<&str>, name: Option<&str>) -> Result
 }
 
 /// The owner's answer, taken by `bramble_owner::take_join_answer` (the asking of the core, in
-/// the order every phone's host shares): entered, and the root written only once the box entered.
-fn enter(dir: &Path, taken: &bramble_owner::JoinAnswer) -> Result<(), String> {
+/// the order every phone's host shares): named, entered, and the root written only once the box
+/// entered. The name first, so that the first facts the box writes state it (decision 0093).
+fn enter(dir: &Path, taken: &bramble_owner::JoinAnswer, name: Option<&Name>) -> Result<(), String> {
     let mut console = members::Console::open(dir)?;
+    if name.is_some() {
+        console
+            .ask(&bramble_native_host::name::name_line(name), "name")?
+            .reply?;
+    }
     let answer = console.ask(&format!("enter {}", taken.admission_text()), "enter");
     console.done();
     let answer = answer?;

@@ -996,6 +996,13 @@ may take that box back, as the member that answered its join and signed its memb
   (`an_inviter_and_an_admitter_of_one_rank_take_each_other_back`). Where each only removes the box
   the other admitted on its invite, neither stands on what the other ends: both removals stand,
   both takers stay (the simulator's `inviters-take-back`).
+- **A tied taking back is set apart whole** (mended 2026-12-23; the rule unchanged). The kept
+  resolution judged a taking back again without those tied with it only where it had said no with
+  them, taking a yes with them for a yes without. It is not: a tied one may be the only one that saw
+  a box ("seen stays") whose inviter another took back, and then the lower record id decided again
+  whether that box's own taking back was applied. The law above drew the case
+  (`takings_back_by_inviters_in_every_order`); `a_tied_taking_back_props_up_nothing` states it. Now
+  it judges apart wherever one is tied and anything under the footing was ever taken.
 - **What checks it.** In `bramble-access`: the inviter takes back a box another member admitted, a
   member of neither chain is still refused `authority`, the admitter still may, one above the
   inviter may, the tie above, and a law: drawn sets of nodes, admissions and takings back by any

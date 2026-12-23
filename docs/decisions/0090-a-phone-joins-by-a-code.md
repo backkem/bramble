@@ -247,7 +247,7 @@ makes a second session in a room.
     the keeper asks at most once, with the code the linked phone shows. The comparison is what
     tells the owner which phone it is. The other phone, answered and never linked, cannot tell a
     phone that won from a path that failed either, so it says `the computer answered, but this
-    phone cannot reach it. Put both on the same Wi-Fi and turn off any VPN, then make a new code`.
+    phone cannot reach it. Put both on the same Wi-Fi and turn off any VPN, then make a new code` (its words since: the addendum below).
     "Another phone may have taken the code" is said nowhere: no device can tell that it is so.
 - **Answered, and no link.** Both screens say the same, in those words, on each side's end of it
   (the keeper's five minutes, the phone's minute after the answer, or the meeting giving up). The
@@ -485,3 +485,45 @@ of 4 modules, in both themes: nothing of the page's colours.
   reaching the phone, the first fallback, before anything with STUN or TURN, is still to resolve
   that name by multicast DNS on the phone (`bramble-mdns`, or Android's own resolver if it
   answers `.local`), so that the phone checks towards the tab too. Parked.
+
+## Addendum, 2026-12-23: the name is the box's own
+
+The name sent with a join is stated by the box in its facts once it is admitted, and `ctl join`
+without `--name` no longer sends the machine's host name but the box's own name, or `a brambled
+box` (decision 0093).
+
+## Addendum, 2026-12-23: what is really wrong
+
+Three real cases were told as something else: a computer 4 min 20 s slow, whose code nobody could
+use and which said nothing; a phone without Internet, told that nobody kept the room; and a page
+that went Back while a phone linked, after which the phone waited a minute and spoke of Wi-Fi. The
+meeting now keeps what it found of the relay, and both sides' `ended` line says it. The lines and
+their first words are as before (section 4); only what follows `ended` is new.
+
+| What happened | Who is told, when | The words after `ended` |
+|---|---|---|
+| The relay refuses this side for its clock | that side, at once | `this device's clock is 10 minutes behind the relay's, and the relay refuses its requests: set the clock right` |
+| The relay was never reached | that side, after 20 s | `the relay could not be reached: look at this device's connection to the Internet, then make a new code` (keeper), `… then try the code again` (phone) |
+| The relay answered and let nothing in, the clock not being why | the phone, after its 45 s | `the relay was reached and refused this device: wait a few minutes, then make a new code` |
+| The other side left before there was a link | the one that stays, at once | `the owner's side closed before it answered; ask for a new code` (phone), `the phone left before the answer: the room ended` (keeper) |
+| The phone was in the room, and nobody came | the phone, after its 45 s | `nobody keeps this room: …`, as before, and now in this case alone |
+
+- **The clock** is measured by the `Date` of the relay's answer to the meeting's first request, and
+  said by the one function that says it for every meeting (0067, section 11.14). A refusal of a
+  socket says no reason in a browser, and only `401` to a box, so it is taken as the clock's when
+  the clock is outside the relay's narrowest window (30 s slow, 10 s fast: siggy's specification,
+  section 9). Every meeting says so now, from the first refusal, where before it said that the
+  relay refuses only from five minutes on. Under a minute and a half it is said in seconds.
+- **Set right while the box runs:** a slow box follows its machine at once, and joins. A fast one's
+  own clock never goes back (`bramble-native-host`'s `wall`), so the words for a clock that is ahead
+  go on: `…: set the clock right, and if this is said again, start Bramble again`. A tab reads the
+  browser's clock each time and needs no start.
+- **Leaving** is siggy's own `close` message, sealed as every other and sent through the relay: no
+  change of the signaller. The device goes on for it, 5 s at most, after its room ended. It is sent
+  when a person leaves (Back, the dialog closed, a new code), not when a side gives up on a path
+  that failed: there both screens keep their words on what to try.
+- **A page closed outright** cannot say goodbye, and the relay does not tell one side that the
+  other's connection ended. The phone still waits its minute, and its words no longer take the page
+  for granted: `the computer answered, but this phone cannot reach it. If its page is still open,
+  put both on the same Wi-Fi and turn off any VPN, then make a new code`. To tell it sooner would
+  need a word from the relay: a change of the signaller, not made.

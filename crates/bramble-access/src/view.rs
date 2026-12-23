@@ -233,7 +233,7 @@ impl View {
                 Subject::Anyone,
                 set([Action::Invoke]),
                 Target::KindIn(self.default, kind(K::Service)),
-                Some(set([Via::Lan, Via::Front])),
+                Some(set([Via::Lan, Via::Front, Via::Loopback])),
             ),
             7 => (
                 Subject::ServicesOf(self.default),

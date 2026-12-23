@@ -891,10 +891,10 @@ fn join_asked(text: &str) -> Result<Event, String> {
         }
     })?;
     let name = lines.next().unwrap_or("").trim().to_owned();
-    if !bramble_door::name_ok(&name) {
+    if bramble_name::Name::new(&name).is_none() {
         return Err(format!(
             "the name is not plain text of 1 to {} characters",
-            bramble_door::MAX_NAME
+            bramble_name::MAX_CHARS
         ));
     }
     Ok(Event::Join(crate::Join::Call { code, node, name }))

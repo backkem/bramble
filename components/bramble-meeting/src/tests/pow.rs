@@ -11,7 +11,7 @@ use bramble_meeting::Place;
 use siggy_admission::{Policy, PolicyEntry};
 use siggy_admission_pow::PowScheme;
 
-fn pow(bits: u8) -> Policy {
+pub(super) fn pow(bits: u8) -> Policy {
     let entry = || {
         PolicyEntry::new(Arc::new(
             PowScheme::new(bits).expect("a difficulty in range"),

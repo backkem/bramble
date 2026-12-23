@@ -94,7 +94,7 @@ export class MeetingMark {
         } else this.heard.set(l.f.link, new Set((l.f.hashes ?? '').split(',').filter(Boolean)));
       } else if (l.kind === 'meeting-say' && /^at the door as \S+$/.test(l.f.words ?? '')) {
         this.name = (l.f.words ?? '').slice('at the door as '.length);
-      } else if (l.kind === 'meeting-say' && /clock is .* the relay's.*: set the clock right$/.test(l.f.words ?? '')) {
+      } else if (l.kind === 'meeting-say' && /clock is .* the relay's.*: set the clock right/.test(l.f.words ?? '')) {
         // The meeting's own words, without its meeting's number: what the box says too.
         const w = (l.f.words ?? '').replace(/^meeting \d+: /, '');
         this.problem = w.charAt(0).toUpperCase() + w.slice(1) + '.';

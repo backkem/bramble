@@ -13,7 +13,8 @@
 //!          [--way-out any|loopback|none|<address>/<length>,...] [--relay <URL>]
 //!          [--allow '<out rule>']... [--grant '<app grant>']
 //!          [--roots <PEM file>] [--meet <relay URL> [--stun <host>:<port>]]
-//!          [--compile-cache <dir>|off] [--sign-in sha256:<hex> --sign-in-host <host>:<port>]
+//!          [--compile-cache <dir>|off] [--localhost <port>] [--name <name>]
+//!          [--sign-in sha256:<hex> --sign-in-host <host>:<port>]
 //! brambled ctl <box dir>
 //! brambled ctl <box dir> enter <key file>
 //! brambled ctl <box dir> join [<code>|-] [--name <name>]
@@ -75,6 +76,23 @@
 //! Built with the cargo feature `probe` (never a release), `host probe <key>=<value> ...` on the
 //! console makes a device that tries the way out from the meeting device's address, for checks
 //! (`bramble-way-out-probe`, not in a release).
+//!
+//! **The mesh's apps in this machine's browser** (decision 0092), off by default. `--localhost
+//! <port>` opens that port of `127.0.0.1` and of `::1`, where the machine has it, and of no other
+//! address, and leads each connection to the box's own layer 7 router: `http://noticeboard.localhost:<port>/` is the app that states the LAN
+//! name `noticeboard`, or the app of that name, wherever its replicas run. The host says each app
+//! it opens: `host app name=board url=http://noticeboard.localhost:47080/ ready=1 wanted=2`. Port
+//! 0 is any free one. A port another program has at either address is said and tried again. Every program of this machine reaches the port, as every device of a LAN
+//! reaches a box there; a page of another web site open in the browser does not (the access core
+//! refuses it).
+//!
+//! **The box's name** (decision 0093). `--name <name>` gives the box a name for people to read
+//! (1 to 32 characters of plain text): every member shows it beside the box's node id, and
+//! nothing finds a box or lets it in by it. None by default, and none is made up: the machine's
+//! host name would tell the mesh what its owner did not choose to tell. The box keeps its name
+//! without `--name` at the next start; `name <text>` on the console changes it (a space as `%20`),
+//! `name ""` takes it away, `name` says it. `ctl <dir> join` gives the box the `--name` typed
+//! there. The node says each box's name when it is another: `named node=<id> name=<text>`.
 //!
 //! **A visitor** (decision 0068, `visit`): `host visit <line>` hands `<line>` to a device that
 //! asks a box's layer 7 router for an app's pages (`bramble-client`'s commands, as
@@ -191,7 +209,11 @@ use std::path::PathBuf;
 
 use bramble_native_host::{self as host, Console, Handle, Ready, edge, way_out};
 
-/// `ctl <dir> image <key file> <file>` and its options.
+/// A name typed for a box, if it is one.
+fn name(text: &str) -> Result<host::Name, String> {
+    host::Name::new(text).ok_or_else(|| format!("--name: {}", host::name::RULE))
+}
+
 /// `ctl <dir> join`'s arguments: `--name <name>` anywhere, the code's words (its text has a
 /// space: quoted or not), or `-` or nothing for standard input.
 fn join_args(
@@ -212,9 +234,11 @@ fn join_args(
     }
     let code = words.join(" ");
     let code = (!code.is_empty()).then_some(code);
-    ctl::join(&PathBuf::from(dir), code.as_deref(), name.as_deref())
+    let name = name.as_deref().map(self::name).transpose()?;
+    ctl::join(&PathBuf::from(dir), code.as_deref(), name)
 }
 
+/// `ctl <dir> image <key file> <file>` and its options.
 fn image_args(
     dir: &str,
     key: &str,
@@ -384,6 +408,7 @@ brambled --components <dir> --dir <box dir> --box <N> [--listen <ip:port>] [--pe
          [--way-out any|loopback|none|<address>/<length>,...] [--relay <URL>]
          [--allow '<out rule>']... [--grant '<app grant>'] [--roots <PEM file>]
          [--meet <relay URL> [--stun <host>:<port>]] [--compile-cache <dir>|off]
+         [--localhost <port>] [--name <name>]
          [--sign-in sha256:<hex> --sign-in-host <host>:<port>]
 brambled key new <key file>
 brambled admit [--meet <relay URL>] <key file> <node id>
@@ -544,6 +569,11 @@ struct Args {
     sign_in: Option<String>,
     /// `--sign-in-host`: the host and port its one tunnel reaches, which `--sign-in` needs.
     sign_in_host: Option<String>,
+    /// `--localhost`: the port of the loopback a browser here opens the mesh's apps at (decision
+    /// 0092); 0 is any free one.
+    localhost: Option<u16>,
+    /// `--name`: the name the box gives itself for people (decision 0093).
+    name: Option<host::Name>,
 }
 
 fn args() -> Result<Args, String> {
@@ -571,6 +601,8 @@ fn args() -> Result<Args, String> {
         compile_cache: cache::Choice::Default,
         sign_in: None,
         sign_in_host: None,
+        localhost: None,
+        name: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(flag) = it.next() {
@@ -621,6 +653,10 @@ fn args() -> Result<Args, String> {
             "--compile-cache" => args.compile_cache = cache::Choice::parse(&value()?),
             "--sign-in" => args.sign_in = Some(sign_in::image(&value()?)?),
             "--sign-in-host" => args.sign_in_host = Some(sign_in::host(&value()?)?),
+            "--localhost" => {
+                args.localhost = Some(value()?.parse().map_err(|_| "--localhost: a port")?);
+            }
+            "--name" => args.name = Some(name(&value()?)?),
             "--discovery" => {
                 args.discovery = match value()?.as_str() {
                     "mdns" => true,
@@ -699,6 +735,9 @@ fn run() -> Result<(), String> {
         }),
         // A new box draws its system address; one that ran keeps `::<N>` (decision 0089).
         system: host::Draw::IfNew,
+        localhost: args.localhost,
+        name: args.name,
+        overview: args.localhost.is_some(),
     };
     settings.check()?;
     // The components first: a release whose components are not its own refuses before anything
@@ -731,6 +770,8 @@ fn run() -> Result<(), String> {
         ),
         manifest: components.manifest(),
         ctl: OnceCell::new(),
+        apps: std::cell::RefCell::default(),
+        browser: std::cell::RefCell::default(),
     };
     let result = host::run(
         &settings,
@@ -763,6 +804,10 @@ struct Program<'a> {
     hello: String,
     manifest: String,
     ctl: OnceCell<ctl::Ctl>,
+    /// The line last said of each app a browser on this machine opens (`--localhost`).
+    apps: std::cell::RefCell<std::collections::BTreeMap<String, String>>,
+    /// What was last said of the port for it.
+    browser: std::cell::RefCell<host::overview::Browser>,
 }
 
 impl Program<'_> {
@@ -783,6 +828,34 @@ impl Console for Program<'_> {
         if let Some(words) = crossing_line(line, &self.dir) {
             self.line(&words);
         }
+    }
+
+    /// With `--localhost`: each app a browser here can open, said when that is new or changed, and
+    /// why the port is refused, if it is.
+    fn overview(&self, overview: &host::Overview) {
+        if self.browser.replace(overview.browser.clone()) != overview.browser
+            && let host::overview::Browser::Refused(why) = &overview.browser
+        {
+            self.line(&format!("host localhost refused: {why}"));
+        }
+        let mut said = self.apps.borrow_mut();
+        let mut now = std::collections::BTreeMap::new();
+        for app in &overview.apps {
+            let Some(url) = overview.url(app) else {
+                continue;
+            };
+            let line = format!(
+                "host app name={} url={url} ready={} wanted={}",
+                app.name,
+                app.ready.len(),
+                app.wanted
+            );
+            if said.get(&app.name) != Some(&line) {
+                self.line(&line);
+            }
+            now.insert(app.name.clone(), line);
+        }
+        *said = now;
     }
 
     fn ready(&self, ready: &Ready) -> Result<(), String> {

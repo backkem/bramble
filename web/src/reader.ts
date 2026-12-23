@@ -15,6 +15,7 @@
 // fixed length, and what it keeps per box or per note is bounded by the world and the board.
 
 import type { Applied, Frame, Line, Trip } from './protocol.js';
+import { readName } from './name.js';
 import { WALL_EPOCH_MS, lanName, serviceIp, type World } from './world.js';
 
 /** How one box sees itself, from its own lines and the simulator's events about it. */
@@ -188,6 +189,8 @@ export interface View {
    * node id, at most 16.
    */
   older: string[];
+  /** What each box of the mesh calls itself, by node id, for those that do (`named`, decision 0093): text nobody checked. */
+  names: Map<string, string>;
   /** The view's last change by a line, for redraws. */
   version: number;
 }
@@ -241,6 +244,7 @@ export function emptyView(world: World): View {
     version: 0,
     incarnations: [],
     older: [],
+    names: new Map(),
   };
 }
 
@@ -570,6 +574,16 @@ export class Reader {
         if (f.node) b.members.add(f.node);
         if (f.node && f.node === b.node) b.member = true;
         break;
+      case 'member-removed':
+        if (f.node) b.members.delete(f.node);
+        break;
+      case 'named': {
+        // Every box says it of every other: the last word of any is the map's.
+        const name = readName(f.name);
+        if (f.node && name !== null) v.names.set(f.node, name);
+        else if (f.node) v.names.delete(f.node);
+        break;
+      }
       case 'joined':
         b.member = true;
         if (this.inviting.includes(b.index)) {

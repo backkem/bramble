@@ -7,8 +7,8 @@
 //! - **Root authority** lets the owner every action that exists on the kind.
 //! - **A grant lets an ask** when its subject matches the caller, its actions hold the action,
 //!   its target covers the resource and every condition holds. Conditions are judged in one
-//!   order (`spec/model.md`, section 6): what the ask is (`via`, `methods`, `toward`, `image`,
-//!   `replicas`, `body`), then time (`not-before`, `until`, `fresh`), then counts (`count`,
+//!   order (`spec/model.md`, section 6): what the ask is (`via`, `page`, `methods`, `toward`,
+//!   `image`, `replicas`, `body`), then time (`not-before`, `until`, `fresh`), then counts (`count`,
 //!   `rate`), so that a refusal for a count is never given for an ask no wait would let.
 //! - **Several grants** let it: the answer carries the widest terms (the largest `body`, then
 //!   the longest `wait`, an absent one widest), between equals the grant with the lowest record
@@ -112,17 +112,18 @@ fn earlier(a: Option<Millis>, b: Option<Millis>) -> Option<Millis> {
 fn rank(which: Which) -> u8 {
     match which {
         Which::Via => 0,
-        Which::Methods => 1,
-        Which::Toward => 2,
-        Which::Image => 3,
-        Which::Replicas => 4,
-        Which::Body => 5,
-        Which::NotBefore => 6,
-        Which::Until => 7,
-        Which::Fresh => 8,
-        Which::Count => 9,
-        Which::Rate => 10,
-        Which::Ceiling => 11,
+        Which::Page => 1,
+        Which::Methods => 2,
+        Which::Toward => 3,
+        Which::Image => 4,
+        Which::Replicas => 5,
+        Which::Body => 6,
+        Which::NotBefore => 7,
+        Which::Until => 8,
+        Which::Fresh => 9,
+        Which::Count => 10,
+        Which::Rate => 11,
+        Which::Ceiling => 12,
     }
 }
 
@@ -294,6 +295,9 @@ fn first_failing(
         if !ok {
             return fail(Which::Via);
         }
+    }
+    if !crate::page::holds(facts) {
+        return fail(Which::Page);
     }
     if let Some(methods) = &c.methods {
         let ok = facts
@@ -787,6 +791,7 @@ fn refusal_words(
         (_, Code::Condition(which)) => {
             let why = match which {
                 Which::Via => "not through this listener",
+                Which::Page => "not for a page of another site",
                 Which::Methods => "not with this method",
                 Which::Toward => "not toward this destination",
                 Which::Image => "not with this image",

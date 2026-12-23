@@ -268,6 +268,8 @@ pub struct Place {
     door: Option<Door>,
     /// The join room, if one is kept or called.
     join: Option<Room>,
+    /// The meetings of join rooms that were left, while they say goodbye.
+    leaving: Vec<Meeting>,
     contact: Option<String>,
     meetings: BTreeMap<MeetingId, Meeting>,
     next: u64,
@@ -300,6 +302,7 @@ impl Place {
             root_bytes: None,
             door: None,
             join: None,
+            leaving: Vec::new(),
             contact: None,
             meetings: BTreeMap::new(),
             next: 1,
@@ -327,6 +330,7 @@ impl Place {
             .into_iter()
             .chain(self.meetings.values().filter_map(Meeting::deadline))
             .chain(self.join.as_ref().and_then(Room::deadline))
+            .chain(self.leaving.iter().filter_map(Meeting::deadline))
             .min()
     }
 
@@ -338,6 +342,9 @@ impl Place {
                 let mut budget = work::SLICE;
                 if let Some(r) = self.join.as_mut() {
                     r.tick(now, &mut budget);
+                }
+                for m in &mut self.leaving {
+                    m.tick(now, &mut budget);
                 }
                 for m in self.meetings.values_mut() {
                     m.tick(now, &mut budget);
@@ -411,7 +418,7 @@ impl Place {
             }
             Event::JoinEnd => {
                 if let Some(r) = self.join.as_mut() {
-                    r.end("the room was closed: nothing was sent");
+                    r.leave(now, "the room was closed: nothing was sent");
                 }
             }
             other if self.join_owns(&other) => {
@@ -420,7 +427,11 @@ impl Place {
                 }
             }
             other => {
-                if let Some(id) = self.owner_of(&other)
+                if let Some(id) = event_id(&other)
+                    && let Some(m) = self.leaving.iter_mut().find(|m| m.owns(id))
+                {
+                    m.hear(now, other);
+                } else if let Some(id) = self.owner_of(&other)
                     && let Some(m) = self.meetings.get_mut(&id)
                 {
                     m.hear(now, other);
@@ -429,6 +440,7 @@ impl Place {
         }
         self.collect(now);
         self.drain_join(now, None);
+        self.drain_leaving();
         self.status();
         std::mem::take(&mut self.out)
     }
@@ -454,7 +466,7 @@ impl Place {
     /// Keeps or calls a join room; one that was there ends.
     fn join_room(&mut self, now: Millis, join: Join) {
         if let Some(mut old) = self.join.take() {
-            old.end("another room was made: this one ended");
+            old.leave(now, "another room was made: this one ended");
             self.drain_join(now, Some(old));
         }
         let refused = match (&join, self.door.is_some(), self.root_bytes.is_some()) {
@@ -501,7 +513,18 @@ impl Place {
         }
         if !r.ended {
             self.join = Some(r);
+        } else if !r.meeting.over() {
+            self.leaving.push(r.meeting);
         }
+    }
+
+    /// What the meetings that were left still send; each gone once it is over.
+    fn drain_leaving(&mut self) {
+        for m in &mut self.leaving {
+            self.out.append(&mut m.actions);
+            m.news.clear();
+        }
+        self.leaving.retain(|m| !m.over());
     }
 
     /// Says what this place holds over the owner channel of link `to`, or of every open link.
@@ -647,7 +670,10 @@ impl Place {
                     session::News::Say(s) => {
                         self.out.push(Action::Say(format!("meeting {id}: {s}")))
                     }
-                    session::News::Sas(_) | session::News::Restarted => {}
+                    session::News::Clock { words, .. } => {
+                        self.out.push(Action::Say(format!("meeting {id}: {words}")))
+                    }
+                    session::News::Sas(_) | session::News::Restarted | session::News::Left => {}
                 }
             }
         }

@@ -4,7 +4,7 @@
 
 #![allow(dead_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -140,6 +140,10 @@ pub(crate) struct Sim {
     pub(crate) most_hashes: u64,
     /// Peers never reach each other (two places the relay joins and no path between them).
     pub(crate) unreachable: bool,
+    /// How far a place's clock is ahead of the relay's, in ms (none: right).
+    pub(crate) ahead: BTreeMap<usize, i64>,
+    /// Places the relay is out of reach of.
+    pub(crate) offline: BTreeSet<usize>,
 }
 
 impl Sim {
@@ -172,6 +176,8 @@ impl Sim {
             seq: 0,
             most_hashes: 0,
             unreachable: false,
+            ahead: BTreeMap::new(),
+            offline: BTreeSet::new(),
         }
     }
 
@@ -243,7 +249,8 @@ impl Sim {
             return;
         };
         let before = crate::work::SPENT.get();
-        let actions = place.handle(self.now, e);
+        let ahead = self.ahead.get(&p).copied().unwrap_or(0);
+        let actions = place.handle(self.now.saturating_add_signed(ahead), e);
         self.most_hashes = self.most_hashes.max(crate::work::SPENT.get() - before);
         for a in actions {
             self.records[p].actions.push((self.now, a.clone()));
@@ -258,7 +265,8 @@ impl Sim {
             let next_tick = self
                 .places
                 .iter()
-                .filter_map(|p| p.as_ref().and_then(Place::deadline))
+                .enumerate()
+                .filter_map(|(p, place)| Some(self.at(p, place.as_ref()?.deadline()?)))
                 .min();
             let next_expiry = self.sockets.values().map(|s| s.expires * 1000).min();
             let Some(t) = [next_event, next_tick, next_expiry]
@@ -304,7 +312,7 @@ impl Sim {
                 let due = self.places[p]
                     .as_ref()
                     .and_then(Place::deadline)
-                    .is_some_and(|d| d <= self.now);
+                    .is_some_and(|d| self.at(p, d) <= self.now);
                 if due {
                     self.deliver(p, Event::Tick);
                 }
@@ -312,8 +320,26 @@ impl Sim {
         }
     }
 
+    /// The run's instant for `t` of place `p`'s clock.
+    fn at(&self, p: usize, t: Millis) -> Millis {
+        t.saturating_add_signed(-self.ahead.get(&p).copied().unwrap_or(0))
+    }
+
     fn act(&mut self, p: usize, a: Action) {
         match a {
+            Action::Request(r) if self.offline.contains(&p) => {
+                let (call, answer) = (r.call, None);
+                self.later(RELAY_MS, p, Event::Answered { call, answer });
+            }
+            Action::OpenSocket { socket, .. } if self.offline.contains(&p) => {
+                let (code, status) = (None, None);
+                let closed = Event::SocketClosed {
+                    socket,
+                    code,
+                    status,
+                };
+                self.later(RELAY_MS, p, closed);
+            }
             Action::Request(r) => self.request(p, r),
             Action::OpenSocket {
                 socket,

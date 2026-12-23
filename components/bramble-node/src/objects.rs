@@ -945,8 +945,10 @@ impl<D: ObjectDisk> Objects<D> {
         requests
     }
 
-    /// How many objects the disk holds, and their bytes.
+    /// How many objects the disk holds, and their bytes; how many put through this box since it
+    /// started are not safe yet; and how many this box owes a copy of (decision 0092).
     fn held(&mut self) -> String {
+        let (unsafe_here, owed) = (self.store.unconfirmed(), self.store.owed());
         match held_all(&mut self.disk) {
             Ok(held) => event_line(
                 "reply",
@@ -960,6 +962,8 @@ impl<D: ObjectDisk> Objects<D> {
                             .sum::<u64>()
                             .to_string(),
                     ),
+                    ("unsafe", unsafe_here.to_string()),
+                    ("owed", owed.to_string()),
                 ],
             ),
             Err(e) => event_line(

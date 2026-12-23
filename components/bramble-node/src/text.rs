@@ -31,6 +31,12 @@ pub fn value_text(bytes: &[u8]) -> String {
     out
 }
 
+/// The text of a value inside an item of a line's list, whose items are separated by commas and
+/// their parts by slashes: [`value_text`], with those two written as `%2C` and `%2F`.
+pub(crate) fn item_text(bytes: &[u8]) -> String {
+    value_text(bytes).replace(',', "%2C").replace('/', "%2F")
+}
+
 /// The text of a key: an owned key as `@<id>/<name>`, any other as [`value_text`].
 pub fn key_text(key: &[u8]) -> String {
     if let Some((0, rest)) = key.split_first()
@@ -138,6 +144,7 @@ mod tests {
         assert_eq!(value_text(b"site/mode"), "site/mode");
         assert_eq!(value_text(b"a b"), "a%20b");
         assert_eq!(value_text(b""), "\"\"");
+        assert_eq!(item_text(b"a/b, 5%"), "a%2Fb%2C%205%25");
         assert_eq!(value_text(b"100%"), "100%25");
         assert_eq!(value_text(b"@x"), "%40x");
         assert_eq!(value_text(&[0, 0xff]), "%00%FF");

@@ -101,6 +101,13 @@ pub(crate) struct Apps {
 }
 
 impl Apps {
+    /// The boxes the app `name` is placed on, as the reconciler sees it now: those meant to run a
+    /// replica, which start one if they run none. Empty for an app placed nowhere.
+    pub(crate) fn placed(&self, name: &str) -> Vec<NodeId> {
+        let status = self.machine.as_ref().and_then(|m| m.status(name));
+        status.map_or_else(Vec::new, |s| s.placed)
+    }
+
     /// The consumer of node `id`.
     pub(crate) fn new(id: NodeId) -> Apps {
         Apps {

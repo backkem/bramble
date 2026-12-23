@@ -23,6 +23,10 @@
 //!   uses it where there is no other. A label makes no second kind of member: a box in reserve
 //!   holds copies, runs replicas and holds a front like any other when placement gives it one.
 //!
+//! - Its **name** ([`Name`], decision 0093): what the box calls itself, for people to read.
+//!   Text nobody checked, for a list on a screen and nothing else: nothing finds, addresses,
+//!   places on or lets in a box by it, and two boxes may state one name.
+//!
 //! # Bytes
 //!
 //! ```text
@@ -33,15 +37,22 @@
 //!  tag 3  = low power: no bytes (decision 0031)
 //!  tag 4  = ephemeral: no bytes (decision 0031)
 //!  tag 5  = runs images: no bytes; the box runs images by reference (decision 0070)
+//!  tag 6  = name: the box's name for people, a [`Name`]'s UTF-8 (1 to 128 bytes; decision 0093)
 //! ```
 //!
-//! Tags 1 to 5 are the fields defined; other tags are kept for what comes next (capacity, more
+//! Tags 1 to 6 are the fields defined; other tags are kept for what comes next (capacity, more
 //! labels). A reader keeps fields it does not know, as bytes, so a box that writes more than a
 //! reader understands is still read, and a reader from before a tag keeps that field as bytes.
 //! Canonical: tags strictly ascending, nothing after the last field, a site field that is a
 //! [`Site`], a front, low power, ephemeral or runs-images field of no bytes; decoding refuses anything
 //! else.
 //! At most [`MAX_LEN`] bytes.
+//!
+//! **A name never refuses a record.** A box with no name writes no name field, and an empty one is
+//! never written. A name field that is not a [`Name`] reads as no name and its bytes are kept, as
+//! an unknown field's are: a reader from before the name takes such a record, and if one that
+//! knows it did not, the two would read one box's site and labels differently and place apps and
+//! copies differently.
 //!
 //! Version 1 had a flags byte after the version, whose bit 0 said the box was *intermittent*:
 //! never to be chosen at all. Version 2 replaces that flag by the two labels, which do not leave
@@ -91,6 +102,7 @@ use alloc::vec::Vec;
 use core::fmt;
 
 use bramble_keys::NodeId;
+pub use bramble_name::Name;
 
 /// The name of the facts record after the owner's prefix.
 pub const NAME: &[u8] = b"facts";
@@ -117,6 +129,9 @@ pub const EPHEMERAL_TAG: u8 = 4;
 /// The tag of the runs-images field: the box runs images by reference, its host letting its node
 /// supply components (decision 0070). It has no bytes.
 pub const RUNS_IMAGES_TAG: u8 = 5;
+
+/// The tag of the name field: the box's name for people, a [`Name`]'s UTF-8 (decision 0093).
+pub const NAME_TAG: u8 = 6;
 
 /// The longest site label, in bytes (a DNS label's longest).
 pub const MAX_SITE: usize = 63;
@@ -197,8 +212,10 @@ pub struct Facts {
     low_power: bool,
     ephemeral: bool,
     runs_images: bool,
-    /// Fields of later versions this reader does not know, by tag, kept as they came. Never
-    /// holds a tag this crate defines.
+    name: Option<Name>,
+    /// Fields this reader makes nothing of, by tag, kept as they came: those of later versions,
+    /// and under [`NAME_TAG`], while `name` is none, a name field that is not a [`Name`]. Never
+    /// holds another tag this crate defines.
     others: BTreeMap<u8, Vec<u8>>,
 }
 
@@ -245,6 +262,18 @@ impl Facts {
         self
     }
 
+    /// The same facts, stating `name` as the box's name for people, or stating none.
+    pub fn with_name(mut self, name: Option<Name>) -> Self {
+        self.others.remove(&NAME_TAG);
+        self.name = name;
+        self
+    }
+
+    /// The name the box states, if it states one: for a list a person reads, and nothing else.
+    pub fn name(&self) -> Option<&Name> {
+        self.name.as_ref()
+    }
+
     /// Whether the box states that it runs images by reference.
     pub fn runs_images(&self) -> bool {
         self.runs_images
@@ -286,6 +315,9 @@ impl Facts {
             .collect();
         if let Some(site) = &self.site {
             fields.insert(SITE_TAG, site.as_bytes());
+        }
+        if let Some(name) = &self.name {
+            fields.insert(NAME_TAG, name.as_bytes());
         }
         for (tag, stated) in [
             (FRONT_TAG, self.front),
@@ -347,6 +379,13 @@ impl Facts {
                 LOW_POWER_TAG => Some(&mut facts.low_power),
                 EPHEMERAL_TAG => Some(&mut facts.ephemeral),
                 RUNS_IMAGES_TAG => Some(&mut facts.runs_images),
+                NAME_TAG => {
+                    facts.name = Name::from_bytes(field);
+                    if facts.name.is_none() {
+                        facts.others.insert(NAME_TAG, field.to_vec());
+                    }
+                    None
+                }
                 _ => {
                     facts.others.insert(*tag, field.to_vec());
                     None
@@ -376,6 +415,7 @@ impl fmt::Debug for Facts {
             .field("low_power", &self.low_power)
             .field("ephemeral", &self.ephemeral)
             .field("runs_images", &self.runs_images)
+            .field("name", &self.name)
             .field("unknown_fields", &self.others.len())
             .finish()
     }
@@ -412,7 +452,7 @@ mod tests {
             vec![2, 1, 1, 0, 7, b'c', b'a', b'b', b'i', b'n', b'-', b'2']
         );
         // A later writer's fields are kept and written back unchanged, around the site.
-        let later = [2, 3, 1, 0, 1, b'a', 6, 0, 2, 9, 9, 7, 0, 0];
+        let later = [2, 3, 1, 0, 1, b'a', 7, 0, 2, 9, 9, 8, 0, 0];
         let facts = Facts::decode(&later).unwrap();
         assert!(!facts.reserve());
         assert_eq!(facts.site().map(Site::as_str), Some("a"));
@@ -437,6 +477,22 @@ mod tests {
         assert!(Facts::decode(&[2, 1, 5, 0, 0]).unwrap().runs_images());
         assert!(!runs.reserve());
         assert_eq!(Facts::decode(&[2, 1, 5, 0, 1, 0]), Err(Malformed));
+        // The name: tag 6, its length, its UTF-8 (decision 0093).
+        let named = both
+            .clone()
+            .with_low_power()
+            .with_name(Name::new("Zo\u{eb} 10a"));
+        assert_eq!(
+            named.encode(),
+            [
+                &[2, 4, 1, 0, 5][..],
+                b"cabin",
+                &[2, 0, 0, 3, 0, 0, 6, 0, 8, b'Z', b'o', 0xc3, 0xab],
+                b" 10a",
+            ]
+            .concat()
+        );
+        assert_eq!(Facts::decode(&named.encode()), Ok(named));
         // A phone's tab at the cabin that may hold the front: everything at once.
         let tab = both.with_low_power().with_ephemeral();
         let bytes = vec![
@@ -445,6 +501,40 @@ mod tests {
         assert_eq!(tab.encode(), bytes);
         let read = Facts::decode(&bytes).unwrap();
         assert!(read.front() && read.low_power() && read.ephemeral() && read.reserve());
+    }
+
+    /// A reader from before the name (decision 0031's version 2, tags 1 to 5) takes a record
+    /// whatever its name field holds; so must this one, and read the rest of it the same.
+    #[test]
+    fn a_broken_name_is_no_name_and_the_rest_is_read() {
+        for name in [
+            &b""[..],
+            b" ",
+            b"a\nb",
+            b"\xff",
+            b"say \"hi\"",
+            &[b'a'; 200],
+        ] {
+            let mut bytes = vec![2, 4, 1, 0, 4, b'h', b'o', b'm', b'e', 3, 0, 0, 5, 0, 0, 6];
+            bytes.extend_from_slice(&u16::try_from(name.len()).unwrap().to_be_bytes());
+            bytes.extend_from_slice(name);
+            let facts = Facts::decode(&bytes).unwrap();
+            assert_eq!(facts.name(), None, "{name:?}");
+            assert_eq!(facts.site().map(Site::as_str), Some("home"));
+            assert!(facts.low_power() && facts.runs_images() && !facts.ephemeral());
+            assert_eq!(facts.encode(), bytes, "kept as it came");
+            // Stated anew, the broken field goes; stating none writes no field.
+            let named = facts.clone().with_name(Name::new("shed"));
+            assert_eq!(Facts::decode(&named.encode()), Ok(named));
+            assert_eq!(
+                facts.with_name(None).encode(),
+                bytes[..15]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| if i == 1 { 3 } else { *b })
+                    .collect::<Vec<u8>>()
+            );
+        }
     }
 
     #[test]
@@ -524,7 +614,7 @@ mod tests {
         /// small tags, so that the defined fields are met often.
         #[test]
         fn decoding_fields_is_canonical(
-            fields in proptest::collection::vec((0u8..7, proptest::collection::vec(any::<u8>(), 0..3)), 0..5),
+            fields in proptest::collection::vec((0u8..8, proptest::collection::vec(any::<u8>(), 0..3)), 0..5),
         ) {
             let mut bytes = vec![VERSION, u8::try_from(fields.len()).unwrap()];
             for (tag, field) in &fields {
@@ -559,6 +649,7 @@ mod tests {
             low_power in any::<bool>(),
             ephemeral in any::<bool>(),
             runs_images in any::<bool>(),
+            name in "\\PC{0,33}",
             site in "[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?",
         ) {
             let mut facts = Facts::new();
@@ -574,6 +665,9 @@ mod tests {
             if runs_images {
                 facts = facts.with_runs_images();
             }
+            let name = Name::new(&name);
+            facts = facts.with_name(name.clone());
+            prop_assert_eq!(facts.name(), name.as_ref());
             prop_assert_eq!(facts.runs_images(), runs_images);
             prop_assert_eq!(facts.reserve(), low_power || ephemeral);
             prop_assert_eq!(Facts::decode(&facts.encode()), Ok(facts.clone()));

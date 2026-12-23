@@ -584,6 +584,28 @@ Two asks, for a host that is given its components' machine code and may not comp
   at its end). The page has the same fault: `performance.now()` stops in a sleep on every
   platform but Windows (MDN, "Ticking during sleep"), so its half, `Date.now()` against the
   binding's `wall_now_ns` and the same op, is a small piece for later.
+- **77. Ways in of the uplink held to a bound of their own** (rung E2a, 2026-12-23; decision 0092).
+  **Met** (2026-12-23, wasmnet's `docs/design/uplink.md`, "Ways in").
+  `brambled --localhost` and the phone's app open a port of the loopback as an `uplink.forwards`, for
+  the machine's own browser, so every program of that machine can connect to it. Its flows count
+  against the one `uplink.max-flows` (256) that the box's way out uses, and none ends for being
+  idle: a program that connects and neither reads nor closes keeps its flow even after the device
+  inside dropped its side, since the host's write to it waits for ever. 256 of them stop everything
+  that goes through the uplink. Ask: a most of flows per forward, and an idle bound on a flow whose
+  inside has closed (a time after which the host socket is closed whatever it still owes). Small.
+  Also seen, both in the uplink's listen (`listen_job`, `listen_error`):
+  - A port that another program has is refused with `error=error-code`: the word is made from the
+    debug form of the error, which prints its type alone. Ask: the error's own word
+    (`address-in-use`). Bramble's host learns it by asking the system for the port once itself.
+  - A refused listen is never tried again ("nothing is retried"), so the port stays shut until the
+    box starts anew. Ask: try again after 2 s, doubling to 60 s, and say
+    `uplink-forward-listening` when it works; the refusal journalled once, or when its word
+    changes. From outside the uplink there is no good way: the router stopped and started loses the
+    routes and tunnels its node gave it and cuts the box's links, and a box started anew cuts its
+    replicas too. About 20 lines and a test.
+  Built as asked: `uplink.max-forwarded`, which `bramble-fabric` sets to 64; a forwarded flow whose
+  inside has closed ends 30 s after its last byte (`idle`); every refused listen asked for again,
+  one the system denies too, since its word cannot be told from the grant's.
 
 ## What worked without change
 

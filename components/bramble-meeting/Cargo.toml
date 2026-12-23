@@ -32,6 +32,8 @@ wasip3 = { workspace = true, features = ["std"] }
 bramble-owner.workspace = true
 # The door's rules, its lines and channels: the same code in every place.
 bramble-door.workspace = true
+# The rule for the name a joining place gives itself.
+bramble-name.workspace = true
 # The signaller's Rust client at the pinned revision: its sans-IO session, request signing and
 # proof of work (no driver: this crate is the driver), its doorbell, its rooms from a root, the
 # codecs of its wire.

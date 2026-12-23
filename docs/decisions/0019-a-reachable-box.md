@@ -42,7 +42,8 @@ addresses and **no routes**, which is the same spec for every table (a no-op onc
 exists), and then sends `routes-replace` with the whole static table through `devices.control`.
 Both are queued at the caller's position, in that order, so the routes reach a router created in
 the same call. The node still asks for the whole router; it does not compute a difference, and
-the router's command is all or nothing. Only a new address on a port recreates the router.
+the router's command is all or nothing. Only a new address on a port recreates the router. (When that
+happens, and what it ends: the addendum of 2026-12-23.)
 
 ### A node's address across sites is assigned, not derived
 
@@ -241,3 +242,61 @@ Numbered on from 36.
     (no `reconfigure` export, no SLAAC, no address interface in `wasmnet:sockets-ext`). Not
     needed by Bramble after this decision (system addresses are assigned when a box is
     created); still absent.
+
+## Addendum (2026-12-23): one router per start
+
+**What went wrong.** A node with an HTTP edge device or a meeting device asked for its router at its
+start, without the segment's address, since a box in no mesh needs its way out too (decision 0090).
+500 ms later it asked for the router a member has, with that address. An address on a port recreates
+the router, and every connection through the first one ended without a word to either end. At a start
+those were the meeting's connections to the relay. With a relay on the same machine they were done
+by then; with one 15 ms away they were not, and the door waited out its own bounds (5 s, then 2 to
+16 s) before it called again. A page asked for in that half second was lost the same way.
+
+**Now** the node asks for its router once gossip has said who the members are. Gossip says that
+within the boot, from the node's own files, also when there are none. So a member's first router
+has everything, and a box in no mesh gets the one without the segment in the same instant. There is
+no wait in place of the second program.
+
+**When a box becomes a member while it runs, or stops being one**, its router is still replaced, once.
+That program no longer waits for the gap between programs (500 ms), so it goes out in the instant of
+the entering, before the meeting is handed the signaller root and opens its own connections to the
+door (read from the lines of a box that joins). Route changes keep the gap: they end nothing.
+
+**Measured** with the Android app's node on a PC, the other box a `brambled`, over a relay on the
+loopback address and the same relay 15 ms away each way. "Up" is the first `health ... state=up` of
+the other box after the start.
+
+| Ten starts each | before, 0 ms | now, 0 ms | before, 15 ms | now, 15 ms |
+|---|---|---|---|---|
+| the other box up after | 1.12 to 1.20 s | 1.13 to 1.58 s | 8.69 to 18.03 s | 1.21 to 2.52 s, once 4.26 s |
+| a page asked from the first moment answers `200` after | 10.56 to 10.68 s | 0.26 to 0.51 s | 10.55 to 10.57 s (eight starts) | 0.25 to 0.26 s |
+
+Before, that page's first `503` was followed by a request that hung for 10 s. In the eighth of
+those starts at 15 ms the other box was not up within 120 s, and the measure ended there. Now the
+page is answered `503` or `200` each time, never left hanging.
+
+The one start of 4.26 s has a cause of its own, not mended. The tunnel to the other box came up
+2.1 s after the start, 0.9 s after the meeting had linked the two. Each dial
+into it until then failed at once and doubled the wait before the next, so the next dial went out
+2 s after the tunnel was up. A tunnel that comes up could make its box's dial due at once.
+
+**Not mended: a box started again at once.** A box that is stopped and started again within about 6 s
+meets its own old session at the other box, which holds it until its keepalive gives up. karyon
+settles the two as it settles any duplicate, by who dialed and by a key both ends know, not by
+which is alive; when the dead one is kept, each new dial is closed until it ends. Of twenty starts
+3 s after a stop, at 15 ms, thirteen were up in 1.17 to 2.90 s, seven in 4.53 to 5.48 s.
+The measures above leave 8 s between a stop and a start. The mend would be the stopping box's: close its links in order after its word of
+leaving (decision 0063), so that the others let go of them at once.
+
+**Gap 62: a SYN on a connection still held gets no answer.** A router's replacement also explains
+connections that hung instead of failing. The new router's port translation starts at the same port
+again (49152), so its first connection to a node can carry the same two addresses and ports as one
+the node still holds from the old router. RFC 9293, section 3.10.7.4, answers such a SYN with a
+challenge ACK, upon which the caller resets the old connection and its next SYN connects; in
+TIME-WAIT it may be taken as a new connection. wasmnet's netstack answers nothing: smoltcp's
+`process` (`third_party/smoltcp/src/socket/tcp.rs`, "expecting an ACK") drops every segment without
+an ACK once a connection is past its first SYN. Tried in the netstack's own simulator: with the old
+connection in TIME-WAIT the new one connected after 15 s, with one never closed it did not connect
+at all, and the uplink gives up after 10 s. With one router per start it no longer happens at a
+start; it still can when a box enters or leaves a mesh. The mend belongs in wasmnet's netstack.

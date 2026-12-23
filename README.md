@@ -18,8 +18,9 @@ keeps working, then catches up when it is back.
 > **Bramble is a preview: it runs in a browser tab, and as a program on one machine.** The node is
 > built and tested on a simulated network. A first host program, `brambled`, runs the same node as
 > a native process, and can be [installed](#brambled-on-your-machine) to run several boxes on one
-> machine; for now it talks over the loopback address only, its links are not encrypted, and its
-> store takes writes through its HTTP interface from the owner's key alone but reads from anyone
+> machine, and to join a box to your tabs. Boxes on one machine talk over its loopback address,
+> their links not encrypted; a box started with `--meet` also links, through a relay, to the tabs
+> and boxes of its key elsewhere. Its store takes writes through its HTTP interface from the owner's key alone but reads from anyone
 > who can reach it. What it does not do yet is listed [below](#what-is-not-there-yet), once.
 
 ## Try it
@@ -47,9 +48,9 @@ takes the same key file (`brambled ctl <dir> enter <file>`, `crates/brambled`).
 
 `brambled` runs a box as a process: the same node as the page's, its state kept in files. It is a
 preview, released for Linux (x86_64 and arm64, one static binary for any distribution), macOS
-(Intel and Apple silicon) and Windows (x86_64). **For now its boxes talk over the loopback
-address only, so every box is on the one machine, and the links between them are not
-encrypted.** It installs into one directory, `~/.bramble`, and asks for no administrator rights.
+(Intel and Apple silicon) and Windows (x86_64). **By itself a box talks over the loopback
+address only, to the other boxes on this machine, and those links are not encrypted.** With
+`--meet` it also meets your tabs and boxes elsewhere ([below](#a-box-and-your-tab-one-mesh)). It installs into one directory, `~/.bramble`, and asks for no administrator rights.
 
 On Linux or macOS:
 
@@ -137,7 +138,9 @@ directory: started again with the same `--dir` and `--box`, it is the same box, 
 mesh. The key is needed once per box: afterwards, keep it as you would a password, and delete
 `owner.key` if it is only a try.
 
-**A box and your tab, one mesh.** Start a box that meets at the playground's relay, then, in
+#### A box and your tab, one mesh
+
+Start a box that meets at the playground's relay, then, in
 another terminal where the playground's **Expand mesh**, **Download key** saved the tab's key,
 give the box that key:
 
@@ -157,6 +160,20 @@ The tab and the box link and are one mesh: a note written in the tab is copied t
 stays there when the tab closes. `--way-out 'any,loopback'` lets the box reach the relay and a
 browser on the same machine; [`crates/brambled`](crates/brambled) ("Meeting your tabs") says what
 it grants, and what a browser on another machine needs.
+
+The key need not leave the tab: in **Expand mesh**, **Add a phone** shows a code for one use, and
+**Copy code** copies its text. `brambled ctl box join` takes it, for a box started as above
+that is in no mesh yet. Both sides show the same short code; the box is in once you say yes in the tab.
+
+**Your apps in this machine's browser.** With `--localhost 47080` a box opens every app of its mesh
+at `http://<name>.localhost:47080/`, on this machine alone, whichever box runs it: a noticeboard
+that runs in your tab is at `http://noticeboard.localhost:47080/`.
+
+**A box's name.** `--name "the attic"` gives a box a name for people to read, shown beside its id.
+
+**Updating from v0.1.0-preview.3 or earlier?** Boxes of this release do not link to older ones:
+update them together, then type one command. [`UPGRADING.md`](crates/brambled/release/UPGRADING.md)
+has it.
 
 ## The ethos
 
@@ -241,6 +258,7 @@ same components in a tab and shows most of it:
 | [`components/bramble-front`](components/bramble-front) | A place's way in: answers apps' LAN names by Multicast DNS and relays each visitor to its box. |
 | [`components/bramble-localhost`](components/bramble-localhost) | A device's own names: sends each request on its loopback port to the page or app called `<name>.localhost`. |
 | [`components/bramble-mdns`](components/bramble-mdns) | How boxes on one LAN find each other and a box in no mesh: Multicast DNS between nodes. |
+| [`bramble-name`](crates/bramble-name) | The one rule for the name a box gives itself for people: plain text of 1 to 32 characters. |
 | [`components/bramble-facts`](components/bramble-facts), [`bramble-appnet`](components/bramble-appnet) | What a box says about itself, and the app network's records, in the shared map, with their bytes. |
 | [`components/bramble-client`](components/bramble-client) | A client device for the store's interface; the visitor's browser on the page. |
 | [`components/karyon-wasi`](components/karyon-wasi) | [karyon](https://github.com/karyontech/karyon)'s runtime and TCP transport inside a WASI 0.3 component, and a transport by which peers prove their node ids. |
@@ -260,9 +278,10 @@ Said once, here:
 - **Nothing has run across real machines.** `brambled` starts a node of your own as a process,
   and its checks run several of them on one machine. Its releases are built and their first five
   minutes run on GitHub's runners for each platform; on macOS, and on arm64 Linux, those runners
-  are the only place it has run so far. For now its boxes talk over the loopback
+  are the only place it has run so far. Boxes find each other by themselves over the loopback
   address only, because neither their tunnel nor their hello is authenticated: any process that
-  can send to them becomes a peer. Two machines on a real LAN, and anything lived on, are still
+  can send to them becomes a peer. Between machines a box links with `--meet` alone, which the
+  checks show on one machine. Two machines on a real LAN, and anything lived on, are still
   ahead.
 - **Links are not encrypted.** Each end proves its node id when a link opens; after that the
   traffic has no encryption and no integrity.

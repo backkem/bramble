@@ -401,6 +401,7 @@ dependencies = [
 name = "bramble-door"
 version = "0.0.0"
 dependencies = [
+ "bramble-name",
  "proptest",
 ]
 
@@ -418,6 +419,7 @@ name = "bramble-facts"
 version = "0.0.0"
 dependencies = [
  "bramble-keys",
+ "bramble-name",
  "bramble-state",
  "proptest",
 ]
@@ -551,6 +553,7 @@ name = "bramble-meeting"
 version = "0.0.0"
 dependencies = [
  "bramble-door",
+ "bramble-name",
  "bramble-owner",
  "proptest",
  "sha2 0.11.1",
@@ -601,10 +604,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "bramble-name"
+version = "0.0.0"
+dependencies = [
+ "proptest",
+]
+
+[[package]]
 name = "bramble-native-host"
 version = "0.0.0"
 dependencies = [
  "bramble-box",
+ "bramble-name",
  "getrandom 0.4.3",
  "sha2 0.11.1",
  "socket2",
@@ -624,6 +635,7 @@ dependencies = [
  "bramble-gossip",
  "bramble-http-wire",
  "bramble-keys",
+ "bramble-name",
  "bramble-out-rules",
  "bramble-owner",
  "bramble-sign-in-lease",
@@ -3982,7 +3994,7 @@ dependencies = [
 [[package]]
 name = "wasmnet-app-kit"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmnet?rev=7429d5eb602c61596198cb2a7b4fc49f8d464cc3#7429d5eb602c61596198cb2a7b4fc49f8d464cc3"
+source = "git+https://github.com/backkem/wasmnet?rev=0f5b5d48a3a6e8b6a9ded560b6f8d36aacd353cd#0f5b5d48a3a6e8b6a9ded560b6f8d36aacd353cd"
 dependencies = [
  "wasip3",
  "wasmnet-wire",
@@ -3992,7 +4004,7 @@ dependencies = [
 [[package]]
 name = "wasmnet-core"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmnet?rev=7429d5eb602c61596198cb2a7b4fc49f8d464cc3#7429d5eb602c61596198cb2a7b4fc49f8d464cc3"
+source = "git+https://github.com/backkem/wasmnet?rev=0f5b5d48a3a6e8b6a9ded560b6f8d36aacd353cd#0f5b5d48a3a6e8b6a9ded560b6f8d36aacd353cd"
 dependencies = [
  "rand_core 0.10.1",
  "sha2 0.10.9",
@@ -4005,12 +4017,12 @@ dependencies = [
 [[package]]
 name = "wasmnet-det-cbor"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmnet?rev=7429d5eb602c61596198cb2a7b4fc49f8d464cc3#7429d5eb602c61596198cb2a7b4fc49f8d464cc3"
+source = "git+https://github.com/backkem/wasmnet?rev=0f5b5d48a3a6e8b6a9ded560b6f8d36aacd353cd#0f5b5d48a3a6e8b6a9ded560b6f8d36aacd353cd"
 
 [[package]]
 name = "wasmnet-disk"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmnet?rev=7429d5eb602c61596198cb2a7b4fc49f8d464cc3#7429d5eb602c61596198cb2a7b4fc49f8d464cc3"
+source = "git+https://github.com/backkem/wasmnet?rev=0f5b5d48a3a6e8b6a9ded560b6f8d36aacd353cd#0f5b5d48a3a6e8b6a9ded560b6f8d36aacd353cd"
 dependencies = [
  "sha2 0.10.9",
  "thiserror",
@@ -4021,7 +4033,7 @@ dependencies = [
 [[package]]
 name = "wasmnet-host"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmnet?rev=7429d5eb602c61596198cb2a7b4fc49f8d464cc3#7429d5eb602c61596198cb2a7b4fc49f8d464cc3"
+source = "git+https://github.com/backkem/wasmnet?rev=0f5b5d48a3a6e8b6a9ded560b6f8d36aacd353cd#0f5b5d48a3a6e8b6a9ded560b6f8d36aacd353cd"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4039,7 +4051,7 @@ dependencies = [
 [[package]]
 name = "wasmnet-host-macros"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmnet?rev=7429d5eb602c61596198cb2a7b4fc49f8d464cc3#7429d5eb602c61596198cb2a7b4fc49f8d464cc3"
+source = "git+https://github.com/backkem/wasmnet?rev=0f5b5d48a3a6e8b6a9ded560b6f8d36aacd353cd#0f5b5d48a3a6e8b6a9ded560b6f8d36aacd353cd"
 dependencies = [
  "heck",
  "proc-macro2",
@@ -4051,7 +4063,7 @@ dependencies = [
 [[package]]
 name = "wasmnet-sites"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmnet?rev=7429d5eb602c61596198cb2a7b4fc49f8d464cc3#7429d5eb602c61596198cb2a7b4fc49f8d464cc3"
+source = "git+https://github.com/backkem/wasmnet?rev=0f5b5d48a3a6e8b6a9ded560b6f8d36aacd353cd#0f5b5d48a3a6e8b6a9ded560b6f8d36aacd353cd"
 dependencies = [
  "thiserror",
  "wasmnet-core",
@@ -4061,7 +4073,7 @@ dependencies = [
 [[package]]
 name = "wasmnet-wire"
 version = "0.0.0"
-source = "git+https://github.com/backkem/wasmnet?rev=7429d5eb602c61596198cb2a7b4fc49f8d464cc3#7429d5eb602c61596198cb2a7b4fc49f8d464cc3"
+source = "git+https://github.com/backkem/wasmnet?rev=0f5b5d48a3a6e8b6a9ded560b6f8d36aacd353cd#0f5b5d48a3a6e8b6a9ded560b6f8d36aacd353cd"
 dependencies = [
  "thiserror",
 ]
