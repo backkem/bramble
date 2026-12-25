@@ -28,6 +28,7 @@ import { Expand } from './expand.js';
 import { type QrEncode, qrComponent } from './qr.js';
 import { MeetingMark, heldText, replicationWords, starvedWords, type MeetingDoor } from './mark.js';
 import { takeItHome } from './home.js';
+import { gameTab } from './game.js';
 
 type AssetComponent = { module: string; moduleBytes: number; componentBytes: number; coreModules: { file: string; path: string; bytes: number }[]; imports: string[]; digest: string };
 interface Assets {
@@ -898,6 +899,8 @@ async function main(): Promise<void> {
   drawBranding();
   // Take it home (decision 0066): wired before anything that needs JSPI; it fetches nothing.
   takeItHome(RELAY, () => owner?.mark ?? null);
+  // The visitor's window's two tabs: likewise, so that the game's says for itself what a browser lacks.
+  const game = gameTab();
   if (!hasJspi()) {
     setState('unsupported');
     $('nowh').textContent = 'This browser cannot run the boxes.';
@@ -1135,6 +1138,8 @@ async function main(): Promise<void> {
     world: WORLD,
     bytes: loaded.bytes,
     seed: () => live?.seed,
+    /** The game's tab: its view once opened, and what a check asks of it (game.ts). */
+    game,
     /** The view as plain data. */
     view: () => {
       if (!live) return null;

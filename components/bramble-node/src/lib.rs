@@ -152,6 +152,7 @@
 //! | `records <text>` | gossip | records the owner's tool made off the box (`BRAMBLE-RECORDS:`, the access core's text: its taking back of a box, say), each inserted, kept and gossiped as a record made here; answered with how many were `taken`, `held` already and `refused` (each refusal in the core's line) |
 //! | `membership <node id>` | gossip | the mesh (`mesh`), the ids of the records that bind that node's key (`records`) and the membership closure's heads (`heads`): what the owner's tool signs a taking back on |
 //! | `leave` | gossip | say to every linked member, in a word signed by this node's key that each passes on once, that this node is about to stop: they see it `down` at once and cover for its copies (decision 0063). Answered `reply command=leave incarnation=<the one it left> quiet-ms=15000`; the node is then quiet for that long (no heartbeat), and takes every later line as usual. A host that stops sends it first; one that does not stop is `up` again after the quiet time |
+//! | `close` | the host | close every link in order, and take or dial none from then on: the last line a host types before it ends, some time after `leave`, which itself closes nothing since the box still serves the copies the others take (decision 0063). Answered `reply command=close links=<how many>` |
 //! | `put <key> <value>`, `delete <key>` | state | write the shared map (members only) |
 //! | `fill <prefix> <from> <count> <value>` | state | put `count` keys, `prefix` and six-digit numbers from `from`, in one write |
 //! | `get <key>` | state | read one key |
@@ -183,7 +184,7 @@
 //! | `listening` | `address`, and `for=http` for the store interface's, `for=ingress` and `for=ingress-loopback` for the layer 7 router's| `address`, and `for=http` for the store interface's |
 //! | `http` | `client`, `remote`, `method`, `target`, `status`, `ack` (a put's), `close=yes`: one line per answer of the store interface |
 //! | `booted` | `node`, `stored` (`yes`, or `no` for a new key), `entries` (records of the shared map), `objects` (on the object disk) |
-//! | `reply` | `command`, then what it gave: `mesh`, `invite`, `incarnation` and `quiet-ms` (`leave`), `version` and `writer`, `keys` `first` `last`, `value`, `digest` `count` `member`; for objects `key` and `hash` `size` (found), `absent=yes`, `unavailable=<hash>`, `deleted=yes`, or `held` `bytes`; or `refused` |
+//! | `reply` | `command`, then what it gave: `mesh`, `invite`, `incarnation` and `quiet-ms` (`leave`), `links` (`close`), `version` and `writer`, `keys` `first` `last`, `value`, `digest` `count` `member`; for objects `key` and `hash` `size` (found), `absent=yes`, `unavailable=<hash>`, `deleted=yes`, or `held` `bytes`; or `refused` |
 //! | `stored` | `key`, `hash`, `size`: a put's first acknowledgement (durable here, and in the index) |
 //! | `safe` | `key`, `hash`: a put's second acknowledgement (two boxes, this one counted, hold it) |
 //! | `replicated`, `dropped`, `unavailable` | `hash`: this box took a copy; let one go; should hold one that no linked box has |

@@ -38,6 +38,9 @@
 //! (so the other components' features do not reach it), made a component by `wasm-tools
 //! component new`, and refused if the component imports anything.
 //!
+//! A component whose manifest says `view = true` is a view (decision 0098): built by itself with the
+//! profile `view`, and refused if it imports what no view is given.
+//!
 //! **How wasmnet is found.** The root `Cargo.toml` names wasmnet's crates as git dependencies at
 //! one revision. `cargo metadata` reports where cargo checked that revision out; the checkout is
 //! the whole wasmnet repository, with its own `Cargo.lock` and its patched `smoltcp`. wasmnet's
@@ -178,10 +181,15 @@ struct Ours {
     wac: (String, String),
     /// `imports = "none"`: a library that imports nothing, built for [`LIBRARY_TARGET`].
     imports_nothing: bool,
+    /// `view = true`: a view (decision 0098), built with [`VIEW_PROFILE`].
+    view: bool,
 }
 
 /// The target of a component that imports nothing: no WASI, so `std` asks the host for nothing.
 const LIBRARY_TARGET: &str = "wasm32-unknown-unknown";
+
+/// The profile of a view (root `Cargo.toml`): small, since a page fetches it when somebody opens it.
+const VIEW_PROFILE: &str = "view";
 
 /// The WIT we copy from wasmnet: our directory, and the directory in wasmnet's tree.
 const WIT_COPIES: [(&str, &str); 7] = [
@@ -356,6 +364,7 @@ fn workspace() -> Result<Workspace> {
                 artifact: artifact.to_owned(),
                 wac: (namespace.to_owned(), wac_name.to_owned()),
                 imports_nothing,
+                view: p["metadata"]["component"]["view"] == true,
             });
         }
         for app in p["metadata"]["wasmnet"]["apps"]
@@ -551,12 +560,14 @@ fn build(image: Image) -> Result<Workspace> {
     let mut cmd = Command::new(cargo());
     cmd.current_dir(&ws.root)
         .args(["build", "--release", "--target", TARGET]);
-    for ours in ws.ours.iter().filter(|o| !o.imports_nothing) {
+    for ours in ws.ours.iter().filter(|o| !o.imports_nothing && !o.view) {
         cmd.args(["-p", &ours.package]);
     }
     run(places.name(&mut cmd), "building our components")?;
     let our_out = ws.target.join(TARGET).join("release");
     let library_out = ws.target.join(LIBRARY_TARGET).join("release");
+    let view_out = ws.target.join(TARGET).join(VIEW_PROFILE);
+    views(&ws)?;
     for ours in ws.ours.iter().filter(|o| o.imports_nothing) {
         library(&ws, ours, &library_out)?;
     }
@@ -617,6 +628,8 @@ fn build(image: Image) -> Result<Workspace> {
     for ours in &ws.ours {
         let from = if ours.imports_nothing {
             library_out.join(format!("{}.component.wasm", ours.artifact))
+        } else if ours.view {
+            view_out.join(format!("{}.wasm", ours.artifact))
         } else {
             our_out.join(format!("{}.wasm", ours.artifact))
         };
@@ -756,6 +769,29 @@ fn web_on_demand(ws: &Workspace, inputs: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The views the page has a tab for, by the page's name for each, and their package (decision 0098).
+const WEB_VIEWS: [(&str, &str); 1] = [("thicket", "bramble-app-thicket")];
+
+/// The view the page's check puts in the game's place, `inputs/test/<package>.wasm`: in no page.
+const WEB_TEST_VIEW: &str = "bramble-screen-probe";
+
+/// Stages [`WEB_VIEWS`] in `<inputs>/views/`, and [`WEB_TEST_VIEW`] for the page's check.
+fn web_views(ws: &Workspace, inputs: &Path) -> Result<()> {
+    for (dir, name, package) in WEB_VIEWS
+        .iter()
+        .map(|(name, package)| ("views", *name, *package))
+        .chain([("test", WEB_TEST_VIEW, WEB_TEST_VIEW)])
+    {
+        let dir = inputs.join(dir);
+        fs::create_dir_all(&dir)?;
+        copy(
+            &ws.components().join(format!("{package}.wasm")),
+            &dir.join(format!("{name}.wasm")),
+        )?;
+    }
+    Ok(())
+}
+
 /// The images members ask for and wasmshim's provider with each, into wac's `deps` (one step).
 fn wasmshim_image(ws: &Workspace, deps: &Path, steps: &mut Steps) -> Result<()> {
     if ws.images.is_empty() {
@@ -804,28 +840,79 @@ fn library(ws: &Workspace, ours: &Ours, out: &Path) -> Result<()> {
             .arg(&component),
         &format!("making {} a component", ours.package),
     )?;
-    let wit = Command::new("wasm-tools")
-        .args(["component", "wit"])
-        .arg(&component)
-        .output()?;
-    if !wit.status.success() {
-        return Err(format!("wasm-tools component wit {} failed", component.display()).into());
-    }
-    let imports: Vec<String> = String::from_utf8_lossy(&wit.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|l| l.starts_with("import "))
-        .map(str::to_owned)
-        .collect();
+    let imports = imports(&component)?;
     if !imports.is_empty() {
         return Err(format!(
             "{}: its manifest says it imports nothing, and it imports: {}",
             ours.package,
-            imports.join(" ")
+            imports.join(", ")
         )
         .into());
     }
     Ok(())
+}
+
+/// What a view may import (decision 0098): the GPU, its screen, and WASI's clocks, randomness and
+/// standard streams, which `std` brings. No socket, no disk, no fabric.
+const VIEW_IMPORTS: [&str; 6] = [
+    "bramble:screen/",
+    "wasi:webgpu/",
+    "wasi:cli/",
+    "wasi:clocks/",
+    "wasi:io/",
+    "wasi:random/",
+];
+
+/// Builds the views in a cargo run of their own (their profile is theirs, and no other component's
+/// features reach them), and refuses one that imports more than a view may.
+fn views(ws: &Workspace) -> Result<()> {
+    let views: Vec<&Ours> = ws.ours.iter().filter(|o| o.view).collect();
+    if views.is_empty() {
+        return Ok(());
+    }
+    let mut cmd = Command::new(cargo());
+    cmd.current_dir(&ws.root)
+        .args(["build", "--profile", VIEW_PROFILE, "--target", TARGET]);
+    for view in &views {
+        cmd.args(["-p", &view.package]);
+    }
+    run(ws.places().name(&mut cmd), "building the views")?;
+    for view in views {
+        let built = ws
+            .target
+            .join(TARGET)
+            .join(VIEW_PROFILE)
+            .join(format!("{}.wasm", view.artifact));
+        let more: Vec<String> = imports(&built)?
+            .into_iter()
+            .filter(|i| !VIEW_IMPORTS.iter().any(|may| i.starts_with(may)))
+            .collect();
+        if !more.is_empty() {
+            return Err(format!(
+                "{}: a view that imports what no view is given: {}",
+                view.package,
+                more.join(", ")
+            )
+            .into());
+        }
+    }
+    Ok(())
+}
+
+/// The names of the interfaces the component at `path` imports.
+fn imports(path: &Path) -> Result<Vec<String>> {
+    let wit = Command::new("wasm-tools")
+        .args(["component", "wit"])
+        .arg(path)
+        .output()?;
+    if !wit.status.success() {
+        return Err(format!("wasm-tools component wit {} failed", path.display()).into());
+    }
+    Ok(String::from_utf8_lossy(&wit.stdout)
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("import "))
+        .map(|l| l.trim_end_matches(';').to_owned())
+        .collect())
 }
 
 fn copy(from: &Path, to: &Path) -> Result<()> {
@@ -962,6 +1049,7 @@ fn web() -> Result<()> {
         format!("{}\n", serde_json::to_string_pretty(&stage)?),
     )?;
     web_on_demand(&ws, &inputs)?;
+    web_views(&ws, &inputs)?;
     // The page's library components: the owner key's admission component (decision 0081, "The
     // page") and the QR code's (decision 0090), instantiated by the page's main thread, never
     // handed to the run; with their interfaces, for the machine room's Components.
@@ -1027,6 +1115,13 @@ fn web() -> Result<()> {
             copy(&path, &door.join(path.file_name().unwrap_or_default()))?;
         }
     }
+    // `bramble-app-thicket`'s rounds, which the page's check plays (`web/test/game.mjs`).
+    let thicket = vectors.join("thicket");
+    fs::create_dir_all(&thicket)?;
+    copy(
+        &ws.root.join("apps/thicket/tests/vectors/rounds.json"),
+        &thicket.join("rounds.json"),
+    )?;
     // The public README and its two installers, whose install lines the page's "Take it home"
     // offers and its check compares with (`web/test/home.mjs`, decision 0066): under `public/`
     // in this tree, at the root of the public one, which the export makes of `public/`.

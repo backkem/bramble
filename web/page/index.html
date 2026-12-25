@@ -85,7 +85,9 @@
   <aside class="visitor" aria-labelledby="capvis">
     <p class="cap" id="capvis">What a visitor sees</p>
     <div class="win">
-      <div class="winbar"><span class="dots"><i></i><i></i><i></i></span><span class="reload" id="reload" aria-hidden="true"><svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg></span><span class="addr" id="addr">http://web/</span></div>
+      <div class="wintabs"><span class="dots"><i></i><i></i><i></i></span><span role="tablist" aria-label="In this window"><button type="button" role="tab" id="tabBoard" aria-controls="board" aria-selected="true">Noticeboard</button><button type="button" role="tab" id="tabGame" aria-controls="game" aria-selected="false" tabindex="-1">Thicket, a game</button></span></div>
+      <div id="board" role="tabpanel" aria-labelledby="tabBoard">
+      <div class="winbar"><span class="reload" id="reload" aria-hidden="true"><svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg></span><span class="addr" id="addr">http://web/</span></div>
       <div class="loadtrack"></div>
       <div class="where" id="where" role="group" aria-label="Where you are"><span>You are at</span><button type="button" data-s="0">home</button><button type="button" data-s="1">the cabin</button></div>
       <div class="nbhead"><h2>Our noticeboard</h2><p>Notes kept at home and at the cabin.</p></div>
@@ -95,6 +97,14 @@
       </form>
       <div class="page wait" id="page"><p>Waiting for the boxes…</p></div>
       <div class="statusbar"><span class="live bad" id="live"><i></i><span id="livet">Offline</span></span><span id="by"></span></div>
+      </div>
+      <!-- The game (src/game.ts): fetched when its tab is first opened. The bar is the page's, above the game on the whole screen. -->
+      <div id="game" role="tabpanel" aria-labelledby="tabGame" hidden>
+        <div class="gamebox" id="gameBox">
+          <div class="gamepic" id="gamePicture"></div>
+          <div class="gamebar"><p id="gameLine" role="status"></p><button type="button" id="gameAgain">Start again</button><button type="button" id="gameWhole">Full screen</button><button type="button" id="gameLeave">Leave Thicket</button></div>
+        </div>
+      </div>
     </div>
     <p class="verdict" id="verdict" aria-live="polite"></p>
     <p class="since" id="since"></p>

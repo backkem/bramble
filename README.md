@@ -29,6 +29,11 @@ keeps working, then catches up when it is back.
 (Chrome, Edge, Brave and the like: the page needs WebAssembly's JSPI, which other browsers do
 not have yet).
 
+Beside the noticeboard, a second tab holds **Thicket**, a small game and the first app of Bramble's that
+draws: a WebAssembly component that is given a screen, input and the GPU, by the proposed WASI
+interface `wasi:webgpu`, but no network and no disk ([how](docs/decisions/0098-a-view-and-its-screen.md)). It runs in the page
+and not yet on the mesh, and it is loaded when you open its tab.
+
 Every tab's mesh belongs to a key, made when the tab opens. To make two tabs one mesh, give the
 second the first one's key: **Expand mesh** (top right) in the first, **Copy key** or **Download
 key**; then Expand mesh in another tab or on another device, and paste it, or open the file,

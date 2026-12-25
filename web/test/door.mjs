@@ -11,9 +11,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { site } from '../scripts/site.mjs';
+
 const web = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const vectors = path.join(web, 'inputs', 'vectors', 'door');
-const linesFile = path.join(web, 'dist', 'lines.js');
+const linesFile = path.join(site, 'lines.js');
 for (const [f, how] of [
   [path.join(vectors, 'lines.txt'), 'stage it with `cargo run -p xtask -- web`'],
   [linesFile, 'build the page with `pnpm run build`'],

@@ -276,18 +276,28 @@ Before, that page's first `503` was followed by a request that hung for 10 s. In
 those starts at 15 ms the other box was not up within 120 s, and the measure ended there. Now the
 page is answered `503` or `200` each time, never left hanging.
 
-The one start of 4.26 s has a cause of its own, not mended. The tunnel to the other box came up
-2.1 s after the start, 0.9 s after the meeting had linked the two. Each dial
-into it until then failed at once and doubled the wait before the next, so the next dial went out
-2 s after the tunnel was up. A tunnel that comes up could make its box's dial due at once.
+**What a start still waits for** (corrected: this first said that a tunnel that comes up could make
+its box's dial due at once. The node does that already, by `Request::Reach` when the tunnel's route
+is new). From the lines of the 42 starts measured of this build:
 
-**Not mended: a box started again at once.** A box that is stopped and started again within about 6 s
+- *The first question.* The home router asks by ARP for the other place's router before the meeting
+  has linked the two, and then only once a second. So the tunnel is up 1.05 to 1.6 s after the
+  start, and three times of the 42 at 2.1 to 2.3 s. The meeting device's bridge drops a broadcast
+  it has no link for; holding the last one and sending it on the first link that opens would be a
+  few lines there (`components/bramble-meeting/src/bridge.rs`). Not built.
+- *Once, 2 s more.* In the start of 4.26 s the tunnel was up at 2.1 s and the link came at 4.2 s,
+  where the others took 5 to 660 ms. Suspected, not shown: a dial already under way when the way
+  opened, which the node leaves alone (`Host::add_target`) until karyon gives it up. It ends by
+  itself, and was not followed further.
+
+**A box started again at once.** A box that is stopped and started again within about 6 s
 meets its own old session at the other box, which holds it until its keepalive gives up. karyon
 settles the two as it settles any duplicate, by who dialed and by a key both ends know, not by
 which is alive; when the dead one is kept, each new dial is closed until it ends. Of twenty starts
 3 s after a stop, at 15 ms, thirteen were up in 1.17 to 2.90 s, seven in 4.53 to 5.48 s.
-The measures above leave 8 s between a stop and a start. The mend would be the stopping box's: close its links in order after its word of
-leaving (decision 0063), so that the others let go of them at once.
+The measures above leave 8 s between a stop and a start. A box stopped in order closes its
+links since, so the others let go of them at once (decision 0063, addendum of 2026-12-23): then
+twenty of twenty in 1.12 to 1.38 s. One that lost its power still meets its old session.
 
 **Gap 62: a SYN on a connection still held gets no answer.** A router's replacement also explains
 connections that hung instead of failing. The new router's port translation starts at the same port
@@ -299,4 +309,5 @@ TIME-WAIT it may be taken as a new connection. wasmnet's netstack answers nothin
 an ACK once a connection is past its first SYN. Tried in the netstack's own simulator: with the old
 connection in TIME-WAIT the new one connected after 15 s, with one never closed it did not connect
 at all, and the uplink gives up after 10 s. With one router per start it no longer happens at a
-start; it still can when a box enters or leaves a mesh. The mend belongs in wasmnet's netstack.
+start; it still can when a box enters or leaves a mesh. The mend, the challenge ACK, is wasmnet's;
+Bramble has it once its pinned revision does.

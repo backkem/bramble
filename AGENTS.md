@@ -133,7 +133,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 for p in bramble-node bramble-client bramble-fabric bramble-front bramble-localhost bramble-mdns bramble-disk \
          bramble-meeting bramble-http-out bramble-http-edge bramble-meeting-probe bramble-meeting-relay \
          bramble-http-exports bramble-http-client bramble-http-fetch bramble-way-out-probe bramble-peers \
-         bramble-app-pages bramble-app-noticeboard bramble-terminal karyon-wasi; do
+         bramble-app-pages bramble-app-noticeboard bramble-app-thicket bramble-screen-probe wgpu-wasi \
+         bramble-terminal karyon-wasi; do
   cargo clippy --target wasm32-wasip2 -p $p --all-targets -- -D warnings
 done
 # The admission component (decision 0081) and the QR component (decision 0090) are built for
@@ -219,7 +220,7 @@ for p in bramble-keys bramble-owner bramble-qr bramble-admission bramble-door br
          bramble-meeting \
          bramble-http-out bramble-http-edge bramble-http-exports \
          bramble-meeting-probe bramble-meeting-relay bramble-http-client bramble-way-out-probe \
-         bramble-peers bramble-webrtc bramble-node bramble-client bramble-app-pages bramble-app-noticeboard \
+         bramble-peers bramble-webrtc bramble-node bramble-client bramble-app-pages bramble-app-noticeboard bramble-app-thicket \
          bramble-terminal karyon-wasi; do
   CARGO_TARGET_WASM32_WASIP2_RUNNER=wasmtime cargo test --target wasm32-wasip2 -p $p
 done
@@ -286,10 +287,15 @@ pnpm run test:images
 # One box of the page stopped and started 50 times: it boots each time, and the WebAssembly memories
 # alive in the run's Worker do not grow. On any build, half a minute.
 pnpm run test:restarts
+# The game's tab and the host of its view (decision 0098), on any build and Chromium's WebGPU in
+# software: nothing of it fetched before the tab is opened; two rounds at a phone's width and a
+# desktop's, by a finger and by keys; the whole screen and the ways out of it; a view that hangs left,
+# ended and started again; the ranges of a mapped buffer; the line where there is no WebGPU. Half a minute.
+pnpm run test:game
 ```
 
-The `ci` workflow runs all of these but `test:tabs`, `test:signaller`, `test:passkey`,
-`test:images` and `test:restarts`, which are run by hand when the page's link, its key or what runs an image change
+The `ci` workflow runs all of these but `test:tabs`, `test:signaller`, `test:passkey`, `test:images`
+and `test:restarts`, which are run by hand when the page's link, its key or what runs an image change
 (`test:images` needs the components' build); `test:passkey` holds the check that the
 key is never shown on the page. The `pages` workflow, which publishes the page, runs `pnpm test`
 only before it does.

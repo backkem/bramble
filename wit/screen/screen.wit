@@ -1,0 +1,187 @@
+/// A view and the screen it is shown on (decision 0098).
+///
+/// A view is a component that draws and takes input. It is given one screen for its whole life: a part
+/// of a window, of a phone's glass, of a page, or all of it. It draws by `wasi:webgpu` as published.
+/// Beside what `setting` says it cannot learn what is around its screen, where that stands, or that there
+/// are other views.
+///
+/// The host calls a view one call at a time, in the order in which things happened. It makes no other
+/// call before `start` has answered, and tells what changed meanwhile right after.
+package bramble:screen@0.1.0;
+
+/// What host and view speak about.
+interface types {
+  /// Lengths from the four edges, in the picture's pixels.
+  record edges {
+    left: u32,
+    top: u32,
+    right: u32,
+    bottom: u32,
+  }
+
+  /// All that a view knows of its screen. Told whole, at the start and whenever any of it changes.
+  record setting {
+    /// The size of the pictures from now on, in their own pixels. Any size, never nought.
+    width: u32,
+    height: u32,
+    /// What a length meant for the eye or a finger is multiplied by to be in these pixels: 1 on a plain
+    /// monitor, about 3 on a phone, more where the person asked for all things larger. Something to be
+    /// touched is some 40 of these lengths wide.
+    scale: f64,
+    /// How far in from each edge the picture may be covered: a cut-out, round corners, what the host
+    /// shows above the view. A view draws there, and keeps there nothing that must be seen or touched.
+    covered: edges,
+    /// Whether anybody can see it. Hidden, a view is asked for no frame and does no work for the eye.
+    shown: bool,
+    /// Whether keys come to it. When this turns false every key is let go; none is told one by one.
+    focused: bool,
+    /// Whether its surroundings are dark.
+    dark: bool,
+    /// Whether the person asked for less motion.
+    calm: bool,
+  }
+
+  /// What a pointer is held with.
+  enum tool {
+    finger,
+    pen,
+    mouse,
+  }
+
+  /// A mouse's button. A finger's and a pen's touch is `main`.
+  enum button {
+    main,
+    second,
+    middle,
+  }
+
+  variant deed {
+    /// Is somewhere: dragged while something is down, else passing over.
+    move,
+    down(button),
+    up(button),
+    /// Nothing more comes of it: the host took it for a gesture of its own, or it left the view. What
+    /// it began and did not end is undone, not done: this is no `up`.
+    gone,
+  }
+
+  /// A pointer. One that is down stays the view's until it is up or gone, wherever it moves.
+  record pointer {
+    /// Which one: two fingers down at once have two numbers.
+    id: u32,
+    tool: tool,
+    deed: deed,
+    /// Where, in the picture's pixels, from its left upper corner. May lie outside of it.
+    x: f64,
+    y: f64,
+  }
+
+  /// A wheel or a pad's scroll, over a place in the picture; all in its pixels. The host turns a
+  /// wheel's notches into them. What is asked for is to see more to the right, and further down.
+  record scroll {
+    x: f64,
+    y: f64,
+    right: f64,
+    down: f64,
+  }
+
+  enum press {
+    down,
+    /// Held, and said again by the keyboard.
+    again,
+    up,
+  }
+
+  /// A key of a real keyboard. Escape is none of them: it is the person's way back (`view.back`).
+  record key {
+    press: press,
+    /// Which one, by its place whatever is printed on it: a name of the W3C's table "UI Events
+    /// KeyboardEvent code Values", as `KeyW` or `ArrowUp`.
+    place: string,
+    /// What it types in the person's layout with the keys held beside it, if anything.
+    text: option<string>,
+  }
+
+  variant input {
+    pointer(pointer),
+    scroll(scroll),
+    key(key),
+  }
+
+  variant keys {
+    none,
+    /// These places alone, and not while a key for commands (Control, Alt, Command or the Windows key) is held
+    /// beside them. The others stay the host's.
+    these(list<string>),
+    /// All the host can spare, those for commands too; Escape is still none of them.
+    all,
+  }
+
+  /// Which input a view uses. Said beforehand, since a host has to know at once whether a key moves
+  /// the view or what is around it, and cannot wait for a view to answer.
+  record uses {
+    keys: keys,
+    scroll: bool,
+  }
+}
+
+/// What a view asks of its host.
+interface host {
+  use types.{uses};
+  use wasi:webgpu/webgpu@0.3.0-rc.2.{gpu-device};
+
+  /// The pictures are from now on textures of this device, which the view got by way of `get-gpu`.
+  /// Before this there is no frame. Said again with another device
+  /// when the first is lost; a host whose view holds a lost device and brings no other ends the view.
+  draw-with: func(device: borrow<gpu-device>);
+
+  /// The picture is no longer right: please ask for one `frame` when it is next of use. Said twice
+  /// before that frame, it is one. May be said at any time, from within `frame` too: an animation
+  /// says it in each. The host asks by itself after `draw-with`, for a new size, when the view is
+  /// shown again and when it has lost the picture. A view that says nothing costs nothing.
+  ask-frame: func();
+
+  /// Pointers always come. Until this is said, no keys and no scrolling do.
+  use-input: func(uses: uses);
+
+  /// The one line of words that belongs beside the picture from now on, for the eye and for a screen
+  /// reader. It stands outside the picture. Empty: none.
+  say: func(line: string);
+}
+
+/// What a host tells a view.
+interface view {
+  use types.{setting, input};
+  use wasi:webgpu/webgpu@0.3.0-rc.2.{gpu-texture};
+
+  /// Makes the view ready. The error is a sentence for the person, and the view's end. What it leaves
+  /// running when it answers goes on beside the calls, for as long as the view does.
+  start: async func(setting: setting) -> result<_, string>;
+
+  /// The screen is like this now. Every picture after this has this size.
+  change: func(setting: setting);
+
+  /// Input happened on this screen.
+  take: func(input: input);
+
+  /// Draws the picture for the moment `now`, whole: it holds nothing of the last one. It is shown when
+  /// this returns, opaque. Its format is `get-preferred-canvas-format`'s, its use a render
+  /// attachment. `now` is in nanoseconds of a clock that only goes on; what it counts from is not said.
+  frame: func(now: u64, picture: gpu-texture);
+
+  /// The person wants back. True: the view went a step back by itself, out of a menu say, and stays.
+  /// False: it has none, and the host leads out. Only offered: the host has a way out that asks
+  /// nobody, and a view that has not answered after about a third of a second has said false.
+  back: func() -> bool;
+
+  /// The view ends. It cannot refuse; it has about a second to put away what must not be lost, and is ended
+  /// when this returns or the second is over. A view merely left is told `shown: false` instead.
+  close: async func();
+}
+
+/// A view: what a host that shows one gives and expects, beside WASI.
+world graphical {
+  include wasi:webgpu/imports@0.3.0-rc.2;
+  import host;
+  export view;
+}

@@ -44,3 +44,12 @@ WASI 0.3 packages as the `wasip3` 0.8.0 crate ships them (`cli`, `clocks`, `file
 (which serves it) and `components/bramble-meeting` (which imports it, with `keyvalue` and
 wasmnet's `link`). Change this file and those copies together. It sits in a directory of its own
 so that the node's package above does not take it in.
+
+## `screen/`: `bramble:screen@0.1.0`
+
+`screen/screen.wit` is what a view, a component that draws, and its host say to each other beside the GPU
+(decision 0098). `screen/deps/wasi-webgpu-0.3.0-rc.2` is `wasi:webgpu` as published
+([WebAssembly/wasi-webgpu](https://github.com/WebAssembly/wasi-webgpu) at `6a776bada0b6`, Apache-2.0 WITH
+LLVM-exception, its licence beside it), never edited. A view binds this directory
+(`apps/thicket`, `components/bramble-screen-probe`); `components/wgpu-wasi` binds the copy of `wasi:webgpu`
+alone. A directory of its own, as `http/` is.

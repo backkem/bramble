@@ -420,6 +420,8 @@ async fn serve(executor: Executor, lines: Lines) -> Result<(), String> {
     });
     let mut glue = Glue {
         executor: executor.clone(),
+        node,
+        ending: None,
         io,
         lines,
         sessions: BTreeMap::new(),
@@ -586,6 +588,10 @@ async fn serve(executor: Executor, lines: Lines) -> Result<(), String> {
 /// The glue's side of every connection, and how to reach the main loop and stdout.
 struct Glue {
     executor: Executor,
+    /// karyon's node: it runs while it is kept.
+    node: NodeRef,
+    /// Its end, once the host closed its links.
+    ending: Option<Task<()>>,
     io: mpsc::UnboundedSender<Io>,
     lines: Lines,
     /// The current karyon session of each peer.
@@ -634,6 +640,10 @@ impl Glue {
                     }
                 }
                 Effect::Close { peer } => self.end(peer, "closed"),
+                Effect::CloseLinks => {
+                    let node = Arc::clone(&self.node);
+                    self.ending = Some(self.executor.spawn(async move { node.shutdown().await }));
+                }
                 Effect::Print(line) => {
                     let _ = self.lines.send(line);
                 }

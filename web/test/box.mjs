@@ -14,6 +14,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { site } from '../scripts/site.mjs';
+
 const web = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const vectors = path.join(web, 'inputs', 'vectors');
 /**
@@ -29,7 +31,7 @@ const CASES = [
   // the ground the vector draws from fixed bytes, at the vector's relay.
   { file: 'tab-box-0-meets.txt', i: 0, node0: null, reach: undefined, meet: { relay: 'https://relay.example', outer: '198.18.4.7', mac: '02:a5:06:07:08:00' }, name: 'Chrome on Windows · shed' },
 ];
-const worldFile = path.join(web, 'dist', 'world.js');
+const worldFile = path.join(site, 'world.js');
 for (const [f, how] of [
   ...CASES.map((c) => [path.join(vectors, c.file), 'stage it with `cargo run -p xtask -- web`']),
   [worldFile, 'build the page with `pnpm run build`'],

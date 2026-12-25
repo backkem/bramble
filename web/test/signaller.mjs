@@ -37,10 +37,10 @@ import { chromium } from 'playwright-core';
 
 import { linkSettings, policy } from '../scripts/policy.mjs';
 import { serve } from '../scripts/serve.mjs';
+import { site } from '../scripts/site.mjs';
 import { keep } from './children.mjs';
 
 const web = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const site = path.join(web, 'dist');
 const html = fs.existsSync(path.join(site, 'index.html')) ? fs.readFileSync(path.join(site, 'index.html'), 'utf8') : '';
 const relayUrl = /<meta name="bramble-relay" content="([^"]+)">/.exec(html)?.[1] ?? null;
 if (!relayUrl || !/^http:\/\/127\.0\.0\.1:\d+$/.test(relayUrl)) {

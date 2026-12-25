@@ -137,12 +137,23 @@ fn a_box_stopped_with_host_quit_is_down_at_once_and_its_copy_is_taken_at_once() 
         l.starts_with("replicated ") && field(l, "hash") == Some(hash.as_str())
     });
     let copied = stopped.elapsed();
+    // It closes its links before it goes: the others hear each end at once, not from a keepalive some
+    // seconds later.
+    let ended = |l: &str, id: &str| l.starts_with("link-down ") && field(l, "peer") == Some(id);
+    for (i, &k) in others.iter().enumerate() {
+        let id = ids[gone].clone();
+        boxes[k].expect_after(marks[i], AT_ONCE, "the link's end", |l| ended(l, &id));
+    }
+    let unlinked = stopped.elapsed();
     // The host exits by itself, shortly after its node answered `leave`.
     assert!(
         boxes[gone].exited(STEP).is_some(),
         "the box exits when told"
     );
     let ran = stopped.elapsed();
+    boxes[gone].expect(STEP, "the close", |l| {
+        l.starts_with("reply command=close links=2")
+    });
     let left = boxes[gone].expect(STEP, "the leave", |l| l.starts_with("reply command=leave "));
     assert!(
         boxes[gone].seen.iter().any(|l| l == "host leaving"),
@@ -152,14 +163,24 @@ fn a_box_stopped_with_host_quit_is_down_at_once_and_its_copy_is_taken_at_once() 
     assert!(down < AT_ONCE && copied < AT_ONCE, "{down:?}, {copied:?}");
     for &k in &others {
         assert_eq!(held(&mut boxes[k]), 1, "box {} holds it", k + 1);
+        // And nothing took the ended link's place.
+        let last = boxes[k]
+            .seen
+            .iter()
+            .rfind(|l| l.starts_with("link-") && field(l, "peer") == Some(ids[gone].as_str()));
+        assert!(
+            last.is_some_and(|l| l.starts_with("link-down ")),
+            "{last:?}"
+        );
     }
     eprintln!(
         "box {} stopped with `host quit` ({left}); it exited after {} ms; the others saw it \
-         down {} ms and held both copies {} ms after `host quit`",
+         down {} ms, held both copies {} ms and had no link to it {} ms after `host quit`",
         gone + 1,
         ran.as_millis(),
         down.as_millis(),
-        copied.as_millis()
+        copied.as_millis(),
+        unlinked.as_millis()
     );
     for &k in &others {
         assert!(boxes[k].stop(STEP), "box {} stops", k + 1);

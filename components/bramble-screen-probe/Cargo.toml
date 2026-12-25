@@ -1,0 +1,36 @@
+[package]
+name = "bramble-screen-probe"
+version = "0.0.0"
+description = "A view that says all it hears and goes wrong when it is told to: the stand-in by which a host of bramble:screen is checked."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A view, world `bramble:screen/graphical` (decision 0098): one triangle drawn by `wasi:webgpu`, no
+# toolkit. The page's check (`web/test/view.mjs`) puts it in the game's place; no page ships it.
+
+[lib]
+# The artifact is `bramble_screen_probe.wasm`.
+name = "bramble_screen_probe"
+crate-type = ["cdylib"]
+
+# Built by `cargo run -p xtask -- build`, as every view with the profile `view` (root Cargo.toml).
+[package.metadata.component]
+package = "bramble:screen-probe"
+view = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# `bitflags`: the flags of `wasi:webgpu`.
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async", "async-spawn", "bitflags"] }
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
+# wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module
+# (`component.rs`). Our own code stays free of it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

@@ -389,19 +389,13 @@ fn the_box_puts_its_key_on_what_the_owner_allows_and_says_it_nowhere() {
     }
     let mut files = Vec::new();
     list(&root, &mut files);
-    let cache = PathBuf::from(common::compile_cache());
-    let mut cached = Vec::new();
-    if cache.is_dir() {
-        list(&cache, &mut cached);
-    }
-    files.extend(cached.into_iter().filter(|f| {
-        std::fs::metadata(f)
-            .and_then(|m| m.modified())
-            .is_ok_and(|t| t >= began)
-    }));
+    let cached = common::cache_gained(began);
     for f in &files {
         let held = std::fs::read(f).unwrap();
         assert!(!holds(&held, &needles), "{} holds a key", f.display());
+    }
+    for (f, held) in &cached {
+        assert!(!holds(held, &needles), "{} holds a key", f.display());
     }
     assert!(
         !holds(&process, &needles),
@@ -409,7 +403,7 @@ fn the_box_puts_its_key_on_what_the_owner_allows_and_says_it_nowhere() {
     );
     eprintln!(
         "no key in {lines} lines printed, {} files, or the box's command line and environment",
-        files.len()
+        files.len() + cached.len()
     );
 }
 

@@ -44,6 +44,33 @@ pub fn compile_cache() -> OsString {
     }
 }
 
+/// What the compile cache gained since `began`, each file with its bytes. The cache is the tree's:
+/// another test program may write it at the same time, and a file may be gone or renamed between
+/// the listing and the reading. Then all of it is listed and read again, so nothing is passed over.
+pub fn cache_gained(began: SystemTime) -> Vec<(PathBuf, Vec<u8>)> {
+    let cache = PathBuf::from(compile_cache());
+    let deadline = Instant::now() + STEP;
+    loop {
+        let mut files = Vec::new();
+        if cache.is_dir() {
+            list(&cache, &mut files);
+        }
+        let read: std::io::Result<Vec<_>> = files
+            .into_iter()
+            .filter_map(|f| match std::fs::metadata(&f).and_then(|m| m.modified()) {
+                Ok(at) if at < began => None,
+                Ok(_) => Some(std::fs::read(&f).map(|held| (f, held))),
+                Err(e) => Some(Err(e)),
+            })
+            .collect();
+        match read {
+            Ok(read) => return read,
+            Err(e) => assert!(Instant::now() < deadline, "reading the compile cache: {e}"),
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Writes a key file readable by its owner only, as the person is asked to keep it.
 pub fn write_key(path: &Path, text: &str) {
     std::fs::write(path, text).unwrap();

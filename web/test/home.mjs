@@ -19,9 +19,9 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 
 import { serve } from '../scripts/serve.mjs';
+import { site } from '../scripts/site.mjs';
 
 const web = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const site = path.join(web, 'dist');
 const pub = path.join(web, 'inputs', 'public');
 for (const [f, how] of [
   [path.join(pub, 'README.md'), 'stage it with `cargo run -p xtask -- web`'],

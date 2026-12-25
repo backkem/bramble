@@ -1,0 +1,46 @@
+[package]
+name = "bramble-app-thicket"
+version = "0.0.0"
+description = "Thicket, a small game and the first app that draws: a bramble grows, its player steers it to berries. A view of the world bramble:screen, drawn with wgpu over wasi:webgpu."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A view (decision 0098), the third app: `src/lib.rs` and its modules are the rules, with no clock, no
+# input device and no drawing, tested natively and inside wasmtime; `src/view/` is the picture and the
+# component's face, compiled for wasm only. The page shows it in the noticeboard's window
+# (`web/src/game.ts`); it runs in the browser in front of the person, on no box.
+
+[lib]
+# The artifact is `bramble_app_thicket.wasm`.
+name = "bramble_app_thicket"
+crate-type = ["cdylib"]
+
+# Built by `cargo run -p xtask -- build`, as every view with the profile `view` (root Cargo.toml).
+[package.metadata.component]
+package = "bramble:app-thicket"
+view = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# The drawing: `wgpu`, and the bridge from it to `wasi:webgpu`.
+wgpu.workspace = true
+wgpu-wasi.workspace = true
+# The game's seed, from WASI.
+wasip3.workspace = true
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async"] }
+
+[dev-dependencies]
+# Reads the rounds of `tests/vectors/rounds.json`, which the page's check plays too.
+serde_json.workspace = true
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
+# wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module
+# (`view/mod.rs`). Our own code stays free of it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

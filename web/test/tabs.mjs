@@ -29,13 +29,11 @@
 
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 
 import { serve } from '../scripts/serve.mjs';
+import { site } from '../scripts/site.mjs';
 
-const web = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const site = path.join(web, 'dist');
 if (!fs.existsSync(path.join(site, 'main.js'))) {
   console.error('dist/ is not built: run `pnpm run build` first');
   process.exit(2);

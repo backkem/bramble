@@ -87,24 +87,53 @@ const LEAVE_GRACE: Duration = Duration::from_millis(500);
 /// How long a stop waits for the node's answer to `leave` at most.
 const LEAVE_MOST: Duration = Duration::from_secs(2);
 
-/// An orderly stop under way (decision 0063): since when, and when the node answered `leave`.
+/// After the node is told `close`, how long the host goes on before it exits: the ends of the
+/// links leave at once, and this is room for one round trip, so that the other box's own end is
+/// taken too.
+const CLOSE_GRACE: Duration = Duration::from_millis(100);
+
+/// An orderly stop under way (decision 0063): since when, when the node answered `leave`, and when
+/// it was told `close`.
 struct Stopping {
     since: Instant,
     replied: Option<Instant>,
+    closed: Option<Instant>,
 }
 
 impl Stopping {
-    fn done(&self) -> bool {
-        self.replied.is_some_and(|r| r.elapsed() >= LEAVE_GRACE)
-            || self.since.elapsed() >= LEAVE_MOST
+    fn new(now: Instant) -> Self {
+        Self {
+            since: now,
+            replied: None,
+            closed: None,
+        }
+    }
+
+    /// When what is under way is over: the time to leave, or to close.
+    fn next(&self) -> Instant {
+        match (self.closed, self.replied) {
+            (Some(closed), _) => closed + CLOSE_GRACE,
+            (None, Some(replied)) => (replied + LEAVE_GRACE).min(self.since + LEAVE_MOST),
+            (None, None) => self.since + LEAVE_MOST,
+        }
+    }
+
+    /// Whether the node is to be told `close` now: once.
+    fn closes(&mut self, now: Instant) -> bool {
+        let closes = self.closed.is_none() && now >= self.next();
+        if closes {
+            self.closed = Some(now);
+        }
+        closes
+    }
+
+    fn done(&self, now: Instant) -> bool {
+        self.closed.is_some() && now >= self.next()
     }
 
     /// How long the loop may wait for an input before it looks again.
-    fn wait(&self) -> Duration {
-        let left = match self.replied {
-            Some(r) => LEAVE_GRACE.saturating_sub(r.elapsed()),
-            None => LEAVE_MOST.saturating_sub(self.since.elapsed()),
-        };
+    fn wait(&self, now: Instant) -> Duration {
+        let left = self.next().saturating_duration_since(now);
         left.min(Duration::from_millis(20))
     }
 }
@@ -122,7 +151,7 @@ enum Received {
 fn receive(inputs: &Receiver<Input>, stopping: Option<&Stopping>) -> Received {
     match stopping {
         None => inputs.recv().map_or(Received::Closed, Received::Input),
-        Some(s) => match inputs.recv_timeout(s.wait()) {
+        Some(s) => match inputs.recv_timeout(s.wait(Instant::now())) {
             Ok(input) => Received::Input(input),
             Err(RecvTimeoutError::Timeout) => Received::Quiet,
             Err(RecvTimeoutError::Disconnected) => Received::Closed,
@@ -140,8 +169,9 @@ fn typed(line: &str) -> &str {
 
 /// Runs the box until the owner's input ends, says `host quit`, or a signal says stop. A stop is
 /// orderly (decision 0063): the node is told `leave`, so that the other boxes see it `down` at
-/// once and cover for its copies, and the host goes on until [`LEAVE_GRACE`] after its answer
-/// ([`LEAVE_MOST`] at most) before it exits; a second stop meanwhile exits at once. `ticks` is a
+/// once and cover for its copies; [`LEAVE_GRACE`] after its answer ([`LEAVE_MOST`] at most) it is
+/// told `close`, so that no link of this run is left at another box; and the host exits
+/// [`CLOSE_GRACE`] later. A second stop meanwhile exits at once. `ticks` is a
 /// sender into `inputs`, for the timers.
 pub(crate) fn run(
     fabric: &mut Fabric<'_>,
@@ -289,12 +319,18 @@ pub(crate) fn run(
                 )
                 .map_err(|e| format!("a line for the node: {e}"))?;
                 console.say("host leaving");
-                stopping = Some(Stopping {
-                    since: Instant::now(),
-                    replied: None,
-                });
+                stopping = Some(Stopping::new(Instant::now()));
             }
         }
+        if stopping.as_mut().is_some_and(|s| s.closes(Instant::now())) {
+            net.add_op(
+                Op::stdin_named(fabric.node.clone(), b"close\n".to_vec()),
+                Placement::StartOf(t),
+            )
+            .map_err(|e| format!("a line for the node: {e}"))?;
+        }
+        // A box without links any more says nothing of the mesh: what was last given stands.
+        let closing = stopping.as_ref().is_some_and(|s| s.closed.is_some());
 
         for bytes in visits {
             match fabric.visitor() {
@@ -313,7 +349,12 @@ pub(crate) fn run(
             console.say(&said);
         }
         // What the host asks its node for its embedder (decision 0092).
-        for line in view.look(Instant::now()) {
+        let asked = if closing {
+            Vec::new()
+        } else {
+            view.look(Instant::now())
+        };
+        for line in asked {
             fabric
                 .network
                 .add_op(
@@ -388,11 +429,11 @@ pub(crate) fn run(
         for note in fabric.notes.take() {
             console.say(&note);
         }
-        if let Some(overview) = view.changed() {
+        if !closing && let Some(overview) = view.changed() {
             console.overview(overview);
         }
 
-        if now_stop || stopping.as_ref().is_some_and(Stopping::done) {
+        if now_stop || stopping.as_ref().is_some_and(|s| s.done(Instant::now())) {
             console.say(&stats.line(start.elapsed()));
             return broken.map_or(Ok(()), |words| Err(format!("the box stopped: {words}")));
         }
@@ -440,7 +481,27 @@ pub(crate) fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::typed;
+    use super::*;
+
+    #[test]
+    fn a_stop_leaves_then_closes_once_then_ends() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut stop = Stopping::new(start);
+        assert!(!stop.closes(at(400)) && !stop.done(at(400)));
+        stop.replied = Some(at(10));
+        assert!(!stop.closes(at(509)) && !stop.done(at(509)));
+        assert_eq!(stop.wait(at(505)), Duration::from_millis(5));
+        assert!(stop.closes(at(510)), "500 ms after the answer");
+        assert!(!stop.closes(at(511)), "told once");
+        assert!(!stop.done(at(609)));
+        assert!(stop.done(at(610)), "100 ms after it was told to close");
+        // A node that never answers is told to close too, and the stop ends.
+        let mut stop = Stopping::new(start);
+        assert!(!stop.closes(at(1_999)));
+        assert!(stop.closes(at(2_000)) && !stop.done(at(2_000)));
+        assert!(stop.done(at(2_100)));
+    }
 
     #[test]
     fn a_line_is_read_as_typed() {

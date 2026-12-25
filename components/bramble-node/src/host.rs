@@ -159,6 +159,9 @@ pub enum Effect {
         /// The peer.
         peer: NodeId,
     },
+    /// The node takes and dials no more links, and ends every session it has, karyon's own way: each
+    /// peer is told. Every link's consumers heard it go down already.
+    CloseLinks,
     /// Print this event line on stdout.
     Print(String),
     /// Read up to `max` bytes from the store interface's connection `client`; report them with
@@ -420,6 +423,8 @@ pub struct Host<S, D, E> {
     notices: VecDeque<Notice>,
     counters: [Counters; CHANNELS.len()],
     stopped: bool,
+    /// The host said `close`: every link was closed, none is taken or dialed any more.
+    closing: bool,
     /// The box's wall clock, in ms since the Unix epoch.
     wall: fn() -> u64,
 }
@@ -565,6 +570,7 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
             notices: VecDeque::new(),
             counters: [Counters::default(); CHANNELS.len()],
             stopped: false,
+            closing: false,
             wall,
         };
         // The configured peers, then the contact at its system address (decision 0019): karyon
@@ -678,6 +684,10 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         let mut out = Vec::new();
         if self.stopped || peer == self.id {
             return out;
+        }
+        // One that came up as the node closed its links ends with them.
+        if self.closing {
+            return vec![Effect::Close { peer }];
         }
         let replaced = match self.links.get_mut(&peer) {
             Some(link) => {
@@ -841,6 +851,10 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
             self.stats(&mut out);
             return out;
         }
+        if words == ["close"] {
+            self.close(&mut out);
+            return out;
+        }
         if words == ["overview"] {
             let apps = &self.apps;
             let said = self.net.overview(self.now, &|app| apps.placed(app));
@@ -876,7 +890,7 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
             known.extend(consumer.words());
         }
         if !found {
-            known.extend(["overview", "stats"]);
+            known.extend(["close", "overview", "stats"]);
             out.push(command_error(format!(
                 "{first}: not a command; the commands are {}",
                 known.join(", ")
@@ -1442,16 +1456,37 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
 
     // ---- Links. ----
 
+    /// `close`: the host is about to end (decision 0063). Every link is closed, so that the other
+    /// boxes hear its end now and not from their keep-alive, and a box that starts again soon is
+    /// not held up by a link of its last run.
+    fn close(&mut self, out: &mut Vec<Effect>) {
+        self.closing = true;
+        let peers: Vec<NodeId> = self.links.keys().copied().collect();
+        for peer in &peers {
+            self.drop_link(*peer, "closed", false, out);
+        }
+        out.push(Effect::CloseLinks);
+        self.serve(Vec::new(), out);
+        out.push(Effect::Print(event_line(
+            "reply",
+            &[
+                ("command", "close".to_owned()),
+                ("links", peers.len().to_string()),
+            ],
+        )));
+    }
+
     fn advance(&mut self, now: Time) {
         self.now = self.now.max(now);
     }
 
     /// When target `i` should be dialed: `None` while a dial of it is under way, if it is this
-    /// node, or while the node last found there has a link.
+    /// node, while the node last found there has a link, or once the node closed its links.
     fn dial_due(&self, i: usize) -> Option<u64> {
         let t = self.targets.get(i)?;
         let linked = t.known.is_some_and(|k| self.links.contains_key(&k));
-        (t.dialing.is_none() && !t.is_self && !linked).then_some(t.next.as_millis())
+        (t.dialing.is_none() && !t.is_self && !linked && !self.closing)
+            .then_some(t.next.as_millis())
     }
 
     /// Queues `frame` on `channel`'s queue of `peer`'s link, and hands the glue what it has

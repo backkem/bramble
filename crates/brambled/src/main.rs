@@ -57,10 +57,11 @@
 //! A stop is orderly (decision 0063): `host quit`, the end of stdin, and the signals the host can
 //! catch (Ctrl-C and Ctrl-Break on Windows; SIGINT, SIGTERM and SIGHUP on Unix) each tell the node
 //! `leave`, so that the other boxes see it `down` at once and take its copies, and the host prints
-//! `host leaving`, goes on until 500 ms after the node's `reply command=leave` (2 s at most), and
-//! exits; a second stop meanwhile exits at once. A console closed on Windows, a kill that cannot
-//! be caught, or a pulled plug end the box at once: to the others it vanished, and they take its
-//! copies once they see it `down`, 15 s after its last beat. `leave` typed on the console (or
+//! `host leaving`, goes on until 500 ms after the node's `reply command=leave` (2 s at most), tells
+//! it `close`, so that no link of it is left at another box, and exits 100 ms later; a second stop
+//! meanwhile exits at once. A console closed on Windows, a kill that cannot be caught, or a pulled
+//! plug end the box at once: to the others it vanished, and they take its copies once they see it
+//! `down`, 15 s after its last beat. `leave` typed on the console (or
 //! through `ctl`) is the node's own line: the box says it is leaving and goes quiet, but keeps
 //! running, and is `up` again after the quiet time; `host quit` through `ctl` is the orderly
 //! stop.

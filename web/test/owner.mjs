@@ -14,9 +14,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
+import { site } from '../scripts/site.mjs';
+
 const web = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const vectors = path.join(web, 'inputs', 'vectors', 'owner');
-const ownerFile = path.join(web, 'dist', 'owner.js');
+const ownerFile = path.join(site, 'owner.js');
 for (const [f, how] of [
   [path.join(vectors, 'derived.txt'), 'stage it with `cargo run -p xtask -- web`'],
   [ownerFile, 'build the page with `pnpm run build`'],
@@ -30,9 +32,9 @@ const { Owner, AdmissionRefused, admissionComponent, useAdmission, decodeText, r
 
 // The admission component as the page loads it: its translated module and its core modules, from
 // the build's assets.
-const assets = JSON.parse(fs.readFileSync(path.join(web, 'dist', 'assets.json'), 'utf8'));
-const modules = Object.fromEntries(assets.admission.coreModules.map((f) => [f.file, new WebAssembly.Module(fs.readFileSync(path.join(web, 'dist', f.path)))]));
-const calls = await admissionComponent(pathToFileURL(path.join(web, 'dist', assets.admission.module)).href, modules);
+const assets = JSON.parse(fs.readFileSync(path.join(site, 'assets.json'), 'utf8'));
+const modules = Object.fromEntries(assets.admission.coreModules.map((f) => [f.file, new WebAssembly.Module(fs.readFileSync(path.join(site, f.path)))]));
+const calls = await admissionComponent(pathToFileURL(path.join(site, assets.admission.module)).href, modules);
 useAdmission(Promise.resolve(calls));
 
 /** A vector file's `name value` lines. */

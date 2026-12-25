@@ -21,12 +21,15 @@ members = [
     "components/bramble-mdns",
     "components/bramble-facts",
     "components/bramble-node",
+    "components/bramble-screen-probe",
     "components/bramble-terminal",
     "components/bramble-way-out-probe",
     "components/karyon-wasi",
+    "components/wgpu-wasi",
     # Apps: `bramble-app-<name>` in `apps/<name>/`.
     "apps/pages",
     "apps/noticeboard",
+    "apps/thicket",
     "xtask",
 ]
 # Crates carried here with a change of ours, applied below (`[patch.crates-io]`): not members.
@@ -81,6 +84,15 @@ debug = "line-tables-only"
 # Optimised dependencies in dev builds: property tests and wasmtime are far slower without.
 [profile.dev.package."*"]
 opt-level = 3
+
+# A view (decision 0098) is fetched over the network when somebody opens it: small before fast.
+[profile.view]
+inherits = "release"
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
 
 # str0m's pure-Rust crypto backend, changed so that it builds no C: its DTLS certificate written
 # in DER by hand and signed with RustCrypto's p256, where upstream builds aws-lc-rs through rcgen
@@ -209,6 +221,12 @@ httparse = { version = "=1.10.1", default-features = false }
 # others: the bindings of wasmnet's app world, and its DNS codec for mDNS.
 wasmnet-app-kit = { git = "https://github.com/backkem/wasmnet", rev = "0f5b5d48a3a6e8b6a9ded560b6f8d36aacd353cd" }
 wasmnet-wire = { git = "https://github.com/backkem/wasmnet", rev = "0f5b5d48a3a6e8b6a9ded560b6f8d36aacd353cd" }
+#
+# What a view that draws with `wgpu` is built with (decisions 0094 and 0098): `custom`, wgpu's own seam
+# for a backend from outside, so that none of its own is built, and `wgsl`, its shaders handed to the
+# host as they are, so that no shader translator is; the bridge from it to `wasi:webgpu`.
+wgpu = { version = "=31.0.1", default-features = false, features = ["std", "custom", "wgsl"] }
+wgpu-wasi = { path = "components/wgpu-wasi" }
 #
 # wasmshim, for the playground's terminal (decision 0039) and the sign-in device (decision 0091):
 # unmodified AArch64 Linux programs in a WASI 0.3 component. Every wasmshim dependency names one

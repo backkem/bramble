@@ -25,11 +25,13 @@ The records were written in the development tree, which holds more than the publ
   tunnel between two;
 - the WebRTC spike, `spikes/webrtc` (decision 0056): str0m as a WASI component, a data channel
   to a page and between two boxes, carrying the fabric's frames;
+- the screen spike's code, `spikes/screen` (decisions 0094 and 0098), removed when the game came to the page
+  (`apps/thicket`, `components/wgpu-wasi`); it is in this tree's history;
 - the page's mock-up, `docs/target/`, which the page in `web/` has replaced (decision 0022);
 - the working plan, `PLAN.md`, with its ladders and their rungs (O1, O2, ...: opening up; S1 to
   S13: the mesh building its own apps; R1 to R11: real boxes; T1 to T6, with T4b, T4c and T5p:
   tabs as one mesh; B1 to B5: the data ladder, data that outlives its apps; H1 to H6 and P1, ...:
-  two further ladders, households and devices),
+  two further ladders, households and devices; G0 to G8: the screen ladder, apps that draw),
   milestones (M0 to M6), design defaults (D1 to D14), its parking lot and the questions it keeps
   for the owner. In the public tree, `docs/roadmap.md` says where things stand in plain words;
 - the development tree's own tasks and rules (`xtask/src/bin/dev.rs`, the export and its list of
@@ -40,7 +42,8 @@ The records were written in the development tree, which holds more than the publ
 Some numbers are missing. 0040, 0049 and 0050 were never taken. These records are written and
 not published yet: 0045 and 0048 (Claude Code on the laptop, and from a prompt to a running app),
 which their author reads once more first; and 0055 (living on it), a plan of which nothing is
-built; and 0083 and 0084 (a voice in a component, a call and its operator), the calling work,
+built; and 0095 (a compiler on the emulated Linux, with its spike), at work; and 0083 and 0084 (a
+voice in a component, a call and its operator), the calling work,
 parked for a later release with its crate; and 0079 (a sign-in device), which built the one
 device that runs a provider's own command-line tool and is kept with it, apart from this tree:
 0091 states its general parts under its section numbers. Records and glossary rows that cite them

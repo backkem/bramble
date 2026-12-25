@@ -31,9 +31,9 @@ import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 
 import { serve } from '../scripts/serve.mjs';
+import { site } from '../scripts/site.mjs';
 
 const web = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const site = path.join(web, 'dist');
 if (!fs.existsSync(path.join(site, 'main.js')) || !fs.existsSync(path.join(site, 'tx'))) {
   console.error('dist/ is not built with the translator: run `pnpm run build` first');
   process.exit(2);

@@ -66,6 +66,8 @@ are byte-identical):
   instead of `wasmnet-host`, which only the scenarios use.
 - **The development tree's tasks are a binary of their own**, `xtask/src/bin/dev.rs`:
   `cargo run -p xtask --bin dev -- scenarios` replaces `cargo run -p xtask -- scenarios`.
+  Since 2026-12-23 also `test` and `page`, which run the test programs and the page's checks
+  several at a time; the public tree's checks stay the plain commands.
 - **The karyon spike's world is a file of its own**, `wit/karyon-probe.wit`, so the node's
   package reads whole without it.
 - **The root manifest ends with what only the development tree uses** (`wasmnet-host`,

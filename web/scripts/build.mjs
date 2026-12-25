@@ -1,5 +1,5 @@
-// Assembles the tab in dist/ (`pnpm run build`), after wasmnet's own page build
-// (`web/scripts/build.mjs` there). `cargo run -p xtask -- web` stages the inputs first:
+// Assembles the tab in dist/ (`pnpm run build`), or in another directory of web/ by `BRAMBLE_SITE`
+// (scripts/site.mjs), after wasmnet's own page build (`web/scripts/build.mjs` there). `cargo run -p xtask -- web` stages the inputs first:
 //
 //   inputs/simulator.wasm          wasmnet's page simulator with its disks (wasmnet-disk-page)
 //   inputs/components/<key>.wasm   the component bytes the scenarios run, by the page's key
@@ -13,6 +13,7 @@
 //   inputs/on-demand/              what the page fetches only when asked (the terminal: decision
 //                                  0039): <key>.wasm, .imports.json, .wit, .wac, and stage.json
 //                                  with each key's file name and the wasmshim commit
+//   inputs/views/<name>.wasm       the views, components that draw (decision 0098): the game
 //   src/network.ts, src/codec.ts   wasmnet's browser binding
 //   vendor/codelib-web-*.tgz       the host kit (its transpiler and browser modules)
 //
@@ -27,6 +28,8 @@
 //   dist/simulator.wasm
 //   dist/components/<key>/         each component transpiled with the kit
 //   dist/cores/<hash>.wasm         their core modules, once per content
+//   dist/components/<view>/        each view, its core modules beside it (scripts/view.mjs)
+//   dist/gfx-shim/                 the browser's half of wasi:webgpu, for the views
 //   dist/files/<file>              each staged component file, as it is (the machine room's)
 //   dist/wit/, dist/compositions/  their interfaces and compositions
 //   dist/assets.json               what the page downloads, with sizes (`onDemand`: what it
@@ -42,10 +45,12 @@ import { fileURLToPath } from 'node:url';
 import { transpile } from 'codelib-web/transpile';
 
 import { linkSettings, pageHead, policy } from './policy.mjs';
+import { site } from './site.mjs';
 import { copyTranslator } from './translator.mjs';
+import { copyShim, packView } from './view.mjs';
 
 const web = resolve(dirname(fileURLToPath(import.meta.url)), '..');
-const out = join(web, 'dist');
+const out = site;
 const inputs = join(web, 'inputs');
 const simulator = join(inputs, 'simulator.wasm');
 const imports = JSON.parse(readFileSync(join(inputs, 'imports.json'), 'utf8'));
@@ -136,7 +141,7 @@ function signaller() {
 const require = createRequire(import.meta.url);
 const tsc = join(dirname(require.resolve('typescript/package.json')), 'bin', 'tsc');
 try {
-  execFileSync(process.execPath, [tsc, '-p', web], { stdio: 'inherit' });
+  execFileSync(process.execPath, [tsc, '-p', web, '--outDir', out], { stdio: 'inherit' });
 } catch {
   console.error('build: tsc failed');
   process.exit(1);
@@ -221,6 +226,20 @@ assets.onDemand = {};
 for (const key of DEMAND) {
   const names = JSON.parse(readFileSync(join(demandDir, `${key}.imports.json`), 'utf8'));
   assets.onDemand[key] = await pack(key, join(demandDir, `${key}.wasm`), names);
+}
+// The views (decision 0098), as `xtask web` staged them in inputs/views/: fetched when a view's tab is
+// first opened (src/game.ts).
+const views = join(inputs, 'views');
+try {
+  const shim = copyShim(join(out, 'gfx-shim'));
+  for (const file of readdirSync(views).filter((f) => f.endsWith('.wasm'))) {
+    const name = file.replace(/\.wasm$/, '');
+    const bytes = await packView(name, join(views, file), join(out, 'components'));
+    console.log(`  view ${name}: ${(bytes / 1e3).toFixed(0)} kB, and ${(shim / 1e3).toFixed(0)} kB of gfx-shim/; on demand`);
+  }
+} catch (err) {
+  console.error(`build: ${err.message}`);
+  process.exit(1);
 }
 // The machine room's Components (decision 0038): each staged file as it is, its SHA-256 from its
 // bytes, its interface as `wasm-tools component wit` printed it at stage time, and the

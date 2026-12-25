@@ -218,12 +218,13 @@ fn a_box_joins_by_a_code_and_each_refusal_is_said_in_words() {
     );
     let dir = |n: &str| root.join(n);
 
-    // The keeper, entered by the owner's tool, and three phones with no key.
+    // The keeper, entered by the owner's tool, and four phones with no key.
     let mut k = meeting_box(&dir("k"), &url);
     let mut p = meeting_box(&dir("p"), &url);
     let mut u = meeting_box(&dir("u"), &url);
+    let mut v = meeting_box(&dir("v"), &url);
     let mut n = meeting_box(&dir("n"), &url);
-    for h in [&mut k, &mut p, &mut u, &mut n] {
+    for h in [&mut k, &mut p, &mut u, &mut v, &mut n] {
         h.expect(BOOT, "host ready", |l| l.starts_with("host ready"));
     }
     let id_p = booted_id(&mut p);
@@ -314,9 +315,17 @@ fn a_box_joins_by_a_code_and_each_refusal_is_said_in_words() {
         )
     );
 
-    // 3. The used code (box u) and, meanwhile, a No (box n) at a new room.
+    // 3. The used code (box u) and a room closed before it was called (box v): each phone waits
+    // out its time while the rooms below go on, and says that nobody keeps the room.
     k.ended(STEP);
+    let closed_code = k.keep();
+    codes.push(closed_code.clone());
+    k.put("join", "end\n");
+    assert_eq!(k.ended(STEP), "the room was closed: nothing was sent");
     let mut used = join(&dir("u"), &code, "u");
+    let mut closed = join(&dir("v"), &closed_code, "v");
+
+    // 4. A No (box n) at a new room.
     let code = k.keep();
     codes.push(code.clone());
     let mut no = join(&dir("n"), &code, "n");
@@ -325,17 +334,9 @@ fn a_box_joins_by_a_code_and_each_refusal_is_said_in_words() {
     k.put("join-answer", "no\n");
     assert_eq!(refused(&mut no, MEET), SAID_NO);
     k.wait(STEP, "declined", |l| l == "declined");
-    let words = refused(&mut used, NOBODY);
-    assert!(words.starts_with("nobody keeps this room"), "{words}");
-    k.ended(STEP);
+    k.ended(MEET);
 
-    // 4. A room closed before it was called (box u), and meanwhile an answer of another owner's
-    // key (box n): the tag refuses it, nothing entered, no root.
-    let code = k.keep();
-    codes.push(code.clone());
-    k.put("join", "end\n");
-    assert_eq!(k.ended(STEP), "the room was closed: nothing was sent");
-    let mut closed = join(&dir("u"), &code, "u");
+    // 5. An answer of another owner's key (box n): the tag refuses it, nothing entered, no root.
     let code = k.keep();
     codes.push(code.clone());
     let mut stranger = join(&dir("n"), &code, "n");
@@ -354,11 +355,13 @@ fn a_box_joins_by_a_code_and_each_refusal_is_said_in_words() {
             .iter()
             .any(|l| l.starts_with("reply command=enter"))
     );
-    let words = refused(&mut closed, NOBODY);
-    assert!(words.starts_with("nobody keeps this room"), "{words}");
-    k.ended(STEP);
+    k.ended(MEET);
+    for tool in [&mut used, &mut closed] {
+        let words = refused(tool, NOBODY);
+        assert!(words.starts_with("nobody keeps this room"), "{words}");
+    }
 
-    // 5. Two phones at one code: at most one question, answered No; each phone refused in words.
+    // 6. Two phones at one code: at most one question, answered No; each phone refused in words.
     let code = k.keep();
     codes.push(code.clone());
     let mut one = join(&dir("u"), &code, "u");
@@ -410,10 +413,10 @@ fn a_box_joins_by_a_code_and_each_refusal_is_said_in_words() {
         assert!(!dir(d).join("meeting/signaller-root").exists());
     }
 
-    // 6. Nothing of a code, the root or a secret in a line; no code or secret in a file; the root
+    // 7. Nothing of a code, the root or a secret in a line; no code or secret in a file; the root
     // in the roots alone.
     let tools = [tool, again, used, no, closed, stranger, one, two];
-    let mut hosts = vec![k.host, p, u, n];
+    let mut hosts = vec![k.host, p, u, v, n];
     for h in hosts.iter_mut() {
         h.mark();
     }
@@ -448,17 +451,17 @@ fn a_box_joins_by_a_code_and_each_refusal_is_said_in_words() {
             );
         }
     }
-    for d in ["p", "u", "n"] {
+    for d in ["p", "u", "v", "n"] {
         for needle in &code_needles {
             assert_eq!(files_holding(&dir(d), needle), Vec::<PathBuf>::new());
         }
     }
-    for d in ["k", "p", "u", "n"] {
+    for d in ["k", "p", "u", "v", "n"] {
         for needle in &secret_needles {
             assert_eq!(files_holding(&dir(d), needle), Vec::<PathBuf>::new());
         }
     }
-    let roots: Vec<PathBuf> = ["k", "p", "u", "n"]
+    let roots: Vec<PathBuf> = ["k", "p", "u", "v", "n"]
         .iter()
         .flat_map(|d| files_holding(&dir(d), &root_needle))
         .collect();

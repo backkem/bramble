@@ -203,7 +203,14 @@ h1{font:500 clamp(1.8rem,1.1rem + 2.1vw,2.7rem)/1.1 var(--serif);letter-spacing:
 
 /* the visitor's browser */
 .win{background:var(--card);border:1px solid var(--card-edge);border-radius:12px;box-shadow:0 18px 40px -20px var(--shadow);overflow:hidden;margin-top:10px}
-.winbar{display:flex;align-items:center;gap:10px;padding:8px 12px;background:var(--paper-2)}
+.wintabs{display:flex;align-items:flex-end;gap:12px;padding:8px 12px 0;background:var(--paper-2)}
+.wintabs .dots{padding-bottom:11px}
+.wintabs [role="tablist"]{display:flex;gap:2px;min-width:0}
+.wintabs button{background:none;border:0;border-radius:8px 8px 0 0;padding:7px 12px 8px;color:var(--muted);white-space:nowrap}
+.wintabs button:hover{color:var(--ink)}
+.wintabs button[aria-selected="true"]{background:var(--card);color:var(--ink)}
+.wintabs button:focus-visible{outline-offset:-3px}
+.winbar{display:flex;align-items:center;gap:10px;padding:8px 12px;background:var(--card)}
 .dots{display:flex;gap:5px}
 .dots i{width:9px;height:9px;border-radius:50%;background:var(--case-edge)}
 .addr{flex:1;min-width:0;font:400 12.5px var(--mono);color:var(--label);background:var(--card);border:1px solid var(--card-edge);border-radius:999px;padding:4px 12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
@@ -593,3 +600,25 @@ body.mropen{padding-bottom:44vh}
 .meshdlg .left{font:400 11.5px var(--mono);color:var(--muted);margin:0 0 4px}
 .meshdlg .left:empty{display:none}
 @media (max-width:520px){ .brandrow{flex-wrap:nowrap;gap:10px} .brandrow:has(.expandrow) nav{display:none} .expandrow{gap:6px} .expand{padding:4px 8px} .repl{font-size:0;padding:2px 6px} .repl::after{content:attr(data-short);font-size:10.5px} }
+
+/* The game's tab (src/game.ts). The view takes every touch on its picture; the page scrolls by what is
+   around it. On the whole screen the bar with the way out stays above the picture: it is the page's. */
+.gamebox{display:flex;flex-direction:column;background:var(--card)}
+.gamebox{scroll-margin:12px}
+.gamepic{position:relative;aspect-ratio:6/7}
+.gamepic canvas{position:absolute;inset:0;width:100%;height:100%;display:block;touch-action:none;outline:none;-webkit-user-select:none;user-select:none;-webkit-tap-highlight-color:transparent}
+.gamepic:has(canvas:focus-visible)::after{content:"";position:absolute;inset:2px;border:1.5px solid var(--you);border-radius:7px;opacity:.45;pointer-events:none}
+.gamebar{display:flex;align-items:center;gap:12px;padding:6px 14px 12px}
+.gamebar p{flex:1;margin:0;font:400 12.5px/1.5 var(--mono);color:var(--muted);min-height:3em;overflow-wrap:anywhere}
+.gamebar button{flex:none}
+#gameAgain,#gameLeave,.gamebox[data-state="missing"] #gameWhole,.gamebox[data-state="failed"] #gameWhole{display:none}
+.gamebox[data-state="failed"] #gameAgain{display:block}
+.gamebox[data-state="missing"] .gamepic,.gamebox[data-state="failed"] .gamepic{display:none}
+.gamebox[data-state="missing"] .gamebar,.gamebox[data-state="failed"] .gamebar{padding-top:14px}
+.gamebox.whole{position:fixed;inset:0;z-index:20;padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px)}
+.gamebox.whole .gamepic{flex:1;aspect-ratio:auto;min-height:0}
+.gamebox.whole .gamepic::after{display:none}
+.gamebox.whole .gamebar{order:-1;padding:8px 12px 6px}
+.gamebox.whole .gamebar p{min-height:0}
+.gamebox.whole #gameWhole{display:none}
+.gamebox.whole #gameLeave{display:block}

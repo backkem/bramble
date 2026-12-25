@@ -114,6 +114,17 @@ fn boxes_join_one_is_refused_one_goes_down_and_comes_back_from_its_files() {
     let marks = [boxes[0].mark(), boxes[2].mark()];
     let killed = Instant::now();
     boxes[1].kill();
+    // It closed nothing: each keeps its link until its keepalive gives it up.
+    for (k, from) in [(0, marks[0]), (2, marks[1])] {
+        boxes[k].expect_after(from, DOWN_BOUND, "the link's end", |l| {
+            l.starts_with("link-down ") && field(l, "peer") == Some(ids[1].as_str())
+        });
+        eprintln!(
+            "box {} lost its link to box 2 {} ms after the kill",
+            k + 1,
+            killed.elapsed().as_millis()
+        );
+    }
     for (k, from) in [(0, marks[0]), (2, marks[1])] {
         boxes[k].expect_after(from, DOWN_BOUND, "box 2 down", |l| {
             health(l, &ids[1], "down")

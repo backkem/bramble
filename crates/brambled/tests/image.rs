@@ -415,19 +415,13 @@ fn the_owner_puts_an_image_and_applies_it() {
     for d in &dirs {
         list(d, &mut files);
     }
-    let cache = std::path::PathBuf::from(common::compile_cache());
-    let mut cached = Vec::new();
-    if cache.is_dir() {
-        list(&cache, &mut cached);
-    }
-    files.extend(cached.into_iter().filter(|f| {
-        std::fs::metadata(f)
-            .and_then(|m| m.modified())
-            .is_ok_and(|t| t >= began)
-    }));
+    let cached = common::cache_gained(began);
     for file in &files {
         let held = std::fs::read(file).unwrap();
         assert!(!holds(&held, &needles), "{} holds the key", file.display());
+    }
+    for (file, held) in &cached {
+        assert!(!holds(held, &needles), "{} holds the key", file.display());
     }
     for (file, held) in ctl_files.iter().zip(&ctl_held) {
         assert!(!holds(held, &needles), "{} holds the key", file.display());
@@ -439,7 +433,7 @@ fn the_owner_puts_an_image_and_applies_it() {
         carried.len(),
         relay.connections(),
         typed.len(),
-        files.len(),
+        files.len() + cached.len(),
         ctl_files.len()
     );
 

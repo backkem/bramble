@@ -11,6 +11,9 @@ importers:
       '@siggy/client':
         specifier: file:vendor/siggy-client-0.1.0.tgz
         version: file:vendor/siggy-client-0.1.0.tgz
+      '@wasi-gfx/wasi-gfx-shim':
+        specifier: 0.1.0
+        version: 0.1.0
       codelib-web:
         specifier: file:vendor/codelib-web-0.1.3.tgz
         version: file:vendor/codelib-web-0.1.3.tgz
@@ -798,6 +801,9 @@ packages:
     cpu: [x64]
     os: [win32]
 
+  '@wasi-gfx/wasi-gfx-shim@0.1.0':
+    resolution: {integrity: sha512-Q0gi8lH4c8yBrpy+S7FdNEyV9txD5nO0r7awsyqWu9sXDaBxiYQ5+0K8/bw3Cn3aC17pK/5+gD15fxLpSTZ/kA==}
+
   abort-controller@3.0.0:
     resolution: {integrity: sha512-h8lQ8tacZYnR3vNQTgibj+tODHI5/+l06Au2Pcriv/Gmet0eaj4TwWH41sO9wnHDiQsEj19q0drzdWdeAHtweg==}
     engines: {node: '>=6.5'}
@@ -1544,6 +1550,8 @@ snapshots:
 
   '@typescript/typescript-win32-x64@7.0.2':
     optional: true
+
+  '@wasi-gfx/wasi-gfx-shim@0.1.0': {}
 
   abort-controller@3.0.0:
     dependencies:

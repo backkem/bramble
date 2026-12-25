@@ -463,3 +463,40 @@ seeds 1 and 2, against 0062's section 3 (the same scenario without covering):
   the repair budget counts a box off longer than `down`; generations that leave; the matrix at
   56; three measures (`generations_handover_sweep` both ways, `leaving_through_one_link`,
   `what_an_outage_copies`).
+
+## Addendum (2026-12-23): a box that stops closes its links
+
+**What went wrong.** A stopping box said `leave` and exited 500 ms later without ending its links.
+The other boxes saw it `down` at once, but each kept its karyon session until the keepalive gave it
+up, 4 to 6 s later. Started again within that time, as an owner does who presses Stop and opens the
+app again, the box met its own old session there: karyon settles two sessions of one pair by who
+dialed and by a key, not by which is alive, and when the dead one won, each new dial was closed
+until it ended.
+
+**Now** the host types a second line, `close`, when the time after `leave` is over. The node ends
+every link, dials nobody and takes no link from then on, and the host exits 100 ms later: room for
+one round trip, so that both ends of each connection are taken. A stop takes 0.1 s longer. It is
+karyon's node that is shut down, its listener first, and not each session ended: the others dial
+again within 200 ms of a link's end, and one that got in then would be left behind like the first.
+The loop is the embedder's (`bramble-native-host`), so `brambled` and the Android app stop alike.
+
+**`leave` itself still closes nothing.** After it the box serves the copies the others take, a tab
+may come back from the browser's cache, and an owner may type it on a box that stays. Only the host
+knows that the box really ends.
+
+**Not covered:** a box that loses its power, is killed or is frozen says neither. The others hold its
+session until their keepalive ends, as before.
+
+**Measured**, development machine:
+
+| | before | now |
+|---|---|---|
+| `brambled`, three boxes on loopback, one stopped (four runs): the others without a link to it after | not measured; until the keepalive, as a killed one's | 509 to 525 ms |
+| the same: seen `down`, both copies held, the host gone after | 5 to 8, 11 to 18, 566 to 571 ms | 8, 13 to 14, 660 to 676 ms |
+| one killed instead: link gone, seen `down` after | not measured | 5.6 to 6.0 s, 14.0 to 15.0 s |
+| the Android app's node on a PC, stopped and started 3 s later, relay 15 ms away: the other box up after (twenty starts) | 1.17 to 2.90 s thirteen times, 4.53 to 5.48 s seven times | 1.12 to 1.38 s |
+
+The app's own stop took 0.7 s each time. On a phone it has room for it: *Stop* on the notice keeps the
+service in the foreground until the box has ended, up to 5 s; a box out of sight is stopped after 5 s,
+and Android freezes the app after some ten. With a node that never answers (2 s) the sum is 7.1 s.
+Not run on a phone yet.

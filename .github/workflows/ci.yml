@@ -44,7 +44,8 @@ jobs:
           for p in bramble-node bramble-client bramble-fabric bramble-front bramble-localhost bramble-mdns bramble-disk \
                    bramble-meeting bramble-http-out bramble-http-edge bramble-meeting-probe bramble-meeting-relay \
                    bramble-http-exports bramble-http-client bramble-http-fetch bramble-way-out-probe bramble-peers \
-                   bramble-app-pages bramble-app-noticeboard bramble-terminal karyon-wasi; do
+                   bramble-app-pages bramble-app-noticeboard bramble-app-thicket bramble-screen-probe wgpu-wasi \
+                   bramble-terminal karyon-wasi; do
             cargo clippy --target wasm32-wasip2 -p "$p" --all-targets -- -D warnings
           done
       # The admission component (decision 0081) and the QR component (decision 0090), for
@@ -78,7 +79,7 @@ jobs:
                    bramble-http-wire bramble-out-rules bramble-federation bramble-sign-in-lease bramble-provider-standin \
                    bramble-meeting bramble-http-out bramble-http-edge bramble-http-exports \
                    bramble-meeting-probe bramble-meeting-relay bramble-http-client bramble-way-out-probe \
-                   bramble-peers bramble-webrtc bramble-node bramble-client bramble-app-pages bramble-app-noticeboard \
+                   bramble-peers bramble-webrtc bramble-node bramble-client bramble-app-pages bramble-app-noticeboard bramble-app-thicket \
                    bramble-terminal karyon-wasi; do
             cargo test --target wasm32-wasip2 -p "$p"
           done
@@ -129,3 +130,7 @@ jobs:
       - name: Test the page in headless Chromium
         working-directory: web
         run: pnpm test
+      # The game's tab, on Chromium's WebGPU in software (decision 0098): about a minute.
+      - name: Test the game's tab in headless Chromium
+        working-directory: web
+        run: pnpm run test:game

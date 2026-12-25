@@ -1,7 +1,7 @@
 //! The mesh's apps in a browser of a box's own machine (decision 0092, `--localhost`): two boxes
 //! on this machine, each with a port of the loopback address; the noticeboard as the published
 //! page applies it but for its replicas, one here. It opens by its name at the box that does not
-//! run it, notes go both ways, what is not ours is refused in the router's and the access core's
+//! run it, notes go both ways, another site's page is refused in the access core's
 //! words, and once the box that runs it is killed the other runs it itself, the notes there.
 //! Then a box without the flag opens no port. And a box that left for good and is forgotten
 //! (`bramble_native_host::forget`) joins a mesh again, over the same directory, as a new node.
@@ -161,11 +161,8 @@ fn the_mesh_s_apps_open_in_this_machine_s_browser() {
     board_with(web[runs], &there, &["from here", "from there"], STEP);
     board_with(web[here], &host, &["from here", "from there"], STEP);
 
-    // What is not ours, in the router's words, and another site's page, in the core's.
-    let (status, words) = ask(web[here], "GET", "/", "board.evil.example", "", "");
-    assert_eq!(status, 421, "{words}");
-    let (status, words) = ask(web[here], "GET", "/", "nobody.localhost", "", "");
-    assert_eq!(status, 404, "{words}");
+    // Another site's page, in the core's words. (The hosts that are no name of the mesh are
+    // `bramble-localhost`'s own tests'; one of them is asked for in the check below.)
     let cross = "Content-Type: text/plain\r\nOrigin: https://evil.example\r\n\
                  Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: empty\r\n";
     let (status, words) = ask(web[here], "POST", "/notes", &host, cross, "x");

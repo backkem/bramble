@@ -121,6 +121,8 @@ struct Net {
     supply: Vec<bool>,
     /// The images by reference the fake fabric keeps for each box.
     images: Vec<BTreeSet<String>>,
+    /// The boxes that closed their links: karyon listens there no more.
+    closed: BTreeSet<usize>,
     /// The app grant every box is started with (decision 0077).
     grant: Option<bramble_access::AppGrant>,
     /// Every box started from now on goes out through its router's uplink and meets there
@@ -173,6 +175,7 @@ impl Net {
             busy: BTreeMap::new(),
             lines: vec![Vec::new(); n],
             cut: BTreeSet::new(),
+            closed: BTreeSet::new(),
             low_power,
             sites,
             clients: BTreeMap::new(),
@@ -271,6 +274,7 @@ impl Net {
         if let Some(host) = self.hosts[i].take() {
             self.stores[i] = host.store;
         }
+        self.closed.remove(&i);
         // What its fabric kept is gone with it.
         self.images[i].clear();
         // Its replicas are gone with it.
@@ -321,6 +325,10 @@ impl Net {
             );
             return;
         };
+        if self.closed.contains(&j) {
+            self.at(self.now, Happening::Dialed(i, to, Dialed::Failed));
+            return;
+        }
         if self.cut.contains(&(i.min(j), i.max(j))) {
             self.at(
                 self.now + DIAL_FAILS,
@@ -335,6 +343,17 @@ impl Net {
             self.links.insert((j, i));
             self.at(self.now, Happening::LinkUp(i, j, false));
             self.at(self.now, Happening::LinkUp(j, i, true));
+        }
+    }
+
+    /// Box `i` ends its session with box `j`, if it has one.
+    fn close(&mut self, i: usize, j: usize) {
+        if self.links.remove(&(i, j)) {
+            self.at(self.now, Happening::LinkDown(i, j, "closed"));
+            if self.links.remove(&(j, i)) {
+                self.at(self.now, Happening::LinkDown(j, i, "closed by the peer"));
+            }
+            self.dead.remove(&(i.min(j), i.max(j)));
         }
     }
 
@@ -404,12 +423,12 @@ impl Net {
                 }
                 Effect::Close { peer } => {
                     let Some(j) = self.index(peer) else { continue };
-                    if self.links.remove(&(i, j)) {
-                        self.at(self.now, Happening::LinkDown(i, j, "closed"));
-                        if self.links.remove(&(j, i)) {
-                            self.at(self.now, Happening::LinkDown(j, i, "closed by the peer"));
-                        }
-                        self.dead.remove(&(i.min(j), i.max(j)));
+                    self.close(i, j);
+                }
+                Effect::CloseLinks => {
+                    self.closed.insert(i);
+                    for j in 0..self.hosts.len() {
+                        self.close(i, j);
                     }
                 }
                 Effect::Print(line) => self.lines[i].push((self.now, line)),
@@ -969,6 +988,55 @@ fn three_boxes_link_once_each_and_form_one_mesh() {
         assert_eq!(host.targets.len(), 2, "box {i}");
         assert_eq!(host.links.len(), 2, "box {i}");
     }
+}
+
+#[test]
+fn a_box_that_closes_leaves_no_link_behind_and_takes_none() {
+    let mut net = form(3);
+    net.run_until(6_000);
+    let id2 = net.id(2);
+    // `leave` closes nothing: the box still serves the copies the others take (decision 0063).
+    net.command(2, "leave");
+    net.run_until(6_500);
+    assert_eq!(net.host(2).links.len(), 2);
+    let seen = [0, 1].map(|i| net.all(i, "link-up").len());
+    net.command(2, "close");
+    let said = net.last(2, "reply").unwrap();
+    assert_eq!((&*said["command"], &*said["links"]), ("close", "2"));
+    net.run_until(6_600);
+    for i in [0, 1] {
+        let downs = net.all(i, "link-down");
+        assert_eq!(downs.len(), 1, "box {i}: {downs:?}");
+        assert_eq!(downs[0]["peer"], id2);
+        assert_eq!(downs[0]["reason"], "closed by the peer", "box {i}");
+        assert_eq!(net.host(i).links.len(), 1, "box {i} keeps its other link");
+    }
+    // It goes on for longer than a host lets it, and dials nobody; the others, who dial it, get no
+    // link from it. (karyon takes no connection any more.)
+    let dials = net.all(2, "link-up").len();
+    net.run_until(10_000);
+    assert_eq!(net.host(2).links.len(), 0);
+    assert_eq!(net.all(2, "link-up").len(), dials);
+    for i in [0, 1] {
+        assert_eq!(net.all(i, "link-down").len(), 1, "box {i}");
+    }
+    // One that came up as it closed is ended.
+    let (now, peer) = (net.now(), net.ids[0].unwrap());
+    let info = LinkInfo {
+        inbound: true,
+        remote: Some(addr(0)),
+    };
+    let late = net.host(2).link_up(now, peer, info);
+    assert!(matches!(&late[..], [Effect::Close { peer: p }] if *p == peer));
+    // Started again it is linked at once: nothing of its last run is in the way.
+    net.stop(2);
+    net.start(2);
+    net.run_until(11_000);
+    for i in [0, 1] {
+        assert!(net.all(i, "link-up").len() > seen[i], "box {i}");
+        assert_eq!(net.host(i).links.len(), 2, "box {i}");
+    }
+    assert_eq!(net.host(2).links.len(), 2);
 }
 
 #[test]

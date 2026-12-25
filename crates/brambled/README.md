@@ -65,9 +65,9 @@ id>` (the records that bind a node, and the heads a taking back is signed on), `
 (records the tool made off the box) and `old-members` (what a box of the old release read, for
 `ctl cross`). A stop asked of the host (`host quit`, Ctrl-C, or on Unix SIGINT, SIGTERM or
 SIGHUP; a signal the process was started with ignored stays ignored, as `nohup` does SIGHUP) has
-the node say `leave` first, so the other boxes see it `down` at once (decision 0063). On Windows a
-closed console, a log-off or a shutdown is not held for that: the box vanishes, and the others
-see it `down` 15 s after its last beat.
+the node say `leave` first, so the other boxes see it `down` at once, and `close` its links at the
+end (decision 0063). On Windows a closed console, a log-off or a shutdown is not held for that: the
+box vanishes, and the others see it `down` 15 s after its last beat.
 
 The node's lines come back as they are; `host stats` and `host quit` speak to the host. `host
 stats` also says, for the node and each of the box's own devices, `host cost device=<name>
