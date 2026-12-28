@@ -133,7 +133,6 @@
 4 | crates/bramble-native-host/src/fabric.rs | admission | ImportPolicy | W8 | image and disk
 4 | crates/bramble-native-host/src/fabric.rs | build | set_supply_admission | W8 | image and disk
 4 | crates/brambled/src/grant.rs | check | AppGrant Requester Rule | W4 W7 | app grant, out rules
-4 | crates/brambled/src/grant.rs | line | AppGrant | W4 | app grant
 4 | crates/brambled/src/grant.rs | parse | AppGrant | W4 | app grant
 4 | crates/brambled/src/leases.rs | jwks | LeaseText valid_name | W7 | edge secret and lease
 4 | crates/brambled/src/leases.rs | lease | valid_name | W7 | edge secret and lease

@@ -1,0 +1,39 @@
+/// The microphone for a view (decision 0112), when the person lets it. Which one it is they and the system
+/// say, and a view does not learn it.
+package bramble:microphone@0.1.0;
+
+interface microphone {
+  /// After the W3C's Media Capture and Streams, whose exceptions these are named for.
+  enum trouble {
+    /// The person said no, now or for good, or nobody could be asked.
+    not-allowed,
+    /// There is no microphone.
+    not-found,
+    /// There is one, and it cannot be had: another app has it.
+    not-readable,
+    /// No such rate.
+    not-supported,
+  }
+
+  /// Opens it: `rate` samples a second (8,000 to 96,000), one channel, each from -1 to 1. The person is
+  /// asked by the system's own question if it has no answer yet, so this may take as long as they do;
+  /// called because of something they did, and never at the start; as `play` of the speaker's,
+  /// from a task that `start` left running.
+  ///
+  /// `voice`: somebody speaks, so what the speaker plays, noise and unequal loudness are taken out. Else the
+  /// sound is left as it is.
+  ///
+  /// The host shows that it is open. It holds about a second; from a view that reads later than that the oldest
+  /// is lost. The stream ends when the view is no longer shown, or the microphone is gone or taken back; drop
+  /// it to close the microphone.
+  listen: async func(rate: u32, voice: bool) -> result<stream<f32>, trouble>;
+
+  /// How many samples of the microphone opened last were lost, because the view read too late. What came before
+  /// and after them follow one another in the stream.
+  lost: func() -> u64;
+}
+
+/// What a view that hears adds to `bramble:screen/graphical`.
+world hears {
+  import microphone;
+}

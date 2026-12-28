@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Notes</title>
+<style>
+  :root { color-scheme: light dark; font: 1.1rem system-ui; }
+  body { max-width: 32rem; margin: 2rem auto; padding: 0 1rem; }
+  li button { margin-left: 1rem; }
+</style>
+<h1>Notes</h1>
+<form><input name="text" aria-label="A note" autofocus> <button>Add</button></form>
+<ul></ul>
+<script type="module">
+  const form = document.querySelector("form"), list = document.querySelector("ul");
+  async function show() {
+    const notes = await (await fetch("/api/notes")).json();
+    list.replaceChildren(...notes.map(({ id, text }) => {
+      const item = document.createElement("li"), gone = document.createElement("button");
+      item.textContent = text;
+      gone.textContent = "Remove";
+      gone.onclick = async () => { await fetch(`/api/notes?id=${id}`, { method: "DELETE" }); show(); };
+      item.append(gone);
+      return item;
+    }));
+  }
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    await fetch("/api/notes", { method: "POST", body: form.text.value });
+    form.reset();
+    show();
+  };
+  show();
+</script>
+</html>

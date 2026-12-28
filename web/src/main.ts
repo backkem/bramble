@@ -28,7 +28,9 @@ import { Expand } from './expand.js';
 import { type QrEncode, qrComponent } from './qr.js';
 import { MeetingMark, heldText, replicationWords, starvedWords, type MeetingDoor } from './mark.js';
 import { takeItHome } from './home.js';
+import { Apps } from './apps.js';
 import { gameTab } from './game.js';
+import { WinTabs } from './wintabs.js';
 
 type AssetComponent = { module: string; moduleBytes: number; componentBytes: number; coreModules: { file: string; path: string; bytes: number }[]; imports: string[]; digest: string };
 interface Assets {
@@ -89,6 +91,8 @@ const MEETING = document.querySelector<HTMLMetaElement>('meta[name="bramble-meet
 /** The meeting device's peer connections, while a run that meets is live. */
 let peers: import('./peers.js').Peers | null = null;
 let login: Login | null = null;
+/** The apps somebody added (decision 0108); none before the page's boxes run. */
+let apps: Apps | null = null;
 let expand: Expand | null = null;
 /** The QR encoder, once its component is ready. */
 let qrEncode: QrEncode | null = null;
@@ -408,6 +412,7 @@ class Live implements Source {
       this.step = m.step;
       this.lag = Math.round(performance.timeOrigin + performance.now() - m.sent);
       for (const l of m.lines) this.reader.line(l);
+      apps?.lines(m.lines);
       meetMark?.read(m.lines);
       this.reader.frames(m.frames);
       this.room.lines(m.lines);
@@ -899,8 +904,10 @@ async function main(): Promise<void> {
   drawBranding();
   // Take it home (decision 0066): wired before anything that needs JSPI; it fetches nothing.
   takeItHome(RELAY, () => owner?.mark ?? null);
-  // The visitor's window's two tabs: likewise, so that the game's says for itself what a browser lacks.
-  const game = gameTab();
+  // The visitor's window's tabs: likewise, so that the game's says for itself what a browser lacks.
+  const tabs = new WinTabs($('winTabs'));
+  tabs.has({ button: $('tabBoard'), panel: $('board') });
+  const game = gameTab(tabs);
   if (!hasJspi()) {
     setState('unsupported');
     $('nowh').textContent = 'This browser cannot run the boxes.';
@@ -955,14 +962,17 @@ async function main(): Promise<void> {
     return;
   }
   /** A new run, by the tab's key now; `carry`: the notes it puts again (a tab that shared its key, decision 0064). */
-  const start = (carry: { id: string; text: string }[] = []) => {
+  const start = (carry?: { id: string; text: string }[]) => {
+    const same = carry !== undefined && live?.owner === owner;
     live?.stop();
-    live = new Live(loaded, SEED, draw, owner!, carry);
+    live = new Live(loaded, SEED, draw, owner!, carry ?? []);
+    void apps!.fresh(same);
     live.send({ type: 'tail', want: tailSeen });
     drawer?.attach(live);
     setState('running');
     draw(live);
   };
+  apps = new Apps(tabs, { board: WORLD.app.name, act: (a) => live?.act(a), member: () => !!live?.reader.view.boxes.some((b) => b.member && b.power === 'on') });
   start();
   /** The other tabs' boxes, as the first member of this tab sees them (its `health` lines). */
   const othersSeen = (which: string) => {

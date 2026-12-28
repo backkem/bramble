@@ -21,8 +21,8 @@ package = "bramble:screen-probe"
 view = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-# `bitflags`: the flags of `wasi:webgpu`.
-wit-bindgen = { workspace = true, features = ["macros", "realloc", "async", "async-spawn", "bitflags"] }
+# `bitflags`: the flags of `wasi:webgpu`. `inter-task-wakeup`: a key begins a sound, in a task of `start`'s.
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async", "async-spawn", "inter-task-wakeup", "bitflags"] }
 
 # The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
 # wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module

@@ -4,6 +4,9 @@
 //! size and shape; the last is long.
 //!
 //! `{"seed", "rounds": [{"by", "width", "height", "frames", "words", "acts": [[frame, what, ...]]}]}`
+//!
+//! A finger's `drag` is a stroke of its own: lifted, down again where it was first put, `touch`, and there in one go.
+//! For a finger steers by the way it goes, and what is told is where to.
 
 use super::player;
 use crate::{Canvas, Phase, Play, Point, Pointer, Touch};
@@ -21,12 +24,19 @@ fn canvas(width: f32, height: f32) -> Canvas {
     }
 }
 
-fn finger(touch: Touch, x: f32, y: f32) -> Pointer {
+/// A finger that is down goes from `from` to `to`, and stays there.
+fn stroke(play: &mut Play, from: Point, to: Point) {
+    play.pointer(finger(Touch::Up, from));
+    play.pointer(finger(Touch::Down, from));
+    play.pointer(finger(Touch::Move, to));
+}
+
+fn finger(touch: Touch, at: Point) -> Pointer {
     Pointer {
         id: 1,
         finger: true,
         touch,
-        at: Point::new(x, y),
+        at,
     }
 }
 
@@ -41,6 +51,7 @@ fn the_pages_rounds_end_as_they_say() {
             seed,
         );
         let mut acts = round["acts"].as_array().unwrap().iter().peekable();
+        let mut from = Point::default();
         let frames = round["frames"].as_u64().unwrap();
         for frame in 0..frames {
             assert!(
@@ -53,9 +64,13 @@ fn the_pages_rounds_end_as_they_say() {
                     "down" => assert!(play.key(act[2].as_str().unwrap(), true)),
                     "up" => assert!(play.key(act[2].as_str().unwrap(), false)),
                     "touch" => {
-                        play.pointer(finger(Touch::Down, number(&act[2]), number(&act[3])));
+                        from = Point::new(number(&act[2]), number(&act[3]));
+                        play.pointer(finger(Touch::Down, from));
                     }
-                    _ => play.pointer(finger(Touch::Move, number(&act[2]), number(&act[3]))),
+                    _ => {
+                        let to = Point::new(number(&act[2]), number(&act[3]));
+                        stroke(&mut play, from, to);
+                    }
                 }
             }
             play.advance(frame as f64 / 60.0);
@@ -87,19 +102,20 @@ fn by_finger(play: &mut Play, acts: &mut String, berries: u32) -> u32 {
     let from = Point::new(130.0, 300.0);
     let mut last = None;
     let (frames, _) = player::play_a_round(play, berries, 16, |play, frame, way| {
-        let mut word = |touch, at: Point, what| {
-            play.pointer(finger(touch, at.x, at.y));
+        let mut says = |what, at: Point| {
             let _ = write!(acts, "[{frame},\"{what}\",{},{}],", at.x, at.y);
         };
         if last.is_none() {
-            word(Touch::Down, from, "touch");
+            play.pointer(finger(Touch::Down, from));
+            says("touch", from);
         }
         // Whole pixels: what a page is told.
         let at = from + way * 32.0;
         let at = Point::new(at.x.round(), at.y.round());
         if last != Some(at) {
             last = Some(at);
-            word(Touch::Move, at, "drag");
+            stroke(play, from, at);
+            says("drag", at);
         }
     });
     frames

@@ -57,9 +57,10 @@
 //! without a signature may read from the LAN, and do nothing else.
 //!
 //! **An app grant** ([`AppGrant`], decision 0077, a shortcut): the owner's statement, given to a
-//! box at its start, that one app may apply apps of its own, within bounds. [`allows`] leaves
-//! desired state to the owner all the same: a box that holds a grant asks [`AppGrant::admits`]
-//! of an app's desire, and holds what it asks to the grant's bounds itself.
+//! box at its start, that one app, or a service of the box's own (its workbench, decision 0104), may
+//! apply apps of its own, within bounds. [`allows`] leaves desired state to the owner all the same: a
+//! box that holds a grant asks [`AppGrant::allows`] of the others, and holds what they ask for to the
+//! grant's bounds itself.
 //!
 //! **What it guards.** The store's HTTP interface, and apply over it: nothing else. A member box
 //! writes the shared map and the store directly, a box's console and its `ctl` take any command,
@@ -128,6 +129,7 @@ mod evidence;
 mod grant;
 mod handed;
 mod hpke;
+mod internet;
 mod kept;
 mod local;
 #[cfg_attr(not(test), allow(dead_code))]

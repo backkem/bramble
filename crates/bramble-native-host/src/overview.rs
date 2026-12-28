@@ -516,7 +516,7 @@ fn items<'a>(line: &'a str, key: &str) -> impl Iterator<Item = &'a str> {
 }
 
 /// The value of `key` in a line (`... key=value ...`).
-fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+pub(crate) fn field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
     line.split(' ')
         .find_map(|word| word.trim_end().strip_prefix(key)?.strip_prefix('='))
 }

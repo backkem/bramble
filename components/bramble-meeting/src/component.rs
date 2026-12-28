@@ -16,7 +16,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::future::{Future, poll_fn};
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::rc::Rc;
 use std::task::Poll;
 
@@ -164,8 +164,16 @@ struct Step {
     opened: Option<(u64, Rc<Connection>)>,
     /// What to wait on again: a socket's next message or a peer's next event.
     again: Option<Tag>,
-    /// The `held` text last read from the disk, for the next read to compare with.
-    held: Option<String>,
+    /// What was last read of what the place holds.
+    held: Held,
+}
+
+/// What this place last read of what it holds, for the next read to compare with: the text, and
+/// its tag where the node gave it.
+#[derive(Clone, Default)]
+struct Held {
+    text: Option<String>,
+    tag: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -713,9 +721,13 @@ async fn open(
 }
 
 /// The key of the meeting disk's `held` value, which the page writes (decision 0067, section
-/// 11.11, a stopgap), and how often it is read again.
+/// 11.11, a stopgap), and how often it is read again; a node's answer is asked for no more often.
 const HELD_KEY: &str = "held";
 const HELD_EVERY_MS: u64 = 2_000;
+/// How long the node is asked to wait with an answer the place has already (decision 0110), and
+/// how much longer it is waited for: a node that went away without a word.
+const HELD_WAIT_S: u64 = 60;
+const HELD_LATE_S: u64 = 10;
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -726,18 +738,42 @@ fn hex(bytes: &[u8]) -> String {
 /// page writes for its boxes. Both a stopgap (decision 0067, sections 11.11 and 11.12).
 const HELD_FROM_KEY: &str = "app.bramble-meeting.held";
 
+/// `f`'s output, unless `seconds` pass first.
+async fn within<T>(seconds: u64, f: impl Future<Output = T>) -> Option<T> {
+    let mut f = pin!(f);
+    let mut late = pin!(monotonic_clock::wait_for(seconds * 1_000_000_000));
+    poll_fn(|cx| match f.as_mut().poll(cx) {
+        Poll::Ready(t) => Poll::Ready(Some(t)),
+        Poll::Pending => late.as_mut().poll(cx).map(|()| None),
+    })
+    .await
+}
+
 /// What this place holds, as a text to compare and the hashes it says: the node's answer, or
-/// the disk's `held` value; `None` while there is none to read.
-async fn read_held(node: Option<&str>) -> Option<(String, Result<Vec<[u8; 32]>, String>)> {
+/// the disk's `held` value; `None` while there is none to read. The node is told the tag of its
+/// answer the place has (`tag`), waits until it has another, and gives that one's.
+async fn read_held(
+    node: Option<&str>,
+    tag: &mut Option<String>,
+) -> Option<(String, Result<Vec<[u8; 32]>, String>)> {
     if let Some(node) = node {
+        let mut headers = Vec::new();
+        if let Some(tag) = tag {
+            headers.push(("if-none-match".to_owned(), tag.clone()));
+            headers.push(("prefer".to_owned(), format!("wait={HELD_WAIT_S}")));
+        }
         let r = Request {
             call: 0,
             method: "GET",
             url: format!("{}/held", node.trim_end_matches('/')),
-            headers: Vec::new(),
+            headers,
             body: Vec::new(),
         };
-        let a = exchange(&r).await.ok().filter(|a| a.status == 200)?;
+        let a = within(HELD_WAIT_S + HELD_LATE_S, exchange(&r)).await?;
+        let a = a.ok().filter(|a| a.status == 200)?;
+        *tag = (a.headers.iter())
+            .find(|(name, _)| name.eq_ignore_ascii_case("etag"))
+            .map(|(_, tag)| tag.clone());
         let text = String::from_utf8_lossy(&a.body).into_owned();
         let held = crate::decode_node_held(&text);
         return Some((text, held));
@@ -753,16 +789,17 @@ async fn read_held(node: Option<&str>) -> Option<(String, Result<Vec<[u8; 32]>, 
 /// Waits until what this place holds differs from `last` ([`read_held`], from `node` when the
 /// place's description says so): for the place to tell its links. A text that cannot be read is
 /// said once and not told.
-async fn watch_held(node: Option<String>, last: Option<String>) -> Step {
+async fn watch_held(node: Option<String>, last: Held) -> Step {
+    let mut tag = last.tag;
     loop {
         monotonic_clock::wait_until(
             monotonic_clock::now().saturating_add(HELD_EVERY_MS * 1_000_000),
         )
         .await;
-        let Some((text, held)) = read_held(node.as_deref()).await else {
+        let Some((text, held)) = read_held(node.as_deref(), &mut tag).await else {
             continue;
         };
-        if last.as_ref() == Some(&text) {
+        if last.text.as_ref() == Some(&text) {
             continue;
         }
         let events = match held {
@@ -775,7 +812,10 @@ async fn watch_held(node: Option<String>, last: Option<String>) -> Step {
         return Step {
             events,
             again: Some(Tag::Held),
-            held: Some(text),
+            held: Held {
+                text: Some(text),
+                tag,
+            },
             ..Step::default()
         };
     }
@@ -790,8 +830,9 @@ const JOIN_KEY: &str = "join";
 const JOIN_ANSWER_KEY: &str = "join-answer";
 /// The room's lines (`crate::join`'s table), one per line, the room's own since its asking.
 const JOIN_SAID_KEY: &str = "join-said";
-/// How often the two keys a host writes are read.
+/// How often the two keys a host writes are read, while a room is open and while none is.
 const JOIN_EVERY_MS: u64 = 500;
+const JOIN_ASKED_MS: u64 = 1_000;
 
 /// Removes what a room of an earlier run left: a device that starts keeps no room.
 fn clear_join() {
@@ -903,10 +944,9 @@ fn join_asked(text: &str) -> Result<Event, String> {
 /// Waits until the host asks something of the room or answers its question.
 async fn watch_join() -> Step {
     loop {
-        monotonic_clock::wait_until(
-            monotonic_clock::now().saturating_add(JOIN_EVERY_MS * 1_000_000),
-        )
-        .await;
+        let open = SHARED.with_borrow(|s| s.place.as_ref().is_some_and(Place::has_join_room));
+        let every = if open { JOIN_EVERY_MS } else { JOIN_ASKED_MS };
+        monotonic_clock::wait_for(every * 1_000_000).await;
         let Ok(bucket) = kv::open(DISK) else {
             continue;
         };
@@ -1011,8 +1051,10 @@ async fn run() -> Result<(), String> {
     if let Some(node) = l.node.clone() {
         l.pending.push((Tag::Request, Box::pin(read_contact(node))));
     }
-    l.pending
-        .push((Tag::Held, Box::pin(watch_held(l.held_from.clone(), None))));
+    l.pending.push((
+        Tag::Held,
+        Box::pin(watch_held(l.held_from.clone(), Held::default())),
+    ));
     clear_join();
     l.pending.push((Tag::Join, Box::pin(watch_join())));
     match root()? {

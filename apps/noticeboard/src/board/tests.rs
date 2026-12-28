@@ -32,6 +32,8 @@ struct Fake {
     lost: RefCell<BTreeSet<String>>,
     /// Puts of a note answered `stored` before one is `safe`.
     stored_first: Cell<u32>,
+    /// The store's box is alone until then, by `wall`: a put is answered at once, stored and short.
+    alone_until: Cell<u64>,
     /// The store cannot be reached.
     away: Cell<bool>,
     /// Notes the store has answered `safe` for.
@@ -48,6 +50,7 @@ fn answer(status: u16, body: Vec<u8>) -> Result<StoreAnswer, Failed> {
         status,
         etag: None,
         ack: None,
+        short: false,
         unavailable: false,
         body,
     })
@@ -110,6 +113,10 @@ impl Env for Fake {
                     self.stored_first.set(self.stored_first.get() - 1);
                     a.status = 202;
                     a.ack = Some("stored".to_owned());
+                } else if self.wall.get() < self.alone_until.get() {
+                    a.status = 202;
+                    a.ack = Some("stored".to_owned());
+                    a.short = true;
                 } else {
                     let id = key.strip_prefix("notes/").unwrap_or(key);
                     self.said_safe.borrow_mut().insert(id.to_owned());
@@ -252,6 +259,32 @@ fn a_note_only_stored_is_shown_not_yet_copied_until_the_store_says_safe() {
         .count();
     assert_eq!(puts, 4, "the first write and three of the follow's");
     assert!(view(&board, &env).1.contains("\"copied\":true"));
+    assert!(env.false_marks.borrow().is_empty());
+}
+
+/// On a box alone the store does not wait, so the follow does: as many writes as if it had. When a
+/// second box joins in the middle of a wait, the store gives it the note by itself
+/// (`bramble-node`'s `a_box_alone_answers_a_put_that_waits_at_once`), and the board learns of it
+/// when that wait is over: the note is then shown as copied.
+#[test]
+fn a_note_on_a_box_alone_is_shown_copied_within_one_wait_of_a_second_box_joining() {
+    let (board, env) = (Board::new(settings(None)), Fake::default());
+    let joins = 2 * FOLLOW_WAIT + FOLLOW_WAIT / 3;
+    env.alone_until.set(joins);
+    let a = put(&board, &env, A, "Alone");
+    assert_eq!((a.status, a.field("x-bramble-ack")), (201, Some("stored")));
+    assert_eq!(env.slept.get(), 0, "the visitor is answered at once");
+    assert!(view(&board, &env).1.contains("\"copied\":false"));
+    assert_eq!(follow_all(&board, &env), vec![Followed::Marked]);
+    assert!(view(&board, &env).1.contains("\"copied\":true"));
+    assert_eq!(env.slept.get(), 3 * FOLLOW_WAIT);
+    assert!(
+        env.wall.get() - joins < FOLLOW_WAIT,
+        "learned within a wait"
+    );
+    let writes = env.asks.borrow();
+    let writes = writes.iter().filter(|a| a.starts_with("PUT /board/notes/"));
+    assert_eq!(writes.count(), 1 + 4, "one a wait");
     assert!(env.false_marks.borrow().is_empty());
 }
 

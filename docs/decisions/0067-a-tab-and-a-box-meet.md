@@ -2000,7 +2000,7 @@ of the page built with the switch, one key, no STUN server, no browser flag):
   /held` to its own devices (the system segment only; refused `403` from anywhere else before a
   byte is read), the hashes its store holds on disk, one per line, ascending, at most 1,000, not
   journalled. A meeting device given `app.bramble-meeting.held=node` (`brambled` sets it: a box that
-  meets is a place of one box) reads that every 2 s instead of its disk's `held` key and tells its
+  meets is a place of one box) reads that every 2 s (since 0110, waits there until it changes) instead of its disk's `held` key and tells its
   links as a tab's meeting does. A tab whose only other place is a box then says replicated once the
   box holds a copy of everything it holds. It ends as 11.11 says: when the store's holders confirm
   each other.
@@ -2113,8 +2113,9 @@ minutes behind (the box said so).
 `device-crashed message=wasm trap: cannot block a synchronous task before returning`, and the box
 ran on without it, silent. The meeting, giving up a link, drops its peer; the peer's resource drop
 is a synchronous call, and dropping the socket's receive still in flight there cancels it, which
-waits for the netstack: the component model traps. Now a dropped peer's calls in flight are kept
-and dropped by the next peer's `next`, an asynchronous call (`bramble-peers`' glue). Shown on the
+waits for the netstack: the component model traps. Then a dropped peer's calls in flight were kept
+and dropped by the next peer's `next`, an asynchronous call (`bramble-peers`' glue); since 11.16 the task
+that drives the link drops them. Shown on the
 path that trapped (the door giving calls up, the relay refusing sockets `429`): six peers dropped
 in one trial, three runs, no trap. And `brambled` now treats `device-crashed` of one of its own
 devices as it treats one it cannot make: it says `host failed device=<d> crashed message=...` and
@@ -2122,7 +2123,7 @@ stops.
 
 **A link that never opens says so.** Whether a link ends by itself or its meeting gives it up
 first, it says `peers-unlinked offered=<...> heard=<...>: <why>` once (a dropped link's words are
-said by the next peer's `next`, since writing may wait). With nothing heard, the words say what to
+said by the task that drove it, or by the next peer's `next`, since writing may wait). With nothing heard, the words say what to
 grant: a browser offers only an mDNS name and is learnt from its checks, which reach the box only
 from an address its grant names. `bramble-peers` also gives a link up 30 s after its making
 (`GIVE_UP`): measured, an offering end that hears nothing ends by str0m's DTLS handshake timeout
@@ -2287,3 +2288,57 @@ clippy native and wasm; `cargo test -p bramble-meeting` 16 passed, 1 ignored, na
 `--test meeting` 4 passed; switch build: `test:meeting` 23/0 (`aKeyToDoorMs 5802`, `bKeyToLinkedMs
 1469`, `bKeyToOneMeshMs 2145`), `test:meeting-box` 40/0, `test:passkey` 45/0, `pnpm test` 193/0;
 default build: `pnpm test` 187/0, `test:signaller` 34/0; a plain build last.
+
+### 11.16 One task drives a link (2026-12-28)
+
+A file of 1.7 MB put on one of two native boxes ended the box that took it over their link; with
+that mended, a series of files ended a box all the same. No check had carried anything large over
+such a link. Two faults, both in `bramble-peers`' glue, where each `next` moved the link: it polled
+the receive, the send and the timer that an earlier `next` had begun.
+
+**The link was borrowed across calls that wait.** Dropping a timer in flight cancels it, which may
+wait; the device was given its frames meanwhile, and they asked for the link too: `RefCell already
+borrowed`, the meeting device ended, and the box with it. At the first file, in 3 of 3 runs. With
+`641b2633` alone taken back (since it a link's timer is dropped as its deadline moves), none of 3
+runs met this fault.
+
+**A call in flight changed tasks.** Each `next` is a task of the component model, and one that
+returned stays while calls it began are in flight. The following `next` took them over; if one had
+just been answered, the older task was already woken for an answer that was gone, and wasmtime
+50.0.1 ends the device over that (`BUG: delivering non-present event`). 51.0.2 lets such a task wait
+on; the newest 50, 50.0.5, does not. Seen with a wasmtime that printed who took what, on one machine
+and in no tree: the older `next` woken, its call taken by the new one, the end. Three runs of a
+release build ended after 84, 144 and 156 MB, in files of 6 MiB one after another.
+
+**Now one task drives a link** (`drive`, `bramble-peers`' `drive.rs`). The first `next` begins it,
+it goes on after that `next` returned, and it ends with the link or as the meeting gives the peer
+up. What it has in flight never leaves it, the link is borrowed for one step at a time and never
+across a call, and a `next` waits for an event and nothing else. 11.13's list of what dropped peers
+had in flight is gone: the task drops it, where a cancelling may wait.
+
+**Its tests** play a device natively and as wasm (`drive/tests.rs`: every task polled only once
+woken, every call in flight counted): each call polled by one task alone; what is asked while a
+cancelling waits done, in order; a peer given up with a receive, a send and a timer in flight and a
+`next` waiting, and a link that ends by itself: the task ended, every call and the socket let go,
+the words said once. `brambled`'s `meet` puts a file of 6 MiB on one box, has it safe on both and
+reads it on the other; by hand, `BRAMBLE_MEET_FILES=60` puts as many, one after another: 360 MB in
+61 s, both boxes up (release build; one run, and two of a first form of the same). On the engine
+itself: `brambled`'s `join`, whose keeper gives up open links one after another (none ended by
+itself, the device ran on and opened the next), and a scenario cut off just before its link opens
+(`meeting-cut-early`): each end says why once, and another link opens after the return.
+
+**At rest** (0110's measure, a minute of a box that met another, on one machine one after the
+other):
+
+| | Before | One task |
+|---|---|---|
+| steps of the host's loop, the keeper and the other | 1,135 and 994 | 1,155 and 1,020 |
+| fuel, millions | 567 and 470 | 584 and 483 |
+| ... of the meeting device alone | 233 and 210 | 242 and 216 |
+
+About 3 % more, one run of each; probably the task that is woken beside a `next`. 0110's gain stands
+(3,300 steps, 790 and 670 before it).
+
+**Not chosen**: wasmtime 51, or its change taken into a copy of 50. A component that hands a call in
+flight from one of its export's calls to the next can still meet this; by reading, `bramble-peers`
+was the only one of ours that did. The others keep theirs in the one task of their `run`.

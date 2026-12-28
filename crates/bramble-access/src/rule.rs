@@ -11,6 +11,12 @@ pub enum Who<'a> {
         /// The one bucket the key is for, the bucket named as the app.
         bucket: &'a str,
     },
+    /// One of the box's own services, known by the port it is plugged in at, which the core said it
+    /// stands for (the workbench, decision 0104). It signs nothing.
+    Service {
+        /// Its name in scope `system`.
+        name: &'a str,
+    },
     /// Nobody known: no signature.
     Anyone,
 }
@@ -43,6 +49,8 @@ pub enum Act<'a> {
         /// The object's key within the bucket.
         key: &'a str,
     },
+    /// `PUT` of an image under its own hash (decision 0070): it takes the place of nothing.
+    Bring,
     /// Read or change desired state: apply, delete or ask the status of an app.
     Desire,
 }
@@ -60,13 +68,15 @@ pub const PLACES: &str = "apps";
 ///   and records (decision 0052, its addendum). Nothing else.
 /// - Anyone may read from the LAN; nobody unsigned may write, or change desired state, and
 ///   nothing unsigned is served to the app network.
+/// - One of the box's own services may do nothing by this rule: what it may, an
+///   [`AppGrant`](crate::AppGrant) says.
 pub fn allows(who: Who<'_>, reach: Reach, act: Act<'_>) -> bool {
     match (who, act) {
         (Who::Owner, _) => true,
         (Who::App { bucket: app }, Act::Read { bucket, key } | Act::Write { bucket, key }) => {
             bucket == app || (bucket == PLACES && is_place_of(app, key))
         }
-        (Who::App { .. }, Act::Desire) => false,
+        (Who::App { .. }, Act::Desire | Act::Bring) | (Who::Service { .. }, _) => false,
         (Who::Anyone, Act::Read { .. }) => reach == Reach::Lan,
         (Who::Anyone, _) => false,
     }

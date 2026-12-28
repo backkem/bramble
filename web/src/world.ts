@@ -375,22 +375,23 @@ export const GUARD_BYTES = 1 << 20;
 /** The guard, in words, for the tab. */
 export const GUARD_TEXT = `a program busy ${GUARD_MS / 1000} s of the boxes’ clock, or that prints ${GUARD_BYTES >> 20} MiB, is interrupted (Ctrl-C); if that does not end it, the laptop is started again, as it is if it crashes; it has ${LAPTOP_MEMORY >> 20} MiB`;
 
-/** The Deployment: `replicas` of the app's image, keeping the board in the bucket of the app's name, known on the LAN by its LAN name. */
-export function deployment(app: App): string {
-  return JSON.stringify({
+/** A Deployment of `replicas` of one container that serves HTTP at 8080. */
+const deploymentOf = (name: string, replicas: number, container: Record<string, unknown>, metadata: Record<string, unknown> = {}): string =>
+  JSON.stringify({
     apiVersion: 'apps/v1',
     kind: 'Deployment',
-    metadata: { name: app.name, labels: { app: app.name }, annotations: { 'bramble/lan-name': app.lanName } },
+    metadata: { name, labels: { app: name }, ...metadata },
     spec: {
-      replicas: app.replicas,
-      selector: { matchLabels: { app: app.name } },
-      template: {
-        metadata: { labels: { app: app.name } },
-        spec: { containers: [{ name: 'board', image: app.image, env: [{ name: 'app.bramble-app-noticeboard.bucket', value: app.name }], ports: [{ containerPort: 8080 }] }] },
-      },
+      replicas,
+      selector: { matchLabels: { app: name } },
+      template: { metadata: { labels: { app: name } }, spec: { containers: [{ ...container, ports: [{ containerPort: 8080 }] }] } },
     },
   });
-}
+/** The noticeboard's Deployment, keeping the board in the bucket of the app's name, known on the LAN by its LAN name. */
+export const deployment = (app: App): string =>
+  deploymentOf(app.name, app.replicas, { name: 'board', image: app.image, env: [{ name: 'app.bramble-app-noticeboard.bucket', value: app.name }] }, { annotations: { 'bramble/lan-name': app.lanName } });
+/** An app somebody added (decision 0108): two replicas of the image, told nothing: a box gives each app its bucket, by its name. */
+export const addedDeployment = (name: string, image: string): string => deploymentOf(name, 2, { name: 'app', image });
 
 /** Bytes in the node's text form: printable ASCII but `%`, `"`, `\` and `@` as they are, every other byte `%XX`. */
 export function valueText(bytes: Uint8Array): string {

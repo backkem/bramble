@@ -1,0 +1,110 @@
+/// A program at a terminal: what it writes, and what is typed to it, as bytes.
+///
+/// Who draws a terminal imports `program`; who has one, on the same machine or at the other end of a
+/// network, exports it, and the two are composed. What the bytes mean is as with any terminal: UTF-8 and
+/// the escape sequences of xterm. Neither side knows anything else of the other.
+package bramble:tty@0.1.0;
+
+interface program {
+  /// How many characters fit beside and above each other. Never nought.
+  record size {
+    columns: u16,
+    rows: u16,
+  }
+
+  /// Joins the program, begun by now if it was not running, however long that takes.
+  ///
+  /// It reads `typed`: keys as a terminal says them, answers to what it asked the terminal. The stream that comes back is
+  /// what it writes, from its present screen on; it waits when nobody reads. When that ends, the program has
+  /// ended or was lost, and is joined again with an empty screen. The error is a sentence for the person: there is nothing to
+  /// join, now or later.
+  join: async func(size: size, typed: stream<u8>) -> result<stream<u8>, string>;
+
+  /// Its terminal has this size now.
+  resize: func(size: size);
+
+  /// The program told the system around its terminal something that is not the terminal's to do: an operating system
+  /// command by its number (0 and 2 are a title), and what follows it. The text that 52 puts on the clipboard is given to the
+  /// host of the view as well, which may not copy it: a browser does so only soon after a key.
+  told: func(number: u16, text: string);
+
+  /// The person follows a link that the program printed. The program chose the address: whether it is opened, and with what,
+  /// is for whoever knows the program and the person's machine.
+  follow: func(address: string);
+}
+
+/// The terminal's screen for who does not see the picture: a screen reader, a check.
+interface seen {
+  /// The rows in sight, a line for each.
+  text: func() -> string;
+  /// The addresses that are linked to there.
+  links: func() -> list<string>;
+}
+
+/// What the program hears of the person, beside what is typed. Who exports `program` exports this too, if only to say that it
+/// hears nothing.
+interface hearing {
+  /// Whether the program can hear at all: a terminal offers something for it only then. Answered once the program is there to be
+  /// asked.
+  offered: async func() -> bool;
+
+  /// Waits until the program wants to hear: something of it opened what it takes for a microphone. A terminal that opens one
+  /// for it says so by `hear`. One whose person did nothing just now does not: no program opens a microphone by itself.
+  wanted: async func();
+
+  /// What the person says from here on, 16,000 samples a second of one channel, begun at once though the first may take as long
+  /// as it takes to be let use the microphone. The program drops the stream when it wants no more; the terminal ends it when the
+  /// microphone is closed.
+  hear: func(sound: stream<s16>);
+}
+
+/// Who draws a terminal, beside being a view.
+world draws {
+  import program;
+  import hearing;
+  export seen;
+}
+
+/// Who has a program at a terminal.
+world runs {
+  export program;
+  export hearing;
+}
+
+/// For a program that is at the other end of a connection: where, and what there is to say of it to the person. Given by whoever has the window that the
+/// terminal is in.
+interface around {
+  /// A program behind HTTP requests, on this machine.
+  record place {
+    /// The port, on the loopback address.
+    port: u16,
+    /// The host those requests are for.
+    host: string,
+  }
+
+  /// What there is to say.
+  variant word {
+    /// It is not joined, and is asked again until it is: why, in a few words.
+    joins(string),
+    /// It is joined.
+    joined,
+    /// It told the system around its terminal something (`program.told`).
+    told(tuple<u16, string>),
+    /// The person follows a link (`program.follow`).
+    follow(string),
+    /// It can hear: what its host has to say of where speech goes, for who is about to speak.
+    hears(string),
+  }
+
+  /// Where the program is now. It may be elsewhere the next time; with none it is waited for.
+  at: func() -> option<place>;
+
+  say: func(word: word);
+}
+
+/// Who reaches a program at the other end of a connection.
+world reaches {
+  import around;
+  export program;
+  export hearing;
+}

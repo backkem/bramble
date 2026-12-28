@@ -117,6 +117,8 @@ struct Client {
     eof: bool,
     /// The request line, for the `http` line.
     asked: (String, String),
+    /// The service of the box's own it stands for, if it is one of its devices (decision 0104).
+    service: Option<String>,
     /// The app whose key asked for desired state under the box's app grant (decision 0077).
     by: Option<String>,
 }
@@ -131,6 +133,10 @@ pub(crate) enum Desire {
     Delete(String),
     /// `GET /_apps/<name>`.
     Status(String),
+    /// `GET /_apps`.
+    List,
+    /// `GET /_apps/<name>/image`: which bytes of the store's are the app's file.
+    Image(String),
 }
 
 /// What one call of [`Clients`] asks of the host: effects for the glue, and requests for the
@@ -167,6 +173,8 @@ pub(crate) struct Clients {
     addressed: BTreeSet<IpAddr>,
     /// The box's app grant, if it was given one (decision 0077, a shortcut).
     grant: Option<access::AppGrant>,
+    /// The made apps of desired state, each with its maker, as the host last told them.
+    made: BTreeMap<String, String>,
 }
 
 /// The most signatures of writes the interface remembers at once ([`Seen`]): 4,096 of about
@@ -188,6 +196,7 @@ impl Clients {
             seen: Seen::new(wall(), MAX_SEEN),
             addressed: BTreeSet::new(),
             grant: None,
+            made: BTreeMap::new(),
         }
     }
 
@@ -204,25 +213,30 @@ impl Clients {
         self
     }
 
-    /// The owner key the mesh's seed names now (none while the box is in no mesh), and the
+    /// The owner key the mesh's seed names now (none while the box is in no mesh), the made apps, and the
     /// keys of the replicas the box runs now.
     pub(crate) fn set_keys(
         &mut self,
         owner: Option<OwnerKey>,
         keys: BTreeMap<String, (String, String)>,
+        made: &BTreeMap<String, String>,
     ) {
         self.owner = owner;
         self.keys = keys;
+        if self.made != *made {
+            self.made.clone_from(made);
+        }
     }
 
     /// Who signed `head`, and whether they may do what `request` asks from `reach`
     /// (decision 0052): the answer that refuses it, if not. A write's signature, or one that
-    /// changes desired state, is taken once.
+    /// changes desired state, is taken once. A device of the box's own is its `service`, whatever it
+    /// signs with.
     fn authorize(
         &mut self,
         head: &Head,
         request: &Request,
-        reach: Reach,
+        (reach, service): (Reach, Option<&str>),
     ) -> Result<Option<String>, Response> {
         let fields: Vec<(&str, &[u8])> = head
             .fields
@@ -245,19 +259,23 @@ impl Clients {
         let now = (self.wall)();
         let keys = &self.keys;
         let secret = |id: &str| keys.get(id).map(|(secret, _)| secret.as_str());
-        let who = match access::signer(&signed, now, self.owner.as_ref(), secret) {
-            Err(refusal) => return Err(refused(refusal)),
-            Ok(Some(Signer::Owner)) => Who::Owner,
-            Ok(Some(Signer::Key(id))) => match keys.get(&id) {
-                Some((_, bucket)) => Who::App { bucket },
-                None => return Err(refused(access::Refusal::UnknownKey)),
-            },
-            Ok(Some(_)) => return Err(refused(access::Refusal::UnknownKey)),
-            Ok(None) => Who::Anyone,
+        let who = if let Some(name) = service {
+            Who::Service { name }
+        } else {
+            match access::signer(&signed, now, self.owner.as_ref(), secret) {
+                Err(refusal) => return Err(refused(refusal)),
+                Ok(Some(Signer::Owner)) => Who::Owner,
+                Ok(Some(Signer::Key(id))) => match keys.get(&id) {
+                    Some((_, bucket)) => Who::App { bucket },
+                    None => return Err(refused(access::Refusal::UnknownKey)),
+                },
+                Ok(Some(_)) => return Err(refused(access::Refusal::UnknownKey)),
+                Ok(None) => Who::Anyone,
+            }
         };
         // A signature holds for the address it names (`Host`, signed): it must be this box's,
         // or a request signed for one box could be sent to another. A name is taken as it is.
-        if who != Who::Anyone
+        if !matches!(who, Who::Anyone | Who::Service { .. })
             && let Some(ip) = host_ip(head)
             && !self.addressed.contains(&ip)
         {
@@ -269,45 +287,52 @@ impl Clients {
         let (bucket, key) = whole.split_once('/').unwrap_or((whole, ""));
         let act = match request.method {
             Method::Get | Method::Head | Method::List => Act::Read { bucket, key },
+            Method::Put if bucket == bramble_apps::IMAGES_SEGMENT => Act::Bring,
             Method::Put | Method::Delete => Act::Write { bucket, key },
-            Method::Apply | Method::AppDelete | Method::AppStatus => Act::Desire,
+            Method::Apply
+            | Method::AppDelete
+            | Method::AppStatus
+            | Method::Apps
+            | Method::AppImage => Act::Desire,
         };
-        // Desired state from the key of the app the box's grant names: on to the grant's
-        // bounds, which the apps consumer holds it to (decision 0077, a shortcut).
-        let by = match (who, act) {
-            (Who::App { bucket }, Act::Desire)
-                if self.grant.as_ref().is_some_and(|g| g.admits(who)) =>
-            {
-                Some(bucket.to_owned())
-            }
-            _ => None,
-        };
-        if by.is_none() && !access::allows(who, reach, act) {
+        // Whom the box's grant names: what it asks of desired state goes on to the grant's bounds, which
+        // the apps consumer holds it to (decision 0077, a shortcut).
+        let by = (self.grant.as_ref())
+            .filter(|g| g.allows(who, act))
+            .map(|g| g.app().to_owned());
+        // Who made an app may read what it keeps.
+        let made_by = self.made.get(bucket).map(String::as_str);
+        let own = (self.grant.as_ref()).is_some_and(|g| g.reads(who, act, made_by));
+        if by.is_none() && !own && !access::allows(who, reach, act) {
             let why = match (who, act) {
                 (Who::Anyone, Act::Desire) => "desired state is the owner's: sign as the owner",
-                (Who::Anyone, Act::Write { .. }) => {
+                (Who::Anyone, Act::Write { .. } | Act::Bring) => {
                     "a write needs the owner's signature or an app's"
                 }
                 (Who::Anyone, _) => "a request from the app network needs its app's signature",
                 (Who::App { .. }, Act::Desire) => "desired state is the owner's",
+                (Who::Service { .. }, _) => {
+                    "a device of this box's brings images, asks for apps of its own and reads what they keep, by its grant alone"
+                }
                 _ => "this app's key is for its own bucket only",
             };
             return Err(refuse(403, "AccessDenied", why));
         }
-        if !matches!(act, Act::Read { .. }) {
+        if service.is_none() && !matches!(act, Act::Read { .. }) {
             self.seen.take(&signed, now).map_err(refused)?;
         }
         Ok(by)
     }
 
     /// A connection from `remote`, on the LAN or this box's app network (`reach`), was
-    /// accepted; `refused` says why it may not be served, if it may not (a device on the app
-    /// network outside this box's subnet): it is answered `403 AccessDenied` and closed.
+    /// accepted. `service` names the service of the box's own it is, if it is one. `refused` says why it may
+    /// not be served, if it may not (a device on the app network outside this box's subnet, a device the
+    /// core refuses): it is answered `403 AccessDenied` and closed.
     pub(crate) fn accepted(
         &mut self,
         now: Time,
         remote: SocketAddr,
-        (reach, refused): (Reach, Option<String>),
+        (reach, service, refused): (Reach, Option<String>, Option<String>),
         out: &mut Out,
     ) -> ClientId {
         let id = self.next;
@@ -341,6 +366,7 @@ impl Clients {
                 room: false,
                 eof: false,
                 asked: (String::new(), String::new()),
+                service,
                 by: None,
             },
         );
@@ -479,9 +505,14 @@ impl Clients {
                 return;
             }
         };
+        if let Answer::Image(key) = answer {
+            // Whoever may read the app may have its file: the store is asked for it now.
+            return self.ask(id, request, ClientOp::Stream(key), out);
+        }
         let head = matches!(answer, Answer::Head { .. });
         let response = s3::respond(&request, answer);
-        let stream = head && request.method == Method::Get && response.status == 200;
+        let gets = matches!(request.method, Method::Get | Method::AppImage);
+        let stream = head && gets && response.status == 200;
         if head && !stream {
             // Not to be streamed (a condition did not hold): the store lets the get go.
             out.asks.push((token, ClientOp::GetAbort));
@@ -633,10 +664,10 @@ impl Clients {
             Parsed::Invalid(why) => return self.fail(now, id, 400, "InvalidRequest", why, out),
         };
         c.asked = (head.method.clone(), head.target.clone());
-        let reach = c.reach;
+        let (reach, service) = (c.reach, c.service.clone());
         match s3::request(&head) {
             Err(response) => self.respond(now, id, response, out),
-            Ok(request) => match self.authorize(&head, &request, reach) {
+            Ok(request) => match self.authorize(&head, &request, (reach, service.as_deref())) {
                 Err(response) => self.respond(now, id, response, out),
                 Ok(by) => {
                     if let Some(c) = self.clients.get_mut(&id) {
@@ -655,8 +686,12 @@ impl Clients {
         };
         let holds = match request.method {
             Method::Put | Method::Apply => request.length > 0,
-            Method::Get | Method::List => true,
-            Method::Head | Method::Delete | Method::AppDelete | Method::AppStatus => false,
+            Method::Get | Method::List | Method::AppImage => true,
+            Method::Head
+            | Method::Delete
+            | Method::AppDelete
+            | Method::AppStatus
+            | Method::Apps => false,
         };
         if holds {
             if self.rooms >= MAX_BODIES {
@@ -741,6 +776,11 @@ impl Clients {
             }
             Method::AppStatus => {
                 let op = Desire::Status(String::from_utf8_lossy(&key).into_owned());
+                self.ask_desire(id, request, op, out);
+            }
+            Method::Apps => self.ask_desire(id, request, Desire::List, out),
+            Method::AppImage => {
+                let op = Desire::Image(String::from_utf8_lossy(&key).into_owned());
                 self.ask_desire(id, request, op, out);
             }
         }

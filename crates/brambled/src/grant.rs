@@ -40,22 +40,6 @@ pub(crate) fn check(grant: &str, rules: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// The line a box prints at its start, the word shortcut in it.
-pub(crate) fn line(grant: &str) -> String {
-    match AppGrant::decode(grant) {
-        Ok(g) => format!(
-            "host app-grant app={} prefix={} count={} replicas={} image={} (a shortcut: decision \
-             0077)",
-            g.app(),
-            g.prefix(),
-            g.count(),
-            g.replicas(),
-            g.image()
-        ),
-        Err(e) => format!("host app-grant refused {e}"),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -63,13 +47,9 @@ mod tests {
     const FIELDS: &str = "app=agent prefix=agent-made- count=3 replicas=2 image=script:1";
 
     #[test]
-    fn a_grant_its_line_and_its_refusals() {
+    fn a_grant_and_its_refusals() {
         let text = parse(FIELDS, None).unwrap();
         assert_eq!(text, format!("app-grant 1 {FIELDS}"));
-        assert_eq!(
-            line(&text),
-            format!("host app-grant {FIELDS} (a shortcut: decision 0077)")
-        );
         assert!(
             parse(FIELDS, Some(&text))
                 .unwrap_err()

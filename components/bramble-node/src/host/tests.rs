@@ -125,6 +125,8 @@ struct Net {
     closed: BTreeSet<usize>,
     /// The app grant every box is started with (decision 0077).
     grant: Option<bramble_access::AppGrant>,
+    /// Every box started from now on has a workbench (decision 0096).
+    bench: bool,
     /// Every box started from now on goes out through its router's uplink and meets there
     /// (`meet`, decision 0067).
     meet: bool,
@@ -187,6 +189,7 @@ impl Net {
             keys: BTreeMap::new(),
             supply: vec![true; n],
             images: vec![BTreeSet::new(); n],
+            bench: false,
             grant: None,
             meet: false,
         };
@@ -219,10 +222,12 @@ impl Net {
             discovery: false,
             memory: None,
             ingress_loopback: None,
+            page_port: Some(8023),
             http_out: None,
             http_edge: None,
             meeting: None,
             sign_in: None,
+            workbench: (self.bench).then(|| crate::workbench::Workbench::new(None, None).unwrap()),
             out_rules: vec![],
             app_grant: self.grant.clone(),
             meet: self.meet,
@@ -1845,12 +1850,14 @@ fn a_client_puts_through_one_box_and_reads_through_every_box() {
     );
 }
 
-/// A put answers `stored` at once unless it asks to wait; one that waits on a box with no
-/// second box to copy to is told, when its wait is over, that the object is stored and not
-/// yet safe. With a second box, the wait ends in `safe`.
+/// A put answers `stored` at once unless it asks to wait; one that waits on a box whose second
+/// box is off is told, when its wait is over, that the object is stored and not yet safe. With
+/// a second box, the wait ends in `safe`.
 #[test]
 fn the_two_acknowledgements() {
-    let mut net = form(1);
+    let mut net = form(2);
+    net.run_until(8_000);
+    net.stop(1);
     let (_, reply) = net.request(0, &put_request("/notes/a", b"one", ""), 10);
     assert_eq!(
         (reply.status, reply.field("x-bramble-ack")),
@@ -1875,10 +1882,69 @@ fn the_two_acknowledgements() {
         (reply.status, reply.field("x-bramble-ack")),
         (202, Some("stored"))
     );
+    assert_eq!(reply.field("x-bramble-short"), None);
     let mut net = form(2);
     net.run_until(8_000);
     let request = put_request("/notes/c", b"three", "x-bramble-wait: safe\r\n");
     let (_, reply) = net.request(1, &request, 1_000);
+    assert_eq!(
+        (reply.status, reply.field("x-bramble-ack")),
+        (200, Some("safe"))
+    );
+}
+
+/// A put that waits for `safe` on a mesh of one box is answered at once, stored and short of
+/// members, never safe; the same bytes put again too. A box that joins later takes its copy.
+#[test]
+fn a_box_alone_answers_a_put_that_waits_at_once() {
+    let mut net = Net::new(2);
+    net.run_until(500);
+    let enter = enter_owned(&net.id(0));
+    net.command(0, &enter);
+    net.run_until(1_000);
+    for key in ["/tally/a", "/tally/b"] {
+        let request = put_request(key, b"press", "x-bramble-wait: safe\r\n");
+        let (_, reply) = net.request(0, &request, 10);
+        assert_eq!(
+            (reply.status, reply.field("x-bramble-ack")),
+            (202, Some("stored")),
+            "{key}"
+        );
+        assert_eq!(reply.field("x-bramble-short"), Some("members"), "{key}");
+    }
+    assert_eq!(net.last(0, "short").unwrap()["why"], "members");
+    assert!(net.all(0, "safe").is_empty());
+    let invite = net.invite(0);
+    net.command(1, &format!("join {invite}"));
+    net.run_until(8_000);
+    assert_eq!(net.all(0, "safe").len(), 1, "one line for the object");
+    net.stop(0);
+    let (_, reply) = net.request(1, &bare("GET", "/tally/a"), 1_000);
+    assert_eq!((reply.status, reply.body.as_slice()), (200, &b"press"[..]));
+}
+
+/// A put waits for a member that is off; a box that joins meanwhile takes the copy, and the
+/// wait ends in `safe`.
+#[test]
+fn a_box_that_joins_during_a_wait_makes_the_put_safe() {
+    let mut net = Net::new(3);
+    net.run_until(500);
+    let enter = enter_owned(&net.id(0));
+    net.command(0, &enter);
+    let invite = net.invite(0);
+    net.command(1, &format!("join {invite}"));
+    net.run_until(8_000);
+    net.stop(1);
+    net.run_until(9_000);
+    let client = net.connect(0);
+    let request = put_request("/notes/d", b"four", "x-bramble-wait: safe\r\n");
+    net.send(0, client, &request);
+    net.run_until(10_000);
+    assert!(net.clients[&(0, client)].written.is_empty(), "it waits");
+    let invite = net.invite(0);
+    net.command(2, &format!("join {invite}"));
+    net.run_until(18_000);
+    let reply = net.answer(0, client);
     assert_eq!(
         (reply.status, reply.field("x-bramble-ack")),
         (200, Some("safe"))
@@ -2068,7 +2134,9 @@ fn one_connection_carries_many_requests() {
 /// A node that stops answers every open request `503` before it stops.
 #[test]
 fn a_stopping_node_answers_open_requests() {
-    let mut net = form(1);
+    let mut net = form(2);
+    net.run_until(8_000);
+    net.stop(1);
     let waiting = net.connect(0);
     let request = put_request("/wait/a", b"bytes", "x-bramble-wait: safe\r\n");
     net.send(0, waiting, &request);
@@ -2639,6 +2707,183 @@ fn an_app_applies_an_app_of_its_own_within_its_grant() {
     );
     net.run_until(net.now + 3_000);
     assert!(running(&net, "web-made-a").is_empty());
+}
+
+/// The workbench deploys (decision 0104): from its port, with no key, it brings an image and applies
+/// an app of its own, lists its apps and is told why one does not run. The owner's app under the same
+/// prefix, every bucket and an image that is not named by its hash are refused.
+#[test]
+fn the_workbench_deploys_apps_of_its_own() {
+    let mut net = Net::build(1, None, vec![false], true);
+    net.bench = true;
+    let grant = "app-grant 1 service=workbench prefix=lab- count=20 replicas=16 image=any";
+    let mut net = form_on(net.granted(grant), 1);
+    net.run_until(8_000);
+    let reply = net.ask(
+        0,
+        &format!("app-apply {}", deployment("lab-mine", 1, "pages:1")),
+    );
+    assert_eq!(reply.get("applied").map(String::as_str), Some("yes"));
+    let ask = |net: &mut Net, method: &str, path: &str, body: &[u8]| {
+        let length = body.len();
+        let head = format!(
+            "{method} {path} HTTP/1.1\r\nHost: box:8080\r\nContent-Length: {length}\r\n\r\n"
+        );
+        let now = net.now();
+        let from = SocketAddr::from(([169, 254, 1, 6], 41_000));
+        let (c, fx) = net.host(0).client_accepted(now, from);
+        net.clients.entry((0, c)).or_default();
+        net.apply(0, fx);
+        net.send(0, c, &[head.as_bytes(), body].concat());
+        net.run_until(net.now + 1_000);
+        let got = net.answer(0, c);
+        let said = String::from_utf8_lossy(&got.body).replace("\\x20", " ");
+        (got.status, said)
+    };
+    let text = |name: &str, image: &str| {
+        let d = String::from_utf8(made_deployment(name, 1)).unwrap();
+        let env = r#""env": [{"name": "app.bramble-app-script.listen", "value": "[::]:8080"}],"#;
+        assert!(d.contains(env));
+        d.replace(env, "").replace("granted", image).into_bytes()
+    };
+
+    let image = b"a component";
+    let hash = bramble_store::ObjectHash::of(image).to_string();
+    let reference = format!("sha256:{hash}");
+    let (status, said) = ask(&mut net, "PUT", &format!("/_images/{hash}"), image);
+    assert_eq!(status, 200, "{said}");
+    let (status, said) = ask(&mut net, "PUT", "/_apps/lab-a", &text("lab-a", &reference));
+    assert!(status == 200 && said.contains("applied=yes"), "{said}");
+    net.run_until(net.now + 3_000);
+    assert_eq!(running(&net, "lab-a").len(), 1);
+    let (_, said) = ask(&mut net, "GET", "/_apps/lab-a", b"");
+    assert!(said.contains("made-by=workbench"), "{said}");
+    assert!(said.contains(&format!("image={reference}")), "{said}");
+    let (status, said) = ask(&mut net, "GET", "/_apps", b"");
+    let list: Vec<&str> = said.lines().collect();
+    assert_eq!(status, 200, "{said}");
+    assert_eq!(
+        list,
+        [
+            "apps boxes=1 prefix=lab- made=1/20 page-port=8023",
+            &format!("app name=lab-a ready=1 image={reference}"),
+        ]
+    );
+
+    // Its file (decision 0109), the bytes that were brought.
+    let (status, said) = ask(&mut net, "GET", "/_apps/lab-a/image", b"");
+    assert_eq!((status, said.as_str()), (200, "a component"));
+    let (status, said) = ask(&mut net, "GET", "/_apps/lab-none/image", b"");
+    assert!(status == 404 && said.contains("no such app"), "{said}");
+
+    // What its own app keeps it may read, one object and the list, and nothing else of it (decision 0104's
+    // addendum). The owner's app under the prefix keeps its own to itself.
+    for (path, bytes) in [
+        ("/lab-a/said/1", &b"all well"[..]),
+        ("/lab-mine/x", b"mine"),
+    ] {
+        let (_, reply) = net.request(0, &put_request(path, bytes, ""), 1_000);
+        assert_eq!(reply.status, 200, "{path}: {reply:?}");
+    }
+    let (status, said) = ask(&mut net, "GET", "/lab-a/said/1", b"");
+    assert_eq!((status, said.as_str()), (200, "all well"));
+    let list = "/lab-a?list-type=2&prefix=said/";
+    let (status, said) = ask(&mut net, "GET", list, b"");
+    assert!(
+        status == 200 && said.contains("<Key>said/1</Key>"),
+        "{said}"
+    );
+
+    // One whose image nobody brought: it does not run, and why is said.
+    let absent = format!("sha256:{}", "ab".repeat(32));
+    let (status, said) = ask(&mut net, "PUT", "/_apps/lab-b", &text("lab-b", &absent));
+    assert_eq!(status, 200, "{said}");
+    net.run_until(net.now + 30_000);
+    let (_, said) = ask(&mut net, "GET", "/_apps/lab-b", b"");
+    assert!(said.contains("why=image-absent"), "{said}");
+    assert!(said.contains("cannot-run=yes"), "{said}");
+
+    let its_image = format!("/_images/{hash}");
+    for (method, path, body, words) in [
+        (
+            "GET",
+            "/_apps/lab-mine/image",
+            Vec::new(),
+            "lab-mine is not one workbench made",
+        ),
+        // A file is asked for by its app, not by its hash.
+        ("GET", &its_image, Vec::new(), "by its grant alone"),
+        (
+            "PUT",
+            "/_apps/lab-mine",
+            text("lab-mine", &reference),
+            "lab-mine is not one workbench made",
+        ),
+        (
+            "DELETE",
+            "/_apps/lab-mine",
+            Vec::new(),
+            "lab-mine is not one workbench made",
+        ),
+        (
+            "PUT",
+            "/_apps/web",
+            text("web", &reference),
+            "a made app's name starts with lab-",
+        ),
+        (
+            "PUT",
+            "/_apps/lab-c",
+            text("lab-c", "pages:1"),
+            "an image by its hash",
+        ),
+        ("PUT", "/photos/a", image.to_vec(), "by its grant alone"),
+        ("GET", "/photos/a", Vec::new(), "by its grant alone"),
+        ("GET", "/lab-mine/x", Vec::new(), "by its grant alone"),
+        (
+            "GET",
+            "/lab-mine?list-type=2",
+            Vec::new(),
+            "by its grant alone",
+        ),
+        (
+            "PUT",
+            "/lab-a/said/1",
+            b"other".to_vec(),
+            "by its grant alone",
+        ),
+        ("DELETE", "/lab-a/said/1", Vec::new(), "by its grant alone"),
+        (
+            "GET",
+            "/apps/lab-a.pointer",
+            Vec::new(),
+            "by its grant alone",
+        ),
+        (
+            "GET",
+            "/_images?list-type=2",
+            Vec::new(),
+            "by its grant alone",
+        ),
+        ("DELETE", &its_image, Vec::new(), "by its grant alone"),
+    ] {
+        let (status, said) = ask(&mut net, method, path, &body);
+        assert!(
+            status == 403 && said.contains(words),
+            "{method} {path}: {status} {said}"
+        );
+    }
+    let (status, _) = ask(&mut net, "DELETE", "/_apps/lab-a", b"");
+    assert_eq!(status, 200);
+    net.run_until(net.now + 3_000);
+    assert!(running(&net, "lab-a").is_empty());
+    // It keeps what it kept, but it is no app of the workbench's any more.
+    let (status, said) = ask(&mut net, "GET", "/lab-a/said/1", b"");
+    assert!(
+        status == 403 && said.contains("by its grant alone"),
+        "{said}"
+    );
+    assert_eq!(running(&net, "lab-mine").len(), 1);
 }
 
 /// The boxes that run a replica of `app` in the fake fabric.

@@ -1,0 +1,47 @@
+[package]
+name = "bramble-vt-view"
+version = "0.0.0"
+description = "A terminal as a view of bramble:screen: what a program writes, drawn through wasi:webgpu by one draw from the terminal's own cells, and what is typed to it."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# `src/lib.rs` and its modules say what goes to the GPU and what keys are to a program, and know neither: they are tested
+# natively. `src/view/` is the component's face and the GPU, compiled for wasm only.
+
+[package.metadata.component]
+package = "bramble:vt-view"
+view = true
+# Said on the shelf of whoever adds it.
+name = "Terminal"
+
+[lib]
+# The artifact is `bramble_vt_view.wasm`.
+name = "bramble_vt_view"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Says on the line beside the picture what each picture cost: calls out, bytes to the GPU, memory taken, time.
+measure = []
+# Counts how pictures follow each other and a finger, and tells the program (`src/view/paces.rs`).
+paces = []
+
+[dependencies]
+bramble-vt.workspace = true
+bramble-glyphs.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# `async-spawn`: the program is read beside the host's calls. `inter-task-wakeup`: a key is written by a task of `start`'s.
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async", "async-spawn", "inter-task-wakeup"] }
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
+# wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module
+# (`view/mod.rs`). Our own code stays free of it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

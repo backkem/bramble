@@ -228,13 +228,20 @@ for (const key of DEMAND) {
   assets.onDemand[key] = await pack(key, join(demandDir, `${key}.wasm`), names);
 }
 // The views (decision 0098), as `xtask web` staged them in inputs/views/: fetched when a view's tab is
-// first opened (src/game.ts).
+// first opened (src/game.ts). Each component file goes to files/ as it is, with its SHA-256: the one file
+// every other host of the view takes too (decision 0098, "One file").
 const views = join(inputs, 'views');
+const sha256 = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
+assets.views = [];
+mkdirSync(join(out, 'files'), { recursive: true });
 try {
   const shim = copyShim(join(out, 'gfx-shim'));
   for (const file of readdirSync(views).filter((f) => f.endsWith('.wasm'))) {
     const name = file.replace(/\.wasm$/, '');
-    const bytes = await packView(name, join(views, file), join(out, 'components'));
+    const wasm = join(views, file);
+    const bytes = await packView(name, wasm, join(out, 'components'));
+    cpSync(wasm, join(out, 'files', file));
+    assets.views.push({ name, path: `files/${file}`, bytes: statSync(wasm).size, sha256: sha256(wasm) });
     console.log(`  view ${name}: ${(bytes / 1e3).toFixed(0)} kB, and ${(shim / 1e3).toFixed(0)} kB of gfx-shim/; on demand`);
   }
 } catch (err) {
@@ -245,8 +252,6 @@ try {
 // bytes, its interface as `wasm-tools component wit` printed it at stage time, and the
 // composition it was made from; the files themselves, to download and check.
 const stage = JSON.parse(readFileSync(join(inputs, 'stage.json'), 'utf8'));
-const sha256 = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
-mkdirSync(join(out, 'files'), { recursive: true });
 cpSync(join(inputs, 'wit'), join(out, 'wit'), { recursive: true });
 cpSync(join(inputs, 'compositions'), join(out, 'compositions'), { recursive: true });
 assets.machine = {

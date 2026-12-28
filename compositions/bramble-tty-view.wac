@@ -1,0 +1,17 @@
+// node-bramble-tty-view = bramble-vt-view + bramble-tty-http: a terminal as a view that is whole for a host outside a
+// browser, with its program behind HTTP requests on this machine, as a workbench has it (decision 0120).
+//
+// It imports what every view may, and two things more that only who opens it as a terminal gives: `bramble:tty/around`, which
+// says where the program is and hears what there is to say of it, and `wasi:sockets`, for connections to that port of the loopback
+// address alone. The page does not take it: there the page itself is the program's side (decision 0116).
+package bramble:node-bramble-tty-view;
+
+let far = new bramble:tty-http { ... };
+
+let view = new bramble:vt-view {
+    "bramble:tty/program@0.1.0": far["bramble:tty/program@0.1.0"],
+    "bramble:tty/hearing@0.1.0": far["bramble:tty/hearing@0.1.0"],
+    ...
+};
+
+export view...;

@@ -12,8 +12,8 @@ through a relay, to the tabs and boxes of its key elsewhere.
   released with. Check them yourself with `sha256sum -c SHA256SUMS` (on macOS
   `shasum -a 256 -c SHA256SUMS`), in that directory.
 
-**Upgrading from v0.1.0-preview.3 or earlier**: `UPGRADING.md`, beside this file (one command at
-one box for a mesh entered with an owner key).
+**Upgrading**: from v0.1.0-preview.4 one box at a time, with nothing to type. From an earlier release `UPGRADING.md`,
+beside this file, says how (one command at one box for a mesh entered with an owner key).
 
 The first five minutes, the key file and what is not there yet are in the repository's README;
 the program's commands are in `crates/brambled/README.md` there. What a box compiles from its

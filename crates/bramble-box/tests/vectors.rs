@@ -57,6 +57,7 @@ fn site_home_host_2() -> (Place, Parts) {
             home_router: true,
             front: Some("lan0:13".into()),
             site: Some("home".into()),
+            low_power: false,
             name: None,
             reach: Reach::Contact(
                 "0101010101010101010101010101010101010101010101010101010101010101\
@@ -108,6 +109,7 @@ fn brambled_box_1_meets() -> (Place, Parts) {
         rules: Vec::new(),
         keeps_secrets: true,
         sign_in: None,
+        workbench: None,
     });
     parts.uplink = Some(Uplink::default());
     parts.meet = Some(Ground::draw([1, 2, 3, 4, 0xa5, 6, 7, 8]).meet(Vec::new()));
@@ -132,6 +134,7 @@ fn brambled_box_1_agent() -> (Place, Parts) {
         ],
         keeps_secrets: true,
         sign_in: None,
+        workbench: None,
     });
     parts.uplink = Some(Uplink::default());
     (place, parts)
@@ -159,6 +162,7 @@ fn tab_box_0_meets() -> (Place, Parts) {
         rules: Vec::new(),
         keeps_secrets: false,
         sign_in: None,
+        workbench: None,
     });
     let ground = Ground::draw([1, 2, 3, 4, 0xa5, 6, 7, 8]);
     parts.meet = Some(Meet {

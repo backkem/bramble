@@ -111,6 +111,18 @@ The noticeboard's card on the page has a second tab, and in it Thicket.
 - **A view is built with a profile of its own** (`view`: small before fast) in a cargo run of its own, and
   `xtask` refuses one that imports more than the GPU, its screen and WASI's clocks, randomness and streams:
   no socket, no disk. The page's build refuses one whose calls came out as promises ("Found on the way").
+- **One file on every host** (the owner, 2026-12-25). The page serves the component itself at
+  `files/thicket.wasm`, says its SHA-256 in `assets.json`, and runs a translation of it. A PC, a phone and
+  whatever comes after take that file by that SHA-256 and make their machine code from it: no host has a build,
+  a feature or a patch of its own. **It is the one built on Linux**: `files/thicket.wasm` of the published page, from
+  the first publication that has it, or what `cargo run -p xtask -- web` on Linux at the commit writes to
+  `web/inputs/views/thicket.wasm`. Two so far, both built there with that command's cargo call and flags: 375,695
+  bytes, SHA-256 `393dd8aff28a57c9e6023bcef13bc148cdcf96aa81a5e06dc1029193af0c5d7c`, whose three core modules are, by
+  their hashes, those of the page published on 2026-12-25; and, not published yet, 376,412 bytes, SHA-256
+  `6c413bb57e4b6e1e5e8eb312a55f8c1596676b854acdc6a0f28b48f7db7866e3`, in which a round that was out of sight stands
+  until its player steers. Windows built other bytes of the first: 12 fewer, constants
+  that differ, and paths with backslashes. Inferred, not shown: the constants are Rust's type identifiers, which
+  follow the hash cargo gives `wgpu`, another there.
 - **Nothing of it is fetched before its tab is opened**, the host's own code included.
 - **A view that hangs is left first and ended after.** The way out never waits for the view. Once the person
   has left, by any of the ways, a view that has begun and gives no sign for 3 s is ended, and the line says
@@ -168,7 +180,8 @@ the way out.
 - **The mouse's shape**, hover styles, dropped files, a pen's pressure and tilt, a gamepad.
 - **Asking for the whole screen.** It is the host's to give; the view sees a change. A view that must ask
   gets a word when there is one.
-- **What to restore** when the view is opened again, and links or addresses into a view.
+- **What to restore** when the view is opened again (answered by 0107: the view keeps a little itself), and links or
+  addresses into a view.
 - **Who may open a screen**: a resource kind and an action of the access core's, asked where the view is
   started (G6). The contract holds no rule.
 - **How much GPU a view may use**, and a view's own device limits (G7).

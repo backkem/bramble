@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { transpile } from 'codelib-web/transpile';
 
 /** The calls of a view that are answered at once, or no host could draw with the screen (0098). */
-const AT_ONCE = ['change', 'take', 'frame', 'back'];
+const AT_ONCE = ['change', 'take', 'frame', 'back', 'hear', 'links'];
 
 /** Translates the component file `wasm` into `<components>/<name>/`; answers the bytes a browser fetches. */
 export async function packView(name, wasm, components) {

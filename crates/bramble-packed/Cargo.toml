@@ -1,0 +1,18 @@
+[package]
+name = "bramble-packed"
+version = "0.0.0"
+description = "A large file packed so that any range of it is read alone: cut in pieces, equal ones kept once, each deflated; sans-IO."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Deflate in Rust alone, no_std. The lock has it already (through wasmshim's image packer).
+miniz_oxide.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

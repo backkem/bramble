@@ -1,0 +1,60 @@
+[package]
+name = "bramble-workbench"
+version = "0.0.0"
+description = "A box's workbench: a Linux system in a device of the box, its terminal one page on the box's own machine, its home kept on the device's disk so that another version of it goes on where this one stopped."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A WASI 0.3 component in wasmnet's app shape, composed (`compositions/bramble-workbench.wac`) with
+# wasmnet's netstack and `bramble-rootfs` into the device a box's owner brings (decision 0096):
+# `workbench.wasm` of the directory `brambled --workbench` names. Beside it, `files/` holds what it
+# runs: its settings, its root filesystem image and its page's terminal. It embeds wasmshim's node
+# as a library, as the terminal does. `src/lib.rs` and the modules it names are what it decides,
+# tested natively and inside wasmtime; `src/component.rs` the glue, compiled for wasm only. Built by
+# `cargo run -p xtask -- build`, interpreted; with `$LINUX_AOT_OBJ`, translated (`build.rs`).
+
+[lib]
+# The artifact is `bramble_workbench.wasm`; a tool that makes a workbench's directory uses the
+# library for its settings.
+name = "bramble_workbench"
+crate-type = ["cdylib", "rlib"]
+
+# Built as a component by `cargo run -p xtask -- build`; compositions name it `bramble:workbench`.
+[package.metadata.component]
+package = "bramble:workbench"
+
+[dependencies]
+# Its page's requests and answers, as the node's own.
+bramble-http-wire.workspace = true
+# A piece of the home is named by its SHA-256, and the index ends with its own.
+sha2.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wasmshim-linux-node.workspace = true
+wasmshim-linux.workspace = true
+wasmshim-linux-abi.workspace = true
+# The app world's bindings: `wasmnet:sockets-ext/{tcp,interfaces}`, wasi:config and the
+# `wasi:cli/run` export.
+wasmnet-app-kit.workspace = true
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async", "async-spawn"] }
+wasip3 = { workspace = true, features = ["std"] }
+
+[build-dependencies]
+# The empty ahead-of-time translation object the node's engine links against (`build.rs`).
+wasmshim-aarch64-translate.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
+# wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module
+# (`component.rs`). Our own code stays free of it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

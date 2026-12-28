@@ -34,10 +34,12 @@
 //! replica writes the same bytes to the same key again, asking the store to wait up to
 //! [`FOLLOW_WAIT`] for `safe`, until it says `safe`; then it writes the mark. Writing the same
 //! bytes again is the only way the store interface lets an app wait for `safe` once its first
-//! wait is over; it is a new version of the key, and moves no bytes. A view that finds a note
-//! without its mark, written more than [`ORPHAN_AFTER`] ago, follows it too, so a note whose
-//! writer is gone is still marked once it is safe. At most [`MAX_FOLLOW`] notes are followed at
-//! once by one replica.
+//! wait is over; it is a new version of the key, and moves no bytes. Where the store answers at
+//! once that too few boxes could hold the note (a mesh of one box), the replica waits as long
+//! itself before it writes again. A box that joins meanwhile is given the note by the store; the
+//! board learns of it at that next write. A view that finds a note without its mark, written more
+//! than [`ORPHAN_AFTER`] ago, follows it too, so a note whose writer is gone is still marked once
+//! it is safe. At most [`MAX_FOLLOW`] notes are followed at once by one replica.
 //!
 //! [`WRITE_WAIT`]: crate::limits::WRITE_WAIT
 //! [`FOLLOW_WAIT`]: crate::limits::FOLLOW_WAIT
@@ -514,6 +516,8 @@ impl Board {
                     }
                     env.sleep(FOLLOW_BACKOFF).await;
                 }
+                // It did not wait, since no box could take a copy: one may join.
+                Ok(a) if a.status == 202 && a.short => env.sleep(FOLLOW_WAIT).await,
                 // It waited, and it is not safe yet: ask again at once.
                 Ok(a) if a.status == 202 => {}
                 Ok(a) if (400..500).contains(&a.status) => break Followed::Refused,

@@ -230,6 +230,7 @@ impl Store {
             }
         } else if let Some(obj) = self.objects.get_mut(&hash) {
             obj.disk = Some(obj.size);
+            self.held_changes = self.held_changes.wrapping_add(1);
             obj.tree = Some(fill.tree);
             // A copy fetched, even in part: said. One read whole from this disk is not news.
             if !fill.sources.is_empty() && obj.refs > 0 {
@@ -614,6 +615,7 @@ impl Store {
             }
         } else {
             obj.disk = Some(size);
+            self.held_changes = self.held_changes.wrapping_add(1);
             obj.tree = Some(tree);
             self.want.remove(&hash);
             self.stalled.remove(&hash);

@@ -174,6 +174,7 @@
 //! | `front` | net | this box's site, its service address, who holds its front in this box's view, whether this box does, and the names its front holds |
 //! | `app-apply <document>` | apps | apply a Deployment: its JSON in the text form of [`text`], one word, every byte kept (a document of many lines has `%0A` for its line ends) |
 //! | `app-delete <name>`, `app-status <name>` | apps | delete an app; how it stands, as this box sees it |
+//! | `workbench [shut\|open]` | the host | whether the box's workbench may connect to anything (decision 0096, section 7): `shut` takes it back, and what is open ends within ten seconds; answered `out=open` or `out=shut` |
 //! | `stats` | the host | frames and bytes per channel, resets, deepest queue |
 //! | `memory` | the glue | the component's linear memory, in bytes, and how often a reader waited for room |
 //!
@@ -269,6 +270,7 @@ mod state;
 pub mod store;
 pub mod text;
 pub mod tunnels;
+pub mod workbench;
 
 #[cfg(all(target_arch = "wasm32", not(test)))]
 mod component;

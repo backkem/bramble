@@ -168,6 +168,9 @@ impl Guest for Thicket {
             if !setting.focused {
                 view.play.release();
             }
+            if !setting.shown {
+                view.play.hide();
+            }
             view.palette = palette(&setting);
             view.calm = setting.calm;
             host::ask_frame();

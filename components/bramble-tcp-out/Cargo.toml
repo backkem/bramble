@@ -1,0 +1,44 @@
+[package]
+name = "bramble-tcp-out"
+version = "0.0.0"
+description = "Plain TCP connections for a device with no route of its own: wasi:sockets whose every connect is a tunnel its box's node opens, or refuses."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A component composed between a device's program and its netstack (`compositions/`, decision
+# 0096): it exports `wasi:sockets/types` 0.3.0 and imports the netstack's. A program connects to any
+# address as on any machine; what leaves the device is a `CONNECT` to its node, whose access core
+# answers for the address. `src/lib.rs` is what it computes, tested natively; `src/component.rs` the
+# glue, for wasm only. Built by `cargo run -p xtask -- build`.
+
+[lib]
+# The artifact is `bramble_tcp_out.wasm`.
+name = "bramble_tcp_out"
+crate-type = ["cdylib"]
+
+# Built as a component by `cargo run -p xtask -- build`; compositions name it `bramble:tcp-out`.
+[package.metadata.component]
+package = "bramble:tcp-out"
+
+[dependencies]
+# The `CONNECT`'s answer, read as every HTTP edge of a box reads one.
+bramble-http-wire.workspace = true
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# `inter-task-wakeup`: a socket's plain calls hand their work to the task that `tasks.run` is.
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async", "async-spawn", "inter-task-wakeup"] }
+# The standard WASI 0.3 bindings: sockets, clocks.
+wasip3 = { workspace = true, features = ["std"] }
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
+# wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module
+# (`component.rs`). Our own code stays free of it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

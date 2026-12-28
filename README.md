@@ -174,10 +174,18 @@ that is in no mesh yet. Both sides show the same short code; the box is in once 
 at `http://<name>.localhost:47080/`, on this machine alone, whichever box runs it: a noticeboard
 that runs in your tab is at `http://noticeboard.localhost:47080/`.
 
+**Make an app where it runs.** A box can have a **workbench**, a small Linux whose terminal is a page in this machine's browser, and
+beside it a **development environment**, one file. JavaScript's is in this tree: at the workbench `dev guide app` shows a small one,
+`dev test` runs its tests, and `deploy` puts it on your mesh, at an address of its own. Both files are built from this tree, not
+downloaded; [`crates/brambled`](crates/brambled/README.md#a-workbench-and-apps-made-there) has the lines.
+
+**An app as a file.** An app can also be one `.wasm` file: in the playground, **Add an app** under **Apps** takes it
+([how](docs/decisions/0108-an-app-from-a-file-in-the-page.md)); a box of your own takes it by `brambled ctl <dir> image`.
+
 **A box's name.** `--name "the attic"` gives a box a name for people to read, shown beside its id.
 
-**Updating from v0.1.0-preview.3 or earlier?** Boxes of this release do not link to older ones:
-update them together, then type one command. [`UPGRADING.md`](crates/brambled/release/UPGRADING.md)
+**Updating?** From v0.1.0-preview.4, one box at a time, with nothing to type. Boxes of v0.1.0-preview.3 or earlier do not
+link to later ones: update them together, then type one command. [`UPGRADING.md`](crates/brambled/release/UPGRADING.md)
 has it.
 
 ## The ethos
@@ -262,6 +270,9 @@ same components in a tab and shows most of it:
 | [`components/bramble-fabric`](components/bramble-fabric) | The box's router and devices as the node asks for them, over wasmnet's interface for controllers. |
 | [`components/bramble-front`](components/bramble-front) | A place's way in: answers apps' LAN names by Multicast DNS and relays each visitor to its box. |
 | [`components/bramble-localhost`](components/bramble-localhost) | A device's own names: sends each request on its loopback port to the page or app called `<name>.localhost`. |
+| [`components/bramble-workbench`](components/bramble-workbench), [`bramble-workbench-commands`](crates/bramble-workbench-commands) | A box's workbench: a Linux system in a device of the box, its terminal one page; and what is typed there to make an app and put it on the box. |
+| [`bramble-devenv`](crates/bramble-devenv), [`devenvs/javascript`](devenvs/javascript) | A development environment as one file, and JavaScript's. |
+| [`bramble-folder`](crates/bramble-folder), [`bramble-http-serve`](crates/bramble-http-serve), [`bramble-replica`](crates/bramble-replica) | What such an app is made with: a folder as data in a component, HTTP served by one, and an app's side of its box. |
 | [`components/bramble-mdns`](components/bramble-mdns) | How boxes on one LAN find each other and a box in no mesh: Multicast DNS between nodes. |
 | [`bramble-name`](crates/bramble-name) | The one rule for the name a box gives itself for people: plain text of 1 to 32 characters. |
 | [`components/bramble-facts`](components/bramble-facts), [`bramble-appnet`](components/bramble-appnet) | What a box says about itself, and the app network's records, in the shared map, with their bytes. |

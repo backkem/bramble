@@ -22,7 +22,7 @@
     "test:images": "node test/images.mjs",
     "test:restarts": "node test/restarts.mjs",
     "test:game": "node test/game.mjs",
-    "test": "node test/box.mjs && node test/owner.mjs && node test/door.mjs && node test/home.mjs && node test/run.mjs && node test/terminal.mjs"
+    "test": "node test/hears.mjs && node test/box.mjs && node test/owner.mjs && node test/door.mjs && node test/home.mjs && node test/run.mjs && node test/terminal.mjs"
   },
   "devDependencies": {
     "@siggy/client": "file:vendor/siggy-client-0.1.0.tgz",

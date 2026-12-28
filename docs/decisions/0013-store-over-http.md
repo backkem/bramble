@@ -91,7 +91,8 @@ A client that cannot afford that window asks `x-bramble-wait: safe` (and may giv
 answer until the machine reports the object's hash `Safe` (`200`, `x-bramble-ack: safe`), or
 until the wait is over: `202 Accepted` with `x-bramble-ack: stored`. A `202` is honest about
 both halves: the write happened and will not be undone (it stays in the index, and becomes safe
-when a holder is reachable), and it is not yet safe. Not chosen: a `503` or `504` when the wait
+when a holder is reachable), and it is not yet safe. Where too few boxes could hold a copy the `202` comes at once (0072,
+section 11, and its addendum of 2026-12-26). Not chosen: a `503` or `504` when the wait
 runs out, which tells an S3 client to retry a write that succeeded; holding the index write
 until `safe` (0011, "What stronger guarantees would need"), which needs the machine to change.
 The waits are the consumer's own deadlines, bounded by the connections that can ask (one

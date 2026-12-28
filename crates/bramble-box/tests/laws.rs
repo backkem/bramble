@@ -32,6 +32,7 @@ fn parts(apps: bool, home_router: bool, front: bool, discovery: bool) -> Parts {
         home_router,
         front: (apps && front).then(|| "lan0".to_owned()),
         site: Some("home".to_owned()),
+        low_power: true,
         name: Some("shed".to_owned()),
         reach: Reach::Lan,
         discovery,
@@ -68,7 +69,7 @@ fn held(w: &Wiring) -> BTreeSet<String> {
 }
 
 /// The keys a box's config may hold beyond images.
-const KEYS: [&str; 32] = [
+const KEYS: [&str; 33] = [
     "mac",
     "ipv4",
     "ipv6",
@@ -86,6 +87,7 @@ const KEYS: [&str; 32] = [
     "app.bramble-node.ingress",
     "app.bramble-node.name",
     "app.bramble-node.site",
+    "app.bramble-node.low-power",
     "app.bramble-node.outer",
     "app.bramble-node.contact",
     "app.bramble-node.front",
@@ -300,6 +302,7 @@ fn native(index: u8, host: u8, apps: bool, front: bool, meet: bool) -> Wiring {
         rules: Vec::new(),
         keeps_secrets: true,
         sign_in: None,
+        workbench: None,
     });
     parts.uplink = Some(bramble_box::Uplink::default());
     if meet {
@@ -335,6 +338,7 @@ fn the_shared_ranges_are_a_homes_and_the_law_sees_them() {
         rules: Vec::new(),
         keeps_secrets: true,
         sign_in: None,
+        workbench: None,
     });
     parts.uplink = Some(bramble_box::Uplink::default());
     parts.meet = Some(Ground::draw([1; 8]).meet(Vec::new()));

@@ -379,6 +379,11 @@ impl Net {
         }
     }
 
+    /// This box's node.
+    pub(crate) fn node(&self) -> NodeId {
+        self.id
+    }
+
     /// This box's subnet, once it knows its mesh.
     pub(crate) fn subnet(&self) -> Option<Prefix> {
         Some(box_subnet(self.mesh.as_ref()?.as_bytes(), &self.id))
@@ -414,6 +419,19 @@ impl Net {
     /// While none is live, a request sent to none yet takes its turn of those left out for a
     /// failure here: another try costs less than an answer that there is no replica.
     pub(crate) fn pick(&mut self, now: Time, app: &Name, tried: &[(NodeId, Name)]) -> Option<Pick> {
+        let live = self.picks(now, app, tried);
+        if live.is_empty() {
+            return None;
+        }
+        let turn = self.turns.entry(app.clone()).or_insert(0);
+        let len = live.len() as u64;
+        let chosen = live.into_iter().nth((*turn % len) as usize);
+        *turn = turn.wrapping_add(1);
+        chosen
+    }
+
+    /// Those that [`pick`](Self::pick) takes in turn, in key order.
+    pub(crate) fn picks(&self, now: Time, app: &Name, tried: &[(NodeId, Name)]) -> Vec<Pick> {
         let now = now.as_millis();
         let live: Vec<(bool, Pick)> = self
             .endpoints
@@ -441,14 +459,7 @@ impl Net {
         if live.iter().any(|p| self.fronts.at_this_site(&p.owner)) {
             live.retain(|p| self.fronts.at_this_site(&p.owner));
         }
-        if live.is_empty() {
-            return None;
-        }
-        let turn = self.turns.entry(app.clone()).or_insert(0);
-        let len = live.len() as u64;
-        let chosen = live.into_iter().nth((*turn % len) as usize);
-        *turn = turn.wrapping_add(1);
-        chosen
+        live
     }
 
     /// The replica `replica` of `app` on `owner` failed a request here: it is left out of the
@@ -1370,7 +1381,7 @@ impl Consumer for Net {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use bramble_keys::SecretKey;
 
@@ -1511,6 +1522,17 @@ mod tests {
         for n in [1, 2, 3] {
             net.hear(t(0), &Note::Incarnation(id(n), 1));
         }
+        net
+    }
+
+    /// A box that has the way to the replicas of `web` on so many others, one or two: `web-1`, `web-2`.
+    pub(crate) fn with_web(replicas: u8) -> Net {
+        let mut net = three();
+        let entries = (1..=replicas).flat_map(|n| {
+            let replica = format!("web-{n}");
+            [net_entry(n + 1), ep_entry(n + 1, "web", &replica, 0x100)]
+        });
+        net.hear(t(0), &Note::Entries(entries.collect()));
         net
     }
 

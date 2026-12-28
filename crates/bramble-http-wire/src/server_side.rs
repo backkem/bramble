@@ -200,6 +200,12 @@ pub fn request_within(buf: &[u8], max: usize) -> Result<Option<(Request, usize)>
     read_request(buf, max, false)
 }
 
+/// [`request`] held to a body bound of the caller's alone: for a server that only what stands beside it
+/// reaches, and that is handed whole projects (decision 0117).
+pub fn request_upto(buf: &[u8], max: usize) -> Result<Option<(Request, usize)>, Refusal> {
+    read_bounded(buf, max, false)
+}
+
 /// [`request_within`] that also reads a `CONNECT` (decision 0091): its target in authority form,
 /// `host:port`, as [`RequestTarget::Tunnel`], the name in lower case; with no body (`400` for a
 /// `Content-Length` other than 0). For a server that relays tunnels, the node's out side and the
@@ -243,6 +249,14 @@ fn read_request(
     max: usize,
     tunnels: bool,
 ) -> Result<Option<(Request, usize)>, Refusal> {
+    read_bounded(buf, max.min(bounds::LARGE_BODY), tunnels)
+}
+
+fn read_bounded(
+    buf: &[u8],
+    max: usize,
+    tunnels: bool,
+) -> Result<Option<(Request, usize)>, Refusal> {
     let Some((mut request, taken)) = read_head(buf, tunnels)? else {
         return Ok(None);
     };
@@ -253,10 +267,10 @@ fn read_request(
     if matches!(request.target, RequestTarget::Tunnel { .. }) && length != 0 {
         return Err(refuse(400, "a CONNECT with a body"));
     }
-    if length > max.min(bounds::LARGE_BODY) as u64 {
+    if length > max as u64 {
         return Err(refuse(413, "a body too large"));
     }
-    // At most bounds::LARGE_BODY: it fits.
+    // At most `max`: it fits.
     request.length = length as usize;
     Ok(Some((request, taken)))
 }

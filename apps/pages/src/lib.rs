@@ -40,7 +40,7 @@
 //! | `app.bramble.store` | this box's store interface, `[address]:port` (told by the app host) | **required** |
 //! | `app.bramble.app`, `app.bramble.replica`, `app.bramble.node` | the app, this replica's name on its box, its box's node id (told by the app host) | none |
 //! | `app.bramble.access-key-id`, `app.bramble.secret-access-key` | the key its box issued it for the app's bucket (decision 0052); every store request is signed with it | unsigned |
-//! | `app.bramble-app-pages.bucket` | the bucket Pages is served from | **required** |
+//! | `app.bramble-app-pages.bucket` | the bucket Pages is served from | the one named as the app, which its key is for |
 //! | `app.bramble-app-pages.prefix` | a key prefix inside the bucket, ending in `/` (`public/`) | none |
 //! | `app.bramble-app-pages.listen` | where it listens for visitors | `[::]:8080` |
 //! | `app.bramble-app-pages.index` | the index document of a folder | `index.html` |
@@ -194,8 +194,10 @@ impl Settings {
                 .map_err(|_| SettingsError::invalid("app.bramble.store", &v, ADDR))?,
         };
         let mut take = |k: &str| keys.remove(k);
-        let bucket =
-            take("bucket").ok_or_else(|| SettingsError::missing(&format!("{own}bucket")))?;
+        // An app is given the key of the bucket of its own name: a file added under any name needs no more.
+        let bucket = take("bucket")
+            .or_else(|| app.clone())
+            .ok_or_else(|| SettingsError::missing(&format!("{own}bucket")))?;
         if !path::is_bucket(&bucket) {
             return Err(SettingsError::invalid(
                 &format!("{own}bucket"),
@@ -419,6 +421,11 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("bucket: required"), "{err}");
+        let named = [
+            ("app.bramble.store", "[::1]:1"),
+            ("app.bramble.app", "site"),
+        ];
+        assert_eq!(Settings::from_config(pairs(&named)).unwrap().bucket, "site");
     }
 
     #[test]

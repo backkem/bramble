@@ -176,3 +176,32 @@ without K4. Superseded by the owner's correction: K9 runs on boxes started from 
 - **The musl binary's start** (0066: 3.4 s, most likely Cranelift contending on musl's allocator)
   is only compiled on a box's first start now; the next is a load. Not measured in the guest.
 - **The page's build** (loop 5) is not measured until the guest has Node.js and pnpm.
+
+## 7. An app's older code goes (2026-12-28)
+
+**Why.** Whoever makes an app at a workbench makes images all day: each `deploy` is one, and each run of changed tests (0122).
+Each becomes 5 to 8 MB of machine code, 40 for an app in JavaScript, and nothing asks for it again. A day of a hundred test
+runs and forty edits is some 860 MB. The 2 GiB bound it, but by the wrong end: what was loaded longest ago goes first, and that
+is what a box that runs for days loaded at its start, its workbench above all, whose code takes a minute to make again.
+
+**The rule**, in the host alone (`crates/bramble-native-host/src/outdated.rs`): the machine code of an app's image goes once a
+later version of that app was started on this box and the last replica of the older one has been gone for five minutes. `deploy`
+goes back to an older version within three. The host reads it from what it hears anyway: the node's `replica-start`, and wasmnet's
+`component-dropped`, which comes when no replica here needs an image any more. It says `host compiled-dropped image=sha256:<hash>
+bytes=<n>`.
+
+- **What an app ran last here stays**, whether the app is gone or runs on another box now: one per app. A box that stands in for
+  another starts it without making it again. Tests are one app for each project, so each run takes the place of the one before.
+- **Nothing is lost but time.** An image that is asked for again is made machine code again. That can happen to another box of
+  the same user that shares the cache and runs the older version still.
+- **Nothing is written down.** A box that is restarted has forgotten what it started, so what was not yet due stays until the
+  cache is full. Windows keeps a file that a process has mapped: it is tried again five minutes later.
+
+**Not chosen:**
+
+- **A smaller bound for a machine with less room.** While the longest unused goes first, a bound near what is in use takes the
+  workbench's code before the outdated apps'. With the rule there is little left for a bound to take.
+- **No machine code kept of tests at all.** The host would have to know what tests are, and the same tests are often run
+  again, which would then make it each time.
+- **By what desired state names.** The host does not hold desired state, and would drop what a box is to run again when another goes
+  away. The node could say it; one more thing between them, for one file per app.

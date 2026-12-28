@@ -1,0 +1,17 @@
+[package]
+name = "bramble-js-engine"
+version = "0.0.0"
+description = "Writes codelib's prebuilt JavaScript engine, checked against the SHA-256 pinned here, where a composition takes it."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# codelib's JavaScript engine (StarlingMonkey), a prebuilt component of about 13 MB, as data: the public repository at a
+# fixed revision.
+codelib-guest = { git = "https://github.com/backkem/codelib", rev = "b48c34f9d0910a6d696c5f59c3e4b4e0300c81c6" }
+sha2.workspace = true
+
+[lints]
+workspace = true

@@ -22,6 +22,11 @@
 //!   ([`Door::Loopback`], decision 0092): `invoke` on the app, with what the request says of the
 //!   page that made it. A no is answered in the core's status and words, and each answer's line is
 //!   written. The LAN's listener asks nothing yet (`spec/enforcement.md`, section 4).
+//! - **The workbench's page** (decision 0096), on a box that has one and at the loopback's listener
+//!   alone: `workbench.localhost`, which no app has then, and the machine's own names for itself
+//!   (`127.0.0.1`, `[::1]`, `localhost`), which no stranger's name gives a request. Asked about as an
+//!   app's (`invoke` on the service `workbench` of scope `system`), then sent to the one device, once;
+//!   a device that is not reached is answered for in words.
 //! - **The replica** is the next in turn of the app's live replicas (`Net::pick`): round
 //!   robin per app on each box, over the replicas in key order, so a run replays and the shares
 //!   are equal within one request; only those at this box's site while any of them is live and
@@ -31,9 +36,16 @@
 //!   added. The answer head is read whole, sent back with `x-bramble-replica` and
 //!   `connection: close`, and the rest is relayed as it comes, one read at a time, the next
 //!   asked only once the last is written to the client. One request per client connection.
+//! - **A visitor who left** is known by the end of what it sends: it is read, and dropped, for as long as an answer is waited for
+//!   or relayed, and its end lets go of the visitor and the replica at once. An answer that stands still, as an idle
+//!   screen's, may write nothing for long, and what is written to a visitor who is gone may still be taken on the way, so
+//!   writing tells too late or never. Whoever asks therefore keeps its side open until it has the answer, as
+//!   browsers do.
 //! - **Failures.** A replica that cannot be reached within [`CONNECT_TIME`] is left out for a
 //!   while (`Net::eject`) and the next is tried, up to [`MAX_TRIES`] replicas: nothing was
-//!   sent, so any request may be. A replica that closes before any answer is the same, but only
+//!   sent, so any request may be. Where no other is left to try, giving up early wins nothing: the last one, which on a box
+//!   alone is the only one, is waited for until [`LAST_CONNECT_TIME`]. One that refuses the
+//!   connection is not waited for. A replica that closes before any answer is left out too, but only
 //!   an idempotent request (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`) is sent again; others are
 //!   `502`. A replica that answers `503` to such a request (decision 0018: a site whose store
 //!   cannot give the page now) is not left out, but the request goes to the next live replica
@@ -53,7 +65,8 @@
 //! | `Transfer-Encoding`, `Upgrade`, `CONNECT` | none | `501` |
 //! | a request head, from its first byte | [`HEAD_TIME`] | `408`, closed |
 //! | a body, from the end of its head | [`BODY_TIME`] | `408`, closed |
-//! | connecting to a replica | [`CONNECT_TIME`] | the next replica, or `502` |
+//! | connecting to a replica while another is left to try | [`CONNECT_TIME`] | the next replica |
+//! | connecting to the last one | [`LAST_CONNECT_TIME`] | `502` |
 //! | an answer head, from the request's end | [`ANSWER_TIME`] | `504` |
 //! | an answer head | [`MAX_HEAD`] bytes, 32 fields | `502` |
 //! | nothing moving while an answer is relayed | [`RELAY_IDLE`] | both connections dropped |
@@ -77,6 +90,7 @@ use crate::host::Effect;
 use crate::http::{self, MAX_HEAD, Parsed, Response};
 use crate::lines::event_line;
 use crate::net::{Net, Pick};
+use crate::workbench::{self, Workbench};
 
 /// The bit that marks the router's connection ids, both its clients' and its replicas', apart
 /// from the store interface's.
@@ -92,8 +106,15 @@ pub const MAX_BODY: usize = 1 << 20;
 pub const HEAD_TIME: u64 = 10_000;
 /// How long a body may take from the end of its head, in ms.
 pub const BODY_TIME: u64 = 30_000;
-/// How long connecting to a replica may take, in ms.
+/// How long connecting to a replica may take while another is left to try, in ms.
 pub const CONNECT_TIME: u64 = 300;
+/// How long connecting to the last one may take, in ms: a phone that starts a browser beside its box was seen to take 571 and
+/// 593 ms for a replica on itself.
+pub const LAST_CONNECT_TIME: u64 = 3_000;
+/// What the workbench's page says when the device is not reached: only started, or stopped by a
+/// fault, after which the box runs on without it.
+const NO_WORKBENCH: &str = "The workbench does not answer. If it stays so, it stopped by a fault: \
+    start the box again. What your home holds is still on the box's disk.";
 /// How long an answer head may take once the request is sent, in ms.
 pub const ANSWER_TIME: u64 = 10_000;
 /// How long an answer may stand still while it is relayed, in ms.
@@ -195,11 +216,15 @@ fn may_visit(cx: &mut Ctx<'_>, asked: &Asked) -> Result<(), (u16, String)> {
     let Some(core) = cx.core.as_deref_mut() else {
         return Err((503, "this box is in no mesh".to_owned()));
     };
-    let resource = Named {
-        scope: Some("default"),
-        kind: "service",
-        id: NamedId::Text(asked.app.as_str()),
-        subresource: None,
+    let resource = if asked.workbench {
+        workbench::named("service", workbench::SERVICE)
+    } else {
+        Named {
+            scope: Some("default"),
+            kind: "service",
+            id: NamedId::Text(asked.app.as_str()),
+            subresource: None,
+        }
     };
     let facts = [
         Fact::Via(Via::Loopback),
@@ -228,6 +253,12 @@ fn may_visit(cx: &mut Ctx<'_>, asked: &Asked) -> Result<(), (u16, String)> {
         .map_err(refused)
 }
 
+/// Whether who asked for this, the workbench's page, is to ask again by itself.
+fn asks_again(cx: &Ctx<'_>, asked: &Asked) -> bool {
+    let bench = cx.workbench.filter(|_| asked.workbench);
+    bench.is_some_and(|bench| bench.asks_again(cx.now.as_millis()))
+}
+
 /// What the router asks of the host in one call: effects for the glue, and requests (lines,
 /// mostly) served as the app network consumer's.
 pub(crate) struct Ctx<'a> {
@@ -237,6 +268,8 @@ pub(crate) struct Ctx<'a> {
     /// The access core of the box's mesh, if it is in one.
     pub(crate) core: Option<&'a mut Core>,
     pub(crate) net: &'a mut Net,
+    /// The box's workbench, if it has one (decision 0096).
+    pub(crate) workbench: Option<&'a Workbench>,
     pub(crate) effects: Vec<Effect>,
     pub(crate) requests: Vec<Request>,
 }
@@ -244,7 +277,10 @@ pub(crate) struct Ctx<'a> {
 /// A request as read, and what became of it so far.
 struct Asked {
     method: String,
+    /// The app, or the workbench's name.
     app: Name,
+    /// It is for the workbench's page, not for an app's replicas.
+    workbench: bool,
     sender: Sender,
     /// The request as it goes to a replica: the rewritten head and the body.
     bytes: Vec<u8>,
@@ -275,7 +311,8 @@ struct Down {
 }
 
 enum UpPhase {
-    Connecting,
+    /// `last` once [`CONNECT_TIME`] is over and no other replica was left to try.
+    Connecting { last: bool },
     /// The request is written (or being written); waiting for the answer head.
     Waiting,
     /// The answer head went to the client; its bytes follow.
@@ -332,6 +369,22 @@ impl Ingress {
                 writes: 0,
             },
         );
+        // The workbench is no visitor, nor a device beside it: what it opens to its node is asked of
+        // the core.
+        if (cx.workbench).is_some_and(|w| w.service_at(remote.ip()).is_some()) {
+            let said = workbench::may_connect(
+                cx.core.as_deref_mut(),
+                cx.wall,
+                remote.ip(),
+                "service",
+                workbench::INGRESS,
+            );
+            cx.requests.extend(said.line.map(Request::Print));
+            if let Err((status, why)) = said.yes {
+                self.answer(cx, id, status, &why, None);
+                return id;
+            }
+        }
         let here = self.downs.values().filter(|d| d.door == Door::Loopback);
         if self.downs.len() > MAX_CONNECTIONS
             || (door == Door::Loopback && here.count() > MAX_LOOPBACK)
@@ -349,6 +402,11 @@ impl Ingress {
     /// The glue read `bytes` from `id`.
     pub(crate) fn bytes(&mut self, cx: &mut Ctx<'_>, id: ClientId, bytes: &[u8]) {
         if let Some(d) = self.downs.get_mut(&id) {
+            if matches!(d.phase, DownPhase::Up(..)) {
+                // One request per connection: what else it says is nobody's, its end is.
+                cx.effects.push(until_it_leaves(id));
+                return;
+            }
             d.buf.extend_from_slice(bytes);
             self.advance(cx, id);
         } else if let Some(u) = self.ups.get_mut(&id) {
@@ -369,16 +427,19 @@ impl Ingress {
                         });
                     }
                 }
-                UpPhase::Connecting => {}
+                UpPhase::Connecting { .. } => {}
             }
         }
     }
 
     /// `id` ended (its FIN), or reading it failed.
     pub(crate) fn eof(&mut self, cx: &mut Ctx<'_>, id: ClientId) {
-        if self.downs.contains_key(&id) {
-            // A client that is gone before its answer: drop everything for it.
-            self.drop_down(cx, id);
+        if let Some(d) = self.downs.get(&id) {
+            // A client that is gone before its answer is whole: drop everything for it. What is left of a whole one is
+            // written, or stands for [`RELAY_IDLE`].
+            if !matches!(d.phase, DownPhase::Answering) {
+                self.drop_down(cx, id);
+            }
             return;
         }
         let Some(u) = self.ups.get_mut(&id) else {
@@ -400,7 +461,7 @@ impl Ingress {
                     }
                 }
             }
-            UpPhase::Waiting | UpPhase::Connecting => {
+            UpPhase::Waiting | UpPhase::Connecting { .. } => {
                 let empty = u.buf.is_empty();
                 self.up_failed(cx, id, empty, "closed");
             }
@@ -497,11 +558,25 @@ impl Ingress {
                 _ => self.answer(cx, id, 408, "the request took too long", None),
             }
         }
+        let slow: Vec<ClientId> = self
+            .ups
+            .iter()
+            .filter(|(_, u)| matches!(u.phase, UpPhase::Connecting { last: false }))
+            .filter(|(_, u)| ms >= u.since + CONNECT_TIME)
+            .map(|(id, _)| *id)
+            .collect();
+        for id in slow {
+            if self.another(cx, id) {
+                self.up_failed(cx, id, true, "connect timed out");
+            } else if let Some(u) = self.ups.get_mut(&id) {
+                u.phase = UpPhase::Connecting { last: true };
+            }
+        }
         let ups: Vec<(ClientId, &'static str)> = self
             .ups
             .iter()
             .filter_map(|(id, u)| match u.phase {
-                UpPhase::Connecting if ms >= u.since + CONNECT_TIME => {
+                UpPhase::Connecting { last: true } if ms >= u.since + LAST_CONNECT_TIME => {
                     Some((*id, "connect timed out"))
                 }
                 UpPhase::Waiting if ms >= u.since + ANSWER_TIME => Some((*id, "no answer")),
@@ -517,7 +592,11 @@ impl Ingress {
                         continue;
                     };
                     cx.effects.push(Effect::ClientDrop { client: id });
-                    self.answer(cx, u.down, 504, "the replica did not answer", Some(&u.pick));
+                    let why = match self.downs.get(&u.down).map(|d| &d.phase) {
+                        Some(DownPhase::Up(asked, _)) if asked.workbench => NO_WORKBENCH,
+                        _ => "the replica did not answer",
+                    };
+                    self.answer(cx, u.down, 504, why, Some(&u.pick));
                 }
                 _ => {
                     if let Some(u) = self.ups.remove(&id) {
@@ -541,7 +620,8 @@ impl Ingress {
         let ups = self.ups.values().map(|u| {
             u.since
                 + match u.phase {
-                    UpPhase::Connecting => CONNECT_TIME,
+                    UpPhase::Connecting { last: false } => CONNECT_TIME,
+                    UpPhase::Connecting { last: true } => LAST_CONNECT_TIME,
                     UpPhase::Waiting => ANSWER_TIME,
                     UpPhase::Relaying => RELAY_IDLE,
                 }
@@ -582,7 +662,8 @@ impl Ingress {
                 let head_bytes: Vec<u8> = d.buf.drain(..end).collect();
                 let remote = d.remote;
                 let door = d.door;
-                let read = read_request(&head_bytes, remote, &*cx.net);
+                let workbench = cx.workbench.is_some() && door == Door::Loopback;
+                let read = read_request(&head_bytes, remote, &*cx.net, workbench);
                 match read {
                     Err((status, why)) => self.answer(cx, id, status, why, None),
                     Ok((mut asked, length, expect)) => {
@@ -593,7 +674,7 @@ impl Ingress {
                             self.answer_for(cx, id, status, &why, &asked, None);
                             return;
                         }
-                        if !cx.net.knows(&asked.app) {
+                        if !asked.workbench && !cx.net.knows(&asked.app) {
                             self.answer_for(cx, id, 404, "no such app", &asked, None);
                             return;
                         }
@@ -627,6 +708,7 @@ impl Ingress {
                     return;
                 };
                 asked.bytes.extend_from_slice(&body);
+                cx.effects.push(until_it_leaves(id));
                 self.try_next(cx, id, asked);
             }
             _ => {}
@@ -635,13 +717,27 @@ impl Ingress {
 
     /// Sends `asked` to the next replica in turn, or answers that there is none.
     fn try_next(&mut self, cx: &mut Ctx<'_>, down: ClientId, asked: Asked) {
-        let pick = if asked.tried.len() >= MAX_TRIES {
+        let bench = cx.workbench.filter(|_| asked.workbench);
+        if let Some(why) = bench.and_then(Workbench::not_yet) {
+            self.answer_for(cx, down, 503, &why, &asked, None);
+            return;
+        }
+        let pick = if asked.workbench {
+            // One device, tried once.
+            asked.tried.is_empty().then(|| Pick {
+                owner: cx.net.node(),
+                replica: asked.app.clone(),
+                to: Workbench::page(),
+            })
+        } else if asked.tried.len() >= MAX_TRIES {
             None
         } else {
             cx.net.pick(cx.now, &asked.app, &asked.tried)
         };
         let Some(pick) = pick else {
-            let (status, why) = if asked.tried.is_empty() {
+            let (status, why) = if asked.workbench {
+                (502, NO_WORKBENCH)
+            } else if asked.tried.is_empty() {
                 (503, "no live replica")
             } else {
                 (502, "no replica could be reached")
@@ -666,13 +762,14 @@ impl Ingress {
             client: up,
             to: pick.to,
             from,
+            watched: false,
         });
         self.ups.insert(
             up,
             Up {
                 down,
                 pick,
-                phase: UpPhase::Connecting,
+                phase: UpPhase::Connecting { last: false },
                 since: cx.now.as_millis(),
                 buf: Vec::new(),
                 reading: false,
@@ -681,6 +778,22 @@ impl Ingress {
         if let Some(d) = self.downs.get_mut(&down) {
             d.phase = DownPhase::Up(asked, up);
         }
+    }
+
+    /// Whether the request on replica connection `up` has another replica to go to, should this one fail.
+    fn another(&self, cx: &Ctx<'_>, up: ClientId) -> bool {
+        let Some(u) = self.ups.get(&up) else {
+            return false;
+        };
+        let Some(DownPhase::Up(asked, _)) = self.downs.get(&u.down).map(|d| &d.phase) else {
+            return false;
+        };
+        if asked.workbench || asked.tried.len() + 1 >= MAX_TRIES {
+            return false;
+        }
+        let mut tried = asked.tried.clone();
+        tried.push((u.pick.owner, u.pick.replica.clone()));
+        !cx.net.picks(cx.now, &asked.app, &tried).is_empty()
     }
 
     /// The replica connection `up` failed before an answer head: `untouched` if it sent
@@ -697,10 +810,12 @@ impl Ingress {
         else {
             return;
         };
-        let more = cx
-            .net
-            .eject(cx.now, &asked.app, u.pick.owner, &u.pick.replica);
-        cx.requests.extend(more);
+        if !asked.workbench {
+            let more = cx
+                .net
+                .eject(cx.now, &asked.app, u.pick.owner, &u.pick.replica);
+            cx.requests.extend(more);
+        }
         cx.requests.push(Request::Print(event_line(
             "ingress-retry",
             &[
@@ -711,7 +826,7 @@ impl Ingress {
             ],
         )));
         asked.tried.push((u.pick.owner, u.pick.replica.clone()));
-        let sent = !matches!(u.phase, UpPhase::Connecting);
+        let sent = !matches!(u.phase, UpPhase::Connecting { .. });
         if sent && !(untouched && asked.idempotent) {
             self.answer_for(cx, u.down, 502, "the replica failed", &asked, Some(&u.pick));
             return;
@@ -828,7 +943,7 @@ impl Ingress {
         let Some(DownPhase::Up(asked, _)) = self.downs.get(&down).map(|d| &d.phase) else {
             return false;
         };
-        if !asked.idempotent || asked.tried.len() + 1 >= MAX_TRIES {
+        if asked.workbench || !asked.idempotent || asked.tried.len() + 1 >= MAX_TRIES {
             return false;
         }
         let mut tried = asked.tried.clone();
@@ -872,8 +987,10 @@ impl Ingress {
         let Some(d) = self.downs.get_mut(&id) else {
             return;
         };
+        let mut again = false;
         let line = match &d.phase {
             DownPhase::Body(asked, _) | DownPhase::Up(asked, _) => {
+                again = asks_again(cx, asked);
                 request_line(d.remote, asked, status, pick, cx.now.as_millis(), Some(why))
             }
             _ => event_line(
@@ -886,7 +1003,7 @@ impl Ingress {
             ),
         };
         cx.requests.push(Request::Print(line));
-        self.respond(cx, id, status, why);
+        self.respond(cx, id, status, why, again);
     }
 
     /// [`answer`](Self::answer) for a request already read.
@@ -903,10 +1020,11 @@ impl Ingress {
             let line = request_line(d.remote, asked, status, pick, cx.now.as_millis(), Some(why));
             cx.requests.push(Request::Print(line));
         }
-        self.respond(cx, id, status, why);
+        self.respond(cx, id, status, why, asks_again(cx, asked));
     }
 
-    fn respond(&mut self, cx: &mut Ctx<'_>, id: ClientId, status: u16, why: &str) {
+    /// `again`: a page that shows this asks once more by itself, if what it asked for was not there.
+    fn respond(&mut self, cx: &mut Ctx<'_>, id: ClientId, status: u16, why: &str, again: bool) {
         let Some(d) = self.downs.get_mut(&id) else {
             return;
         };
@@ -918,11 +1036,11 @@ impl Ingress {
         let Some(d) = self.downs.get_mut(&id) else {
             return;
         };
-        let mut r = Response::new(
-            status,
-            vec![("Content-Type", "text/plain".to_owned())],
-            format!("{why}\n").into_bytes(),
-        );
+        let mut fields = vec![("Content-Type", "text/plain".to_owned())];
+        if again && status > 500 {
+            fields.push(("Refresh", "2".to_owned()));
+        }
+        let mut r = Response::new(status, fields, format!("{why}\n").into_bytes());
         r.close = true;
         d.phase = DownPhase::Answering;
         d.since = cx.now.as_millis();
@@ -945,12 +1063,22 @@ impl Ingress {
     }
 }
 
+/// A read of a client whose request is whole: nothing is wanted of it but its end.
+fn until_it_leaves(client: ClientId) -> Effect {
+    Effect::ClientRead {
+        client,
+        max: MAX_HEAD as u32,
+    }
+}
+
 /// What a request head asks: the request to send on, its body's length, and whether the client
-/// waits for `100 Continue`; or the status and reason it is refused with.
+/// waits for `100 Continue`; or the status and reason it is refused with. `workbench`: it came where
+/// a workbench's page is opened, and the box has one.
 fn read_request(
     head: &[u8],
     remote: SocketAddr,
     names: &dyn AppNames,
+    workbench: bool,
 ) -> Result<(Asked, usize, bool), (u16, &'static str)> {
     let h = match http::parse(head) {
         Parsed::Complete(h, _) => h,
@@ -970,7 +1098,11 @@ fn read_request(
         return Err((400, "one Host field names the app"));
     };
     let host = host.without_root();
-    let app = match host.pick(&NAMES) {
+    let picked = host.pick(&NAMES);
+    let workbench =
+        workbench && (host.is_loopback() || picked == Picked::Label(workbench::SERVICE, LOCALHOST));
+    let app = match picked {
+        _ if workbench => Name::new(workbench::SERVICE).ok_or(NO_APP)?,
         Picked::Label(name, LAN) => names.local(name).ok_or((404, "no app has this LAN name"))?,
         Picked::Label(name, LOCALHOST) => names.localhost(name).ok_or(NO_APP)?,
         Picked::Label(name, _) => Name::new(name).ok_or(NO_APP)?,
@@ -1012,6 +1144,7 @@ fn read_request(
             sender: Sender::of(&h),
             method: h.method,
             app,
+            workbench,
             bytes,
             idempotent,
             tried: Vec::new(),

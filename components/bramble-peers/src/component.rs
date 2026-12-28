@@ -4,33 +4,29 @@
 //! `app.bramble-peers.stun`, comma-separated, each `<address>:<port>` or `<name>:<port>` (a name
 //! is looked up through the netstack, so the device's `dns`), none if unset; all are asked at
 //! once; `app.bramble-peers.loopback`, if set, is the inside address at which the device reaches
-//! its machine's loopback (`Link::loopback_at`). A peer is driven from its own `next`, which the meeting always has pending: the socket's
-//! next datagram, a name's lookup, the link's deadline and its datagrams to send, one at a time.
-//! Time is the device's monotonic clock, the STUN transaction id the device's random bytes. Writes
-//! its lines on stdout: per server `peers-gathered server=<s> mapped=<address> candidate=<line or
-//! same>` or `peers-ungathered server=<s> ...`, `peers-open` with what the handshake cost,
-//! `peers-unlinked offered=<addresses> heard=<addresses> ...` when it ended without a channel
-//! (with the words a person needs), and `peers-over`. Compiled for wasm only.
+//! its machine's loopback (`Link::loopback_at`). One task moves a peer, whatever `next` waits
+//! (`drive.rs`). Time is the device's monotonic clock, the STUN transaction id the device's random
+//! bytes. Its lines are on stdout: per server `peers-gathered server=<s> mapped=<address>
+//! candidate=<line or same>` or `peers-ungathered server=<s> ...`, `peers-open` with what the
+//! handshake cost, `peers-unlinked offered=<addresses> heard=<addresses> ...` when it ended without
+//! a channel (with the words a person needs), and `peers-over`. Compiled for wasm only.
 
 // Generated bindings and `export!` need unsafe (raw ABI glue); our own code here does not.
 #![allow(unsafe_code)]
 
-use std::cell::{OnceCell, RefCell};
-use std::future::{Future, poll_fn};
+use std::cell::OnceCell;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::pin::Pin;
 use std::rc::Rc;
-use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
 use wasip3::clocks::monotonic_clock;
 use wasip3::sockets::ip_name_lookup;
 use wasip3::sockets::types::{
-    ErrorCode, IpAddress, IpAddressFamily, IpSocketAddress, Ipv4SocketAddress, Ipv6SocketAddress,
-    UdpSocket,
+    IpAddress, IpAddressFamily, IpSocketAddress, Ipv4SocketAddress, Ipv6SocketAddress, UdpSocket,
 };
 
-use crate::{Event, Link, Note};
+use crate::drive::{Boxed, Datagram, Lookup, Place, Wire, unsaid};
+use crate::{Event, Link};
 
 wit_bindgen::generate!({
     inline: "package bramble:peers-device; world peers-device {
@@ -49,10 +45,6 @@ const STUN_KEY: &str = "app.bramble-peers.stun";
 /// The config key of the inside address at which the device reaches its machine's loopback
 /// (`Link::loopback_at`), set by the box's description; none: no translation.
 const LOOPBACK_KEY: &str = "app.bramble-peers.loopback";
-
-type Boxed<T> = Pin<Box<dyn Future<Output = T>>>;
-/// A datagram received, or why not.
-type Received = Result<(Vec<u8>, IpSocketAddress), ErrorCode>;
 
 /// The device's clock as str0m's `Instant`s: one `Instant` taken at the first use, moved on by
 /// the monotonic clock's marks.
@@ -175,15 +167,6 @@ async fn look_up(name: String, port: u16, like: IpAddr) -> Option<SocketAddr> {
         .map(|a| SocketAddr::new(a, port))
 }
 
-/// Addresses as a line says them: comma-separated, or `none`.
-fn listed(addresses: &[SocketAddr]) -> String {
-    if addresses.is_empty() {
-        return "none".to_owned();
-    }
-    let all: Vec<String> = addresses.iter().map(SocketAddr::to_string).collect();
-    all.join(",")
-}
-
 /// The device's IPv4 address: the netstack's `ipv4`, without its prefix length.
 fn device_address() -> IpAddr {
     setting("ipv4")
@@ -205,301 +188,120 @@ fn socket() -> Option<(UdpSocket, SocketAddr)> {
     Some((s, SocketAddr::new(ip, port)))
 }
 
-/// One peer: its link, its socket and what is in flight on them.
-#[derive(Default)]
-struct State {
-    link: Option<Link>,
-    socket: Option<Rc<UdpSocket>>,
-    receiving: Option<Boxed<Received>>,
-    sending: Option<Boxed<()>>,
-    timer: Option<(Instant, Boxed<()>)>,
-    /// Names of STUN servers being looked up.
-    lookups: Vec<(String, Boxed<Option<SocketAddr>>)>,
-    waker: Option<Waker>,
-    opened: bool,
+/// A link's place on this device: its socket, the device's clock and stdout.
+struct Device(Rc<UdpSocket>);
+
+impl Place for Device {
+    fn now(&self) -> Instant {
+        now()
+    }
+
+    fn say(&self, words: &str) {
+        println!("{words}");
+    }
+
+    fn receive(&self) -> Boxed<Option<Datagram>> {
+        let socket = self.0.clone();
+        Box::pin(async move {
+            let (data, from) = socket.receive().await.ok()?;
+            Some((data, to_std(from)))
+        })
+    }
+
+    fn send(&self, to: SocketAddr, bytes: Vec<u8>) -> Boxed<()> {
+        let socket = self.0.clone();
+        Box::pin(async move {
+            let _ = socket.send(bytes, Some(to_wit(to))).await;
+        })
+    }
+
+    fn wait_until(&self, at: Instant) -> Boxed<()> {
+        Box::pin(monotonic_clock::wait_until(mark(at)))
+    }
 }
 
-impl State {
-    fn wake(&mut self) {
-        if let Some(w) = self.waker.take() {
-            w.wake();
+/// A new peer's link and place, and the names it has to look up.
+fn made() -> Option<(Link, Device, Vec<Lookup>)> {
+    let (socket, local) = socket()?;
+    let servers = servers();
+    let at: Vec<SocketAddr> = servers
+        .iter()
+        .filter_map(|s| match s {
+            Server::At(a) => Some(*a),
+            Server::Named(..) => None,
+        })
+        .collect();
+    let mut id = [0u8; 12];
+    let random = wasip3::random::random::get_random_bytes(12);
+    for (b, r) in id.iter_mut().zip(random) {
+        *b = r;
+    }
+    let mut link = Link::new(now(), local, &at, id).ok()?;
+    if let Some(inside) = setting(LOOPBACK_KEY).and_then(|v| v.parse().ok()) {
+        link.loopback_at(inside);
+    }
+    let mut lookups: Vec<Lookup> = Vec::new();
+    for s in servers {
+        if let Server::Named(name, port) = s {
+            link.await_server();
+            let lookup = Box::pin(look_up(name.clone(), port, local.ip()));
+            lookups.push((format!("{name}:{port}"), lookup));
         }
     }
+    Some((link, Device(Rc::new(socket)), lookups))
 }
 
 /// One peer connection.
-struct Wire(Rc<RefCell<State>>);
+struct OwnPeer(Wire<Device>);
 
-/// What a dropped peer had in flight: its calls on the socket and the clock, its lookups, the
-/// socket.
-type InFlight = (
-    Option<Boxed<Received>>,
-    Option<Boxed<()>>,
-    Option<(Instant, Boxed<()>)>,
-    Vec<(String, Boxed<Option<SocketAddr>>)>,
-    Option<Rc<UdpSocket>>,
-);
-
-thread_local! {
-    /// What dropped peers had in flight, until a peer's `next` drops it. A resource's drop is a
-    /// synchronous call, and dropping a call still in flight there cancels it, which blocks when
-    /// the callee has not finished: the component model traps (`cannot block a synchronous task
-    /// before returning`). `next` is an asynchronous call, where cancelling may wait (decision
-    /// 0067, section 11.13).
-    static DROPPED: RefCell<Vec<InFlight>> = const { RefCell::new(Vec::new()) };
-    /// The words of links dropped without a channel, to be said by a peer's `next`: writing to
-    /// stdout may wait too.
-    static UNSAID: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-}
-
-impl Drop for Wire {
-    fn drop(&mut self) {
-        if let Ok(mut s) = self.0.try_borrow_mut() {
-            let in_flight = (
-                s.receiving.take(),
-                s.sending.take(),
-                s.timer.take(),
-                std::mem::take(&mut s.lookups),
-                s.socket.take(),
-            );
-            // Given up by the meeting before it ended by itself: said once, as an end is.
-            if let Some(link) = s.link.take()
-                && link.opened().is_none()
-            {
-                UNSAID.with_borrow_mut(|u| u.push(unlinked(&link)));
-            }
-            DROPPED.with_borrow_mut(|d| d.push(in_flight));
-        }
-    }
-}
-
-impl Wire {
-    fn with(&self, f: impl FnOnce(&mut Link)) {
-        let mut s = self.0.borrow_mut();
-        if let Some(link) = s.link.as_mut() {
-            f(link);
-        }
-        s.wake();
-    }
-}
-
-impl GuestPeer for Wire {
+impl GuestPeer for OwnPeer {
     fn new() -> Self {
-        let mut state = State::default();
-        if let Some((socket, local)) = socket() {
-            let servers = servers();
-            let at: Vec<SocketAddr> = servers
-                .iter()
-                .filter_map(|s| match s {
-                    Server::At(a) => Some(*a),
-                    Server::Named(..) => None,
-                })
-                .collect();
-            let mut id = [0u8; 12];
-            let random = wasip3::random::random::get_random_bytes(12);
-            for (b, r) in id.iter_mut().zip(random) {
-                *b = r;
-            }
-            state.link = Link::new(now(), local, &at, id).ok();
-            if let Some(link) = state.link.as_mut() {
-                if let Some(inside) = setting(LOOPBACK_KEY).and_then(|v| v.parse().ok()) {
-                    link.loopback_at(inside);
-                }
-                for s in servers {
-                    if let Server::Named(name, port) = s {
-                        link.await_server();
-                        let lookup = Box::pin(look_up(name.clone(), port, local.ip()));
-                        state.lookups.push((format!("{name}:{port}"), lookup));
-                    }
-                }
-            }
-            state.socket = Some(Rc::new(socket));
-        }
-        Wire(Rc::new(RefCell::new(state)))
+        OwnPeer(Wire::new(made()))
     }
 
     fn describe(&self, offer: bool) {
-        self.with(|l| l.describe(offer));
+        self.0.ask(|l| l.describe(offer));
     }
 
     fn set_remote(&self, offer: bool, sdp: String) {
-        self.with(|l| l.set_remote(offer, &sdp));
+        self.0.ask(|l| l.set_remote(offer, &sdp));
     }
 
     fn add_candidate(&self, candidate: String) {
-        self.with(|l| l.add_candidate(&candidate));
+        self.0.ask(|l| l.add_candidate(&candidate));
     }
 
     fn send(&self, channel: u16, text: bool, data: Vec<u8>) {
-        self.with(|l| {
+        self.0.ask(|l| {
             l.send(channel, text, &data);
         });
     }
 
     async fn next(&self) -> Option<WitEvent> {
-        // Here, in an asynchronous call, what dropped peers had in flight may be cancelled.
-        drop(DROPPED.with_borrow_mut(std::mem::take));
-        for words in UNSAID.with_borrow_mut(std::mem::take) {
+        for words in unsaid() {
             println!("{words}");
         }
-        let state = self.0.clone();
-        poll_fn(move |cx| poll_next(&state, cx)).await
+        self.0.next(wit_bindgen::spawn_local).await.map(to_event)
     }
 }
 
-/// What a link that ended, or was dropped, without a channel says: what each side offered, and
-/// why that may be.
-fn unlinked(link: &Link) -> String {
-    let why = if link.heard().is_empty() {
-        "it heard no address it can use: a browser offers only an mDNS name, and is learnt from \
-         its checks, which reach the box only from an address its grant names (--way-out: \
-         `loopback` for a browser on this machine, the LAN's prefix for one on the LAN)"
-    } else {
-        "no pair of these candidates worked before the link ended. Behind routers that each give \
-         every destination a port of its own, at both ends, a link needs a relay server (TURN), \
-         which a box does not have; an address the box's grant does not name (--way-out) is \
-         neither reached nor heard"
-    };
-    format!(
-        "peers-unlinked offered={} heard={}: {why}",
-        listed(link.offered()),
-        listed(link.heard())
-    )
-}
-
-fn counters(c: crate::Counters) -> String {
-    format!(
-        "sent={} sent-bytes={} received={} received-bytes={}",
-        c.sent, c.sent_bytes, c.received, c.received_bytes
-    )
-}
-
-/// Drives the peer until it has an event, or until nothing can move without a wake.
-fn poll_next(state: &Rc<RefCell<State>>, cx: &mut Context<'_>) -> Poll<Option<WitEvent>> {
-    let mut guard = state.borrow_mut();
-    let s = &mut *guard;
-    loop {
-        let Some(link) = s.link.as_mut() else {
-            return Poll::Ready(None);
-        };
-        while let Some(note) = link.poll_note() {
-            match note {
-                Note::Reflexive {
-                    server,
-                    mapped,
-                    candidate,
-                } => println!(
-                    "peers-gathered server={server} mapped={mapped} candidate={}",
-                    candidate.map_or_else(|| "same".to_owned(), |l| l.replace(' ', "_"))
-                ),
-                Note::Silent { server } => println!(
-                    "peers-ungathered server={server} tries={}: no answer; the link does \
-                     without it",
-                    crate::STUN_TRIES
-                ),
-            }
-        }
-        if let Some(e) = link.poll_event() {
-            if matches!(e, Event::ChannelOpen(_)) && !s.opened {
-                s.opened = true;
-                if let Some((after, c)) = link.opened() {
-                    println!("peers-open after-ms={} {}", after.as_millis(), counters(c));
-                }
-            }
-            return Poll::Ready(Some(match e {
-                Event::Description { offer, sdp } => WitEvent::Description((offer, sdp)),
-                Event::Candidate(line) => WitEvent::Candidate(line),
-                Event::ChannelOpen(c) => WitEvent::ChannelOpen(c),
-                Event::Message {
-                    channel,
-                    text,
-                    data,
-                } => WitEvent::Message((channel, text, data)),
-            }));
-        }
-        if link.is_over() {
-            if link.opened().is_none() {
-                println!("{}", unlinked(link));
-            }
-            println!("peers-over {}", counters(link.counters()));
-            s.link = None;
-            return Poll::Ready(None);
-        }
-        let mut moved = false;
-        let mut i = 0;
-        while let Some((name, lookup)) = s.lookups.get_mut(i) {
-            if let Poll::Ready(found) = lookup.as_mut().poll(cx) {
-                match found {
-                    Some(at) => println!("peers-looked-up server={name} address={at}"),
-                    None => println!(
-                        "peers-ungathered server={name} lookup=failed: the name found no \
-                         address; the link does without it"
-                    ),
-                }
-                link.server_known(found);
-                // The lookup is over: its finished future goes.
-                drop(s.lookups.remove(i));
-                moved = true;
-            } else {
-                i += 1;
-            }
-        }
-        if s.sending.is_none()
-            && let Some(socket) = s.socket.clone()
-            && let Some((to, bytes)) = link.poll_transmit()
-        {
-            s.sending = Some(Box::pin(async move {
-                // A datagram the stack cannot send now is lost, as on any network.
-                let _ = socket.send(bytes, Some(to_wit(to))).await;
-            }));
-        }
-        if let Some(f) = s.sending.as_mut()
-            && f.as_mut().poll(cx).is_ready()
-        {
-            s.sending = None;
-            moved = true;
-        }
-        if s.receiving.is_none()
-            && let Some(socket) = s.socket.clone()
-        {
-            s.receiving = Some(Box::pin(async move { socket.receive().await }));
-        }
-        if let Some(f) = s.receiving.as_mut()
-            && let Poll::Ready(r) = f.as_mut().poll(cx)
-        {
-            s.receiving = None;
-            moved = true;
-            match r {
-                Ok((data, from)) => link.receive(now(), to_std(from), &data),
-                // A socket that fails receives no more; ICE gives the link up in time.
-                Err(_) => s.socket = None,
-            }
-        }
-        let deadline = link.deadline();
-        if s.timer.as_ref().is_none_or(|(at, _)| deadline < *at) {
-            s.timer = Some((
-                deadline,
-                Box::pin(monotonic_clock::wait_until(mark(deadline))),
-            ));
-        }
-        if let Some((_, f)) = s.timer.as_mut()
-            && f.as_mut().poll(cx).is_ready()
-        {
-            s.timer = None;
-            link.timeout(now());
-            moved = true;
-        }
-        if !moved {
-            s.waker = Some(cx.waker().clone());
-            return Poll::Pending;
-        }
+fn to_event(e: Event) -> WitEvent {
+    match e {
+        Event::Description { offer, sdp } => WitEvent::Description((offer, sdp)),
+        Event::Candidate(line) => WitEvent::Candidate(line),
+        Event::ChannelOpen(c) => WitEvent::ChannelOpen(c),
+        Event::Message {
+            channel,
+            text,
+            data,
+        } => WitEvent::Message((channel, text, data)),
     }
 }
 
 struct Peers;
 
 impl Guest for Peers {
-    type Peer = Wire;
+    type Peer = OwnPeer;
 }
 
 export!(Peers);

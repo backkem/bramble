@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Workbench</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #ccc; font: 13px system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; overscroll-behavior: none; }
+  #term { flex: 1; min-height: 0; padding: 4px; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; touch-action: none; outline: none; user-select: none;
+           -webkit-user-select: none; -webkit-tap-highlight-color: transparent; }
+  .xterm canvas { position: absolute; inset: auto; }
+  #away, #copied, #notice { position: fixed; z-index: 10; padding: 6px 10px; background: #223; border: 1px solid #556; color: #dde; }
+  #away { top: 10px; right: 10px; max-width: 28em; }
+  #notice { bottom: 10px; right: 10px; max-width: 28em; }
+  #hears { position: fixed; z-index: 11; top: 10px; left: 50%; transform: translateX(-50%); padding: 10px 14px; background: #611;
+           border: 1px solid #c66; border-radius: 6px; color: #fff; font: inherit; white-space: nowrap; }
+  #copied { left: 10px; right: 10px; bottom: 10px; font: 13px monospace; word-break: break-all;
+            user-select: all; }
+</style>
+</head>
+<body>
+<div id="term"></div>
+<div id="away" role="status">Connecting</div>
+<div id="notice" hidden></div>
+<button id="hears" type="button" hidden>The microphone is open &#183; close it</button>
+<div id="copied" hidden title="Copied; click to close"></div>
+<script src="workbench.js"></script>
+</body>
+</html>

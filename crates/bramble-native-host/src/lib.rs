@@ -14,7 +14,8 @@
 //! visitor bytes or stop the box.
 //!
 //! **What it gives back.** Every console line through [`Console::say`], as the node or the host
-//! wrote it; [`Ready`] once the box is built, through [`Console::ready`]; stats as lines
+//! wrote it, what its apps write among them (decision 0101); [`Ready`] once the box is built, through
+//! [`Console::ready`]; stats as lines
 //! (`host stats` in, `host stats ...` out); how the mesh stands, its apps, its boxes and the port
 //! this machine's browser opens them at, through [`Console::overview`] when asked for (decision
 //! 0092); and from [`run`], once an orderly stop has ended
@@ -42,18 +43,24 @@
 //! jumps over it instead.
 //!
 //! The machine code a [`Compiler`] loads from its cache runs without a check of its own: its
-//! directory is trusted as decision 0069 says. This crate holds no unsafe code; the one call that
-//! loads native code is wasmnet's.
+//! directory is trusted as decision 0069 says; the one call that loads native code is wasmnet's. This crate holds no
+//! unsafe code but two calls that ask Windows what is free ([`free`]).
 
+mod app_lines;
 mod compile;
 pub mod components;
+pub mod devenv;
 pub mod edge;
 mod fabric;
 mod files;
 mod forget;
+pub mod free;
 mod host;
+mod making;
 pub mod meet;
 pub mod name;
+mod networks;
+mod outdated;
 pub mod overview;
 mod pace;
 #[cfg(feature = "probe")]
@@ -63,13 +70,17 @@ mod system;
 mod visit;
 mod wall;
 pub mod way_out;
+mod zone;
 
 pub use bramble_name::Name;
 pub use compile::{Compiler, EngineSettings, Machine};
 pub use components::Components;
 pub use edge::Edge;
-pub use forget::forget;
-pub use host::{AppGrant, Console, Embedder, Handle, Inputs, Meet, Ready, Settings, run};
+pub use forget::{WORK, forget, forget_workbench};
+pub use host::{
+    AppGrant, Beside, Console, Embedder, Handle, Inputs, Meet, Ready, Settings, Workbench, run,
+};
+pub use making::{Making, Step};
 pub use overview::Overview;
 pub use system::Draw;
 

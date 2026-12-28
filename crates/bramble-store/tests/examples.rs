@@ -7,8 +7,8 @@ use std::collections::BTreeSet;
 use bramble_keys::NodeId;
 use bramble_state::Time;
 use bramble_store::{
-    Config, ContentType, Event, IndexRecord, Input, List, Listed, ObjectHash, Output, Reply, Store,
-    index_key,
+    Config, ContentType, Event, IndexRecord, Input, List, Listed, ObjectHash, Output, Reply,
+    Shortage, Store, index_key,
 };
 use common::*;
 
@@ -65,6 +65,125 @@ fn safe_waits_for_a_second_box() {
     assert_eq!(net.placement().values().next().unwrap().len(), 2);
     assert_eq!(owing(&net, 0), (0, 0));
     assert_eq!(owing(&net, 1), (0, 0));
+}
+
+/// The keys box `i` said are short, and of what.
+fn short(net: &Net, i: usize) -> Vec<(String, Shortage)> {
+    net.events
+        .iter()
+        .filter_map(|(at, e)| match e {
+            Event::Short { key, of, .. } if *at == i => {
+                Some((String::from_utf8(key.clone()).unwrap(), *of))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// In a mesh of one box a put is short of members at once, each put once, the same bytes under
+/// another key too. A member that is merely not reached is no shortage; one that joins takes its
+/// copies, and the puts are safe after all.
+#[test]
+fn a_mesh_of_one_box_says_a_put_is_short_of_members_until_another_joins() {
+    let mut net = Net::new(2);
+    let ids = net.ids();
+    net.apply(0, Input::Members(vec![ids[0]]));
+    net.put(0, "a", object("a", 100));
+    net.put(0, "b", object("a", 100));
+    net.settle();
+    let members = |keys: &[&str]| -> Vec<(String, Shortage)> {
+        keys.iter()
+            .map(|k| ((*k).to_owned(), Shortage::Members))
+            .collect()
+    };
+    assert_eq!(short(&net, 0), members(&["a", "b"]));
+    assert_eq!(safe_keys(&net), 0);
+    // A second member, not reached yet: a put waits for it.
+    net.apply(0, Input::Members(ids.clone()));
+    net.put(0, "c", object("c", 100));
+    net.settle();
+    assert_eq!(short(&net, 0), members(&["a", "b"]));
+    assert_eq!(safe_keys(&net), 0);
+    net.connect(0, 1);
+    net.settle();
+    // Of the two said to be short the last is named, and the one that waited.
+    let safe: Vec<&[u8]> = net
+        .events
+        .iter()
+        .filter_map(|(_, event)| match event {
+            Event::Safe { key, .. } => Some(key.as_slice()),
+            _ => None,
+        })
+        .collect();
+    assert!(safe.contains(&&b"c"[..]), "{safe:?}");
+    assert!(net.placement().values().all(|boxes| boxes.len() == 2));
+}
+
+/// A box may be alone for months while an app puts the same bytes again and again, under one key or
+/// under new ones: each put is said to be short, and nothing is kept of it but the object and one
+/// key, which is what a second box's joining says.
+#[test]
+fn a_box_alone_keeps_one_key_however_often_the_same_bytes_are_put() {
+    let mut net = Net::new(2);
+    let ids: Vec<_> = (0..2).map(|i| net.slots[i].id).collect();
+    net.apply(0, Input::Members(vec![ids[0]]));
+    let bytes = object("press", 100);
+    for n in 0..1_000 {
+        net.put(0, &format!("press/{}", n / 2), bytes.clone());
+        net.settle();
+    }
+    let short = |net: &Net| {
+        net.events
+            .iter()
+            .filter(|(_, e)| matches!(e, Event::Short { .. }))
+            .count()
+    };
+    assert_eq!(short(&net), 1_000);
+    assert_eq!(owing(&net, 0), (1, 0));
+    net.apply(0, Input::Members(ids));
+    net.connect(0, 1);
+    net.settle();
+    let safe: Vec<_> = net
+        .events
+        .iter()
+        .filter(|(_, e)| matches!(e, Event::Safe { .. }))
+        .collect();
+    assert_eq!(
+        safe,
+        [&(
+            0,
+            Event::Safe {
+                key: b"press/499".to_vec(),
+                hash: ObjectHash::of(&bytes),
+            }
+        )]
+    );
+    assert_eq!(owing(&net, 0), (0, 0));
+}
+
+/// A member that is `down`, however long, may come back within a wait: no shortage. Once it is no
+/// member any more there is nobody to wait for.
+#[test]
+fn a_put_waits_for_a_member_that_is_down_and_not_for_one_that_left_the_mesh() {
+    let mut net = Net::new(2);
+    net.connect_all();
+    let ids = net.ids();
+    net.crash(1);
+    net.apply(
+        0,
+        Input::Health {
+            node: ids[1],
+            health: bramble_store::Health::Down,
+        },
+    );
+    net.advance(Config::default().stand_in + 1);
+    net.put(0, "a", object("a", 100));
+    net.settle();
+    assert_eq!(short(&net, 0), Vec::new());
+    net.apply(0, Input::Members(vec![ids[0]]));
+    net.settle();
+    assert_eq!(short(&net, 0), vec![("a".to_owned(), Shortage::Members)]);
+    assert_eq!(safe_keys(&net), 0);
 }
 
 /// Bytes the boxes already hold safely, put again under another key through a box that is not

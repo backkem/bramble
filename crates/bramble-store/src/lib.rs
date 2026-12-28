@@ -108,7 +108,8 @@
 //! and each passes it over in that object's placement, so the next member takes the copy. It
 //! withdraws the refusal once it has freed as many bytes as it was short by. A put that
 //! cannot reach `copies` boxes because the rest refuse it is said to be **short**
-//! ([`Event::Short`]).
+//! ([`Event::Short`]), and so is one in a mesh of fewer than `copies` members, as soon as each
+//! of them holds it.
 //!
 //! # Replication is pulled
 //!
@@ -283,7 +284,9 @@ mod tree;
 
 pub use content_type::{ContentType, MAX_CONTENT_TYPE};
 pub use index::{INDEX_PREFIX, MAX_KEY, index_key};
-pub use io::{Config, Error, Event, Health, IndexRecord, Input, Named, ObjectHash, Output, Reply};
+pub use io::{
+    Config, Error, Event, Health, IndexRecord, Input, Named, ObjectHash, Output, Reply, Shortage,
+};
 pub use list::{List, Listed, Listing, MAX_DELIMITER, MAX_PAGE};
 pub use store::{MAX_PUTS, Store};
 pub use tree::CHUNK;

@@ -455,6 +455,11 @@ impl Place {
             .map(|(k, _)| *k)
     }
 
+    /// Whether a join room is kept or called.
+    pub fn has_join_room(&self) -> bool {
+        self.join.is_some()
+    }
+
     /// Whether `e` is of the join room's meeting.
     fn join_owns(&self, e: &Event) -> bool {
         match (self.join.as_ref(), event_id(e)) {

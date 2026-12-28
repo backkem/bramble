@@ -151,12 +151,20 @@ pub(crate) enum LocalId {
     Bytes([u8; 32]),
 }
 
+/// Whom a local grant is to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum LocalSubject {
+    /// A service an instance of the box stands for: its scope's name and its own.
+    Service(String, String),
+    /// Whoever is at the machine the box runs on: anyone, through its loopback alone.
+    AtThisMachine,
+}
+
 /// One local grant, as the node stated it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LocalGrant {
     pub(crate) id: [u8; 32],
-    pub(crate) scope: String,
-    pub(crate) service: String,
+    pub(crate) subject: LocalSubject,
     pub(crate) actions: BTreeSet<Action>,
     pub(crate) kind: String,
     pub(crate) resource: Option<LocalId>,
@@ -166,7 +174,9 @@ pub(crate) struct LocalGrant {
 
 /// A box's local grants: what its node says its own instances may do on that box
 /// (`spec/model.md`, section 1). Each is a grant whose subject is a service an instance of the
-/// box stands for and whose target is in scope `system`; the core evaluates it as every grant.
+/// box stands for, or, for a page of the box's own, whoever is at its machine
+/// ([`LocalGrants::at_this_machine`]), and whose target is in scope `system`; the core evaluates
+/// it as every grant.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LocalGrants {
     pub(crate) grants: Vec<LocalGrant>,
@@ -238,12 +248,36 @@ impl LocalGrants {
         h.update(alloc::format!("{limits:?}").as_bytes());
         self.grants.push(LocalGrant {
             id: h.finalize().into(),
-            scope: scope.to_owned(),
-            service: service.to_owned(),
+            subject: LocalSubject::Service(scope.to_owned(), service.to_owned()),
             actions,
             kind: resource.kind.to_owned(),
             resource: id,
             sub: resource.subresource.map(str::to_owned),
+            limits,
+        });
+        Ok(self)
+    }
+
+    /// Opens the service `service` of scope `system`, which an instance of this box stands for,
+    /// to whoever is at the machine the box runs on: `anyone`, `invoke`, `via` its loopback alone
+    /// (decision 0096). The one local grant whose subject is no service: a page of the box's own,
+    /// opened there as G6 opens every app's (decision 0092).
+    pub fn at_this_machine(&mut self, service: &str) -> Result<&mut LocalGrants, BadLocalGrant> {
+        if !is_word(service) {
+            return Err(BadLocalGrant("the scope and the service are words"));
+        }
+        let mut h = Sha256::new();
+        h.update(b"bramble-access local grant at this machine\0");
+        h.update(service.as_bytes());
+        let mut limits = Limits::default();
+        limits.via.push(Via::Loopback);
+        self.grants.push(LocalGrant {
+            id: h.finalize().into(),
+            subject: LocalSubject::AtThisMachine,
+            actions: BTreeSet::from([Action::Invoke]),
+            kind: "service".to_owned(),
+            resource: Some(LocalId::Text(service.to_owned())),
+            sub: None,
             limits,
         });
         Ok(self)

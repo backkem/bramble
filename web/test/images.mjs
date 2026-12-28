@@ -18,6 +18,7 @@
 //      build's, byte for byte: its glue and every core module.
 //   7. Measures, not checks: the translations' times, the renderer's peak and resident memory
 //      before the first image and after it runs, the simulator's and devices' memory.
+//   8. "Add an app" (decision 0108): test/added.mjs, with BRAMBLE_ADDED.
 //
 //   node test/images.mjs   CHROMIUM=<path>  BRAMBLE_COMPONENTS  SPEED
 //
@@ -32,6 +33,7 @@ import { chromium } from 'playwright-core';
 
 import { serve } from '../scripts/serve.mjs';
 import { site } from '../scripts/site.mjs';
+import { added } from './added.mjs';
 
 const web = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 if (!fs.existsSync(path.join(site, 'main.js')) || !fs.existsSync(path.join(site, 'tx'))) {
@@ -328,4 +330,7 @@ console.log(`  the run's own count: before ${mb(memBefore)}; after ${mb(memAfter
 for (const t of trail) console.log(`  at: ${t.label}: renderer peak ${t.peakMb} MiB, resident ${t.rssMb} MiB (each renderer process, pid peak/resident MiB: ${t.each}); ${mb(t.run)}`);
 console.log(`  translations: ${JSON.stringify(await page.evaluate(() => window.bramble.images().map((t) => ({ digest: t.digest.slice(0, 15), bytes: t.bytes, ms: t.ms, error: t.error }))))}`);
 check(errors.length === 0, 'no page errors', errors.length ? `(${errors.slice(0, 5).join(' | ')})` : '');
+// 8. The same by a person's hand (decision 0108), in a browser of its own once this one's memory is given back.
+await page.close();
+await added(url, check);
 await done();

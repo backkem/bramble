@@ -1,0 +1,26 @@
+[package]
+name = "bramble-workbench-commands"
+version = "0.0.0"
+description = "What whoever works at a workbench types: apps put on its box (deploy, apps, source-of, remove), projects sent to the development environments beside it (dev), and the program that starts them; a Linux program for the machine inside, std alone."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "bramble-bench"
+path = "src/main.rs"
+
+[dependencies]
+# What a development environment says of itself, read here as the box reads it (decision 0117).
+bramble-devenv.workspace = true
+
+# The workspace's lints, written out, but for `unsafe_code`: `deny` here, not `forbid`, so that `src/first.rs`, and only
+# it, may allow it (one system call; why is said there). Keep in step with `[workspace.lints]` in the root manifest.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

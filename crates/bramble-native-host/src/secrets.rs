@@ -1,9 +1,10 @@
-//! The box's secrets, leases and sign-in at rest (decisions 0074, 0078 and 0091): a box refuses to
-//! start with one that others can read.
+//! The box's secrets, leases, sign-in and workbench at rest (decisions 0074, 0078, 0091 and 0096): a
+//! box refuses to start with one that others can read.
 //!
 //! A secret is a file of the box's directory, `<dir>/secrets/<name>`, the HTTP edge device's disk
 //! `secrets`; a lease is one of `<dir>/leases/`, the same device's disk `leases`; the sign-in
-//! device's is `<dir>/sign-in/`. The program's tools write them `0600` in directories of `0700`;
+//! device's is `<dir>/sign-in/`, the workbench's home `<dir>/workbench/`, what a device beside it keeps
+//! `<dir>/beside-<name>/`. The program's tools write them `0600` in directories of `0700`;
 //! Windows checks neither.
 
 use std::path::Path;
@@ -17,7 +18,14 @@ pub(crate) fn check(dir: &Path) -> Result<(), String> {
         (dir.join(bramble_box::SECRETS_DISK), "a secret"),
         (dir.join(bramble_box::LEASES_DISK), "a lease"),
         (dir.join(bramble_box::SIGN_IN_DISK), "a sign-in"),
-    ] {
+        (dir.join(bramble_box::WORKBENCH_DISK), "a workbench's home"),
+    ]
+    .into_iter()
+    .chain(
+        crate::files::beside(dir)
+            .into_iter()
+            .map(|d| (d, "a device's files")),
+    ) {
         use std::os::unix::fs::PermissionsExt as _;
         let Ok(entries) = std::fs::read_dir(folder) else {
             continue;

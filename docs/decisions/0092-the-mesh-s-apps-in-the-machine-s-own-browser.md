@@ -134,6 +134,9 @@ a new box, which joins by a new code. The secrets go too: they were given to a b
 no longer in. The box's own record of leaving reaches the others only over a link: a box that
 leaves with no link is, to them, one that is down, and the owner removes it.
 
+**Addendum, 2026-12-27** (0115): a workbench's home and what the devices beside it kept (0096) stay. A person made them on this machine; nothing
+of them came from the mesh.
+
 ## What was not chosen
 
 - **A relay in the native host** (a listener of its own, its bytes to a device of the fabric): more

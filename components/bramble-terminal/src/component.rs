@@ -30,7 +30,7 @@ impl NodeExt for Terminal {
     fn config(&self, cfg: &mut Config) {
         let cpu = crate::cpu(&self.args);
         if let Some(ns) = cpu.ns_per_insn {
-            cfg.ns_per_insn = ns;
+            cfg.ps_per_insn = ns.saturating_mul(1000);
         }
         if let Some(q) = cpu.quantum {
             cfg.quantum = q;

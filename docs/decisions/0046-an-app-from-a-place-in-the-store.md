@@ -23,7 +23,7 @@ dropped, bodies written by the stream's budget). Measured on it, with the same s
 600 KB answer is served (79 million fuel, at most 47 million in one instant) where it ran out of
 fuel; 300 KB costs 40 million where it cost 46; `wasi02`'s own memory stays at 1.1 MB where it
 grew about 540 bytes a request; the replica's memory is unchanged (the engine's heap sizing,
-which codelib's docs now describe). The tables below are the earlier engine's.* Measured on the same machine (AMD Ryzen
+which codelib's docs now describe). The tables below are the earlier engine's. Then `b48c34f`: the same sources, built in no environment (0117, section 5).* Measured on the same machine (AMD Ryzen
 9 5900X, 32 GB, Windows 11), natively, with other builds running.
 
 ## First: can the script's own `fetch` reach the store? No

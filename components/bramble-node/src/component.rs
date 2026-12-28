@@ -305,6 +305,28 @@ async fn serve(executor: Executor, lines: Lines) -> Result<(), String> {
             ))
         }
     };
+    // The store interface again, at the node's address on its system segment, for the workbench
+    // (decision 0104): the listener above is IPv6's.
+    let _bench_store = match (&config.workbench, config.http, config.http_out) {
+        (Some(_), Some(http), Some(out)) => {
+            let at = SocketAddr::new((*out.ip()).into(), http.port());
+            let (socket, incoming, local) =
+                listen_http(at).map_err(|e| format!("listen on {at}: {e}"))?;
+            let _ = lines.send(event_line(
+                "listening",
+                &[
+                    ("address", local.to_string()),
+                    ("for", "http-workbench".to_owned()),
+                ],
+            ));
+            let accepted = |socket, remote| Io::ClientAccepted(socket, remote);
+            Some((
+                socket,
+                executor.spawn(accept_clients(incoming, io.clone(), accepted)),
+            ))
+        }
+        _ => None,
+    };
     let _routing = match config.ingress {
         None => None,
         Some(at) => {
@@ -669,7 +691,12 @@ impl Glue {
                     self.clients.remove(&client);
                     self.connecting.remove(&client);
                 }
-                Effect::ClientConnect { client, to, from } => {
+                Effect::ClientConnect {
+                    client,
+                    to,
+                    from,
+                    watched,
+                } => {
                     let io = self.io.clone();
                     let task = self.executor.spawn(async move {
                         let family = if to.is_ipv4() {
@@ -680,6 +707,9 @@ impl Glue {
                         let created = TcpSocket::create(family).and_then(|socket| {
                             if let Some(from) = from {
                                 socket.bind(to_wit(from))?;
+                            }
+                            if watched {
+                                watch(&socket)?;
                             }
                             Ok(socket)
                         });
@@ -1287,6 +1317,16 @@ async fn follow_tunnels(executor: Executor, io: mpsc::UnboundedSender<Io>) {
             executor.sleep(FOLLOW_BACKOFF).await;
         }
     }
+}
+
+/// Has the netstack ask the far end of `socket` whether it is still there once it was quiet for 10 s, and end the
+/// connection after three such asks, 5 s apart, with no answer.
+fn watch(socket: &TcpSocket) -> Result<(), wasip3::sockets::types::ErrorCode> {
+    const SECOND: u64 = 1_000_000_000;
+    socket.set_keep_alive_idle_time(10 * SECOND)?;
+    socket.set_keep_alive_interval(5 * SECOND)?;
+    socket.set_keep_alive_count(3)?;
+    socket.set_keep_alive_enabled(true)
 }
 
 fn from_tunnel_state(s: fabric::TunnelState) -> TunnelState {

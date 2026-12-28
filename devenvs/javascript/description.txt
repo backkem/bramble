@@ -1,0 +1,10 @@
+bramble-devenv 1
+name javascript
+about Apps in JavaScript: a page, and a small server that keeps what must last; nothing is compiled
+version 1
+at 8080
+mark app.json
+verb check is it right, without running a test
+verb test its tests, or those in files with the word given in their name
+verb build the app a box runs
+guide app how an app is written, with a small whole one

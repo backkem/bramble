@@ -11,6 +11,7 @@
 //! | `http` | the local socket address of the store interface (HTTP in the shape of S3; `crate::s3`); any device that reaches the address may read every object; a write, a delete or an apply must be signed by the owner key, or by an app's key for its own bucket (decision 0052) | none: no interface |
 //! | `ingress` | the local socket address of the layer 7 router (`crate::ingress`): requests for an app, by `Host`, sent on to its replicas on any box | none: no router |
 //! | `ingress-loopback` | a second listener of the layer 7 router, for what a port of the machine's own loopback leads to (`bramble-box`'s `browser`, decision 0092): the node's address on its system segment and a port (`169.254.1.1:81`). Each request there is asked of the access core; needs `ingress` | none: no such listener |
+//! | `page-port` | the port of the machine's own loopback that leads to `ingress-loopback`: what the list of apps tells (`GET /_apps`, decision 0104), so that who deploys can name an app's address | none: not told |
 //! | `front` | where this box's front passes each visitor's connection: its layer 7 router as a device on its LAN reaches it, an IPv4 address and port (`10.0.0.1:80`). Set, the box says in its node facts that it may hold its site's front, and holds it while it is the first of its site's ranking that is `up` (decision 0030); needs `ingress` | none: the box never holds a front |
 //! | `net-transit` | this box's router's address on the link between boxes, with that link's prefix length (`fd00:1a::1:1/64`): published in the box's network record, and port 0 of the router the node programs (decision 0015) | none: the node publishes no network and programs no router |
 //! | `apps-store` | the socket address at which this box's app replicas reach its store interface (the node's IPv6 address on the LAN and `http`'s port, `[fd00:1a::1]:8080`): told to every replica as `app.bramble.store` (decision 0018); needs `http` | none: replicas are told no store |
@@ -22,6 +23,10 @@
 //! | `http-edge` | the box's **HTTP edge device** on its system segment (`169.254.1.3:3128`), which the node asks its fabric to start at its boot (`start-device edge`): the box's way out, to which allowed requests go; needs `http-out` | none: every allowed request is answered `502` |
 //! | `meeting` | the meeting device's address on the system segment and its relay's base URL (`169.254.1.2 https://relay.example`; plain `http:` only at a loopback host, a check's relay reached by a tab's `fetch`): the out side's one rule, that device to that scheme, host and port, every path; needs `http-out` | none: the out side refuses every request |
 //! | `sign-in` | the box's **sign-in device** (decision 0091): its image by reference and the host and port of its tunnel (`sha256:<hex> api.example:443`). The node writes the device's one out rule itself, `out-rule 4 from=169.254.1.5 to=tunnel://<host>:<port> cap=60`, after the owner's; reads the image from its store (`crate::apphost`) and then asks its fabric to start it (`start-device sign-in`); and takes the owner's `sign-in` command (`crate::signin`); needs `http-out` and `http-edge` | none: no sign-in device, and `sign-in` is refused |
+//! | `workbench` | the box's **workbench** (decision 0096): `on`, or `shut`, with no grant to connect to anything until its owner opens it (section 7). The node starts it at its boot (`start-device workbench`), tells its access core of it with a local grant on the Internet and one for its page (`crate::workbench`), and asks the core for whatever it opens; needs `http-out` and `http-edge` | none: no workbench |
+//! | `networks` | the networks the box's machine is on, each an address of it and the prefix's length (`192.168.1.7/24,2001:db8::7/64`), said by its host: the core leaves them out of the Internet | none: not known, and the workbench reaches no IPv6 address |
+//! | `beside` | the devices beside the workbench (decision 0096, section 5), each `<name> <address>:<port> <link-local address>`, a comma between: the node starts each at its boot (`start-device beside-<name>`), grants the workbench `connect` on its service, `system/service/<name>`, and connects there itself; without a workbench nothing | none |
+//! | `making` | `host`: the code of the workbench and of the devices beside it is made ready by the box's host while the node runs (decision 0119, section 5): the node starts each once its host types `making <role> ready`, and says on the workbench's page how far that one is | none: they are started at the boot |
 //! | `meet` | `on`: this node meets for its place (decision 0067, section 12.2): at its boot it asks its fabric to start the place's meeting device and then its home router (`start-device meeting`, `start-device home`), as its embedder declared them; needs `meeting` and `outer` (the home router's outer address) | `off` |
 //! | `memory` | the most linear memory the box's embedder lets the node grow to, in bytes, if it sets a limit: an image read for a replica that would not fit in what is left of it is refused in words before any part is read, never a fault (decision 0072) | none: only what the node's address space holds |
 //! | `out-rule.<n>` | the owner's out rules (decision 0074), `n` from 1 with none missing, at most 16: each the whole text of one (`out-rule 1 from=169.254.1.4 to=https://api.example/v1/messages methods=POST secret=provider header=x-api-key cap=60`, `bramble-out-rules`), held to after the meeting's rule, the first that matches deciding; needs `http-out` | none
@@ -149,6 +154,8 @@ pub struct NodeConfig {
     /// Where the layer 7 router listens for what a port of the machine's loopback leads to: the
     /// node's address on its system segment (decision 0092).
     pub ingress_loopback: Option<std::net::SocketAddrV4>,
+    /// The port of the machine's loopback that leads there, for the addresses the node tells.
+    pub page_port: Option<u16>,
     /// The box's HTTP edge device, which the node asks its fabric to start: the box's way out.
     pub http_edge: Option<SocketAddr>,
     /// The meeting device and its relay: the out side's one rule (decision 0067, section 13.5).
@@ -157,6 +164,8 @@ pub struct NodeConfig {
     pub out_rules: Vec<bramble_out_rules::Rule>,
     /// The box's sign-in device (decision 0091): its image, and its one out rule, the tunnel.
     pub sign_in: Option<crate::signin::Device>,
+    /// The box's workbench (decision 0096).
+    pub workbench: Option<crate::workbench::Workbench>,
     /// The owner's app grant, if the box was given one (decision 0077, a shortcut).
     pub app_grant: Option<bramble_access::AppGrant>,
     /// This node meets for its place (decision 0067, section 12.2): it starts the place's
@@ -275,6 +284,12 @@ impl NodeConfig {
                 Some(at)
             }
         };
+        let page_port = (keys.remove("page-port"))
+            .map(|v| {
+                let port = v.parse().ok().filter(|p| *p != 0);
+                port.ok_or_else(|| ConfigError::invalid("page-port", &v, "a port, not 0"))
+            })
+            .transpose()?;
         let ingress_loopback = match keys.remove("ingress-loopback") {
             None => None,
             Some(v) => {
@@ -541,6 +556,35 @@ impl NodeConfig {
                 Some(device)
             }
         };
+        let networks = keys.remove("networks");
+        let beside = keys.remove("beside");
+        let making = keys.remove("making");
+        let workbench = match keys.remove("workbench") {
+            None => None,
+            Some(v) if v != "on" && v != "shut" => {
+                return Err(ConfigError::invalid("workbench", &v, "`on` or `shut`"));
+            }
+            Some(v) => {
+                let mut bench =
+                    crate::workbench::Workbench::new(networks.as_deref(), beside.as_deref())
+                        .map_err(|why| ConfigError::invalid("workbench", &v, &why))?;
+                bench.set_shut(v == "shut", None);
+                if let Some(by) = &making {
+                    if by != "host" {
+                        return Err(ConfigError::invalid("making", by, "`host`"));
+                    }
+                    bench.is_made_by_its_host();
+                }
+                if http_out.is_none() || http_edge.is_none() {
+                    return Err(ConfigError::invalid(
+                        "workbench",
+                        &v,
+                        "an out side and an edge: set `http-out` and `http-edge`",
+                    ));
+                }
+                Some(bench)
+            }
+        };
         let app_grant = match keys.remove("app-grant") {
             None => None,
             Some(v) => {
@@ -567,11 +611,13 @@ impl NodeConfig {
             Some(key) => Err(ConfigError(format!("{key}: not a key of the node"))),
             None => Ok(NodeConfig {
                 ingress_loopback,
+                page_port,
                 http_out,
                 http_edge,
                 meeting,
                 out_rules,
                 sign_in,
+                workbench,
                 app_grant,
                 meet,
                 listen,
@@ -684,10 +730,12 @@ mod tests {
                 discovery: false,
                 memory: None,
                 ingress_loopback: None,
+                page_port: None,
                 http_out: None,
                 http_edge: None,
                 meeting: None,
                 sign_in: None,
+                workbench: None,
                 out_rules: vec![],
                 app_grant: None,
                 meet: false,
@@ -728,10 +776,12 @@ mod tests {
                 discovery: false,
                 memory: None,
                 ingress_loopback: None,
+                page_port: None,
                 http_out: None,
                 http_edge: None,
                 meeting: None,
                 sign_in: None,
+                workbench: None,
                 out_rules: vec![],
                 app_grant: None,
                 meet: false,

@@ -151,6 +151,15 @@ fn pages_on_two_boxes_and_a_stand_in_when_one_is_killed() {
         started.elapsed().as_millis()
     );
     let third = (0..3).find(|k| !running.contains(k)).expect("a third box");
+    // What the app writes is said by the box that runs it, under its name (decision 0101).
+    for (k, b) in boxes.iter().enumerate() {
+        let said = format!("host app-line box={} app={APP} replica={APP}-", k + 1);
+        let spoke = b
+            .seen
+            .iter()
+            .any(|l| l.starts_with(&said) && l.contains(" text=pages-listening "));
+        assert_eq!(spoke, running.contains(&k), "{}:\n{}", b.name, b.tail());
+    }
     let killed = *running.iter().next().expect("a box that runs one");
 
     // One box that runs a replica is killed: the third sees it `down` (gossip's bound), stands in

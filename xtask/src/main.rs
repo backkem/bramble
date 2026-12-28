@@ -8,10 +8,27 @@
 //!                                   plugins/<name>/<node>.wac) into
 //!                                   node-<node>.wasm with wac, and validate all of them with
 //!                                   wasm-tools
+//! cargo run -p xtask -- view <package>
+//!                                   one view alone, the same bytes: a file to give to somebody
+//! cargo run -p xtask -- program [--of <directory>] <package> <name> <file>
+//!                                   a program of ours for the machine inside a workbench: AArch64 Linux, static
 //! cargo run -p xtask -- wit         copy wasmnet's WIT that our components use into wit/deps
 //! cargo run -p xtask -- web         build, then build wasmnet's page simulator with disks
 //!                                   (`wasmnet-disk-page`, wasm32-unknown-unknown) and stage
 //!                                   everything the tab needs into web/ (`web/README.md`)
+//! cargo run --release -p xtask -- workbench <file.wasm> [--profile <file>]... [--pages <list> --image <image.tar>]
+//!                                   [--most <pages>] [--per-module <pages>]
+//!                                   after a build, the component of a device a box's owner brings,
+//!                                   the code its programs run translated ahead of time
+//! cargo run --release -p xtask -- pages <list> <image.tar> --profile <file>... [--most <pages>]
+//!                                   a list of the code pages that ran the most, with no byte of them
+//! cargo run --release -p xtask -- devenv <out.wasm> <component.wasm> <description>
+//!                                   [<name>=<file>]... [--pack <name>=<image.tar>]...
+//!                                   a development environment's or a workbench's one file, its image packed
+//! cargo run --release -p xtask -- javascript <file.wasm>
+//!                                   after a build, JavaScript's development environment (`devenvs/javascript`), one file
+//! cargo run --release -p xtask -- shell <file.wasm>
+//!                                   after a build, a workbench whose work is a plain shell, one file
 //! ```
 //!
 //! `build --without-image` leaves out the root filesystem images members ask for (the
@@ -38,6 +55,7 @@
 //! (so the other components' features do not reach it), made a component by `wasm-tools
 //! component new`, and refused if the component imports anything.
 //!
+//! A component whose manifest says `name = "..."` carries it in its file.
 //! A component whose manifest says `view = true` is a view (decision 0098): built by itself with the
 //! profile `view`, and refused if it imports what no view is given.
 //!
@@ -72,8 +90,13 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
+mod devenv;
+mod javascript;
+mod pages;
 mod paths;
+mod shell;
 mod wasmshim;
+mod workbench;
 
 use paths::Places;
 
@@ -183,6 +206,8 @@ struct Ours {
     imports_nothing: bool,
     /// `view = true`: a view (decision 0098), built with [`VIEW_PROFILE`].
     view: bool,
+    /// `name`: what it is called where a person sees it, put into its file (a view that is added to a page or a phone).
+    name: Option<String>,
 }
 
 /// The target of a component that imports nothing: no WASI, so `std` asks the host for nothing.
@@ -212,6 +237,16 @@ fn main() -> ExitCode {
         ["build", "--without-image"] => build(Image::LeftOut).map(|_| ()),
         ["wit"] => wit(),
         ["web"] => web(),
+        ["view", package] => view(package),
+        ["program", "--of", other, package, name, to] => {
+            program(Some(Path::new(other)), package, name, Path::new(to))
+        }
+        ["program", package, name, to] => program(None, package, name, Path::new(to)),
+        ["pages", rest @ ..] => pages::make(rest),
+        ["workbench", rest @ ..] => workbench::make(rest),
+        ["devenv", rest @ ..] => devenv::make(rest),
+        ["javascript", to] => javascript::make(Path::new(to)),
+        ["shell", to] => shell::make(Path::new(to)),
         _ => Err(USAGE.into()),
     };
     match result {
@@ -223,12 +258,25 @@ fn main() -> ExitCode {
     }
 }
 
-const USAGE: &str = "usage: cargo run -p xtask -- build [--without-image] | wit | web
+const USAGE: &str = "usage: cargo run -p xtask -- build [--without-image] | view <package> | program | wit | web | workbench | pages | devenv | javascript | shell
   build      build wasmnet's netstack, switch and router and our components, compose and validate them
              (--without-image: no root filesystem image, so nothing downloaded but crates, and no
              composition that needs one: what a release of brambled holds, decision 0066)
+  view       build one view alone, with no path of this machine in it, into target/components/
+  program    [--of <directory>] <package> <name> <file>: a program of a member, or of the workspace in that directory, for the machine inside a workbench, a static AArch64 Linux
+             (wants `rustup target add aarch64-unknown-linux-musl`), with no path of this machine in it
   wit        copy the wasmnet WIT our components use into wit/deps
-  web        build, then stage the tab's inputs in web/ (the page itself needs Node 24)";
+  web        build, then stage the tab's inputs in web/ (the page itself needs Node 24)
+  workbench  after build: <file.wasm> [--profile <file>]... [--pages <list> --image <image.tar>] [--most <pages>] [--per-module <pages>]: the component
+             of a device a box's owner brings, with the code the profiles show translated ahead of time (0096),
+             in modules of so many pages if that is said (0119)
+  pages      <list> <image.tar> --profile <file>... [--most <pages>]: a list of the code pages that ran the most, with no byte
+             of them, which `workbench` takes with the image
+  devenv     <out.wasm> <component.wasm> <description> [<name>=<file>]... [--pack <name>=<image.tar>]...:
+             a development environment's one file (0117), or a workbench's (0119)
+  javascript <file.wasm>: after build, JavaScript's development environment, one file for a box with a workbench (0117; `devenvs/javascript`;
+             wants the target `program` does)
+  shell      <file.wasm>: after build, a workbench whose work is a plain shell, one file for `brambled --workbench` (0096; the same target)";
 
 /// What `cargo metadata` says about this workspace and the wasmnet checkout.
 /// Where wasmnet's own crates are built: a directory per wasmnet source. In one shared directory
@@ -365,6 +413,9 @@ fn workspace() -> Result<Workspace> {
                 wac: (namespace.to_owned(), wac_name.to_owned()),
                 imports_nothing,
                 view: p["metadata"]["component"]["view"] == true,
+                name: p["metadata"]["component"]["name"]
+                    .as_str()
+                    .map(str::to_owned),
             });
         }
         for app in p["metadata"]["wasmnet"]["apps"]
@@ -634,7 +685,7 @@ fn build(image: Image) -> Result<Workspace> {
             our_out.join(format!("{}.wasm", ours.artifact))
         };
         let to = components.join(format!("{}.wasm", ours.package));
-        copy(&from, &to)?;
+        named(ours, &from, &to)?;
         let (namespace, name) = &ours.wac;
         fs::create_dir_all(deps.join(namespace))?;
         copy(&from, &deps.join(namespace).join(format!("{name}.wasm")))?;
@@ -772,15 +823,15 @@ fn web_on_demand(ws: &Workspace, inputs: &Path) -> Result<()> {
 /// The views the page has a tab for, by the page's name for each, and their package (decision 0098).
 const WEB_VIEWS: [(&str, &str); 1] = [("thicket", "bramble-app-thicket")];
 
-/// The view the page's check puts in the game's place, `inputs/test/<package>.wasm`: in no page.
-const WEB_TEST_VIEW: &str = "bramble-screen-probe";
+/// The views the checks take, `inputs/test/<package>.wasm`: in no page.
+const WEB_TEST_VIEWS: [&str; 2] = ["bramble-screen-probe", "bramble-app-try-it"];
 
-/// Stages [`WEB_VIEWS`] in `<inputs>/views/`, and [`WEB_TEST_VIEW`] for the page's check.
+/// Stages [`WEB_VIEWS`] in `<inputs>/views/`, and [`WEB_TEST_VIEWS`] for the checks.
 fn web_views(ws: &Workspace, inputs: &Path) -> Result<()> {
     for (dir, name, package) in WEB_VIEWS
         .iter()
         .map(|(name, package)| ("views", *name, *package))
-        .chain([("test", WEB_TEST_VIEW, WEB_TEST_VIEW)])
+        .chain(WEB_TEST_VIEWS.map(|package| ("test", package, package)))
     {
         let dir = inputs.join(dir);
         fs::create_dir_all(&dir)?;
@@ -852,10 +903,16 @@ fn library(ws: &Workspace, ours: &Ours, out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// What a view may import (decision 0098): the GPU, its screen, and WASI's clocks, randomness and
-/// standard streams, which `std` brings. No socket, no disk, no fabric.
-const VIEW_IMPORTS: [&str; 6] = [
+/// What a view may import (decision 0098): the GPU, its screen, the small store of its own (decision
+/// 0107), text, sound and the microphone (decision 0112), the program of a terminal (decision 0116), and WASI's clocks,
+/// randomness and standard streams, which `std` brings. No socket, no disk, no fabric.
+const VIEW_IMPORTS: [&str; 11] = [
     "bramble:screen/",
+    "bramble:text/",
+    "bramble:speaker/",
+    "bramble:microphone/",
+    "bramble:tty/",
+    "wasi:keyvalue/store@",
     "wasi:webgpu/",
     "wasi:cli/",
     "wasi:clocks/",
@@ -863,40 +920,103 @@ const VIEW_IMPORTS: [&str; 6] = [
     "wasi:random/",
 ];
 
-/// Builds the views in a cargo run of their own (their profile is theirs, and no other component's
-/// features reach them), and refuses one that imports more than a view may.
-fn views(ws: &Workspace) -> Result<()> {
-    let views: Vec<&Ours> = ws.ours.iter().filter(|o| o.view).collect();
-    if views.is_empty() {
-        return Ok(());
+/// Copies what was built of `ours` to `to`, with the name its manifest gives it.
+fn named(ours: &Ours, from: &Path, to: &Path) -> Result<()> {
+    match &ours.name {
+        Some(name) => run(
+            Command::new("wasm-tools")
+                .args(["metadata", "add", "--name", name])
+                .arg(from)
+                .arg("-o")
+                .arg(to),
+            &format!("naming {}", ours.package),
+        ),
+        None => copy(from, to),
     }
+}
+
+/// `view <package>`: one view alone, the bytes that `build` makes of it, in `<target>/components/`.
+fn view(package: &str) -> Result<()> {
+    let ws = workspace()?;
+    let ours = ws
+        .ours
+        .iter()
+        .find(|ours| ours.view && ours.package == package);
+    let ours = ours.ok_or_else(|| format!("{package} is no view of this workspace"))?;
+    let built = build_view(&ws, ours)?;
+    fs::create_dir_all(ws.components())?;
+    let to = ws.components().join(format!("{package}.wasm"));
+    named(ours, &built, &to)?;
+    ws.places().check(std::slice::from_ref(&to))?;
+    let bytes = fs::metadata(&to)?.len();
+    println!(
+        "xtask view: {}: {bytes} bytes; no path of this machine in it",
+        to.display()
+    );
+    Ok(())
+}
+
+/// The machine inside a workbench: an AArch64 Linux, and no C library beside what the program brings.
+const INSIDE: &str = "aarch64-unknown-linux-musl";
+
+/// `program <package> <name> <file>`: the program `name` of a member for the machine inside a workbench (decision 0096), as
+/// `file`; with `--of`, of the workspace in a directory of this tree's that has one of its own. A page of its code is interpreted there or translated ahead of time, so it is built small, as a view is.
+fn program(of: Option<&Path>, package: &str, name: &str, to: &Path) -> Result<()> {
+    let ws = workspace()?;
+    let mut cmd = Command::new(cargo());
+    // The toolchain's own linker: no compiler for another machine is asked for.
+    cmd.current_dir(of.unwrap_or(&ws.root))
+        .env("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER", "rust-lld")
+        .args(["build", "--profile", VIEW_PROFILE, "--target", INSIDE])
+        .args(["-p", package, "--bin", name, "--target-dir"])
+        .arg(&ws.target);
+    let what = format!("building {name} for the machine inside a workbench");
+    run(ws.places().name(&mut cmd), &what)?;
+    let built = ws.target.join(INSIDE).join(VIEW_PROFILE).join(name);
+    ws.places().check(std::slice::from_ref(&built))?;
+    copy(&built, to)?;
+    let bytes = fs::metadata(to)?.len();
+    println!("xtask program: {}: {bytes} bytes", to.display());
+    Ok(())
+}
+
+/// Builds each view in a cargo run of its own (their profile is theirs, and no other component's features
+/// reach one: a view is the same bytes whatever is built beside it), and refuses one that imports more than a view may.
+fn views(ws: &Workspace) -> Result<()> {
+    ws.ours
+        .iter()
+        .filter(|ours| ours.view)
+        .try_for_each(|view| build_view(ws, view).map(|_| ()))
+}
+
+/// Builds one view. Where it is.
+fn build_view(ws: &Workspace, view: &Ours) -> Result<PathBuf> {
     let mut cmd = Command::new(cargo());
     cmd.current_dir(&ws.root)
-        .args(["build", "--profile", VIEW_PROFILE, "--target", TARGET]);
-    for view in &views {
-        cmd.args(["-p", &view.package]);
+        .args(["build", "--profile", VIEW_PROFILE, "--target", TARGET])
+        .args(["-p", &view.package]);
+    run(
+        ws.places().name(&mut cmd),
+        &format!("building the view {}", view.package),
+    )?;
+    let built = ws
+        .target
+        .join(TARGET)
+        .join(VIEW_PROFILE)
+        .join(format!("{}.wasm", view.artifact));
+    let more: Vec<String> = imports(&built)?
+        .into_iter()
+        .filter(|i| !VIEW_IMPORTS.iter().any(|may| i.starts_with(may)))
+        .collect();
+    if !more.is_empty() {
+        return Err(format!(
+            "{}: a view that imports what no view is given: {}",
+            view.package,
+            more.join(", ")
+        )
+        .into());
     }
-    run(ws.places().name(&mut cmd), "building the views")?;
-    for view in views {
-        let built = ws
-            .target
-            .join(TARGET)
-            .join(VIEW_PROFILE)
-            .join(format!("{}.wasm", view.artifact));
-        let more: Vec<String> = imports(&built)?
-            .into_iter()
-            .filter(|i| !VIEW_IMPORTS.iter().any(|may| i.starts_with(may)))
-            .collect();
-        if !more.is_empty() {
-            return Err(format!(
-                "{}: a view that imports what no view is given: {}",
-                view.package,
-                more.join(", ")
-            )
-            .into());
-        }
-    }
-    Ok(())
+    Ok(built)
 }
 
 /// The names of the interfaces the component at `path` imports.

@@ -1,0 +1,16 @@
+[package]
+name = "bramble-devenv"
+version = "0.0.0"
+description = "A development environment as one WebAssembly file: a component, what it says of itself, and the files it runs from, in sections after it; sans-IO."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

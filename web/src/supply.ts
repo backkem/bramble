@@ -36,6 +36,46 @@ export interface Supplier {
   dropped(digest: string): void;
 }
 
+/** A component as `instantiate` takes it: where its glue is (a `blob:` URL, the caller's to revoke) and its core modules, compiled. */
+export interface Made {
+  url: string;
+  modules: Record<string, WebAssembly.Module>;
+  glue: string;
+  ms: Omit<Translated['ms'], 'total'>;
+}
+
+/**
+ * Translates a component in a translator Worker of its own, which is ended when it answers, fails or, if
+ * `within` is given, runs past so many ms. Fails with the reason, in words.
+ */
+export async function make(ask: TranslateAsk, within?: number): Promise<Made> {
+  const answer = await new Promise<TranslateAnswer>((resolve) => {
+    const worker = new Worker(new URL('translator.js', import.meta.url), { type: 'module' });
+    const end = (answer: TranslateAnswer) => {
+      clearTimeout(timer);
+      worker.terminate();
+      resolve(answer);
+    };
+    const timer = within === undefined ? undefined : setTimeout(() => end({ error: `it took over ${within / 1000} s and was ended` }), within);
+    worker.onmessage = ({ data }: MessageEvent<TranslateAnswer>) => end(data);
+    worker.onerror = (e) => {
+      e.preventDefault();
+      end({ error: `its translator could not be started${e.message ? ` (${e.message})` : ''}` });
+    };
+    worker.postMessage(ask, [ask.bytes]);
+  });
+  if ('error' in answer) throw new Error(answer.error);
+  const t1 = performance.now();
+  const modules: Record<string, WebAssembly.Module> = {};
+  try {
+    for (const [file, core] of Object.entries(answer.cores)) modules[file] = await WebAssembly.compile(core);
+  } catch (err) {
+    throw new Error(`a core module did not compile: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const url = URL.createObjectURL(new Blob([answer.glue], { type: 'text/javascript' }));
+  return { url, modules, glue: answer.glue, ms: { ...answer.ms, compile: Math.round(performance.now() - t1) } };
+}
+
 /** A supplier that reports each translation to `told`. */
 export function supplier(told: (t: Translated) => void): Supplier {
   const urls = new Map<string, string>();
@@ -44,50 +84,24 @@ export function supplier(told: (t: Translated) => void): Supplier {
     if (url !== undefined) URL.revokeObjectURL(url);
     urls.delete(digest);
   };
-  /** Asks a translator Worker of its own; it is ended when it answers, fails or runs past TRANSLATE_MS. */
-  const translate = (ask: TranslateAsk) =>
-    new Promise<TranslateAnswer>((resolve) => {
-      const worker = new Worker(new URL('translator.js', import.meta.url), { type: 'module' });
-      const end = (answer: TranslateAnswer) => {
-        clearTimeout(timer);
-        worker.terminate();
-        resolve(answer);
-      };
-      const timer = setTimeout(() => end({ error: `it took over ${TRANSLATE_MS / 1000} s and was ended` }), TRANSLATE_MS);
-      worker.onmessage = ({ data }: MessageEvent<TranslateAnswer>) => end(data);
-      worker.onerror = (e) => {
-        e.preventDefault();
-        end({ error: `its translator could not be started${e.message ? ` (${e.message})` : ''}` });
-      };
-      worker.postMessage(ask, [ask.bytes]);
-    });
   return {
     async supply(digest, bytes) {
       const t0 = performance.now();
-      const answer = await translate({ name: 'image', digest, bytes: bytes.slice().buffer as ArrayBuffer });
-      const told1 = { digest, bytes: bytes.length };
-      // All a person sees of a failure is the node's `replica-failed reason=<these words>`
-      // (wasmnet translates when the replica is made, after the node's `image-supplied`): they
-      // say that it was this tab, and why.
-      const refuse = (why: string): never => {
-        const words = `this tab could not translate it: ${why}`;
-        told({ ...told1, ms: { check: 0, generator: 0, translate: 0, compile: 0, total: Math.round(performance.now() - t0) }, error: words });
-        throw new Error(words);
-      };
-      if ('error' in answer) return refuse(answer.error);
-      const t1 = performance.now();
-      const modules: Record<string, WebAssembly.Module> = {};
+      const all = (ms: Omit<Translated['ms'], 'total'>) => ({ digest, bytes: bytes.length, ms: { ...ms, total: Math.round(performance.now() - t0) } });
       try {
-        for (const [file, core] of Object.entries(answer.cores)) modules[file] = await WebAssembly.compile(core);
+        const { url, modules, ms } = await make({ name: 'image', digest, bytes: bytes.slice().buffer as ArrayBuffer }, TRANSLATE_MS);
+        revoke(digest);
+        urls.set(digest, url);
+        told(all(ms));
+        return { url, modules, digest };
       } catch (err) {
-        return refuse(`a core module did not compile: ${err instanceof Error ? err.message : String(err)}`);
+        // All a person sees of a failure is the node's `replica-failed reason=<these words>`
+        // (wasmnet translates when the replica is made, after the node's `image-supplied`): they
+        // say that it was this tab, and why.
+        const words = `this tab could not translate it: ${(err as Error).message}`;
+        told({ ...all({ check: 0, generator: 0, translate: 0, compile: 0 }), error: words });
+        throw new Error(words);
       }
-      const compile = Math.round(performance.now() - t1);
-      revoke(digest);
-      const url = URL.createObjectURL(new Blob([answer.glue], { type: 'text/javascript' }));
-      urls.set(digest, url);
-      told({ ...told1, ms: { ...answer.ms, compile, total: Math.round(performance.now() - t0) } });
-      return { url, modules, digest };
     },
     dropped: revoke,
   };

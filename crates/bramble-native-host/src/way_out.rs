@@ -30,6 +30,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::task::Wake;
+use std::thread::{self, ThreadId};
 
 use wasmnet_host::HostSockets;
 use wasmnet_host::sim::ext::{DeviceExt, DeviceSetup, NetworkExtension};
@@ -259,16 +260,23 @@ pub fn pem_roots(text: &str) -> Result<String, String> {
 }
 
 /// The network's outside waker: a device's socket answered on another thread, so the paced loop
-/// runs now. One wake is queued at a time.
+/// runs now. One wake is queued at a time, and none for what a device woke on the loop's own
+/// thread while the network ran: the network polls it again before that run ends.
 pub(crate) struct Woken {
     queued: AtomicBool,
+    running: AtomicBool,
+    /// The loop's thread.
+    home: ThreadId,
     inputs: Sender<Input>,
 }
 
 impl Woken {
+    /// Of the loop on this thread.
     pub(crate) fn new(inputs: Sender<Input>) -> Arc<Woken> {
         Arc::new(Woken {
             queued: AtomicBool::new(false),
+            running: AtomicBool::new(false),
+            home: thread::current().id(),
             inputs,
         })
     }
@@ -276,6 +284,11 @@ impl Woken {
     /// The loop took the wake: the next one is queued again.
     pub(crate) fn taken(&self) {
         self.queued.store(false, Ordering::SeqCst);
+    }
+
+    /// The loop, on its thread, begins or ends a run of the network.
+    pub(crate) fn running(&self, now: bool) {
+        self.running.store(now, Ordering::SeqCst);
     }
 }
 
@@ -285,6 +298,9 @@ impl Wake for Woken {
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
+        if self.running.load(Ordering::SeqCst) && thread::current().id() == self.home {
+            return;
+        }
         if !self.queued.swap(true, Ordering::SeqCst) {
             let _ = self.inputs.send(Input::Woken);
         }
@@ -294,6 +310,24 @@ impl Wake for Woken {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a device wakes on the loop's thread while the network runs makes no run of its own; what
+    /// another thread wakes then does, and so does what is woken between runs.
+    #[test]
+    fn a_run_is_not_woken_by_itself() {
+        let (inputs, queued) = std::sync::mpsc::channel();
+        let woken = Woken::new(inputs);
+        let count = || queued.try_iter().count();
+        woken.running(true);
+        woken.wake_by_ref();
+        assert_eq!(count(), 0);
+        thread::scope(|s| s.spawn(|| woken.wake_by_ref()).join()).unwrap();
+        assert_eq!(count(), 1);
+        woken.taken();
+        woken.running(false);
+        woken.wake_by_ref();
+        assert_eq!(count(), 1);
+    }
 
     #[test]
     fn a_free_port_is_free_at_both_addresses() {

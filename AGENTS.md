@@ -103,11 +103,18 @@ Every crate is written to be read by a stranger.
   encoding per value, and decoding rejects the rest. Golden vectors are checked in.
 - **Untrusted input never panics.** Decoders and message handlers return errors. No `unwrap`,
   `expect`, indexing or arithmetic that can overflow on bytes from outside.
-- **No unsafe code**, but for what a system makes unavoidable: the components' generated
-  bindings, and the host, where a system's own calls live (`brambled`'s `signals` module, the
-  one module of hand-written unsafe code: two system calls declared by hand, each with its
-  safety comment; its Unix half is checked by sending signals to a box, its Windows half by no
-  test; decision 0063). Everything else stays `forbid`.
+- **Unsafe code is a tool, for a stated target.** It is right where a system leaves no other way,
+  and where a measurement says that the safe form costs something that matters. Then: one small
+  module with a safe surface, so that no caller can break it; the reason with its number beside
+  it; a `SAFETY` comment on every block; a test that would catch the mistake, under Miri where Miri can run it. In
+  doubt it is proven with [Anneal](https://github.com/google/anneal), a verifier for Rust (alpha at
+  the end of 2026: good at finding what is wrong, not yet a judge of what is right). A dependency
+  taken only to avoid a few unsafe lines is the worse choice. The workspace's lint stays `forbid`;
+  a crate that has such a module says `deny` and lifts it for that module alone. So far: the
+  components' generated bindings, and `brambled`'s `signals` (two system calls declared by hand;
+  its Unix half is checked by sending signals to a box, its Windows half by no test; decision 0063),
+  `bramble-native-host`'s `free` (three that ask Windows what is free and what this program takes, tests asking them; decisions 0117
+  and 0124), and `bramble-workbench-commands`' `first` (one, `waitpid`; decision 0104).
 - **Tests state laws**, not examples only: property tests for algebraic laws and round trips,
   plus a few readable examples that double as documentation.
 - **Dependencies:** a high-quality dependency is welcome where it carries real weight
@@ -133,8 +140,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 for p in bramble-node bramble-client bramble-fabric bramble-front bramble-localhost bramble-mdns bramble-disk \
          bramble-meeting bramble-http-out bramble-http-edge bramble-meeting-probe bramble-meeting-relay \
          bramble-http-exports bramble-http-client bramble-http-fetch bramble-way-out-probe bramble-peers \
-         bramble-app-pages bramble-app-noticeboard bramble-app-thicket bramble-screen-probe wgpu-wasi \
-         bramble-terminal karyon-wasi; do
+         bramble-app-pages bramble-app-noticeboard bramble-app-thicket bramble-app-try-it bramble-screen-probe wgpu-wasi \
+         bramble-terminal bramble-tty-http bramble-vt-view bramble-workbench bramble-rootfs bramble-packed bramble-devenv bramble-tcp-out \
+         bramble-folder bramble-http-serve bramble-replica karyon-wasi; do
   cargo clippy --target wasm32-wasip2 -p $p --all-targets -- -D warnings
 done
 # The admission component (decision 0081) and the QR component (decision 0090) are built for
@@ -196,8 +204,20 @@ cargo run -p xtask -- build
 # `noticeboard.localhost` with its replica on the other box, notes both ways, foreign hosts and
 # another site's page refused, `::1` too, the other box killed, no flag no port, a port in use at `::1`
 # said and opened once free, a box that left for good joining anew;
+# a box's workbench (decision 0096, `tests/workbench.rs`, `--workbench`): the general device with the
+# terminal's root filesystem: its page by its name and by the address, another site's requests and a
+# stranger's name refused, a line typed and its answer on the screen, a hundred pages that come and go while it stands still, five kinds of address that are not
+# the Internet's refused in the access core's words, and the box killed and back with the home kept;
+# and two devices beside it (`--beside`): one it asks by its name, which reaches nobody itself, refused in
+# the core's words, and keeps its files up to the bound its settings state, and one whose program ends;
+# a box stopped the instant 50 MB were written and back with them; and a workbench its host ended, the box
+# running on, its page saying what happened, and the home there at the next start;
+# and an app put on the box from the workbench by requests with no key (decision 0104): opened by its name,
+# its file by a link on the workbench's page (decision 0109),
+# a version that is no component told why while the first answers, another's name and an object refused;
 # the boxes' names (decision 0093, `--name`): each read by the other box, kept over a start without it,
 # a text that is no name refused;
+# two boxes that met and are left alone, the steps of their loops counted and held under a bound (decision 0110);
 # `--grant` (decision 0077, a shortcut: `tests/grant.rs`): refused for a malformed field, given
 # twice, or covering an app an `--allow` rule names, and a box started with one saying so; and
 # `ctl made` (section 5) on two boxes given it: the names under its prefix listed with their
@@ -214,16 +234,29 @@ cargo clippy -p brambled --features probe --all-targets -- -D warnings
 cargo test -p brambled --features probe --test way_out --test one_key --test lease --test cross_used
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 # The protocol crates and the components also run their tests as wasm, inside wasmtime:
-for p in bramble-keys bramble-owner bramble-qr bramble-admission bramble-door bramble-name bramble-access bramble-sigv4 bramble-gossip bramble-state bramble-store bramble-apps \
+for p in bramble-keys bramble-owner bramble-qr bramble-admission bramble-door bramble-name bramble-vt bramble-glyphs bramble-access bramble-sigv4 bramble-gossip bramble-state bramble-store bramble-apps \
          bramble-facts bramble-appnet bramble-fabric bramble-front bramble-localhost bramble-mdns bramble-disk \
          bramble-http-wire bramble-out-rules bramble-federation bramble-sign-in-lease bramble-provider-standin \
          bramble-meeting \
          bramble-http-out bramble-http-edge bramble-http-exports \
          bramble-meeting-probe bramble-meeting-relay bramble-http-client bramble-way-out-probe \
-         bramble-peers bramble-webrtc bramble-node bramble-client bramble-app-pages bramble-app-noticeboard bramble-app-thicket \
-         bramble-terminal karyon-wasi; do
+         bramble-peers bramble-webrtc bramble-node bramble-client bramble-app-pages bramble-app-noticeboard bramble-app-thicket bramble-app-try-it \
+         bramble-terminal bramble-tty-http bramble-vt-view bramble-workbench bramble-rootfs bramble-packed bramble-devenv bramble-tcp-out \
+         bramble-folder bramble-http-serve bramble-replica karyon-wasi; do
   CARGO_TARGET_WASM32_WASIP2_RUNNER=wasmtime cargo test --target wasm32-wasip2 -p $p
 done
+```
+
+JavaScript's development environment (`devenvs/javascript`, decision 0117), a workspace of its own, when it, `xtask` or a crate it
+is made with changes; after `xtask -- build`, with `rustup target add aarch64-unknown-linux-musl` once:
+
+```sh
+(cd devenvs/javascript && cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && cargo test \
+  && cargo clippy --target wasm32-wasip2 -p bramble-js-wasi -p bramble-js-app -p bramble-js-devenv -- -D warnings)
+# The file, and the plain shell to try it at (`crates/brambled/README.md`, "A workbench"); the first fetches xterm.js once,
+# checked by SHA-256.
+cargo run --release -p xtask -- shell target/shell.wasm
+cargo run --release -p xtask -- javascript target/javascript.wasm
 ```
 
 The page (`web/`) when it or a component it runs changes, with Node 24, pnpm (the version

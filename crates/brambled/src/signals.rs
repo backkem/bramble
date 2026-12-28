@@ -1,7 +1,7 @@
 //! The system's stop signals, caught so that a stop is orderly (decision 0063): the node says
 //! `leave` before the host exits.
 //!
-//! This module is the tree's one module of unsafe code written by hand (the components allow it
+//! This module is one of two here with unsafe code written by hand (the other is `free`; the components allow it
 //! only for the glue their generated bindings need): a host is where a system's own calls live,
 //! and catching a signal needs two of them. It holds hand-declared bindings to what `std` already
 //! links (the C library on Unix, `kernel32` on Windows) and nothing else; `brambled`'s manifest

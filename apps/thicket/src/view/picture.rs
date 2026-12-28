@@ -277,7 +277,7 @@ fn thorn(pen: &mut Pen<'_>, knot: &Knot, palette: &Palette) {
         .stem(ends, [0.42 * pen.unit, 0.06 * pen.unit], tone);
 }
 
-/// The tip: two small leaves that open as it goes, and the bud between them.
+/// The tip: two small leaves that open as it goes, and the bud between them, turned to where it is steered.
 fn bud(pen: &mut Pen<'_>, knots: &[Knot], play: &Play, palette: &Palette) {
     let Some(knot) = knots.first() else { return };
     let seconds = play.round().seconds() as f32;
@@ -287,6 +287,7 @@ fn bud(pen: &mut Pen<'_>, knots: &[Knot], play: &Play, palette: &Palette) {
     } else {
         Point::new(0.0, -1.0)
     };
+    let way = turned(way, play.round().lean());
     for side in [1.0, -1.0] {
         let open = 0.62 + 0.08 * (seconds * 5.0).sin() + knot.dry * 1.4;
         let way = turned(way, side * open);

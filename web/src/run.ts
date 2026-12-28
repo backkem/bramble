@@ -30,7 +30,7 @@ import { serveRun } from './codelib-web/dist/worker/index.js';
 import { Network, type EdgeFrame, type JournalEntry, type Outcome } from './network.js';
 import { FrameReader, RECORDS, bound } from './frames.js';
 import { supplier } from './supply.js';
-import { OWNER_PUT_MAX, STEP_MS, readLine, termLine, typable, type Action, type Applied, type Done, type FromRun, type Init, type Line, type Memory, type Said, type ToRun } from './protocol.js';
+import { APP_NAME, FORM_MAX, OWNER_PUT_MAX, STEP_MS, appsOf, readLine, termLine, typable, type Action, type Applied, type Done, type FromRun, type Init, type Line, type Memory, type Said, type ToRun } from './protocol.js';
 import {
   GW_PORT,
   GUARD_BYTES,
@@ -433,6 +433,7 @@ serveRun<Init, Done>(async (init, ctx) => {
         if ((kind === 'replica-stop' || kind === 'replica-failed') && f.replica) replicas[box]!.delete(f.replica);
         if (kind === 'front-take' || kind === 'front-change') holdsFront[box] = true;
         if (kind === 'front-release') holdsFront[box] = false;
+        if (kind === 'reply' && f.command === 'overview') others = appsOf(f).map((a) => a.name).filter((n) => n !== world.app.name);
         if (box === 0 && kind === 'reply' && f.command === 'invite' && f.invite) {
           const to = awaiting.shift();
           if (to === REMOTE) remote?.invites.push(f.invite);
@@ -557,6 +558,12 @@ serveRun<Init, Done>(async (init, ctx) => {
   };
   /** The first box of site `s` that is made, on and cabled, or -1. */
   const entry = (s: number) => world.boxes.findIndex((b, i) => b.site === s && made[i] && on[i] && cabled[i]);
+  /** Whether box `i` is in the mesh, by its own lines. */
+  const member = (i: number) => ids[i] !== null && members[i]!.has(ids[i]!);
+  /** The box whose node the owner's commands on objects and apps are typed to: the first that is on and a member, or -1. */
+  const through = () => world.boxes.findIndex((_, i) => made[i] && on[i] && member(i));
+  /** The mesh's apps but the noticeboard, as the last `overview` names them (decision 0108). */
+  let others: string[] = [];
   /** Carries out what the person did; an action that changes nothing is not recorded. */
   const carryOut = async (action: Action, step: number, at: bigint): Promise<void> => {
     const done: Applied = { step, action };
@@ -628,12 +635,12 @@ serveRun<Init, Done>(async (init, ctx) => {
       // The page's admission for a box (decision 0064): its owner key's rooted seed and an owner
       // add of the box's node id. No secret: it names its box.
       stdin(world.boxes[action.box]!.device, `enter ${action.text}`, at);
-    } else if (action.kind === 'put' && made[0] && on[0] && action.objects.length > 0 && action.objects.every((o) => /^[\x21-\x7e]{1,1024}$/.test(o.key) && (o.bytes.length <= OWNER_PUT_MAX || /^[0-9a-f]{64}$/.test(o.sha256 ?? '')))) {
+    } else if (action.kind === 'put' && through() >= 0 && action.objects.length > 0 && action.objects.every((o) => /^[\x21-\x7e]{1,1024}$/.test(o.key) && (o.bytes.length <= OWNER_PUT_MAX || /^[0-9a-f]{64}$/.test(o.sha256 ?? '')))) {
       // The owner's objects (an app's image as one object, a site's files: decisions 0070 and
-      // 0072), typed to box 0's node as the page types the owner's other commands; the console
+      // 0072), typed to one box's node as the page types the owner's other commands; the console
       // shows each by its key and size. One past a line's room goes in pieces, after a start that
       // names its size and hash (the owner's put in pieces).
-      const box = world.boxes[0]!.device;
+      const box = world.boxes[through()]!.device;
       for (const o of action.objects) {
         const type = o.type ? ` ${text(o.type)}` : '';
         if (o.bytes.length <= OWNER_PUT_MAX) {
@@ -645,12 +652,23 @@ serveRun<Init, Done>(async (init, ctx) => {
           stdin(box, `object-put-more ${valueText(o.bytes.subarray(from, from + OWNER_PUT_MAX))}`, at, 'page', `object-put-more (${Math.min(OWNER_PUT_MAX, o.bytes.length - from)} bytes)`);
         }
       }
-    } else if (action.kind === 'apply' && made[0] && on[0]) {
-      stdin(world.boxes[0]!.device, `app-apply ${text(action.text)}`, at);
-    } else if (action.kind === 'visit' && visitorOf[visitorAt] && entry(visitorAt) >= 0 && /^i[a-z0-9-]{1,31}$/.test(action.id) && /^[a-z0-9-]{1,63}$/.test(action.app) && /^\/[\x21-\x7e]{0,200}$/.test(action.path)) {
+    } else if (action.kind === 'apply' && through() >= 0) {
+      stdin(world.boxes[through()]!.device, `app-apply ${text(action.text)}`, at);
+    } else if (action.kind === 'remove' && through() >= 0 && (action.app === undefined || APP_NAME.test(action.app)) && (action.image === undefined || /^sha256:[0-9a-f]{64}$/.test(action.image))) {
+      const box = world.boxes[through()]!.device;
+      if (action.app !== undefined) stdin(box, `app-delete ${action.app}`, at);
+      if (action.image !== undefined) stdin(box, `object-delete _images/${action.image.slice('sha256:'.length)}`, at);
+    } else if (action.kind === 'visit' && visitorOf[visitorAt] && entry(visitorAt) >= 0 && /^i[a-z0-9-]{1,31}$/.test(action.id) && APP_NAME.test(action.app) && /^\/[\x21-\x7e]{0,1000}$/.test(action.path) && (action.form?.length ?? 0) <= FORM_MAX) {
       // The visitor where the person stands asks an app by its name (the layer 7 router's `Host`)
       // at the way in of a box of its place that is on, as the images scenario's visitor does.
-      stdin(visitorOf[visitorAt]!, `get ${action.id} ${ingressAddr(world, entry(visitorAt))} ${action.path} host=${action.app} body=head timeout=${REQUEST_TIMEOUT_MS}`, at);
+      const [visitor, to] = [visitorOf[visitorAt]!, ingressAddr(world, entry(visitorAt))];
+      if (action.form === undefined) stdin(visitor, `get ${action.id} ${to} ${action.path} host=${action.app} body=${action.whole ? 65536 : 'head'} timeout=${REQUEST_TIMEOUT_MS}`, at);
+      else {
+        // The client has no command for a form: the request as it is, byte for byte. A word of its line with `=` in it would be an option.
+        const length = new TextEncoder().encode(action.form).length;
+        const request = `POST ${action.path} HTTP/1.1\r\nHost: ${action.app}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: ${length}\r\nConnection: close\r\n\r\n${action.form}`;
+        stdin(visitor, `raw ${action.id} ${to} ${text(request).replaceAll('=', '%3D')} timeout=${REQUEST_TIMEOUT_MS}`, at);
+      }
     } else if (action.kind === 'leave') {
       // The word of leaving (decision 0063): each box says it for itself.
       for (let i = 0; i < boxes; i++) if (made[i] && on[i]) stdin(world.boxes[i]!.device, 'leave', at);
@@ -761,7 +779,6 @@ serveRun<Init, Done>(async (init, ctx) => {
     // the cable was out is cut off here, at the end of the step it appeared in.
     for (let i = 0; i < boxes; i++) if (made[i] && on[i] && !cabled[i]) cut(i, cables(i, [front(i)]), at);
 
-    const member = (i: number) => ids[i] !== null && members[i]!.has(ids[i]!);
     // Box 0 is entered by the tab's owner key (decision 0064): the run tells the page its node id
     // once it booted, and the page answers with an admission (`enter`, an action of the run). Every
     // tab's box 0 alike, but for a tab joining by invites another tab gave (0058's `?tabs=join`).
@@ -855,6 +872,8 @@ serveRun<Init, Done>(async (init, ctx) => {
     }
     if (all && ms >= nextMap) {
       for (let i = 0; i < boxes; i++) if (made[i] && on[i] && member(i)) stdin(world.boxes[i]!.device, 'map', at);
+      // The mesh's apps (decision 0108), of one box: which there are, and of each what is not in that list.
+      if (through() >= 0) for (const line of ['overview', ...others.map((a) => `app-status ${a}`)]) stdin(world.boxes[through()]!.device, line, at);
       nextMap = ms + MAP_EVERY;
     }
 

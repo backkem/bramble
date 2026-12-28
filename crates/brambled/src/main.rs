@@ -15,6 +15,7 @@
 //!          [--roots <PEM file>] [--meet <relay URL> [--stun <host>:<port>]]
 //!          [--compile-cache <dir>|off] [--localhost <port>] [--name <name>]
 //!          [--sign-in sha256:<hex> --sign-in-host <host>:<port>]
+//!          [--workbench <dir|file.wasm> [--beside <name>=<dir|file.wasm>]... [--opened-at <port>] [--shut]]
 //! brambled ctl <box dir>
 //! brambled ctl <box dir> enter <key file>
 //! brambled ctl <box dir> join [<code>|-] [--name <name>]
@@ -27,6 +28,7 @@
 //! brambled ctl <box dir> lease <name> new federation --issuer <url> [--subject <subject>]
 //! brambled ctl <box dir> lease <name> set <setting>=<value>...|show|--remove
 //! brambled ctl <box dir> sign-in <lease> [--workspace <id>] [--remove]
+//! brambled ctl <box dir> devenv [add <file.wasm> | remove <name>]
 //! brambled ctl jwks <box dir>...
 //! brambled key new <key file>
 //! brambled admit [--meet <relay URL>] <key file> <node id>
@@ -51,7 +53,9 @@
 //! directories in the box's directory (`files`). The owner's console is
 //! stdin and stdout, and any `ctl` client (`ctl`): a line in is a line for the node (`enter`,
 //! `invite`, `join <invite>`, ...), each line the node writes comes out as it is, and `host stats`
-//! and `host quit` speak to the host. The end of stdin stops the host, unless it runs with
+//! and `host quit` speak to the host. What the box's apps write comes out as `host app-line box=<N>
+//! app=<a> replica=<r> text=...`, bounded, seen by whoever sees the console (decision 0101). The end
+//! of stdin stops the host, unless it runs with
 //! `--daemon`, which reads no stdin. The host prints `host ready ...` once the box is built.
 //!
 //! A stop is orderly (decision 0063): `host quit`, the end of stdin, and the signals the host can
@@ -86,6 +90,32 @@
 //! 0 is any free one. A port another program has at either address is said and tried again. Every program of this machine reaches the port, as every device of a LAN
 //! reaches a box there; a page of another web site open in the browser does not (the access core
 //! refuses it).
+//!
+//! **A workbench** (decision 0096), off by default. `--workbench <dir>` starts the device in that
+//! directory, which its owner works at: `workbench.wasm`, composed with its netstack, and `files/`,
+//! which it reads and nothing writes. Its page is at `http://workbench.localhost:<port>/` and
+//! `http://127.0.0.1:<port>/`, the port `--localhost`'s. It reaches the Internet, by `--way-out`,
+//! and nothing of the networks this machine is on, whatever `--way-out` names. What lasts of it is
+//! in `<box>/workbench/`: another version of it is another directory over the same box. One file may be all of
+//! it, `--workbench <file.wasm>` (decision 0119): it stays where it is, and is read as it is needed.
+//! The box runs from the start: the workbench's code, and that of the devices beside it, is made machine code
+//! meanwhile, and lines `host making component=workbench done=<n> of=<n>` and the page say how far that is. What
+//! cannot be made is left out, and said. `host make <dir|file.wasm>` does it for the workbench of the box's next start,
+//! while this one works; `host make nothing` gives that up.
+//! It puts apps of its own on the box, their names beginning with `lab-`, at most twenty (decision 0104): the
+//! app grant of `--grant`, below, which a box with a workbench has without it.
+//!
+//! `--opened-at <port>`: the port the owner's browser opens the box's pages at, if it is not `--localhost`'s
+//! (a tunnel's), for the addresses the workbench tells of its apps.
+//!
+//! `--shut`: the workbench may connect to nothing, not the Internet, a device beside it or the box's store, until
+//! its owner types `workbench open` (`brambled ctl <dir>`). `workbench shut` does it while the box runs: what the
+//! workbench has open ends within ten seconds, and its page stays. A start without the flag begins open.
+//!
+//! `--beside <name>=<dir|file.wasm>`, up to eight times, gives the workbench a device to use, and nobody else
+//! (0096, section 5): the directory holds `device.wasm`, its `files/`, and `port`, the number of the
+//! port it serves; or it is a development environment's one file (0117), as `ctl devenv add` installs it. The
+//! workbench reaches that port as `<name>`; the device reaches nothing. What lasts of it is in `<box>/beside-<name>/`.
 //!
 //! **The box's name** (decision 0093). `--name <name>` gives the box a name for people to read
 //! (1 to 32 characters of plain text): every member shows it beside the box's node id, and
@@ -188,6 +218,7 @@
 //! `bramble-access`'s app grant. One a box; refused at the start, naming the field, when it does
 //! not decode, and naming the rule when its prefix covers an app an `--allow` rule names. Its
 //! node alone reads it; a restart without it takes it back, and what was made stays (`grant.rs`).
+//! `service=workbench` in place of `app=` gives it to the workbench, and `image=any` allows any image.
 //! `brambled ctl <box dir> made <app> <key file>` is the owner's one command over what was made
 //! (`ctl/made.rs`): it lists each name under the prefix (the box's grant's, which `host grant`
 //! says, or `--prefix`) with its state and bytes, and with `--remove` deletes them, every request
@@ -195,6 +226,7 @@
 
 mod cache;
 mod ctl;
+mod devenv;
 mod grant;
 mod key;
 mod leases;
@@ -331,6 +363,7 @@ const USAGE: &str = "usage: brambled ctl <box dir>, brambled ctl <box dir> enter
      <file>, - (piped in) or --remove, brambled ctl <box dir> lease <name> new \
      federation --issuer <url> [--subject <subject>], set <setting>=<value>..., show \
      or --remove, brambled ctl <box dir> sign-in <lease> [--workspace <id>] [--remove], \
+     brambled ctl <box dir> devenv [add <file.wasm> | remove <name>], \
      or brambled ctl jwks <box dir>...";
 
 /// `ctl <dir> cross <key file> [--leave-out <node id>]...`'s arguments.
@@ -411,6 +444,7 @@ brambled --components <dir> --dir <box dir> --box <N> [--listen <ip:port>] [--pe
          [--meet <relay URL> [--stun <host>:<port>]] [--compile-cache <dir>|off]
          [--localhost <port>] [--name <name>]
          [--sign-in sha256:<hex> --sign-in-host <host>:<port>]
+         [--workbench <dir|file.wasm> [--beside <name>=<dir|file.wasm> ...] [--opened-at <port>] [--shut]]
 brambled key new <key file>
 brambled admit [--meet <relay URL>] <key file> <node id>
                                               the line that enters a box out of ctl's reach (a phone):
@@ -439,6 +473,9 @@ brambled ctl <box dir> secret <name> <file>|-|--remove
 brambled ctl <box dir> lease <name> new federation --issuer <url> [--subject <subject>]
 brambled ctl <box dir> lease <name> set <setting>=<value>...|show|--remove
 brambled ctl <box dir> sign-in <lease> [--workspace <id>] [--remove]
+brambled ctl <box dir> devenv                 the development environments installed beside the
+                                              workbench (devenv add <file.wasm>, devenv remove
+                                              <name>); one counts from the next start
 brambled ctl jwks <box dir>...
 brambled --version
 A removed box, and one that left for good, can never be a member again under its key: start it
@@ -487,6 +524,10 @@ fn main() {
             }
             (Some(d), Some(s), Some(n), Some(f)) if s == "secret" => {
                 secrets::secret(&d, &n, &f, argv)
+            }
+            (Some(d), Some(word), first, second) if word == "devenv" => {
+                let words: Vec<_> = first.into_iter().chain(second).chain(argv).collect();
+                devenv::ctl(&d, &words)
             }
             (Some(d), Some(l), Some(n), Some(verb)) if l == "lease" => {
                 leases::lease(&d, &n, &verb, argv)
@@ -570,6 +611,14 @@ struct Args {
     sign_in: Option<String>,
     /// `--sign-in-host`: the host and port its one tunnel reaches, which `--sign-in` needs.
     sign_in_host: Option<String>,
+    /// `--workbench`: the directory or the file of the device its owner works at (decision 0096).
+    workbench: Option<PathBuf>,
+    /// `--opened-at`: the port its owner's browser opens the box's pages at, if another (decision 0104).
+    opened_at: Option<u16>,
+    /// `--shut`: the workbench is started shut (0096, section 7).
+    shut: bool,
+    /// `--beside`: the devices beside it, each a name and a directory (0096, section 5).
+    beside: Vec<host::Beside>,
     /// `--localhost`: the port of the loopback a browser here opens the mesh's apps at (decision
     /// 0092); 0 is any free one.
     localhost: Option<u16>,
@@ -602,6 +651,10 @@ fn args() -> Result<Args, String> {
         compile_cache: cache::Choice::Default,
         sign_in: None,
         sign_in_host: None,
+        workbench: None,
+        opened_at: None,
+        shut: false,
+        beside: Vec::new(),
         localhost: None,
         name: None,
     };
@@ -654,6 +707,21 @@ fn args() -> Result<Args, String> {
             "--compile-cache" => args.compile_cache = cache::Choice::parse(&value()?),
             "--sign-in" => args.sign_in = Some(sign_in::image(&value()?)?),
             "--sign-in-host" => args.sign_in_host = Some(sign_in::host(&value()?)?),
+            "--workbench" => args.workbench = Some(PathBuf::from(value()?)),
+            "--opened-at" => {
+                args.opened_at = Some(value()?.parse().map_err(|_| "--opened-at: a port")?);
+            }
+            "--shut" => args.shut = true,
+            "--beside" => {
+                let given = value()?;
+                let (name, from) = given
+                    .split_once('=')
+                    .ok_or_else(|| format!("--beside {given}: <name>=<directory or file.wasm>"))?;
+                args.beside.push(host::Beside {
+                    name: name.to_owned(),
+                    from: PathBuf::from(from),
+                });
+            }
             "--localhost" => {
                 args.localhost = Some(value()?.parse().map_err(|_| "--localhost: a port")?);
             }
@@ -702,6 +770,19 @@ fn args() -> Result<Args, String> {
         }
         _ => {}
     }
+    if args
+        .opened_at
+        .is_some_and(|p| p == 0 || args.workbench.is_none())
+    {
+        return Err("--opened-at is a port, not 0, for a box with a --workbench".to_owned());
+    }
+    if args.shut && args.workbench.is_none() {
+        return Err("--shut is for a box with a --workbench".to_owned());
+    }
+    // What a workbench may deploy, unless the owner says otherwise (decision 0104).
+    if args.workbench.is_some() && args.grant.is_none() {
+        args.grant = Some(bramble_access::hook::WORKBENCH_GRANT.to_owned());
+    }
     // A grant never widens what a rule gives (decision 0077).
     if let Some(g) = &args.grant {
         grant::check(g, &args.allow)?;
@@ -717,19 +798,24 @@ fn run() -> Result<(), String> {
         n: args.n,
         dial: args.dial,
         discovery: args.discovery,
+        low_power: false,
         images: args.images,
         way_out: args.way_out,
         relay: args.relay,
         allow: args.allow,
-        grant: args.grant.map(|text| host::AppGrant {
-            line: grant::line(&text),
-            text,
-        }),
+        grant: args.grant.map(|text| host::AppGrant { text }),
         sign_in: args
             .sign_in
             .zip(args.sign_in_host)
             .map(|(image, host)| sign_in::device(image, host, roots.as_deref())),
+        workbench: args.workbench.map(|from| host::Workbench {
+            from,
+            opened_at: args.opened_at,
+            shut: args.shut,
+        }),
+        beside: args.beside,
         roots,
+        zone: None,
         meet: args.meet.map(|relay| host::Meet {
             relay,
             stun: args.stun,
@@ -778,7 +864,7 @@ fn run() -> Result<(), String> {
         &settings,
         &host::Embedder {
             components: &components,
-            machine: std::rc::Rc::new(args.compile_cache.compiler()),
+            machine: std::sync::Arc::new(args.compile_cache.compiler()),
             engine: None,
             edge: Some(&edge),
             console: &console,

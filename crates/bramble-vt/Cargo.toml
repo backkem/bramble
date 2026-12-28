@@ -1,0 +1,25 @@
+[package]
+name = "bramble-vt"
+version = "0.0.0"
+description = "What a terminal's bytes make of its screen: escape sequences in, a grid of four-byte cells out, whose own bytes a drawer can hand to a GPU."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# How many cells a character takes, of Unicode's own tables. The lock has it already.
+unicode-width = { version = "0.2", default-features = false }
+
+[dev-dependencies]
+proptest.workspace = true
+
+# As the workspace's, but `unsafe_code` is `deny`, which one test lifts for a counting allocator. The library
+# forbids it (`src/lib.rs`).
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

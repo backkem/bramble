@@ -20,13 +20,13 @@
 //! (`host compile-cache-unusable`). Windows' access lists are not read: there the directory is
 //! taken as the user's because it is in the user's profile, which the default is.
 
-use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use wasmnet_host::wasmtime::component::Component;
 use wasmnet_host::wasmtime::{Config, Engine};
-use wasmnet_host::{CacheStats, CompileCache};
+use wasmnet_host::{CacheStats, CompileCache, CoreModules, FindModule};
 
 /// The most the cache directory holds before wasmnet prunes the least recently used artifacts
 /// (wasmnet raises it to twice the largest artifact, should one be larger).
@@ -36,11 +36,40 @@ pub(crate) const BUDGET: u64 = 2 << 30;
 /// cache, or loaded as a build machine compiled it, as the embedder decides. [`Compiler`] is the
 /// host's own; an embedder that ships machine code for its components writes its own, and
 /// answers for the trust its loading needs (an `unsafe` call of wasmtime's, in its own crate).
-pub trait Machine {
+///
+/// Used from two threads: the box's, and the one that makes what its owner brought ready beside it.
+pub trait Machine: Send + Sync {
     /// `bytes`, a component the box read and checked, as machine code for `engine`; and whether
     /// it was loaded rather than compiled. `Err` in words: the device it was for does not start
     /// (the switch and the node: the box does not).
     fn component(&self, engine: &Engine, bytes: &[u8]) -> Result<(Component, bool), String>;
+
+    /// The pieces of its code that `component` imports (decision 0119) as machine code for `engine`, put
+    /// into `modules`, from the bytes that `find` finds by an import's name; and whether all were loaded
+    /// rather than compiled. One is compiled after another, and what each took is given back before the
+    /// next. Each time `find` is asked, `made` is told first how many are ready; an error of `find` ends it, and what was
+    /// made is kept as ever. Compiled anew each time, unless the embedder keeps them.
+    fn pieces(
+        &self,
+        modules: &CoreModules,
+        engine: &Engine,
+        component: &Component,
+        find: &FindModule<'_>,
+        made: &(dyn Fn(usize) + Sync),
+    ) -> Result<bool, String> {
+        let asked = AtomicUsize::new(0);
+        let find = |name: &str| {
+            made(asked.fetch_add(1, Ordering::Relaxed));
+            find(name)
+        };
+        let loaded = modules.load(engine, component, None, 1, &find);
+        loaded.map(|()| false).map_err(|e| e.to_string())
+    }
+
+    /// Whether what it made once is loaded the next time, by another run of the box too.
+    fn keeps(&self) -> bool {
+        self.cache_dir().is_some()
+    }
 
     /// What the console says of it at `host ready` and `host stats`.
     fn said(&self) -> String;
@@ -66,8 +95,10 @@ pub type EngineSettings = Arc<dyn Fn(&mut Config) + Send + Sync>;
 /// The box's compiler: wasmtime, through the compile cache when there is one.
 pub struct Compiler {
     cache: Option<CompileCache>,
+    /// The same directory, for the pieces of a component alone: what it counts is how many of them are ready.
+    pieces: Option<CompileCache>,
     /// What wasmtime compiled without a cache.
-    compiled: Cell<u64>,
+    compiled: AtomicU64,
     /// The console's line when the directory given cannot be used.
     note: Option<String>,
 }
@@ -81,8 +112,9 @@ impl Compiler {
         };
         match usable(&dir) {
             Ok(()) => Compiler {
-                cache: Some(CompileCache::new(dir).with_budget(BUDGET)),
-                compiled: Cell::new(0),
+                cache: Some(CompileCache::new(&dir).with_budget(BUDGET)),
+                pieces: Some(CompileCache::new(dir).with_budget(BUDGET)),
+                compiled: AtomicU64::new(0),
                 note: None,
             },
             Err(reason) => Compiler::without(Some(format!(
@@ -96,7 +128,8 @@ impl Compiler {
     pub fn without(note: Option<String>) -> Compiler {
         Compiler {
             cache: None,
-            compiled: Cell::new(0),
+            pieces: None,
+            compiled: AtomicU64::new(0),
             note,
         }
     }
@@ -125,7 +158,7 @@ impl Compiler {
             }
             None => {
                 let component = Component::from_binary(engine, bytes).map_err(|e| e.to_string())?;
-                self.compiled.set(self.compiled.get().saturating_add(1));
+                self.compiled.fetch_add(1, Ordering::Relaxed);
                 Ok((component, false))
             }
         }
@@ -138,12 +171,18 @@ impl Compiler {
         match &self.cache {
             Some(cache) => {
                 let CacheStats { hits, misses, .. } = cache.stats();
+                let pieces = self.pieces.as_ref().map(CompileCache::stats);
+                let pieces = pieces.unwrap_or_default();
+                let (hits, misses) = (hits + pieces.hits, misses + pieces.misses);
                 format!(
                     "compile-cache={} compiled={misses} cached={hits}",
                     cache.dir().display()
                 )
             }
-            None => format!("compile-cache=off compiled={}", self.compiled.get()),
+            None => format!(
+                "compile-cache=off compiled={}",
+                self.compiled.load(Ordering::Relaxed)
+            ),
         }
     }
 }
@@ -190,6 +229,33 @@ fn owned(_dir: &Path, _probe: &Path) -> Result<(), String> {
 impl Machine for Compiler {
     fn component(&self, engine: &Engine, bytes: &[u8]) -> Result<(Component, bool), String> {
         self.compile(engine, bytes)
+    }
+
+    fn pieces(
+        &self,
+        modules: &CoreModules,
+        engine: &Engine,
+        component: &Component,
+        find: &FindModule<'_>,
+        made: &(dyn Fn(usize) + Sync),
+    ) -> Result<bool, String> {
+        let asked = AtomicUsize::new(0);
+        let stats = || self.pieces.as_ref().map(CompileCache::stats);
+        let before = stats();
+        let find = |name: &str| {
+            let asked = asked.fetch_add(1, Ordering::Relaxed);
+            // Those it had are never asked for.
+            let ready = stats().zip(before).map_or(asked, |(now, then)| {
+                let ready = (now.hits + now.misses) - (then.hits + then.misses);
+                usize::try_from(ready).unwrap_or(asked)
+            });
+            made(ready);
+            find(name)
+        };
+        modules
+            .load(engine, component, self.pieces.as_ref(), 1, &find)
+            .map_err(|e| e.to_string())?;
+        Ok(before.is_some() && asked.into_inner() == 0)
     }
 
     fn said(&self) -> String {

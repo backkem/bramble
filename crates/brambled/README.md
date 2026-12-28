@@ -73,6 +73,11 @@ The node's lines come back as they are; `host stats` and `host quit` speak to th
 stats` also says, for the node and each of the box's own devices, `host cost device=<name>
 fuel=<spent> peak=<most in one instant> per-instant=<its budget>`.
 
+What an app on the box writes comes out too, one line for one, after the host's own words (decision 0101):
+`host app-line box=<N> app=<name> replica=<name> text=<what it wrote>`. Everyone who sees this console sees
+it, so an app should write nothing they may not read. A line is cut at 1,024 bytes, and an app is held to 100
+lines at once and 10 a second; `host app-lines-dropped` says how many more there were.
+
 Several boxes on one machine find each other with nothing typed but their numbers (decision
 0054): each host says hello on a multicast group on the loopback interface (`--hello`, port 7099
 by default) and takes every other host that does as a peer of its tunnel, and each node says its
@@ -178,6 +183,37 @@ runs on without it and tries again by itself, at most a minute later each time; 
 addresses follow once it is open. A machine without IPv6 has `127.0.0.1` alone. Every program of this machine can use the port, as every device
 of a LAN can use a box there; a page of another web site open in your browser cannot. It needs no
 way out.
+
+## A workbench, and apps made there
+
+A **workbench** is a small Linux in a device of the box, its terminal a page in this machine's browser (decision 0096). You
+bring it as a file. This tree makes one whose work is a plain shell, and a development environment to go beside it, JavaScript's
+(decision 0117); both are built, not downloaded:
+
+```sh
+rustup target add aarch64-unknown-linux-musl                     # once
+cargo run -p xtask -- build
+cargo run --release -p xtask -- shell shell.wasm
+cargo run --release -p xtask -- javascript javascript.wasm
+
+brambled --dir boxes/one --box 1 --localhost 47080 --way-out any --workbench shell.wasm
+brambled ctl boxes/one devenv add javascript.wasm                # it counts from the box's next start
+```
+
+It opens at `http://workbench.localhost:47080/`, on this machine alone. There, in a box that is in a mesh:
+
+```sh
+dev guide app      # how an app is written, with the whole of a small one
+dev test           # in a folder with an app.json: its tests
+deploy             # builds it, puts it on the box, and says the address it opens at
+apps               # what was put there from here; `remove <name>` takes one away
+```
+
+The plain shell has no editor: paste a file into `cat > server.js`, Ctrl-D ends it. An app put there runs on the mesh as any other does, its name beginning with `lab-`, at most twenty of them (decision 0104). The
+workbench reaches the Internet, by `--way-out`, and nothing of the networks this machine is on; `--shut` starts it with no way out at all. What is
+kept is under `/me`, in the box's directory; another version of the file finds it there. `devenv` alone lists what is installed, `devenv
+remove <name>` takes one away. What the file with JavaScript holds of others' work is in
+[`devenvs/javascript`](../../devenvs/javascript/README.md).
 
 ## The box's name
 
@@ -536,7 +572,8 @@ again, named by the SHA-256 of the bytes the box read and checked and by the eng
 - `--compile-cache <dir>` for another directory, `--compile-cache off` to keep nothing.
 
 It is never in the box's directory: a box moved to another machine compiles there once. It holds
-at most about 2 GiB; the least recently used code goes first. `host ready` and `host stats` end
+at most about 2 GiB; the least recently used code goes first. The code of an app's older version goes
+before that, five minutes after a later one took its place on this box (`host compiled-dropped`). `host ready` and `host stats` end
 with `compile-cache=<dir> compiled=<n> cached=<n>` (or `compile-cache=off compiled=<n>`), and each
 image's first replica says `host compiled component=<name> ... cached=yes|no`.
 

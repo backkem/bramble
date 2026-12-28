@@ -409,6 +409,57 @@ proptest! {
         }
     }
 
+    /// A grant to a service of the box's: that service asks for desired state and brings images, an app of
+    /// its name neither; its prefix need not be its name's, and any image is one by its hash.
+    #[test]
+    fn a_grant_to_a_service(other in "[a-z][a-z0-9-]{0,30}", bucket in "[a-z_]{1,9}", key in "[a-z]{1,9}") {
+        let grant = AppGrant::from_fields("service=workbench").unwrap();
+        let own = Who::Service { name: "workbench" };
+        let app = Who::App { bucket: "workbench" };
+        let (bucket, key) = (bucket.as_str(), key.as_str());
+        for act in [Act::Desire, Act::Bring] {
+            prop_assert!(grant.allows(own, act));
+            prop_assert!(!grant.allows(app, act));
+            prop_assert!(!grant.allows(Who::Anyone, act));
+            let another = Who::Service { name: &other };
+            prop_assert_eq!(grant.allows(another, act), other == "workbench");
+            prop_assert!(!allows(own, Reach::Lan, act));
+        }
+        for act in [Act::Read { bucket, key }, Act::Write { bucket, key }] {
+            prop_assert!(!grant.allows(own, act));
+            prop_assert!(!allows(own, Reach::Lan, act));
+        }
+        prop_assert!(grant.covers("lab-notes") && !grant.covers("lab-") && !grant.covers("notes"));
+        let hash = format!("sha256:{}", "ab".repeat(32));
+        prop_assert!(grant.takes(&hash));
+        prop_assert!(!grant.takes("bramble-app-pages") && !grant.takes("any") && !grant.takes("sha256:ab"));
+    }
+
+    /// Who made an app reads that app's bucket: get and list, in the bucket of an app under the prefix that
+    /// carries its own mark. Not another's app, not the owner's of such a name, no write, and nobody else.
+    #[test]
+    fn who_made_an_app_reads_its_bucket(
+        service in any::<bool>(), tail in "[a-z0-9]{1,9}", other in "x[a-z]{1,9}", key in "[a-z/]{0,9}",
+        marked in prop::sample::select(vec![None, Some("maker"), Some("another")]),
+    ) {
+        let kind = if service { "service" } else { "app" };
+        let fields = format!("{kind}=maker prefix=maker-lab- count=2 replicas=1 image=any");
+        let grant = AppGrant::from_fields(&fields).unwrap();
+        let (own, not) = (Who::Service { name: "maker" }, Who::App { bucket: "maker" });
+        let (own, not) = if service { (own, not) } else { (not, own) };
+        let (made, key) = (format!("maker-lab-{tail}"), key.as_str());
+        let read = |bucket| Act::Read { bucket, key };
+        prop_assert_eq!(grant.reads(own, read(&made), marked), marked == Some("maker"));
+        // A mark is not enough where the name is no made app's.
+        prop_assert!(!grant.reads(own, read(&other), Some("maker")));
+        for act in [Act::Write { bucket: &made, key }, Act::Desire, Act::Bring] {
+            prop_assert!(!grant.reads(own, act, Some("maker")));
+        }
+        for who in [not, Who::Anyone, Who::Owner, Who::Service { name: &other }, Who::App { bucket: &made }] {
+            prop_assert!(!grant.reads(who, read(&made), Some("maker")));
+        }
+    }
+
     /// The grant admits its own app's key and nobody else; it covers exactly the names longer
     /// than its prefix that start with it, never its own app.
     #[test]
@@ -420,10 +471,13 @@ proptest! {
         let grant = AppGrant::from_fields(&fields).unwrap();
         let own = Who::App { bucket: grant.app() };
         let another = Who::App { bucket: &other };
-        prop_assert!(grant.admits(own));
-        prop_assert!(!grant.admits(Who::Owner));
-        prop_assert!(!grant.admits(Who::Anyone));
-        prop_assert_eq!(grant.admits(another), other == grant.app());
+        prop_assert!(grant.allows(own, Act::Desire));
+        prop_assert!(!grant.allows(Who::Owner, Act::Desire));
+        prop_assert!(!grant.allows(Who::Anyone, Act::Desire));
+        prop_assert_eq!(grant.allows(another, Act::Desire), other == grant.app());
+        let service = Who::Service { name: grant.app() };
+        prop_assert!(!grant.allows(service, Act::Desire));
+        prop_assert!(!grant.allows(own, Act::Bring));
         prop_assert!(!grant.covers(grant.app()));
         prop_assert!(!grant.covers(grant.prefix()));
         let under = format!("{}{tail}x", grant.prefix());

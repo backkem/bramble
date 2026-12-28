@@ -50,7 +50,7 @@
 //! | `app.bramble.site` | the site label its box states (told by the app host, decision 0028) | none |
 //! | `app.bramble.app`, `app.bramble.replica`, `app.bramble.node` | told by the app host | none |
 //! | `app.bramble.access-key-id`, `app.bramble.secret-access-key` | the key its box issued it for the app's bucket (decision 0052); every store request is signed with it | unsigned |
-//! | `app.bramble-app-noticeboard.bucket` | the bucket the board is kept in | `board` |
+//! | `app.bramble-app-noticeboard.bucket` | the bucket the board is kept in | the one named as the app, which its key is for |
 //! | `app.bramble-app-noticeboard.listen` | where it listens for visitors | `[::]:8080` |
 //! | `app.bramble-app-noticeboard.instance` | a name sent in every answer as `x-instance` | `app.bramble.replica` |
 //!
@@ -208,7 +208,10 @@ impl Settings {
             ));
         }
         let mut take = |k: &str| keys.remove(k);
-        let bucket = take("bucket").unwrap_or_else(|| "board".to_owned());
+        // An app is given the key of the bucket of its own name: a file added under any name needs no more.
+        let bucket = take("bucket")
+            .or_else(|| app.clone())
+            .unwrap_or_else(|| "board".to_owned());
         if !is_bucket(&bucket) {
             return Err(SettingsError::invalid(
                 &format!("{own}bucket"),
@@ -343,6 +346,15 @@ mod tests {
         .unwrap();
         assert_eq!((s.site, s.bucket.as_str()), (None, "notes.home"));
         assert_eq!(s.instance.as_deref(), Some("a1-board"));
+        // One added under a name of its own keeps its notes in the bucket that its key is for.
+        let named = [
+            ("app.bramble.store", "[::1]:1"),
+            ("app.bramble.app", "notes"),
+        ];
+        assert_eq!(
+            Settings::from_config(pairs(&named)).unwrap().bucket,
+            "notes"
+        );
     }
 
     #[test]

@@ -23,7 +23,9 @@ use crate::evidence::{Bad, Checking, Proved, verify_evidence};
 use crate::hook::{
     Agree, Answer, Ask, Code, Fact, Millis, Named, Point, Port, Refusal, Sign, Validity, Which, Why,
 };
-use crate::local::{Instance, InstanceCredential, InstanceName, LocalGrants, LocalId};
+use crate::local::{
+    Instance, InstanceCredential, InstanceName, LocalGrants, LocalId, LocalSubject,
+};
 use crate::make::Issuer;
 use crate::model::{
     Caller, Conditions, Context, Grant, GrantTerms, Kind, MeshId, PrincipalId, PrincipalKind,
@@ -495,7 +497,7 @@ fn ensure_service(view: &mut View, scope: &str, service: &str) -> Option<Princip
 fn local_grant(
     view: &View,
     g: &crate::local::LocalGrant,
-    subject: PrincipalRef,
+    subject: Subject,
     issuer: PrincipalRef,
 ) -> Option<Grant> {
     use crate::eval::{Resolved, resolve};
@@ -545,7 +547,7 @@ fn local_grant(
     };
     Some(Grant {
         id: RecordId(g.id),
-        subject: Subject::Principal(subject),
+        subject,
         actions: g.actions.clone(),
         target,
         issuer,
@@ -1144,6 +1146,11 @@ impl Core {
         InstanceCredential { id, secret }
     }
 
+    /// Whether the node said that `instance` runs, and not since that it stopped.
+    pub fn runs(&self, instance: &InstanceName) -> bool {
+        self.running.contains_key(instance)
+    }
+
     /// The node stopped `instance`: its credential and its ports stand for nothing from now.
     pub fn stopped(&mut self, instance: &InstanceName) {
         self.running.remove(instance);
@@ -1200,8 +1207,14 @@ impl Core {
         }
         let node = v.principal(node_id(self.mesh, &self.node.public()));
         for g in &self.local.grants {
-            let Some(subject) = ensure_service(&mut v, &g.scope, &g.service) else {
-                continue;
+            let subject = match &g.subject {
+                LocalSubject::Service(scope, service) => {
+                    match ensure_service(&mut v, scope, service) {
+                        Some(service) => Subject::Principal(service),
+                        None => continue,
+                    }
+                }
+                LocalSubject::AtThisMachine => Subject::Anyone,
             };
             if let Some(grant) = local_grant(&v, g, subject, node) {
                 v.local_grant(grant);

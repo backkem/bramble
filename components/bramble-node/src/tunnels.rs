@@ -19,8 +19,8 @@
 //!   another place if its reach record shares no address with this box's; one that publishes
 //!   none gets a tunnel only from a reachable box, which waits for it to check in. A pair
 //!   tunnel that fails is added again after [`RETRY_MS`], doubling up to [`RETRY_MAX_MS`] while
-//!   it never came up. It checks its peer every [`PAIR_LIVENESS`]`.0` ms once up and is down
-//!   after `.1` ms of silence. Through it pass only TCP to a system address at a member's link
+//!   it never came up. It checks its peer once up when for [`PAIR_LIVENESS`]`.0` ms nothing crossed it
+//!   one way or the other, and is down after `.1` ms of silence. Through it pass only TCP to a system address at a member's link
 //!   port, and answers.
 //! - **Paths.** Each member at another place is reached over the pair tunnel while it is up
 //!   (`direct`); otherwise, from a box that is not reachable, over the pair tunnel to a **relay**,
@@ -67,8 +67,8 @@ pub const RETRY_MS: u64 = 5_000;
 /// The longest wait before a pair tunnel that never came up is added again, in ms.
 pub const RETRY_MAX_MS: u64 = 60_000;
 
-/// A pair tunnel's liveness, in ms: a check to its peer this often once up, and down after this
-/// long without hearing it.
+/// A pair tunnel's liveness, in ms: a check to its peer once up when for this long nothing came from
+/// it or went to it (decision 0110), and down after this long without hearing it.
 pub const PAIR_LIVENESS: (u32, u32) = (500, 1_500);
 
 /// A tunnel as the node asks the fabric for it: keyless.

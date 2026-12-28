@@ -27,10 +27,14 @@ use sizes::{AREA, BERRIES, BERRY, GROWTH, SPROUT, VINE};
 const STEP: f64 = 1.0 / 120.0;
 /// A gap longer than this between two frames is a pause, not time to play.
 const PAUSE: f64 = 0.1;
+/// What the first frame after a [rest](Round::rest) is worth: one of a common screen's.
+const FRAME: f64 = 1.0 / 60.0;
 /// Speed, in units a second: a sprout's, what each berry adds, the most.
 const SPEED: (f32, f32, f32) = (24.0, 0.9, 44.0);
 /// The radius of the tightest turn: wide enough that a vine never bites its own neck.
 const BEND: f32 = 5.0;
+/// How far the bud can lean from the stem: something under a right angle.
+const LEAN: f32 = 1.25;
 /// How far apart the stem's points are.
 const SPACING: f32 = 1.0;
 /// The part of the stem behind the tip that cannot be touched.
@@ -151,6 +155,8 @@ pub struct Round {
     steps: u64,
     left: f64,
     last: Option<f64>,
+    /// The caller let no time pass on purpose, up to the next frame.
+    rested: bool,
     tip: Point,
     heading: f32,
     steer: Option<Steer>,
@@ -177,6 +183,7 @@ impl Round {
             steps: 0,
             left: 0.0,
             last: None,
+            rested: false,
             tip: Point::default(),
             heading: 0.0,
             steer: None,
@@ -198,6 +205,7 @@ impl Round {
     pub fn regrow(&mut self) {
         let mut next = Self::new(self.field, u64::from(self.rng.bits()) << 32 | 1);
         next.last = self.last;
+        next.rested = self.rested;
         *self = next;
     }
 
@@ -265,8 +273,10 @@ impl Round {
     pub fn advance(&mut self, now: f64) {
         let passed = now - self.last.unwrap_or(now);
         self.last = Some(now);
+        let most = if self.rested { FRAME } else { PAUSE };
+        self.rested = false;
         if passed > 0.0 {
-            self.left += passed.min(PAUSE);
+            self.left += passed.min(most);
         }
         // Half a millionth of a step: a clock's own rounding must not put a step in another frame.
         while self.left + STEP * 5e-7 >= STEP {
@@ -278,6 +288,12 @@ impl Round {
         }
         let seconds = self.seconds();
         self.eaten.retain(|eaten| seconds - eaten.when < MEMORY);
+    }
+
+    /// Nobody draws it until something happens: the time till its next frame is none of the round's. The
+    /// round would jump by it otherwise, before the eyes of whoever set it going.
+    pub fn rest(&mut self) {
+        self.rested = true;
     }
 
     fn speed(&self) -> f32 {
@@ -306,14 +322,29 @@ impl Round {
     }
 
     fn turn(&mut self, most: f32) {
+        if let Some(by) = self.wanted() {
+            self.heading = (self.heading + by.clamp(-most, most) + PI).rem_euclid(TAU) - PI;
+        }
+    }
+
+    /// How far the tip is still to turn, if it is steered anywhere.
+    pub(crate) fn wanted(&self) -> Option<f32> {
         let wanted = match self.steer {
             Some(Steer::Along(direction)) if direction.length() > 0.0 => direction.angle(),
             // A tip that is there goes on: it cannot stand still.
             Some(Steer::To(place)) if place.distance(self.tip) > 1.5 => (place - self.tip).angle(),
-            _ => return,
+            _ => return None,
         };
-        let by = (wanted - self.heading + PI).rem_euclid(TAU) - PI;
-        self.heading = (self.heading + by.clamp(-most, most) + PI).rem_euclid(TAU) - PI;
+        Some((wanted - self.heading + PI).rem_euclid(TAU) - PI)
+    }
+
+    /// How far the bud leans to where the vine is told to grow, as an angle from its direction. The bud is
+    /// there at once, as far as it can bend, and the stem comes after by its own rule: so whoever
+    /// steers sees that it was heard.
+    #[must_use]
+    pub fn lean(&self) -> f32 {
+        let by = self.wanted().filter(|_| self.phase == Phase::Growing);
+        by.unwrap_or(0.0).clamp(-LEAN, LEAN)
     }
 
     fn eat(&mut self) {

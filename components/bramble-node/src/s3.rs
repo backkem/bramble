@@ -40,6 +40,9 @@
 //! have. The answer is the console's `reply` line as `text/plain`: `200`, `404` for an app the
 //! map does not hold, `400` for a Deployment refused (or a name that is not the path's), `503`
 //! when the box cannot write desired state.
+//! `GET /_apps` (decision 0104) is the list: a line of what holds for whoever asks, then one an app.
+//! `GET /_apps/<name>/image` (decision 0109) is the app's file, the bytes its Deployment names by
+//! their hash, to whoever may read its status.
 //!
 //! **Images by reference** (decision 0070) are one object each, `_images/<hex>` (decision 0072):
 //! `_images` is reached as a bucket is (objects and listings) and is no app's bucket, so only the
@@ -52,6 +55,7 @@
 //! |---|---|
 //! | `PUT`, stored | `200`, `x-bramble-ack: stored` |
 //! | `PUT` with `x-bramble-wait: safe`, stored on fewer than `copies` boxes for want of room | `202 Accepted`, `x-bramble-ack: stored`, `x-bramble-short: room` |
+//! | the same, for want of members: the mesh has fewer than `copies` | at once, `202 Accepted`, `x-bramble-ack: stored`, `x-bramble-short: members` |
 //! | `PUT` that does not fit the disk of the box that takes it | `507 InsufficientStorage` |
 //! | `PUT` with `x-bramble-wait: safe`, safe in time | `200`, `x-bramble-ack: safe` |
 //! | the same, not safe within the wait | `202 Accepted`, `x-bramble-ack: stored` |
@@ -78,7 +82,7 @@
 //! `x-bramble-wait-ms` milliseconds (1 to [`WAIT_MAX`], default [`WAIT_DEFAULT`]).
 
 use bramble_store::{
-    ContentType, List, Listed, Listing, MAX_DELIMITER, MAX_KEY, MAX_PAGE, ObjectHash,
+    ContentType, List, Listed, Listing, MAX_DELIMITER, MAX_KEY, MAX_PAGE, ObjectHash, Shortage,
 };
 
 use bramble_apps::MAX_DESIRED;
@@ -105,6 +109,10 @@ pub(crate) enum Method {
     AppDelete,
     /// `GET /_apps/<name>`: the app's status.
     AppStatus,
+    /// `GET /_apps`: the apps whoever asks may change (decision 0104).
+    Apps,
+    /// `GET /_apps/<name>/image`: the app's file (decision 0109).
+    AppImage,
 }
 
 /// The first segment of a target that names desired state: no bucket can be named so.
@@ -181,8 +189,18 @@ pub(crate) enum Ack {
     Safe,
     /// Stored; the wait ended before `safe`.
     NotYetSafe,
-    /// Stored, and short of copies: the other members refuse it for room (decision 0072).
-    Short,
+    /// Stored, and short of copies: the other members refuse it for room, or there are none
+    /// (decision 0072). Waiting on would not make it safe.
+    Short(Shortage),
+}
+
+/// What a put is short of, in the word of the journal and of `x-bramble-short`.
+pub(crate) fn shortage(of: Shortage) -> &'static str {
+    match of {
+        Shortage::Room => "room",
+        Shortage::Members => "members",
+        _ => "copies",
+    }
 }
 
 /// Why the store did nothing.
@@ -259,6 +277,8 @@ pub(crate) enum Answer {
         line: String,
         refused: Option<String>,
     },
+    /// The app's file is the object under this key: the store is asked for it next.
+    Image(Vec<u8>),
 }
 
 impl std::fmt::Debug for Answer {
@@ -291,6 +311,7 @@ impl std::fmt::Debug for Answer {
             Answer::Desired { status, line, .. } => {
                 write!(f, "Desired({status}, {})", line.trim_end())
             }
+            Answer::Image(key) => write!(f, "Image({})", String::from_utf8_lossy(key)),
         }
     }
 }
@@ -370,6 +391,8 @@ pub(crate) fn request(head: &Head) -> Result<Request, Response> {
     {
         Target::Object(key) => (method, key, None),
         Target::List(list) => (Method::List, list.store().prefix, Some(list)),
+        Target::Apps => (Method::Apps, Vec::new(), None),
+        Target::Image(name) => (Method::AppImage, name, None),
         Target::Desired(name) => match method {
             Method::Put => (Method::Apply, name, None),
             Method::Delete => (Method::AppDelete, name, None),
@@ -542,6 +565,10 @@ enum Target {
     List(ListRequest),
     /// An app's desired state, by the app's name.
     Desired(Vec<u8>),
+    /// The apps desired state holds.
+    Apps,
+    /// An app's file, by the app's name.
+    Image(Vec<u8>),
 }
 
 /// A refusal: status, S3 code, message.
@@ -564,6 +591,8 @@ fn target(target: &str, method: Method) -> Result<Target, Refused> {
         .strip_prefix(DESIRED)
         .and_then(|rest| rest.strip_prefix('/'))
     {
+        let image = (name.strip_suffix("/image")).filter(|_| method == Method::Get);
+        let name = image.unwrap_or(name);
         let label = (1..=63).contains(&name.len())
             && name
                 .bytes()
@@ -578,7 +607,14 @@ fn target(target: &str, method: Method) -> Result<Target, Refused> {
         if !params.is_empty() {
             return Err((501, "NotImplemented", "desired state takes no query"));
         }
-        return Ok(Target::Desired(name.as_bytes().to_vec()));
+        let name = name.as_bytes().to_vec();
+        return Ok(match image {
+            Some(_) => Target::Image(name),
+            None => Target::Desired(name),
+        });
+    }
+    if path == DESIRED && method == Method::Get && params.is_empty() {
+        return Ok(Target::Apps);
     }
     let bucket_only = match path.split_once('/') {
         None => Some(path),
@@ -826,12 +862,12 @@ pub(crate) fn respond(request: &Request, answer: Answer) -> Response {
             let (status, said) = match ack {
                 Ack::Stored => (200, "stored"),
                 Ack::Safe => (200, "safe"),
-                Ack::NotYetSafe | Ack::Short => (202, "stored"),
+                Ack::NotYetSafe | Ack::Short(_) => (202, "stored"),
             };
             let mut fields = tags(&hash);
             fields.push(("x-bramble-ack", said.to_owned()));
-            if ack == Ack::Short {
-                fields.push(("x-bramble-short", "room".to_owned()));
+            if let Ack::Short(of) = ack {
+                fields.push(("x-bramble-short", shortage(of).to_owned()));
             }
             Response::new(status, fields, Vec::new())
         }
@@ -850,7 +886,7 @@ pub(crate) fn respond(request: &Request, answer: Answer) -> Response {
             size,
             content_type,
         } => found(request, &hash, &content_type, size, Vec::new()),
-        Answer::Part(_) | Answer::End | Answer::Cut => error(
+        Answer::Part(_) | Answer::End | Answer::Cut | Answer::Image(_) => error(
             500,
             "InternalError",
             "a part of an object outside a get",
@@ -962,7 +998,16 @@ fn found(
         return Response::new(304, tags(hash), Vec::new());
     }
     let mut fields = tags(hash);
-    fields.push(("Content-Type", content_type.as_str().to_owned()));
+    if request.method == Method::AppImage {
+        // For whoever opens a link to it: a browser saves it under the app's name.
+        let name = String::from_utf8_lossy(&request.key);
+        let kept = format!("attachment; filename=\"{name}.wasm\"");
+        fields.push(("Content-Disposition", kept));
+        fields.push(("Content-Type", "application/wasm".to_owned()));
+        fields.push(("X-Content-Type-Options", "nosniff".to_owned()));
+    } else {
+        fields.push(("Content-Type", content_type.as_str().to_owned()));
+    }
     let mut r = Response::new(200, fields, body);
     r.length = size;
     r
@@ -1365,10 +1410,14 @@ mod tests {
             (Ack::Stored, 200, "stored"),
             (Ack::Safe, 200, "safe"),
             (Ack::NotYetSafe, 202, "stored"),
+            (Ack::Short(Shortage::Members), 202, "stored"),
         ] {
             let r = respond(&put, Answer::Stored { hash, size: 5, ack });
             assert_eq!(r.status, status);
             assert!(r.fields.contains(&("x-bramble-ack", said.to_owned())));
+            let short = r.fields.iter().find(|(n, _)| *n == "x-bramble-short");
+            let word = matches!(ack, Ack::Short(_)).then_some("members");
+            assert_eq!(short.map(|(_, v)| v.as_str()), word);
         }
         let del = request(&head("DELETE /b0b/k HTTP/1.1\nHost: n\n\n")).unwrap();
         assert_eq!(respond(&del, Answer::Deleted).status, 204);

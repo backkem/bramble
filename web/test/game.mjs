@@ -10,16 +10,21 @@
 //   3. The smallest view, `bramble-screen-probe`, served in the game's place: what a host owes a view
 //      (its pixels, keys, a mouse, fingers, hidden and back, another device for a lost one), the way
 //      out that asks nobody, and a view that hangs: left, ended, and started again, the boxes running
-//      on. Two of them side by side, each hearing its own input alone.
-//   4. A browser without WebGPU and a page at a plain http address: one line that says so.
-//   5. The browser's half of `wasi:webgpu` (src/view-gpu.ts): the ranges of a mapped buffer, pipelines
+//      on. Two of them side by side, each hearing its own input alone and keeping its own (decision 0107),
+//      found again after the page is loaded anew; and none kept where the page names no place.
+//   4. The same view as one that takes text, sounds and hears (decision 0112): typed, composed, put right,
+//      pasted and a password; its samples whole and in their order, a gap and no crackle, still while nobody
+//      sees it; a No and a Yes to the microphone, and a made-up sound heard whole. No real device is opened.
+//   5. A browser without WebGPU and a page at a plain http address: one line that says so.
+//   6. The browser's half of `wasi:webgpu` (src/view-gpu.ts): the ranges of a mapped buffer, pipelines
 //      made without waiting for them, and that the package as published still needs that put right.
 //
 // Pictures at both widths, light and dark, go to shots/.
 //
-//   node test/game.mjs [phone | desktop | host | without | gpu ...]   all by default, side by side
+//   node test/game.mjs [phone | desktop | host | senses | without | gpu ...]   all by default, side by side
 //                      CHROMIUM=<path>  SHOTS (default: shots/)
 
+import { createHash } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -74,7 +79,7 @@ const launched = async (more) => {
 };
 
 /** What belongs to the game and its host: asked for when the tab is opened, never before. */
-const OF_THE_GAME = /\/(view-host|view-gpu|view-words|view)\.js$|\/gfx-shim\/|\/components\/thicket\//;
+const OF_THE_GAME = /\/(view-host|view-gpu|view-keep|view-sound|view-text|view-audio|view-worklet|view-words|view)\.js$|\/gfx-shim\/|\/components\/thicket\//;
 const PHONE = { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true };
 const DESK = { viewport: { width: 1360, height: 900 } };
 
@@ -178,13 +183,21 @@ async function played(name, options, by, vine) {
   check(box.width === width && drawn === width * scale, `${name}: drawn at the screen's own pixels`, `${box.width} by ${box.height}, ${drawn} wide`);
   let at = 0;
   let middle = 0;
+  let put = [];
   for (const [frame, what, ...where] of acts) {
     await v.tick(frame - 1 - at);
     at = frame - 1;
     if (!middle && frame > last / 2) middle = near(await pixels(page, await v.canvas.screenshot()), vine);
     if (what === 'down') await page.keyboard.down(where[0]);
     else if (what === 'up') await page.keyboard.up(where[0]);
-    else await v.touch(what === 'touch' ? 'touchStart' : 'touchMove', [{ x: box.x + where[0], y: box.y + where[1] }]);
+    else {
+      const there = [{ x: box.x + where[0], y: box.y + where[1] }];
+      if (what === 'touch') put = there;
+      // A drag is a stroke of its own, from where the finger was first put.
+      else await v.touch('touchEnd', []);
+      await v.touch('touchStart', put);
+      if (what !== 'touch') await v.touch('touchMove', there);
+    }
   }
   await v.tick(last - at);
   if (finger) await v.touch('touchEnd', []);
@@ -266,8 +279,40 @@ async function played(name, options, by, vine) {
   await page.getByRole('tab', { name: 'Thicket' }).click();
   await page.waitForFunction(() => window.bramble.game.host.setting.shown);
   check(/berr/.test(await v.line()), `${name}: and is as it was left`, await v.line());
+  await waits(v, name, finger);
   check(v.errors.length === 0, `${name}: no errors`, v.errors.slice(0, 3).join(' | '));
   await v.close();
+}
+
+/** A round left in the middle for the noticeboard stands on the return, and goes on when it is steered. */
+async function waits(v, name, finger) {
+  const { page } = v;
+  const steer = async () => {
+    const at = await v.canvas.boundingBox();
+    if (finger) await page.touchscreen.tap(at.x + at.width / 2, at.y + at.height / 4);
+    else {
+      await v.canvas.focus();
+      await page.keyboard.press('ArrowUp');
+    }
+  };
+  const line = (ends) => page.waitForFunction((e) => new RegExp(`^\\d+ berr(y|ies)${e}$`).test(document.getElementById('gameLine').textContent), ends, { timeout: 1000 }).then(() => true, () => false);
+  // A press may first plant the next sprout.
+  let growing = false;
+  for (let tries = 0; tries < 8 && !growing; tries += 1) {
+    await steer();
+    growing = await line('');
+  }
+  await v.board();
+  await page.waitForTimeout(400);
+  await page.getByRole('tab', { name: 'Thicket' }).click();
+  const stands = await line('\\. Steer to go on\\.');
+  await page.waitForTimeout(150);
+  const { frames } = await v.look();
+  await page.waitForTimeout(400);
+  const later = (await v.look()).frames;
+  check(growing && stands && later === frames, `${name}: a round left in the middle stands on the return`, `${await v.line()}, ${later - frames} frames in 0.4 s`);
+  await steer();
+  check((await line('')) && (await v.look()).frames > later, `${name}: and goes on when it is steered`, await v.line());
 }
 
 /** Has the probe served in the game's place. */
@@ -391,7 +436,7 @@ async function host() {
       document.body.append(canvas);
       const said = [];
       return new Promise((on) => {
-        const host = new ViewHost(canvas, 'thicket', { say: (l) => said.push(l), state: () => on({ canvas, host, said }), out: () => {} });
+        const host = new ViewHost(canvas, 'thicket', { say: (l) => said.push(l), state: () => on({ canvas, host, said }), hears: () => {}, out: () => {} });
       });
     });
     window.two = await Promise.all(two);
@@ -411,6 +456,44 @@ async function host() {
   check(same(own, [[140, true], [140, false]]) && each[0].length === 2 && each[0].every((s) => s.includes('KeyC')) && each[1].length === 1 && each[1][0].includes('Deed::Move'), 'two views: one hears the key, the other the mouse', JSON.stringify(own));
   const words = await page.evaluate(() => Promise.all(window.two.map(async ({ host, said, canvas }) => (await host.close(), canvas.remove(), said.at(-1)))));
   check(same(words, ['closed', 'closed']), 'asked to close, a view says its last word');
+
+  // What a view keeps (decision 0107): the last count of each, over closings and a page loaded anew.
+  const counts = (on, places) =>
+    on.evaluate(async (places) => {
+      const { ViewHost } = await import('./view-host.js');
+      const all = [];
+      for (const [place, presses] of places) {
+        const canvas = document.createElement('canvas');
+        document.body.append(canvas);
+        const said = [];
+        const host = await new Promise((on) => {
+          const host = new ViewHost(canvas, 'thicket', { say: (l) => said.push(l), state: () => on(host), hears: () => {}, out: () => {} }, {}, place ?? undefined);
+        });
+        for (const key of presses) host.tell({ kind: 'input', input: { tag: 'key', val: { press: 'down', place: key } } });
+        await host.ask({ kind: 'look' });
+        await host.close();
+        canvas.remove();
+        all.push(said.filter((s) => /^(kept|too much|another store): /.test(s)).at(-1));
+      }
+      return all;
+    }, places);
+  const first = await counts(page, [['one', ['KeyK', 'KeyK']], ['two', ['KeyK']], ['one', ['KeyK']], [null, ['KeyK']], ['two', ['KeyO']]]);
+  check(same(first.slice(0, 3), ['kept: Ok(2)', 'kept: Ok(1)', 'kept: Ok(3)']), 'a view finds what it kept, and none another\'s', first.join(', '));
+  check(first[3] === 'kept: Err(Error::AccessDenied)', 'and has no store where the page names no place', first[3]);
+  check(first[4]?.startsWith('too much: Err(Error::Other('), 'more than a view may keep is refused', first[4]);
+  await page.evaluate(() => new Promise((yes) => {
+    const opening = indexedDB.open('bramble-views');
+    opening.onsuccess = () => {
+      const step = opening.result.transaction('kept', 'readwrite');
+      step.objectStore('kept').put('not a store', 'three');
+      step.oncomplete = () => (opening.result.close(), yes());
+    };
+  }));
+  const loaded = await page.context().newPage();
+  await loaded.goto(url);
+  const anew = await counts(loaded, ['one', 'two', 'three'].map((place) => [place, ['KeyK']]));
+  await loaded.close();
+  check(same(anew, ['kept: Ok(4)', 'kept: Ok(2)', 'kept: Ok(1)']), 'after the page is loaded anew it is all there, and what is no store is an empty one', anew.join(', '));
 
   // Views gone wrong.
   await full();
@@ -449,6 +532,248 @@ async function host() {
   await page.keyboard.press('KeyX');
   await page.waitForSelector('#gameBox[data-state="failed"]', { timeout: 10_000 }).catch(() => {});
   check((await v.line()).startsWith('It stopped'), 'a view that stops is said to have', await v.line());
+  await v.close();
+}
+
+/** A sound for the browser's made-up microphone: a tone of 1,000 Hz, half as loud as can be, 16 bits at 48 kHz. */
+function tone(file) {
+  const [rate, count] = [48_000, 48_000 * 4];
+  const wav = Buffer.alloc(44 + count * 2);
+  wav.write('RIFF', 0);
+  wav.writeUInt32LE(36 + count * 2, 4);
+  wav.write('WAVEfmt ', 8);
+  wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20);
+  wav.writeUInt16LE(1, 22);
+  wav.writeUInt32LE(rate, 24);
+  wav.writeUInt32LE(rate * 2, 28);
+  wav.writeUInt16LE(2, 32);
+  wav.writeUInt16LE(16, 34);
+  wav.write('data', 36);
+  wav.writeUInt32LE(count * 2, 40);
+  for (let i = 0; i < count; i += 1) wav.writeInt16LE(Math.round(Math.sin((i / rate) * 2 * Math.PI * 1000) * 16_384), 44 + i * 2);
+  fs.writeFileSync(file, wav);
+  return file;
+}
+
+/** In the page: all that goes to its speaker is kept too, with the moment it was played. */
+function tape() {
+  window.taped = [];
+  const recorder = `registerProcessor('tape', class extends AudioWorkletProcessor {
+    process([[sound]]) { if (sound) this.port.postMessage(sound.slice()); return true; }
+  });`;
+  const add = AudioWorklet.prototype.addModule;
+  AudioWorklet.prototype.addModule = async function (url) {
+    await add.call(this, URL.createObjectURL(new Blob([recorder], { type: 'text/javascript' })));
+    return add.call(this, url);
+  };
+  const connect = AudioNode.prototype.connect;
+  AudioNode.prototype.connect = function (to, ...more) {
+    if (to instanceof AudioDestinationNode) {
+      const tape = new AudioWorkletNode(this.context, 'tape', { numberOfOutputs: 0 });
+      tape.port.onmessage = ({ data }) => window.taped.push({ at: performance.now() + this.context.outputLatency * 1000, data });
+      connect.call(this, tape);
+    }
+    return connect.call(this, to, ...more);
+  };
+  window.addEventListener('keydown', () => (window.pressed = performance.now()), true);
+}
+
+async function senses() {
+  const file = tone(path.join(probe, 'tone.wav'));
+  const chromium = await launched(['--use-fake-device-for-media-stream', `--use-file-for-fake-audio-capture=${file}`]);
+  const v = await open(DESK, { before: async (context) => (await inPlace(context), await context.addInitScript(tape)), chromium });
+  const { page } = v;
+  await v.running();
+  await page.evaluate(() => {
+    window.said = [];
+    new MutationObserver(() => window.said.push(document.getElementById('gameLine').textContent)).observe(document.getElementById('gameLine'), { childList: true });
+  });
+  check((await v.game()) === 'on' && !v.requested.some((r) => /view-(text|audio|worklet)\.js/.test(r)), 'a view that takes text, sounds and hears: nothing for that is fetched before it asks');
+  /** Until the view has said such a thing; all it said since the last time. */
+  const until = async (what) => {
+    const came = await page.waitForFunction((w) => window.said.some((s) => s.includes(w)), what, { timeout: 5000 }).then(() => true, () => false);
+    const said = await page.evaluate(() => window.said.splice(0));
+    if (!came) console.log(`  waited for ${what}, heard ${JSON.stringify(said.slice(-6))}`);
+    return said;
+  };
+  /** A key of the probe's, past the box that the person writes in. */
+  const press = (place) => page.evaluate((place) => window.bramble.game.host.tell({ kind: 'input', input: { tag: 'key', val: { press: 'down', place } } }), place);
+  const box = page.locator('.viewtext');
+  const stands = async (text) => (await until(`stands: ${JSON.stringify(text)}`)).some((s) => s === `stands: ${JSON.stringify(text)}`) && (await box.inputValue()) === text;
+  const cdp = await page.context().newCDPSession(page);
+
+  // Text.
+  await v.canvas.focus();
+  await page.keyboard.press('KeyT');
+  await box.waitFor({ state: 'attached', timeout: 5000 }).catch(() => {});
+  check((await page.evaluate(() => document.activeElement.className)) === 'viewtext' && (await v.setting()).focused, 'a field: the keyboard writes in it, and the view still has the focus');
+  await until('KeyT');
+  await page.keyboard.type('two');
+  check(await stands('one two'), 'a word typed');
+  await cdp.send('Input.imeSetComposition', { text: 'ni', selectionStart: 2, selectionEnd: 2 });
+  const composing = (await until('stands: "one twoni"')).find((s) => s.startsWith('Word::Edit') && s.includes('composing: Some'));
+  check(/composing: Some\(Range \{ start: 7, end: 9 \}\)/.test(composing ?? ''), 'one composed: what may still change is said', composing);
+  await cdp.send('Input.insertText', { text: '\u4f60' });
+  check(await stands('one two\u4f60'), 'and done');
+  await cdp.send('Input.imeSetComposition', { text: 'too', selectionStart: 3, selectionEnd: 3, replacementStart: 4, replacementEnd: 7 });
+  await cdp.send('Input.insertText', { text: 'too' });
+  check(await stands('one too\u4f60'), 'a word put right by the keyboard');
+  await page.keyboard.press('End');
+  await cdp.send('Input.insertText', { text: '\u{1f600}' });
+  check(await stands('one too\u4f60\u{1f600}'), 'a picture among the letters');
+  await page.keyboard.press('Backspace');
+  check(await stands('one too\u4f60'), 'and gone, whole');
+  // The view changes the text while the person writes on: both have the same in the end.
+  await Promise.all([page.keyboard.type(' and more', { delay: 4 }), press('KeyU'), page.waitForTimeout(12).then(() => press('KeyU'))]);
+  await press('KeyU');
+  await page.waitForTimeout(200);
+  const both = [(await until('stands')).filter((s) => s.startsWith('stands')).at(-1), await box.inputValue()];
+  check(both[1] === 'ONE TOO\u4f60 AND MORE' && both[0].toUpperCase() === `STANDS: "${both[1]}"`, 'the view changes the text while it is written: both have the same', both.join(' | '));
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
+  await page.keyboard.press('End');
+  await press('KeyY');
+  await page.waitForTimeout(100);
+  await press('KeyV');
+  check(await stands(both[1] + both[1]), 'copied and pasted, at the view\'s word');
+  // What can be done with the text, by a finger that is held on it.
+  const over = await v.canvas.boundingBox();
+  const held = async (ms) => {
+    await v.touch('touchStart', [{ x: over.x + 30, y: over.y + 50, id: 1 }]);
+    await page.waitForTimeout(ms);
+    await v.touch('touchEnd', []);
+    return (await page.locator('[role=toolbar] button').allTextContents()).join();
+  };
+  const offer = (what) => page.getByRole('button', { name: what, exact: true }).click();
+  const offered = [await held(100), await held(600)];
+  await offer('Select all');
+  offered.push((await page.locator('[role=toolbar] button').allTextContents()).join());
+  check(offered.join('|') === '|Paste,Select all|Cut,Copy,Paste', 'a finger held on the text: what can be done with it is offered', offered.join('|'));
+  await offer('Cut');
+  const gone = await stands('');
+  await held(600);
+  await offer('Paste');
+  check(gone && (await stands(both[1] + both[1])), 'cut, and pasted again');
+  await page.keyboard.press('ArrowUp');
+  await page.keyboard.press('Enter');
+  const entered = await until('Entered');
+  check(entered.some((s) => s.includes('ArrowUp')) && !entered.some((s) => s.includes('"Enter"')), 'Enter is a word of its own, and a key that writes nothing is a key');
+  await page.keyboard.press('Escape');
+  await until('Word::Left');
+  check((await box.count()) === 0 && (await page.evaluate(() => document.activeElement.tagName)) === 'CANVAS' && (await v.setting()).focused, 'the text left by Escape, the view not');
+  await page.keyboard.press('KeyG');
+  await box.waitFor({ state: 'attached', timeout: 5000 }).catch(() => {});
+  await page.keyboard.type('a');
+  await page.keyboard.press('Enter');
+  await page.keyboard.type('b');
+  check(await stands('a\nb'), 'several lines');
+  await press('KeyJ');
+  await page.waitForSelector('.viewtext[type="password"]', { state: 'attached', timeout: 5000 }).catch(() => {});
+  await page.keyboard.type('pw');
+  check((await stands('pw')) && (await box.getAttribute('autocorrect')) === 'off', 'a password is a password to the browser');
+  await press('KeyE');
+  await page.waitForFunction(() => !document.querySelector('.viewtext'), null, { timeout: 5000 }).catch(() => {});
+  check((await v.setting()).focused && !(await until('KeyE')).some((s) => s.includes('Word::Left')), 'left by the view itself');
+
+  // Sound.
+  const taped = () => page.evaluate(() => {
+    const all = window.taped.flatMap(({ data }) => [...data]);
+    const from = all.findIndex((s) => s !== 0);
+    // The first of the last sound: the probe's first sample.
+    const began = window.taped.findLast(({ data }) => data.includes(1 / 65_536))?.at;
+    return { all: all.slice(Math.max(0, from)), after: began - window.pressed };
+  });
+  const run = (all, from, count) => { // how many from there on are the next of what the probe counts
+    const first = Math.round(all[from] * 65_536);
+    let n = 0;
+    while (n < count && all[from + n] === (first + n) / 65_536) n += 1;
+    return n;
+  };
+  await v.canvas.focus();
+  await page.keyboard.press('KeyS');
+  await until('a tenth is written');
+  await page.waitForTimeout(400);
+  let { all, after } = await taped();
+  check(run(all, 0, 4800) === 4800 && all[0] === 1 / 65_536, 'a sound, every sample of it in its place', `the first ${Math.round(after)} ms after the key`);
+  await v.board();
+  await page.waitForTimeout(150);
+  const still = await page.evaluate(() => window.taped.length);
+  await page.waitForTimeout(300);
+  check((await page.evaluate(() => window.taped.length)) === still, 'out of sight it stands still');
+  await page.getByRole('tab', { name: 'Thicket' }).click();
+  await page.waitForFunction(() => window.bramble.game.host.setting.shown);
+  await v.canvas.focus();
+  await page.keyboard.press('KeyZ');
+  const ended = await until('sounded');
+  ({ all } = await taped());
+  const second = all.findIndex((s, i) => i > 4800 && run(all, i, 1000) === 1000 && Math.round(s * 65_536) > 4800);
+  const steps = all.slice(1).map((s, i) => Math.abs(s - all[i]));
+  check(ended.some((s) => s === 'sounded: Ok(())') && second > 4800 && second + 9600 - Math.round(all[second] * 65_536) + 1 <= all.length && run(all, second, 1e9) === 9601 - Math.round(all[second] * 65_536), 'late, it is a gap, and then goes on to its end', `${second - Math.round(all[second] * 65_536) + 1} samples of it`);
+  check(Math.max(...steps) < 0.01, 'and no crackle', `the greatest step ${Math.max(...steps).toFixed(4)}`);
+  await page.keyboard.press('KeyS');
+  await until('a tenth is written');
+  await page.keyboard.press('KeyS');
+  const first = (await until('sounded')).filter((s) => s.startsWith('sounded'));
+  await until('a tenth is written');
+  ({ after } = await taped());
+  check(first.length === 1 && first[0].includes('name: "aborted"'), 'another sound takes its place', `its first ${Math.round(after)} ms after the key`);
+  await page.keyboard.press('KeyZ');
+
+  // The microphone.
+  const mark = page.locator('#gameBox .gamehears');
+  await page.keyboard.press('KeyR');
+  const no = (await until('heard: ')).filter((s) => s.startsWith('heard: '));
+  check(no.length === 1 && no[0].includes('name: "not-allowed"') && !(await mark.isVisible()), 'a No to the microphone is an answer', no.join());
+  await page.context().grantPermissions(['clipboard-read', 'clipboard-write', 'microphone']);
+  await page.keyboard.press('KeyR');
+  await until('it hears');
+  const [shown, words] = [await mark.isVisible(), await mark.textContent()];
+  await v.shot('hears');
+  const heard = (await until('heard: ')).find((s) => s.startsWith('heard: '));
+  const [, samples, ups, loud, lost] = /"(\d+) samples, (\d+) times up through nought, at most ([\d.]+), (\d+) lost"/.exec(heard ?? '')?.map(Number) ?? [];
+  check(samples >= 24_000 && Math.abs(ups / (samples / 48) - 1) < 0.1 && Math.abs(loud - 0.5) < 0.03 && lost === 0, 'a made-up tone is heard', heard);
+  await mark.waitFor({ state: 'hidden', timeout: 3000 }).catch(() => {});
+  check(shown && words === 'Thicket hears you' && !(await mark.isVisible()), 'and while it is open the page says so', words);
+  // Chromium's made-up device has holes of its own: that ours has none is seen without it, a second and a half
+  // late, which is half a second too much.
+  const late = await page.evaluate(async () => {
+    const context = new AudioContext({ sampleRate: 48_000 });
+    await context.audioWorklet.addModule('view-worklet.js');
+    const ear = new AudioWorkletNode(context, 'ear', { numberOfOutputs: 0 });
+    const sound = new AudioBuffer({ length: 72_000, sampleRate: 48_000 });
+    sound.getChannelData(0).set(Float32Array.from({ length: 72_000 }, (_, i) => (i + 1) / 131_072));
+    const source = new AudioBufferSourceNode(context, { buffer: sound });
+    source.connect(ear);
+    const over = new Promise((r) => (source.onended = r));
+    source.start();
+    await over;
+    await context.suspend();
+    const got = [];
+    let lost;
+    ear.port.onmessage = ({ data }) => (got.push(...data.samples), (lost = data.lost), ear.port.postMessage(9600));
+    ear.port.postMessage(9600);
+    await context.resume();
+    while (got.length < 48_000) await new Promise((r) => setTimeout(r, 20));
+    await context.close();
+    const from = Math.round(got[0] * 131_072);
+    const heard = got.findIndex((s) => s === 72_000 / 131_072) + 1;
+    return { from, heard, lost, whole: got.slice(0, heard).every((s, i) => s === (from + i) / 131_072) };
+  });
+  check(late.whole && late.from + late.heard === 72_001 && late.lost > 23_000 && late.lost < 26_000, 'read too late, the oldest is lost and counted, the rest is whole', JSON.stringify(late));
+  await page.keyboard.press('KeyR');
+  await until('it hears');
+  await v.board();
+  const cut = (await until('heard: ')).find((s) => s.startsWith('heard: '));
+  check(/ended after \d+ samples/.test(cut ?? '') && (await mark.evaluate((e) => e.hidden)), 'out of sight it is closed', cut);
+  await page.getByRole('tab', { name: 'Thicket' }).click();
+  await page.waitForFunction(() => window.bramble.game.host.setting.shown);
+  await v.canvas.focus();
+  await page.keyboard.press('KeyR');
+  await until('it hears');
+  await page.keyboard.press('KeyH');
+  await v.board();
+  check(await mark.evaluate((e) => new Promise((r) => setTimeout(() => r(e.hidden), 200))), 'also from a view that hangs');
+  check(v.errors.length === 0, 'no errors', v.errors.slice(0, 3).join(' | '));
   await v.close();
 }
 
@@ -545,11 +870,25 @@ async function without() {
   }
 }
 
+// One file on every host (decision 0098, "One file"): the page serves the component itself, says its
+// SHA-256, and runs a translation of it: each of its core modules is in the file, byte for byte. What else
+// is there is the translator's own (`thicket.conditional-suspending-…`).
+{
+  const { views } = JSON.parse(fs.readFileSync(path.join(site, 'assets.json'), 'utf8'));
+  const game = views.find((v) => v.name === 'thicket');
+  const file = fs.readFileSync(path.join(site, game.path));
+  const is = createHash('sha256').update(file).digest('hex');
+  const dir = path.join(site, 'components', 'thicket');
+  const modules = fs.readdirSync(dir).filter((f) => /\.core\d*\.wasm$/.test(f)).map((f) => fs.readFileSync(path.join(dir, f)));
+  check(is === game.sha256 && modules.length > 0 && modules.every((m) => file.includes(m)), 'the page runs the file it serves', `${game.path}, sha256:${is}, ${modules.length} modules`);
+}
+
 // Side by side: each has a page of its own, and most of the time each waits.
 const PARTS = {
   phone: () => played('phone', { ...PHONE, colorScheme: 'dark' }, 'phone', [0x5b, 0x93, 0x7a]),
   desktop: () => played('desktop', { ...DESK, colorScheme: 'light' }, 'keys', [0x4c, 0x74, 0x60]),
   host,
+  senses,
   without,
   gpu,
 };

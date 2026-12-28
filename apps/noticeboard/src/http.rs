@@ -276,6 +276,9 @@ pub struct StoreAnswer {
     pub etag: Option<String>,
     /// `x-bramble-ack`: `stored` or `safe`, on an answer to a `PUT`.
     pub ack: Option<String>,
+    /// `x-bramble-short`: a put that asked to wait was answered before its wait was over, since
+    /// too few boxes could hold it.
+    pub short: bool,
     /// `x-bramble-unavailable`: the index names an object no box this one reaches can give.
     pub unavailable: bool,
     /// The body; empty for a `HEAD`.
@@ -326,9 +329,10 @@ pub fn read_answer(buf: &[u8], head_only: bool, eof: bool) -> ReadAnswer {
         }
         Ok(found)
     };
-    let (Ok(etag), Ok(ack), Ok(unavailable), Ok(length)) = (
+    let (Ok(etag), Ok(ack), Ok(short), Ok(unavailable), Ok(length)) = (
         one("etag"),
         one("x-bramble-ack"),
+        one("x-bramble-short"),
         one("x-bramble-unavailable"),
         one("content-length"),
     ) else {
@@ -362,6 +366,7 @@ pub fn read_answer(buf: &[u8], head_only: bool, eof: bool) -> ReadAnswer {
         status,
         etag,
         ack,
+        short: short.is_some(),
         unavailable: unavailable.is_some(),
         body,
     })
@@ -465,6 +470,12 @@ mod tests {
             panic!()
         };
         assert_eq!((a.status, a.ack.as_deref()), (202, Some("stored")));
+        assert!(!a.short);
+        let a = b"HTTP/1.1 202 Accepted\r\nx-bramble-ack: stored\r\nx-bramble-short: members\r\nContent-Length: 0\r\n\r\n";
+        let ReadAnswer::Done(a) = read_answer(a, false, false) else {
+            panic!()
+        };
+        assert!(a.short);
         let body = "<?xml version=\"1.0\"?><ListBucketResult><IsTruncated>false</IsTruncated>\
             <Contents><Key>copied/abcdefgh</Key><ETag>\"x\"</ETag></Contents>\
             <Contents><Key>notes/abcdefgh</Key></Contents>\

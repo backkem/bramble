@@ -41,6 +41,8 @@ pub mod stun;
 
 #[cfg(all(target_arch = "wasm32", not(test)))]
 mod component;
+#[cfg(any(target_arch = "wasm32", test))]
+mod drive;
 
 /// The first wait for a STUN answer; each try waits twice the last.
 pub const STUN_RETRY: Duration = Duration::from_millis(500);
@@ -402,6 +404,11 @@ impl Link {
     /// The next event for the caller.
     pub fn poll_event(&mut self) -> Option<Event> {
         self.events.pop_front()
+    }
+
+    /// Whether [`Link::poll_event`] has one.
+    pub fn has_event(&self) -> bool {
+        !self.events.is_empty()
     }
 
     /// The next note for the caller to say.

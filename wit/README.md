@@ -53,3 +53,19 @@ so that the node's package above does not take it in.
 LLVM-exception, its licence beside it), never edited. A view binds this directory
 (`apps/thicket`, `components/bramble-screen-probe`); `components/wgpu-wasi` binds the copy of `wasi:webgpu`
 alone. A directory of its own, as `http/` is.
+
+## `text/`, `speaker/`, `microphone/`: `bramble:text`, `bramble:speaker`, `bramble:microphone`, each `@0.1.0`
+
+What a view may take beside its screen (decision 0112): what the person writes, sound, and the microphone. Each is a package
+that knows neither the others nor `bramble:screen`, with a world to include; a view that imports none of one has none of it.
+`components/bramble-screen-probe` binds all three.
+
+## `tty/`: `bramble:tty@0.1.0`
+
+A program at a terminal, as bytes in and out and a size (decision 0116). `components/bramble-vt-view` draws one: its host has the
+program, or a composition.
+Beside the bytes the program tells its number and text for the system around the terminal, and is told which link the person follows.
+`seen`, which the view exports, is what stands on the screen, as text.
+`hearing`, exported beside `program`, is for a program that may hear the person: whether it can, when it wants to, and what they say.
+`around` is for who reaches a program at the other end of a connection: where that is, from the host, and what there is to say of it. `components/bramble-tty-http`
+is one, for a workbench's HTTP; composed with the view it is a terminal for a host outside a browser (decision 0120).

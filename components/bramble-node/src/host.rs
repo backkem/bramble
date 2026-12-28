@@ -97,6 +97,7 @@ use crate::objects::{self, Objects};
 use crate::state::{self, State};
 use crate::store::{self, Change, Entropy, ObjectDisk, StateStore, StoreError};
 use crate::tunnels::{TunnelOp, TunnelPage, TunnelState};
+use crate::workbench::{self, Workbench};
 
 /// How long a dial may go unanswered before the host counts it failed, in ms: a safety net
 /// only, since the transport reports every dial's end within karyon's handshake timeout.
@@ -205,6 +206,9 @@ pub enum Effect {
         /// The local address to connect from, if not the one the netstack picks: the node's
         /// system address, which every box routes back across sites (decision 0026).
         from: Option<SocketAddr>,
+        /// Whether the netstack asks the far end, while it is quiet, if it is still there (a device beside the
+        /// workbench, which may crash in the middle of an answer): the connection ends if it is not.
+        watched: bool,
     },
     /// Make the box's router this, through `bramble:node/fabric` (decision 0015). A failure is
     /// no reason to stop: the glue reports it as a line.
@@ -398,6 +402,8 @@ pub struct Host<S, D, E> {
     forward: Option<Forward>,
     /// The box's sign-in device, if it has one (decision 0091).
     sign_in: Option<crate::signin::Device>,
+    /// The box's workbench (decision 0096): what the core is told of it.
+    workbench: Option<Workbench>,
     /// The owner's sign-in calls the device has not answered yet, by id.
     sign_in_calls: BTreeMap<u64, bramble_sign_in_lease::Call>,
     next_sign_in: u64,
@@ -520,6 +526,7 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
                         .cloned()
                         .collect(),
                     apps: out_for_apps,
+                    workbench: config.workbench.clone(),
                 },
                 wall(),
             )
@@ -550,13 +557,16 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
             state,
             objects,
             net,
-            apps: Apps::new(id).with_grant(config.app_grant.clone()),
+            apps: Apps::new(id)
+                .with_grant(config.app_grant.clone())
+                .with_page_port(config.page_port),
             apphost,
             clients,
             ingress,
             forward,
             own_contact,
             sign_in: config.sign_in.clone(),
+            workbench: config.workbench.clone(),
             sign_in_calls: BTreeMap::new(),
             next_sign_in: 0,
             #[cfg(test)]
@@ -613,6 +623,9 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
             // The box's way out: its HTTP edge device, started through the fabric (decision 0067).
             out.push(Effect::StartDevice("edge".to_owned()));
         }
+        // The workbench its owner brought, and the devices beside it (decision 0096).
+        let brought = host.workbench.iter().flat_map(Workbench::at_boot);
+        out.extend(brought.map(Effect::StartDevice));
         if meet {
             // The place's two outsides (decision 0067, section 12.2): its meeting device, then
             // its home router, whose port 1 is cabled to the meeting device's.
@@ -865,6 +878,20 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
             self.sign_in_command(&words, &mut out);
             return out;
         }
+        if first == "workbench" {
+            out.push(self.workbench_command(&words));
+            return out;
+        }
+        if first == "making" {
+            // The host's word of what it makes ready (decision 0119, section 5).
+            let bench = self.workbench.as_mut();
+            let said = bench.map(|bench| bench.making(&words, self.now.as_millis()));
+            match said.unwrap_or_else(|| Err("making: this box has no workbench".to_owned())) {
+                Ok(starts) => out.extend(starts.map(Effect::StartDevice)),
+                Err(why) => out.push(command_error(why)),
+            }
+            return out;
+        }
         let now = self.now;
         let Host {
             gossip,
@@ -890,7 +917,7 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
             known.extend(consumer.words());
         }
         if !found {
-            known.extend(["close", "overview", "stats"]);
+            known.extend(["close", "overview", "stats", "workbench"]);
             out.push(command_error(format!(
                 "{first}: not a command; the commands are {}",
                 known.join(", ")
@@ -907,11 +934,34 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
     pub fn client_accepted(&mut self, now: Time, remote: SocketAddr) -> (ClientId, Vec<Effect>) {
         self.advance(now);
         let mut out = Vec::new();
-        let Some(clients) = self.clients.as_mut().filter(|_| !self.stopped) else {
+        if self.clients.is_none() || self.stopped {
             out.push(Effect::ClientDrop { client: 0 });
             return (0, out);
+        }
+        // What the workbench or a device beside it opens to its node is asked of the core (decisions
+        // 0096 and 0104).
+        let bench = if (self.workbench.as_ref())
+            .is_some_and(|w| w.service_at(remote.ip()).is_some())
+        {
+            self.state_workbench();
+            let wall = (self.wall)();
+            let core = self.gossip.core_mut();
+            let said = workbench::may_connect(core, wall, remote.ip(), "service", workbench::STORE);
+            out.extend(said.line.map(Effect::Print));
+            said.yes.err().map(|(_, why)| why)
+        } else {
+            None
         };
-        let reach = (reach(&self.net, remote), refuse_reach(&self.net, remote));
+        let Some(clients) = self.clients.as_mut() else {
+            return (0, out);
+        };
+        let refused = bench.or_else(|| refuse_reach(&self.net, remote));
+        let service = (self.workbench.as_ref()).and_then(|w| w.service_at(remote.ip()));
+        let reach = (
+            reach(&self.net, remote),
+            service.map(str::to_owned),
+            refused,
+        );
         let mut o = clients::Out::default();
         let id = clients.accepted(self.now, remote, reach, &mut o);
         self.carry_out(o, &mut out);
@@ -1003,6 +1053,32 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         let requests = self.net.tunnels_listed(self.now, list);
         self.serve(tag(Channel::NET, requests), &mut out);
         out
+    }
+
+    /// `workbench`, `workbench shut` and `workbench open`: whether the workbench may connect to anything
+    /// (decision 0096, section 7). What it has open ends within the ten seconds its yes lasts.
+    fn workbench_command(&mut self, words: &[&str]) -> Effect {
+        let Some(bench) = &mut self.workbench else {
+            return command_error(
+                "this box has no workbench: start it with brambled --workbench".to_owned(),
+            );
+        };
+        match words {
+            [_] => {}
+            [_, "shut"] => bench.set_shut(true, self.gossip.core_mut()),
+            [_, "open"] => bench.set_shut(false, self.gossip.core_mut()),
+            _ => {
+                return command_error(
+                    "workbench: expected `workbench`, `workbench shut` or `workbench open`"
+                        .to_owned(),
+                );
+            }
+        }
+        let out = if bench.is_shut() { "shut" } else { "open" };
+        Effect::Print(event_line(
+            "reply",
+            &[("command", "workbench".to_owned()), ("out", out.to_owned())],
+        ))
     }
 
     /// The owner's `sign-in` command (decision 0091): the call it makes of the box's sign-in
@@ -1104,6 +1180,9 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         out: &mut Vec<Effect>,
     ) -> Vec<(Channel, Request)> {
         out.extend(cx.effects);
+        for (app, why) in cx.whys {
+            self.apps.failed(app, why);
+        }
         let mut requests = replica_notes(cx.reports);
         let now = self.now;
         for (token, op) in cx.reads {
@@ -1225,6 +1304,15 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         self.with_clients(now, |c, now, o| c.gone(now, client, o))
     }
 
+    /// Tells the core of the box's workbench, if it has both and the core has not been told
+    /// (decision 0096): each mesh the box enters has a core of its own.
+    fn state_workbench(&mut self) {
+        if let (Some(bench), Some(core)) = (&self.workbench, self.gossip.core_mut()) {
+            let entropy = &mut self.entropy;
+            bench.state(core, &mut |bytes| entropy.fill(bytes));
+        }
+    }
+
     /// Runs `f` on the out side, then carries out what it asked: its effects, then the one
     /// command it may give, `contact <text>`, as the owner's line.
     fn with_forward(
@@ -1237,6 +1325,7 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         if self.stopped {
             return out;
         }
+        self.state_workbench();
         let (at, contact, wall) = (self.now, self.own_contact.clone(), (self.wall)());
         let subnet = self.net.subnet();
         let takes_apps = self.forward.as_ref().is_some_and(Forward::takes_apps);
@@ -1249,6 +1338,7 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
             forward,
             entropy,
             objects,
+            gossip,
             ..
         } = self;
         let Some(forward) = forward.as_mut() else {
@@ -1260,12 +1350,14 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
             now: at,
             contact,
             held: &held,
+            held_changes: objects.held_changes(),
             random: &mut random,
             effects: Vec::new(),
             commands: Vec::new(),
             wall,
             subnet,
             keys: &keys,
+            core: gossip.core_mut(),
         };
         f(forward, &mut cx);
         let forward::Ctx {
@@ -1290,6 +1382,7 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         if self.stopped {
             return out;
         }
+        self.state_workbench();
         let Some(ingress) = self.ingress.as_mut() else {
             return out;
         };
@@ -1298,6 +1391,7 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
             wall: (self.wall)(),
             core: self.gossip.core_mut(),
             net: &mut self.net,
+            workbench: self.workbench.as_ref(),
             effects: Vec::new(),
             requests: Vec::new(),
         };
@@ -1326,7 +1420,7 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         let Some(clients) = self.clients.as_mut() else {
             return out;
         };
-        clients.set_keys(owner, keys);
+        clients.set_keys(owner, keys, self.apps.made());
         let mut o = clients::Out::default();
         f(clients, now, &mut o);
         self.carry_out(o, &mut out);
@@ -1395,12 +1489,10 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         {
             out.extend(self.with_ingress(now, |i, cx| i.tick(cx)));
         }
-        if self
-            .forward
-            .as_ref()
-            .and_then(Forward::next_deadline)
-            .is_some_and(|at| at <= now)
-        {
+        if self.forward.as_ref().is_some_and(|f| {
+            f.next_deadline().is_some_and(|at| at <= now)
+                || f.held_moved(self.objects.held_changes())
+        }) {
             out.extend(self.with_forward(now, |f, cx| f.tick(cx)));
         }
         if self.apphost.next_deadline().is_some_and(|at| at <= now) {
@@ -1434,8 +1526,13 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
         if let Some(t) = self.ingress.as_ref().and_then(Ingress::next_deadline) {
             at(t.as_millis());
         }
-        if let Some(t) = self.forward.as_ref().and_then(Forward::next_deadline) {
-            at(t.as_millis());
+        if let Some(forward) = &self.forward {
+            if let Some(t) = forward.next_deadline() {
+                at(t.as_millis());
+            }
+            if forward.held_moved(self.objects.held_changes()) {
+                at(self.now.as_millis());
+            }
         }
         if let Some(t) = self.apps.next_deadline() {
             at(t.as_millis());
@@ -1842,6 +1939,7 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
                 wall: (self.wall)(),
                 core: None,
                 net: &mut self.net,
+                workbench: None,
                 effects: Vec::new(),
                 requests: Vec::new(),
             };
@@ -1855,12 +1953,14 @@ impl<S: StateStore, D: ObjectDisk, E: Entropy> Host<S, D, E> {
                 now: self.now,
                 contact: None,
                 held: &Vec::new,
+                held_changes: 0,
                 random: &mut random,
                 effects: Vec::new(),
                 commands: Vec::new(),
                 wall: 0,
                 subnet: None,
                 keys: &BTreeMap::new(),
+                core: None,
             };
             forward.stop(&mut cx);
             out.extend(cx.effects);

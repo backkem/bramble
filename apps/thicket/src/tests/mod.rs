@@ -4,6 +4,7 @@ mod player;
 mod rounds;
 
 use crate::{Canvas, End, Field, Phase, Play, Point, Pointer, Round, Steer, Touch, sizes};
+use std::f32::consts::{PI, TAU};
 
 const CARD: Canvas = Canvas {
     width: 360.0,
@@ -125,6 +126,45 @@ fn a_hidden_page_is_a_pause() {
 }
 
 #[test]
+fn a_round_out_of_sight_waits_for_its_player() {
+    let mut play = Play::new(CARD, 11);
+    play.advance(0.0);
+    play.key("ArrowUp", true);
+    for frame in 1..30 {
+        play.advance(f64::from(frame) / 60.0);
+    }
+    let left = play.round().tip();
+    play.hide();
+    assert_eq!(play.words(), "0 berries. Steer to go on.");
+    // Seen again, it is drawn as it was, and asks for no more pictures.
+    for frame in 600..700 {
+        play.advance(f64::from(frame) / 60.0);
+    }
+    assert_eq!(play.round().tip(), left);
+    assert!(play.still());
+    // Steered, it goes on from there by one frame, not by the time it was away.
+    play.key("ArrowUp", true);
+    assert!(!play.still());
+    play.advance(700.0 / 60.0);
+    assert!(play.round().tip().0.distance(left.0) < 0.5);
+    assert_eq!(play.words(), "0 berries");
+}
+
+#[test]
+fn a_sprout_that_stood_does_not_jump_when_it_is_steered() {
+    let mut play = Play::new(CARD, 11);
+    for frame in 0..120 {
+        play.advance(f64::from(frame) / 60.0);
+    }
+    assert!(play.still());
+    let stood = play.round().tip().0;
+    play.key("ArrowUp", true);
+    play.advance(60.0);
+    let first = play.round().tip().0.distance(stood);
+    assert!(first > 0.1 && first < 0.5, "{first}");
+}
+
+#[test]
 fn another_shape_keeps_the_round_going() {
     for seed in 0..40 {
         let mut play = Play::new(CARD, seed);
@@ -221,13 +261,195 @@ fn a_round_by_a_finger() {
     let mut down = false;
     let (_, end) = player::play_a_round(&mut play, 4, 16, |play, _, way| {
         let mut word = |touch, at| play.pointer(pointer(true, touch, at));
-        if !down {
-            word(Touch::Down, from);
-            down = true;
+        // A stroke of its own each time: a finger steers by the way it goes.
+        if down {
+            word(Touch::Up, from);
         }
+        down = true;
+        word(Touch::Down, from);
         word(Touch::Move, from + way * 30.0);
     });
     assert_eq!((end, play.round().eaten_in_all()), (End::Edge, 4));
+}
+
+/// How far a finger goes, and how many pictures are made, from its turning by `by` until the bud points
+/// more than an eighth of a turn away from where it did. It goes 600 pixels a second, 120 words of it and 120 pictures.
+fn after_a_turn(by: f32) -> (f32, u32) {
+    let mut play = Play::new(CARD, 11);
+    let mut at = Point::new(40.0, 200.0);
+    play.pointer(pointer(true, Touch::Down, at));
+    let looks = |play: &Play| play.round().tip().1.angle() + play.round().lean();
+    let mut now = 0.0;
+    let mut goes = |play: &mut Play, at| {
+        play.pointer(pointer(true, Touch::Move, at));
+        now += 1.0 / 120.0;
+        play.advance(now);
+    };
+    for _ in 0..80 {
+        at.x += 5.0;
+        goes(&mut play, at);
+    }
+    let before = looks(&play);
+    assert!(before.abs() < 0.01, "it goes to the right by now");
+    for picture in 1..=120 {
+        at = at + Point::toward(by) * 5.0;
+        goes(&mut play, at);
+        if (looks(&play) - before).abs() > TAU / 8.0 {
+            return (picture as f32 * 5.0, picture);
+        }
+    }
+    panic!("the finger was not heard");
+}
+
+/// The way from a finger to the picture, the game's own part of it.
+#[test]
+fn a_finger_that_turns_is_followed_soon() {
+    for (what, by) in [("round", PI), ("aside", TAU / 4.0)] {
+        let (far, pictures) = after_a_turn(by);
+        println!("turned {what}: seen after {far} pixels, the {pictures}. picture");
+        assert!(pictures <= 4, "turned {what}: {far} pixels, {pictures}");
+    }
+}
+
+/// A thumb that rests: it is within a pixel and a half of its place, wherever, at every word.
+fn trembles(play: &mut Play, place: Point, words: u32) {
+    for word in 0..words {
+        let off = Point::toward(word as f32 * 2.4) * 1.5;
+        play.pointer(pointer(true, Touch::Move, place + off));
+    }
+}
+
+#[test]
+fn a_thumb_that_rests_steers_nothing() {
+    let mut play = Play::new(CARD, 11);
+    let place = Point::new(200.0, 300.0);
+    play.pointer(pointer(true, Touch::Down, place));
+    trembles(&mut play, place, 200);
+    assert_eq!(play.round().phase(), Phase::Sprout);
+}
+
+#[test]
+fn a_thumb_that_rests_after_a_turn_keeps_the_way() {
+    for by in [PI, TAU / 4.0, TAU / 8.0, -TAU / 3.0] {
+        let mut play = Play::new(CARD, 11);
+        let mut at = Point::new(60.0, 300.0);
+        let mut now = 0.0;
+        play.pointer(pointer(true, Touch::Down, at));
+        for way in [0.0, by] {
+            for _ in 0..8 {
+                at = at + Point::toward(way) * 3.0;
+                play.pointer(pointer(true, Touch::Move, at));
+                now += 1.0 / 120.0;
+                play.advance(now);
+            }
+        }
+        let told = |play: &Play| {
+            let round = play.round();
+            let off = round.tip().1.angle() + round.wanted().expect("it is steered") - by;
+            (off + PI).rem_euclid(TAU) - PI
+        };
+        assert!(told(&play).abs() < 0.2, "{by}: {}", told(&play));
+        for _ in 0..60 {
+            trembles(&mut play, at, 2);
+            now += 1.0 / 120.0;
+            play.advance(now);
+            assert!(told(&play).abs() < 0.4, "{by}: {}", told(&play));
+        }
+    }
+}
+
+/// A thumb swipes to the right and then rolls a little aside, as it does when it slows or lifts.
+#[test]
+fn a_thumb_that_rolls_as_it_lifts_keeps_its_way() {
+    for side in [1.0, -1.0] {
+        let mut play = Play::new(CARD, 11);
+        let mut at = Point::new(60.0, 300.0);
+        play.pointer(pointer(true, Touch::Down, at));
+        for _ in 0..12 {
+            at.x += 5.0;
+            play.pointer(pointer(true, Touch::Move, at));
+        }
+        for _ in 0..7 {
+            at.y += side * 5.0 / 7.0;
+            play.pointer(pointer(true, Touch::Move, at));
+        }
+        play.advance(0.0);
+        let told = play.round().tip().1.angle() + play.round().wanted().expect("it is steered");
+        assert!(told.abs() < 0.15, "{side}: {told}");
+    }
+}
+
+/// How far the way that the vine is told swings about the finger's own, which is straight, in degrees: half of the time
+/// at most so far, and the farthest. The finger goes at `speed` pixels a second, is heard `words` times a second, and
+/// each word is off by `noise` pixels, as a screen's own readings are before a system smooths them.
+fn swings(words: u32, speed: f32, noise: f32) -> (f32, f32) {
+    let mut chance = 0x2545_F491_u32;
+    let mut off = || {
+        // Of three throws of a die, so that most are small: `noise` is what is usual, not the most.
+        let mut sum = 0.0;
+        for _ in 0..3 {
+            chance ^= chance << 13;
+            chance ^= chance >> 17;
+            chance ^= chance << 5;
+            sum += (chance >> 8) as f32 / (1 << 23) as f32 - 1.0;
+        }
+        sum * noise
+    };
+    let mut all = Vec::new();
+    for way in 0..12 {
+        let way = way as f32 * TAU / 12.0;
+        let mut play = Play::new(CARD, 11);
+        let from = Point::new(200.0, 300.0) + Point::toward(way) * -(speed * 0.5).min(150.0);
+        play.pointer(pointer(true, Touch::Down, from));
+        let long = (speed * 1.0).min(300.0);
+        let mut gone = 0.0;
+        let mut heard = 0;
+        while gone < long {
+            gone += speed / words as f32;
+            heard += 1;
+            let at = from + Point::toward(way) * gone + Point::new(off(), off());
+            play.pointer(pointer(true, Touch::Move, at));
+            // Not before it has gone as far as says where it goes; and once a picture.
+            if gone > 25.0 && heard % (words / 60).max(1) == 0 {
+                let round = play.round();
+                let told = round.tip().1.angle() + round.wanted().expect("it is steered") - way;
+                let told = (told + PI).rem_euclid(TAU) - PI;
+                all.push(told.abs().to_degrees());
+            }
+        }
+    }
+    all.sort_by(f32::total_cmp);
+    (all[all.len() / 2], all[all.len() - 1])
+}
+
+/// Android smooths a finger's readings where it gives them once a picture, and gives them as they are where it is asked
+/// for each at once: there may be four to a picture then, and rougher.
+#[test]
+fn a_finger_that_is_heard_as_it_is_read_keeps_its_way() {
+    for speed in [60.0, 150.0, 400.0, 900.0] {
+        let smooth = swings(120, speed, 0.35);
+        let raw = swings(240, speed, 0.7);
+        println!("{speed} pixels a second: smoothed {smooth:.1?}, as read {raw:.1?} degrees");
+        assert!(raw.0 < 3.0 && raw.1 < 10.0, "{speed}: {raw:?}");
+    }
+}
+
+#[test]
+fn a_finger_that_trembles_keeps_its_way() {
+    let mut play = Play::new(CARD, 11);
+    let mut at = Point::new(60.0, 200.0);
+    play.pointer(pointer(true, Touch::Down, at));
+    let heard = |play: &Play| play.round().tip().1.angle() + play.round().lean();
+    for step in 0..90_u32 {
+        // Slowly to the right, a pixel up and down at every word, and then held.
+        at.x += if step < 40 { 2.0 } else { 0.0 };
+        let off = if step.is_multiple_of(2) { 0.45 } else { -0.45 };
+        play.pointer(pointer(true, Touch::Move, at + Point::new(0.0, off)));
+        play.advance(f64::from(step) / 120.0);
+        if step > 60 {
+            assert!(heard(&play).abs() < 0.15, "{step}: {}", heard(&play));
+        }
+    }
 }
 
 #[test]

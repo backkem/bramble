@@ -3,6 +3,7 @@
 
 use crate::point::Point;
 use crate::round::{Field, Phase, Round, Steer};
+use std::f32::consts::{PI, TAU};
 
 /// What the game is drawn on, in the canvas's own pixels.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -72,14 +73,97 @@ const REST: f64 = 0.7;
 /// How long a sprout takes to stand, and a round that is over to wither, in seconds.
 const RISE: f64 = 1.2;
 const WITHER: f64 = 1.6;
-/// How far a finger is dragged before it steers, and where its middle begins to follow it, in the
-/// page's pixels.
-const DRAG: (f32, f32) = (7.0, 44.0);
+/// A finger draws a point after it as on a slack thread, and where that point goes is where the finger
+/// goes: so one that rests, trembles or rolls a little as it lifts steers nothing.
+const DRAG: Drag = Drag {
+    slack: 4.0,
+    long: 24.0,
+    short: 10.0,
+    kept: 6.0,
+    turn: 0.7,
+    least: 1.0,
+};
+/// A finger that stays this near to where it came down has tapped.
+const TAP: f32 = 7.0;
 
 const LEFT: u8 = 1;
 const RIGHT: u8 = 2;
 const UP: u8 = 4;
 const DOWN: u8 = 8;
+
+/// How a finger's way is read, in the page's pixels.
+struct Drag {
+    /// The thread's length.
+    slack: f32,
+    /// How much of the point's way behind it says where it goes: more of it is calmer.
+    long: f32,
+    /// As much of it as says that the finger has turned, so that a turn is followed as soon as if `long`
+    /// were this.
+    short: f32,
+    /// How much of it is kept then: less than says so, for the corner itself lies in that.
+    kept: f32,
+    /// How far aside of the long way the short one goes in a turn, in radians.
+    turn: f32,
+    /// How little is no way at all.
+    least: f32,
+}
+
+/// The last of a finger's way, the newest at the end: the place `long` ago on it, or its beginning, and
+/// how many of its points lie before that.
+fn back(trail: &[Point], long: f32) -> Option<(Point, usize)> {
+    let mut from = *trail.last()?;
+    let (mut left, mut keep) = (long, 0);
+    for (index, before) in trail.iter().enumerate().rev() {
+        let step = from.distance(*before);
+        keep = index;
+        if step >= left {
+            return Some((from.mix(*before, left / step), keep));
+        }
+        left -= step;
+        from = *before;
+    }
+    Some((from, keep))
+}
+
+/// A finger that is down.
+#[derive(Debug, Clone)]
+struct Finger {
+    id: u32,
+    /// Where it came down, if it may still be a tap.
+    tap: Option<Point>,
+    /// The last of the way of the point it draws after it, the newest at the end: as much as says where
+    /// it goes.
+    trail: Vec<Point>,
+}
+
+impl Finger {
+    /// It is at `at` now. Where it goes, if it does; `scale` is the canvas's.
+    fn goes(&mut self, at: Point, scale: f32) -> Option<Point> {
+        self.tap = self.tap.filter(|from| from.distance(at) < TAP * scale);
+        let drawn = *self.trail.last()?;
+        let (far, slack) = (drawn.distance(at), DRAG.slack * scale);
+        if far <= slack {
+            return None;
+        }
+        let at = at.mix(drawn, slack / far);
+        self.trail.push(at);
+        let (from, before) = back(&self.trail, DRAG.long * scale)?;
+        self.trail.drain(..before);
+        let mut way = at - from;
+        let short = DRAG.short * scale;
+        let (from, _) = back(&self.trail, short)?;
+        let last = at - from;
+        // Straight enough to be a way, and another than the long one: it has turned.
+        let aside = (last.angle() - way.angle() + PI).rem_euclid(TAU) - PI;
+        if last.length() >= 0.8 * short && (way.length() < 0.5 * short || aside.abs() > DRAG.turn) {
+            let (from, before) = back(&self.trail, DRAG.kept * scale)?;
+            self.trail.drain(..before);
+            self.trail[0] = from;
+            way = at - from;
+        }
+        (way.length() >= DRAG.least * scale).then_some(way)
+    }
+}
 
 /// The game.
 #[derive(Debug, Clone)]
@@ -89,8 +173,10 @@ pub struct Play {
     best: u32,
     /// The arrows held down, a bit each.
     held: u8,
-    /// The finger that steers, the middle it is dragged from, and whether it may still be a tap.
-    finger: Option<(u32, Point, bool)>,
+    /// The finger that steers.
+    finger: Option<Finger>,
+    /// It was out of sight in the middle of a round, which stands until the player steers.
+    waits: bool,
 }
 
 impl Play {
@@ -103,6 +189,7 @@ impl Play {
             best: 0,
             held: 0,
             finger: None,
+            waits: false,
         }
     }
 
@@ -160,9 +247,26 @@ impl Play {
         let along = Point::new(part(RIGHT, LEFT), part(DOWN, UP));
         // Let go, the vine keeps to the last direction.
         if along != Point::default() && arrow != 0 {
-            self.round.steer(Steer::Along(along));
+            self.steer(Steer::Along(along));
         }
         true
+    }
+
+    /// Nobody can see it from now on. A round that is growing stands, and goes on when the player steers
+    /// again: whoever comes back has to find the vine first.
+    pub fn hide(&mut self) {
+        self.waits = self.round.phase() == Phase::Growing;
+        self.finger = None;
+        self.release();
+        self.round.rest();
+    }
+
+    /// Steers, which sets a round going that waits for it.
+    fn steer(&mut self, steer: Steer) {
+        if std::mem::take(&mut self.waits) {
+            self.round.rest();
+        }
+        self.round.steer(steer);
     }
 
     /// The keys come to somebody else from now on: whatever is held down counts as let go. The vine
@@ -188,30 +292,28 @@ impl Play {
                 Touch::Up | Touch::Gone => false,
             };
             if steers {
-                self.round.steer(to(self));
+                self.steer(to(self));
             }
             return;
         }
-        match (pointer.touch, self.finger) {
-            (Touch::Down, None) => self.finger = Some((pointer.id, pointer.at, !planted)),
-            (Touch::Move, Some((id, from, tap))) if id == pointer.id => {
-                let way = pointer.at - from;
-                let (least, most) = (DRAG.0 * self.canvas.scale, DRAG.1 * self.canvas.scale);
-                let dragged = way.length() >= least;
-                if dragged {
-                    self.round.steer(Steer::Along(way));
-                }
-                let from = if way.length() > most {
-                    pointer.at - way * (most / way.length())
-                } else {
-                    from
-                };
-                self.finger = Some((id, from, tap && !dragged));
+        match (pointer.touch, &mut self.finger) {
+            (Touch::Down, None) => {
+                self.finger = Some(Finger {
+                    id: pointer.id,
+                    tap: (!planted).then_some(pointer.at),
+                    trail: vec![pointer.at],
+                });
             }
-            (Touch::Up | Touch::Gone, Some((id, _, tap))) if id == pointer.id => {
+            (Touch::Move, Some(finger)) if finger.id == pointer.id => {
+                if let Some(way) = finger.goes(pointer.at, self.canvas.scale) {
+                    self.steer(Steer::Along(way));
+                }
+            }
+            (Touch::Up | Touch::Gone, Some(finger)) if finger.id == pointer.id => {
+                let tap = finger.tap.is_some();
                 self.finger = None;
                 if tap && pointer.touch == Touch::Up {
-                    self.round.steer(to(self));
+                    self.steer(to(self));
                 }
             }
             _ => {}
@@ -231,14 +333,21 @@ impl Play {
 
     /// Lets the time pass up to `now`, in seconds of the caller's clock.
     pub fn advance(&mut self, now: f64) {
+        if self.waits {
+            return;
+        }
         self.round.advance(now);
         self.best = self.best.max(self.round.eaten_in_all());
+        if self.still() {
+            self.round.rest();
+        }
     }
 
     /// Whether the picture stays as it is until the player does something: nobody has to draw it again.
     #[must_use]
     pub fn still(&self) -> bool {
         match self.round.phase() {
+            _ if self.waits => true,
             Phase::Sprout => self.round.seconds() >= RISE,
             Phase::Growing => false,
             Phase::Over { at, .. } => self.round.seconds() - at >= WITHER,
@@ -269,6 +378,9 @@ impl Play {
         };
         match self.round.phase() {
             Phase::Sprout => "Steer with the arrow keys, a finger or the mouse.".to_owned(),
+            Phase::Growing if self.waits => {
+                format!("{}. Steer to go on.", count(self.round.eaten_in_all()))
+            }
             Phase::Growing => count(self.round.eaten_in_all()),
             Phase::Over { .. } => format!(
                 "{}. Best: {}. Press a key or tap for another round.",

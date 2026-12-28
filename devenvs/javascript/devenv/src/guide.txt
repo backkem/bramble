@@ -1,0 +1,50 @@
+An app for a box, in JavaScript
+===============================
+
+A project is a folder with an `app.json` that gives its name. What is in `public/` is the app's page, served as it
+is. `server.js`, if there is one, answers every other request and keeps what must last. Files that end in `.test.js`
+are its tests. Nothing is compiled and nothing is installed: no npm, no packages, no imports in server.js. An app
+that needs no server is `app.json` and `public/index.html` alone. An app that answers with pages, as all of these do,
+has the browser alone. One that is to open natively in Bramble, full screen on the device's own GPU, is a view: another
+environment makes those, if one is here. This one keeps notes:
+
+@files@
+What server.js has:
+
+    host.serve(async (request) => response)   once; the web's own Request and Response
+    store.get(key), store.getMany(keys)       a text, or null; many are read faster together than one by one
+    store.list(prefix)                        the keys that begin so, in order, 10,000 at most
+    store.put(key, text), store.remove(key)
+    store.getJSON(key), store.putJSON(key, value)
+    console.log(...)                          a line for whoever runs the box
+    URL, URLSearchParams, TextEncoder, crypto, JSON, Date, and the language itself
+
+- A read of the store may end the run and start the handler anew, with what it asked for at hand; only the last
+  run's changes are made, all before the answer goes out. So a handler reads, computes, writes through `store` and
+  answers, and does nothing else that must happen once. Do not catch what `store` throws.
+- What must last goes into the store, never into a variable: the app may run on two boxes, and is started anew now
+  and then. Two requests may come at once at two boxes, so give each thing a key of its own in place of one list
+  everyone rewrites. The store holds texts of 1 MiB at most, and a request has a body of 1 MiB at most.
+- `fetch` reaches nothing from server.js: no other site, no other app. The page may ask its own server alone, and
+  loads nothing from elsewhere if it is to work without the Internet: put what it needs into `public/`.
+- In the page, a text from a visitor goes in by `textContent`, never by `innerHTML`.
+
+What a test has:
+
+    test(name, async () => { ... })           each with an empty store and server.js started anew
+    visit(path, { method, body, headers })    what the app would answer: a Response
+    equal(got, expected)                      values compared whole
+    ok(value, words)
+    store                                     the app's, to put something there first or look afterwards
+
+The page itself is not tested here: nothing here draws. Keep what can go wrong in server.js, or in a file of its own.
+
+Where the project is:
+
+    dev check                 is it right, without running a test
+    dev test [WORD]           its tests, or those in files with WORD in their name
+    dev build [-o FILE]       the app, notes.wasm unless told. The project's text is in it and goes where the app
+                              goes; `dev build --no-source` leaves it out
+    deploy                    builds it and puts it on the box; the last line it prints is where it opens
+
+The whole folder but hidden files is sent each time, 16 MB at most.

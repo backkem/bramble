@@ -251,7 +251,14 @@ impl Net {
         let Some(store) = self.slots[i].store.as_mut() else {
             return Vec::new();
         };
+        let held = |s: &Store| (s.held().copied().collect::<Vec<_>>(), s.held_changes());
+        let (was, count) = held(store);
         let outputs = store.handle(now, input);
+        let (is, counted) = held(store);
+        assert!(
+            is == was || counted != count,
+            "held changed and its count did not"
+        );
         self.route(i, outputs.clone());
         outputs
     }

@@ -1,0 +1,41 @@
+[package]
+name = "bramble-app-try-it"
+version = "0.0.0"
+description = "A line to write in, a button that sounds and one that records three seconds: whether a host's keyboard, speaker and microphone reach a view."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# A view (decisions 0098 and 0112), and the smallest that takes text, sounds and hears: `src/lib.rs` and its
+# modules know no host, tested natively; `src/view/` is the component's face, compiled for wasm only. No page
+# and no box ships it: it is a file that is added to one.
+
+[lib]
+# The artifact is `bramble_app_try_it.wasm`.
+name = "bramble_app_try_it"
+crate-type = ["cdylib"]
+
+# Built by `cargo run -p xtask -- build`, as every view with the profile `view` (root Cargo.toml).
+[package.metadata.component]
+package = "bramble:app-try-it"
+view = true
+name = "Try it"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# The drawing: `wgpu`, and the bridge from it to `wasi:webgpu`.
+wgpu.workspace = true
+wgpu-wasi.workspace = true
+# `inter-task-wakeup`: a finger begins a sound, in a task of `start`'s.
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async", "async-spawn", "inter-task-wakeup"] }
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that
+# wit-bindgen generates needs `unsafe`, and only `deny` can be lifted for that one module
+# (`view/mod.rs`). Our own code stays free of it.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

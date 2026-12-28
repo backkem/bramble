@@ -273,6 +273,7 @@ fn the_owner_puts_a_file_and_a_visitor_reads_it() {
     );
     if cfg!(any(target_os = "linux", windows)) {
         assert!(!samples.is_empty(), "no sample of the tool's memory");
+        // Alone 12,150 KiB, 18,476 once; 20,912 once beside the other tests. It does not grow while it sends.
         assert!(
             high < u64::from(huge_size >> 10) / 2,
             "the tool held {high} KiB while it sent {huge_size} bytes"

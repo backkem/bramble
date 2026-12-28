@@ -131,13 +131,15 @@ pub(crate) enum SystemKind {
     Secret,
     Set,
     Destination,
+    /// The public addresses outside the mesh ([`crate::internet`]).
+    Internet,
     /// A profile of the records' envelope the mesh uses (`spec/records.md`, section 2): stated
     /// so that a box that does not know it is incomplete, and not before.
     Profile,
 }
 
 impl SystemKind {
-    pub(crate) const ALL: [SystemKind; 16] = [
+    pub(crate) const ALL: [SystemKind; 17] = [
         SystemKind::Mesh,
         SystemKind::Scope,
         SystemKind::User,
@@ -153,6 +155,7 @@ impl SystemKind {
         SystemKind::Secret,
         SystemKind::Set,
         SystemKind::Destination,
+        SystemKind::Internet,
         SystemKind::Profile,
     ];
 
@@ -173,12 +176,19 @@ impl SystemKind {
             SystemKind::Secret => "secret",
             SystemKind::Set => "set",
             SystemKind::Destination => "destination",
+            SystemKind::Internet => "internet",
             SystemKind::Profile => "profile",
         }
     }
 
     pub(crate) fn from_word(word: &str) -> Option<SystemKind> {
         SystemKind::ALL.into_iter().find(|k| k.word() == word)
+    }
+
+    /// The kind a record's word names. `internet` is none yet: only a node's local grants are on
+    /// it, and a member of an earlier release could not read a record that names it.
+    pub(crate) fn in_record(word: &str) -> Option<SystemKind> {
+        SystemKind::from_word(word).filter(|k| *k != SystemKind::Internet)
     }
 
     pub(crate) fn scoping(self) -> Scoping {
@@ -188,7 +198,9 @@ impl SystemKind {
             | SystemKind::User
             | SystemKind::Group
             | SystemKind::Profile => Scoping::None,
-            SystemKind::Node | SystemKind::Device | SystemKind::Disk => Scoping::System,
+            SystemKind::Node | SystemKind::Device | SystemKind::Disk | SystemKind::Internet => {
+                Scoping::System
+            }
             _ => Scoping::One,
         }
     }
@@ -201,19 +213,25 @@ impl SystemKind {
         match action {
             Grant => true,
             Own(_) => false,
-            Discover => !matches!(self, K::Device | K::Disk | K::Destination),
+            Discover => !matches!(self, K::Device | K::Disk | K::Destination | K::Internet),
             Connect => matches!(
                 self,
-                K::Mesh | K::Service | K::Replica | K::Node | K::Device | K::Destination
+                K::Mesh
+                    | K::Service
+                    | K::Replica
+                    | K::Node
+                    | K::Device
+                    | K::Destination
+                    | K::Internet
             ),
             Invoke => matches!(
                 self,
                 K::Mesh | K::Service | K::Node | K::Secret | K::Destination
             ),
-            Read => !matches!(self, K::Device | K::Destination),
+            Read => !matches!(self, K::Device | K::Destination | K::Internet),
             Write => matches!(self, K::Node | K::Disk | K::Bucket | K::Image | K::Secret),
             Delete => matches!(self, K::Disk | K::Bucket | K::Image | K::Secret),
-            Manage => !matches!(self, K::Image | K::Destination),
+            Manage => !matches!(self, K::Image | K::Destination | K::Internet),
         }
     }
 }

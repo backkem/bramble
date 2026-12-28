@@ -123,7 +123,9 @@ fn rank(which: Which) -> u8 {
         Which::Fresh => 9,
         Which::Count => 10,
         Which::Rate => 11,
-        Which::Ceiling => 12,
+        // Judged before any grant is.
+        Which::Address => 12,
+        Which::Ceiling => 13,
     }
 }
 
@@ -701,6 +703,19 @@ pub(crate) fn evaluate(view: &View, ctx: &Context, ask: &Ask<'_>, at: &Moment<'_
         );
         return refuse(Code::NoSuchAction, "action", words, None);
     }
+    // The Internet is public addresses, for whoever asks.
+    if resource.kind == Kind::System(SystemKind::Internet)
+        && let ResourceId::Text(id) = &resource.id
+        && let Some(what) = crate::internet::shut(id, ask.facts)
+    {
+        let words = format!(
+            "{who} may not {} {}: the Internet is public addresses, and this is {what}",
+            ask.action,
+            line::escape(&reference)
+        );
+        let code = Code::Condition(Which::Address);
+        return refuse(code, code.missing(), words, None);
+    }
     let asking = ask.facts.iter().find_map(|f| match *f {
         Fact::Asking(outcome) => Some(outcome),
         _ => None,
@@ -804,6 +819,7 @@ fn refusal_words(
                 }
                 Which::Count => "there would be more of them than the grant lets",
                 Which::Rate => "more often than the grant lets",
+                Which::Address => "not a public address",
                 Which::Ceiling => "the host does not let this box have it",
             };
             let part = match part {

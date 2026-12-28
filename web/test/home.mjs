@@ -249,7 +249,11 @@ for (const [agent, mine, other] of [
     check(['unix', 'win'].every((os) => said(os).length > 0 && said(os).every((l) => printed(os, l))), 'what each card shows after its line is what that installer prints', JSON.stringify({ unix: said('unix'), win: said('win') }));
     // Settled, then the section used: the switch both ways and each Copy. Not a request more.
     await page.waitForFunction(() => document.body.dataset.state === 'running', null, { timeout: 300_000 });
-    await page.waitForTimeout(2_000);
+    // The page's last own file may come a while after it says it runs, on a busy machine: 2 s with none.
+    for (let n = -1; n !== asked.size; ) {
+      n = asked.size;
+      await page.waitForTimeout(2_000);
+    }
     const before = asked.size;
     let during = 0;
     const count = () => (during += 1);

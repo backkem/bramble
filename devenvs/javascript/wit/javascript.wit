@@ -1,0 +1,115 @@
+package bramble:javascript@0.1.0;
+
+/// How a component that has a request hands it to codelib's engine and takes the answer back, neither speaking the other's
+/// WASI: here requests and answers are plain bytes, and `wasi:http` 0.2's resources are between the engine and `wasi`
+/// alone.
+///
+/// And how a script reaches its app's bucket without waiting (decision 0046). What it reads comes from what was provided for this
+/// request; a read of anything else is a miss, which ends the run, and whoever handed the request in fetches what was missed
+/// and runs the handler again. What it writes is kept until after the last run, and stored before the answer goes out.
+interface exchange {
+    use wasi:http/types@0.2.12.{incoming-request, response-outparam};
+
+    /// A head's fields, in order: name and value bytes.
+    type fields = list<tuple<string, list<u8>>>;
+
+    /// What the engine set on an outparam.
+    record answer {
+        status: u16,
+        headers: fields,
+        body: list<u8>,
+        /// Whether the engine finished the body; not if it dropped it, or set an error in place of a response.
+        complete: bool,
+    }
+
+    /// What a run missed: objects by key, listings by prefix.
+    record needs {
+        keys: list<string>,
+        prefixes: list<string>,
+    }
+
+    /// Something the script wrote: key, bytes, content type.
+    record write {
+        key: string,
+        value: list<u8>,
+        content-type: string,
+    }
+
+    /// Another visitor's request: what was provided, missed and written for the last is forgotten.
+    reset: func();
+
+    /// A request for the engine's `incoming-handler.handle`, whole, and the outparam its answer goes to: one run of the
+    /// handler. The last run's misses and writes are forgotten, what was provided is not.
+    request: func(
+        method: string,
+        path-with-query: string,
+        authority: option<string>,
+        headers: fields,
+        body: list<u8>,
+    ) -> tuple<incoming-request, response-outparam>;
+
+    /// What the engine set on the last outparam `request` gave out, once; `none` if it set nothing.
+    take-answer: func() -> option<answer>;
+
+    /// What the last run missed.
+    take-needs: func() -> needs;
+
+    /// An object of the bucket for the next run: its bytes, or `none` if there is none.
+    provide-object: func(key: string, value: option<list<u8>>);
+
+    /// The keys under a prefix, for the next run.
+    provide-listing: func(prefix: string, keys: list<string>);
+
+    /// What the last run wrote.
+    take-writes: func() -> list<write>;
+
+    /// The keys the last run removed; none of them is among its writes.
+    take-removals: func() -> list<string>;
+
+    /// What the engine wrote to its stdout and its stderr since the last call.
+    take-output: func() -> tuple<list<u8>, list<u8>>;
+}
+
+/// The WASI 0.2 that codelib's engine imports and a device on the fabric does not get, or not in a form the engine can be handed:
+/// `wasi:io` (a stream can only be made by whoever owns its type), the monotonic clock and stdio (their pollables and
+/// streams are `wasi:io`'s), `wasi:filesystem` (nothing is there), `wasi:http` (requests in; every request out
+/// refused) and codelib's `host` (the script's `store`).
+world wasi {
+    export wasi:io/error@0.2.12;
+    export wasi:io/poll@0.2.12;
+    export wasi:io/streams@0.2.12;
+    export wasi:clocks/monotonic-clock@0.2.12;
+    export wasi:cli/stdin@0.2.12;
+    export wasi:cli/stdout@0.2.12;
+    export wasi:cli/stderr@0.2.12;
+    export wasi:filesystem/types@0.2.12;
+    export wasi:filesystem/preopens@0.2.12;
+    export wasi:http/types@0.2.12;
+    export wasi:http/outgoing-handler@0.2.12;
+    export codelib:runtime/types@0.1.0;
+    export codelib:runtime/host@0.1.0;
+    export exchange;
+}
+
+/// An app that is a folder (decision 0117): HTTP on the device's own sockets, the files that lie in the app as data, and
+/// the engine, which runs its script.
+world app {
+    use codelib:runtime/types@0.1.0.{source, script-error};
+
+    import site-size: func() -> u32;
+    import site-read: func(at: u32, n: u32) -> list<u8>;
+    import exchange;
+    /// The engine's.
+    import wasi:http/incoming-handler@0.2.12;
+    import serve: func(preludes: list<source>, program: source, input: string) -> result<string, script-error>;
+}
+
+/// The development environment for such apps: it checks, tests and builds what it is sent.
+world devenv {
+    use codelib:runtime/types@0.1.0.{source, script-error};
+
+    import wasi:config/store@0.2.0-rc.1;
+    import exchange;
+    /// The engine's.
+    import run: func(preludes: list<source>, program: source, input: string) -> result<string, script-error>;
+}

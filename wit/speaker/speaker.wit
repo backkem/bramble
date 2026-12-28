@@ -1,0 +1,34 @@
+/// Sound from a view (decision 0112): its samples, on the host's clock. No codec, no mixer, no device, no
+/// volume: those are the person's and the system's.
+package bramble:speaker@0.1.0;
+
+interface speaker {
+  /// After the W3C's Web Audio, whose exceptions these are named for.
+  enum trouble {
+    /// No such rate or number of channels.
+    not-supported,
+    /// There is nothing to be heard by.
+    not-found,
+    /// Another sound of this view's took the place of this one.
+    aborted,
+  }
+
+  /// Plays `samples` from now on: `rate` samples a second (8,000 to 96,000) for each of one or two
+  /// `channels`, turn about, left first, each from -1 to 1; what is beyond is cut. Answers when the stream
+  /// has ended and the last of it was played.
+  ///
+  /// The host takes samples as they are played and holds about a twentieth of a second of them, so a view
+  /// that writes as fast as it may hears itself that much later. One that writes later than that is a gap
+  /// and then goes on. A view has one sound at a time.
+  ///
+  /// Nothing sounds while the view is not shown, or while a call or another app has the sound: the host
+  /// takes nothing meanwhile, and goes on where it was: a view's own clock and its sound part company there. A browser gives sound only after the first touch.
+  ///
+  /// A view calls it from a task that its `start` left running: what is answered at once, as `take` is, can wait for nothing.
+  play: async func(rate: u32, channels: u8, samples: stream<f32>) -> result<_, trouble>;
+}
+
+/// What a view that sounds adds to `bramble:screen/graphical`.
+world sounds {
+  import speaker;
+}

@@ -97,6 +97,11 @@ core alone, never spread and never accepted by another box. It is how a box's fi
 what it is, and it is evaluated as every grant is (decisions 0067, 0091: "the node writes the rule
 itself").
 
+One local grant has no service for its subject (decision 0096): a node may open a service of scope
+`system` that an instance of the box stands for to whoever is **at the box's machine**: `anyone`,
+`invoke`, `via` the machine's loopback alone. It opens a page of the box's own as G6 opens every
+app's, and nothing else: no other action, no other way in, no service of the mesh's.
+
 ## 2. Principals
 
 A **principal** is who asks. There are exactly two kinds.
@@ -316,7 +321,20 @@ Resource
 | `secret` | one | stated | a secret ([secrets.md](secrets.md)); today a box's `<dir>/secrets/<name>` or a lease's text |
 | `set` | one | stated | a set of secrets and plain values one consumer is given whole ([secrets.md](secrets.md)) |
 | `destination` | one | its origin | a place outside the mesh a request may go: a scheme, host and port; its paths are its subresources (today: what an out rule's `to` names) |
+| `internet` | `system` | an address and port (`8.8.8.8:443`, an IPv6 address in brackets) | the public addresses outside the mesh, and nothing of the network a box is on ("The Internet", below) |
 | `profile` | none | stated | a profile of the records' envelope the mesh uses ([records.md](records.md), section 2); stated, it makes a box that does not know it incomplete when given one of its records |
+
+**The Internet** (decision 0096). A grant on every resource of the kind `internet` says "the
+Internet, not the LAN", so the kind holds public addresses alone: an ask for any other is refused,
+whoever asks and whatever was granted, with the condition `address` and the kind of address in the
+words. Left out are the special-purpose ranges of RFC 6890 (unspecified, private, shared, loopback,
+link-local, multicast, documentation, benchmarking, reserved), for IPv6 all that is outside
+`2000::/3` and its special parts, and the networks the machine is on, which the point states (the
+fact `Networks`); where it does not, no IPv6 address is let, since a home's own look public. An IPv4
+address inside an IPv6 one (mapped, compatible, 6to4 of RFC 3056, NAT64 of RFC 6052) is judged as the
+IPv4 address it is. A name is no resource of the kind: whoever connects resolves it, asks about the
+address, and connects to that one, each time. Only a node's local grants name the kind so far; a
+record that does is refused, since a member of an earlier release could not read it.
 
 The **shared map** is not a resource. Each of its parts is a part of the resource it describes:
 a node's owned keys (its facts, network record, endpoints, front claim) are subresources of that
@@ -385,6 +403,7 @@ grant that names it is refused when it is made.
 | `secret` | know its name | — | have it put on a request toward a destination, never seeing it | its value, handed into the asker | replace its value | remove it | state it, rename it, name its source |
 | `set` | know it | — | — | be handed it at a start (with `read` on each secret in it) | — | — | state it; change what it holds |
 | `destination` | — | a connection out (layer 4, or a `CONNECT` tunnel) to its host and port | an HTTP request or WebSocket out (its path a subresource) | — | — | — | — (it is named by its origin) |
+| `internet` | — | a connection out (a `CONNECT` tunnel) to that address and port | — | — | — | — | — |
 | `profile` | know it | — | — | — | — | — | state it, take it back |
 
 `grant` exists on every kind, and means issuing grants of what one holds there (section 6).
@@ -451,6 +470,7 @@ carries, the core's view and the time the ask gives.
 | `rate` (n per period) | condition | the answering box's count of yeses under this grant | an out rule's cap (decision 0074) |
 | `via` | condition | the network or listener the ask arrived through, as the point knows it | `Reach::Lan`; the out side's second listener (decision 0075) |
 | `page` | condition of every grant, stated by none | what the request says of the page that made it, by its browser's word: `Sec-Fetch-Site` with its mode and destination (Fetch Metadata Request Headers), else `Origin` against `Host` (RFC 6454); an ask through the machine's loopback must state it ([enforcement.md](enforcement.md), section 2) | nothing: the layer 7 router let every page in (decision 0092) |
+| `address` | condition of the kind `internet`, stated by none | the address asked for, and the networks the machine is on | |
 | `methods` | condition | the request's method | an out rule's methods |
 | `toward` (a destination selector) | condition | the destination the request goes to | an out rule that names a secret |
 | `invite` | condition of issuing | the invite the record carries: of this mesh, by a member (not always the record's issuer, as version 2's adds: decision 0059), its token used for no other node in the record's causal past (decision 0059's rules) | an `Add`'s invite |

@@ -1,0 +1,9 @@
+package bramble:tcp-out@0.1.0;
+
+/// The work of the sockets this component exports. Their plain calls (`send`, `receive`, `listen`)
+/// have no task of their own to go on in after they return.
+interface tasks {
+    /// Runs that work, for as long as the device runs: it never returns. The program calls it once,
+    /// before it uses a socket; until then no connection is opened.
+    run: async func();
+}

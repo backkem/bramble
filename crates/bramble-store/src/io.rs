@@ -342,15 +342,29 @@ pub enum Event {
     /// refuses it for room, tells the members it is linked to, and they pass it over for this
     /// object. Withdrawn when this box frees as many bytes as it was short by.
     Refused(ObjectHash),
-    /// A put made here cannot become safe: fewer than `copies` members do not refuse the object
-    /// for room, and every one of them holds it. Said once per object; [`Event::Safe`] may
-    /// still follow if room is freed.
+    /// A put made here cannot become safe while things stand as they do: fewer than `copies`
+    /// members could hold the object, and every one of them does. A member that is `down`, or
+    /// not linked, could. Said once per put. [`Event::Safe`] may still follow, when room is
+    /// freed or a member joins, but once for the object: of its puts that were said to be short
+    /// only the last is remembered, so that a box alone keeps nothing that grows with its puts.
     Short {
         /// The object key the put stored.
         key: Vec<u8>,
         /// The object.
         hash: ObjectHash,
+        /// What there is too little of.
+        of: Shortage,
     },
+}
+
+/// Why a put cannot reach its copies ([`Event::Short`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Shortage {
+    /// Members refuse the object for room (decision 0072, section 11).
+    Room,
+    /// The mesh has fewer than `copies` members (decision 0072, the addendum of 2026-12-26).
+    Members,
 }
 
 /// Something for the caller to carry out, in the order given.

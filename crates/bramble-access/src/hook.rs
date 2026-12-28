@@ -18,6 +18,8 @@ pub use crate::access::{
     Addresses, Core, Digest, EndedBy, Inserted, JoinCode, Joined, Malformed, NotInserted, Reason,
     Reconciled, Said, Taker,
 };
+/// What a program that starts a box with a workbench states for its owner, who said nothing else: passed on as it is.
+pub use crate::grant::WORKBENCH_GRANT;
 pub use crate::local::{
     BadLocalGrant, Instance, InstanceCredential, InstanceName, Limits, LocalGrants,
 };
@@ -263,6 +265,10 @@ pub enum Fact<'a> {
     /// [`Validity::Until`], and the point asks again then. A point that starts something that
     /// lasts states it; whatever starts it takes the yes spent and its [`Spent::until`].
     Lasts,
+    /// The networks the machine is on, each an address of it and the prefix's length: what the
+    /// kind `internet` leaves out beside the addresses that are never public. Not stated: not
+    /// known, and no IPv6 address is let.
+    Networks(&'a [(IpAddr, u8)]),
     /// The instance a yes is forwarded to, which the answer hands a context
     /// (`spec/credentials.md`, section 3): the node key of the box that runs it, its name there,
     /// and 16 random bytes of the node's for the context's `cti`.
@@ -441,6 +447,8 @@ pub enum Which {
     Replicas,
     /// More resources of the kind than the grant lets.
     Count,
+    /// Not a public address, where the Internet was asked for (the kind `internet`).
+    Address,
     /// Outside what the host lets the box have at all.
     Ceiling,
 }
@@ -461,6 +469,7 @@ impl Which {
             Which::Image => "image",
             Which::Replicas => "replicas",
             Which::Count => "count",
+            Which::Address => "address",
             Which::Ceiling => "ceiling",
         }
     }

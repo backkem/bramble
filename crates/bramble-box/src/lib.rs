@@ -77,6 +77,27 @@ pub const SIGN_IN_ON_SEGMENT: &str = "169.254.1.5";
 /// a sign-in.
 pub const SIGN_IN_PORT: u16 = 8080;
 
+/// The workbench's address on the system segment (decision 0096).
+pub const WORKBENCH_ON_SEGMENT: &str = "169.254.1.6";
+
+/// The workbench's IPv6 link-local address on the system segment: said, not derived from its MAC,
+/// so that its node knows every address it can come from.
+pub const WORKBENCH_LINK_LOCAL: &str = "fe80::6";
+
+/// The port the workbench serves its page on, to its node alone.
+pub const WORKBENCH_PORT: u16 = 80;
+
+/// The workbench's catalog name: the component its owner names (`brambled --workbench`), which
+/// is no file of the components directory.
+pub const WORKBENCH: &str = "workbench";
+
+/// The most devices a box holds beside its workbench ([`Beside`]).
+pub const MAX_BESIDE: usize = 8;
+
+/// The last byte of the first of their addresses on the system segment, 169.254.1.16, and of its
+/// MAC and link-local address; the next has the next.
+const BESIDE_FIRST: u8 = 16;
+
 /// The port of the layer 7 router's out side, and of the HTTP edge device: the forward proxy's
 /// customary port.
 pub const OUT_PORT: u16 = 3128;
@@ -213,6 +234,9 @@ pub struct Parts {
     pub front: Option<String>,
     /// The site label it states in its facts (decision 0026).
     pub site: Option<String>,
+    /// It states in its facts that it is short of power (decision 0031): placement takes it after the
+    /// boxes that state nothing.
+    pub low_power: bool,
     /// The name it gives itself for people, a `bramble_name::Name`'s text, which its node checks
     /// (decision 0093). `None`: the one its facts already hold.
     pub name: Option<String>,
@@ -320,6 +344,10 @@ impl fmt::Display for Stun {
 /// ask the uplink's name service (and nothing more than [`UPLINK_RULES`] otherwise).
 pub const MEETING_NAMES_RULE: &str = "dns from 169.254.1.2/32";
 
+/// The uplink's egress rule a box with a workbench writes (decision 0096): it looks names up
+/// itself, for its connections are asked about by address.
+pub const WORKBENCH_NAMES_RULE: &str = "dns from 169.254.1.6/32";
+
 /// The UDP port of the uplink's STUN answers, at [`Inner::uplink`]: the meeting device's STUN
 /// server on a box with an uplink.
 pub const UPLINK_STUN_PORT: u16 = 3478;
@@ -374,7 +402,96 @@ pub struct WayOut {
     pub keeps_secrets: bool,
     /// The box's sign-in device, if its owner asked for one (`brambled --sign-in`).
     pub sign_in: Option<SignIn>,
+    /// The box's workbench, if its owner brought one (`brambled --workbench`).
+    pub workbench: Option<Workbench>,
 }
+
+/// The box's workbench (decision 0096), `w<i>` at [`WORKBENCH_ON_SEGMENT`]: a device its owner
+/// brings to work at, whose component ([`WORKBENCH`]) and files the host serves from the directory
+/// the owner names. The node starts it at its boot. It reaches the Internet and nothing of the
+/// networks the machine is on, by tunnels that last ([`WORKBENCH_NAMES_RULE`] looks names up); it
+/// serves one page, which the machine's own browser opens
+/// at `http://workbench.localhost:<port>/`; and it keeps what lasts on its own disk,
+/// [`WORKBENCH_DISK`]. Needs a way out with an HTTP edge device.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Workbench {
+    /// The networks the machine is on, each an address of it and the prefix's length
+    /// (`192.168.1.7/24`), if the host knows them: the Internet is what is on none of them.
+    pub networks: Option<Vec<String>>,
+    /// Its settings beyond its addresses and its way out: `app.bramble-workbench.roots` for roots
+    /// it trusts beside its image's, `app.bramble-workbench.zone` for the machine's time zone.
+    pub settings: Vec<(String, String)>,
+    /// The devices beside it, at most [`MAX_BESIDE`], each with a name of its own.
+    pub beside: Vec<Beside>,
+    /// The port its owner's browser opens the box's pages at, if it is not the one the uplink listens on (a
+    /// port forwarded from another machine): what the workbench is told of its apps' addresses.
+    pub opened_at: Option<u16>,
+    /// Started shut (decision 0096, section 7): it may connect to nothing until its owner opens it.
+    pub shut: bool,
+    /// The host makes its code, and that of the devices beside it, ready while the box runs (decision 0119, section 5):
+    /// the node starts each when its host types `making <catalog name> ready`, not at its boot.
+    pub made_beside: bool,
+}
+
+/// A device beside the workbench (decision 0096, section 5), `b<i>-<name>`: a machine its owner
+/// brings for the workbench to use, whose component ([`Beside::component`]) and files the host serves
+/// from the directory the owner names. Its node starts it at its boot, and connects the workbench to
+/// its one port, as the service `beside-<name>` of scope `system`, while the access core says yes. Its
+/// cable on the system segment is kept apart from every other but the node's
+/// ([`Wiring::system_blocks`]); it has no gateway and no name service, and what it asks its node is
+/// asked of the core, which lets it nothing. What lasts of it is on its own disk
+/// ([`Beside::disk`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Beside {
+    /// Its name: lower case letters and `-`, a letter first, at most 24.
+    pub name: String,
+    /// The port of its service.
+    pub port: u16,
+}
+
+impl Beside {
+    /// Refuses a name or a port no such device may have.
+    pub fn check(&self) -> Result<(), Refused> {
+        match self.refused() {
+            Some(why) => Err(Refused::Beside(self.name.clone(), why)),
+            None => Ok(()),
+        }
+    }
+
+    fn refused(&self) -> Option<&'static str> {
+        let name = self.name.as_str();
+        if !(1..=24).contains(&name.len())
+            || !name.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')
+            || !name.starts_with(|c: char| c.is_ascii_lowercase())
+        {
+            return Some("its name is 1 to 24 lower case letters and `-`, a letter first");
+        }
+        (self.port == 0).then_some("its port is 1 to 65535")
+    }
+
+    /// Its catalog name, which is no file of the components directory.
+    pub fn component(&self) -> String {
+        format!("{BESIDE}{}", self.name)
+    }
+
+    /// Its own disk, a directory of the box's: what lasts of it; never the node's.
+    pub fn disk(&self) -> String {
+        format!("{BESIDE}{}", self.name)
+    }
+
+    /// Its files, as its owner brought them: read by it and written by nobody; no directory of the
+    /// box's; never the node's.
+    pub fn files(&self) -> String {
+        format!("{BESIDE}{}{BESIDE_FILES}", self.name)
+    }
+}
+
+/// What the names of the disks and components of the devices beside the workbench begin with
+/// ([`Beside::disk`]).
+pub const BESIDE: &str = "beside-";
+
+/// What the names of the disks their owner brought end with ([`Beside::files`]).
+pub const BESIDE_FILES: &str = ".files";
 
 /// The box's sign-in device (decision 0091), `i<i>` at [`SIGN_IN_ON_SEGMENT`], which the node
 /// starts through its fabric once it has read the device's image from the store by its hash, and
@@ -431,6 +548,14 @@ pub const SECRETS_DISK: &str = "secrets";
 /// The sign-in device's own disk, which holds its tool's files (decision 0091, section 5); never
 /// the node's.
 pub const SIGN_IN_DISK: &str = "sign-in";
+
+/// The workbench's own disk, which holds its home (decision 0096): what lasts of it; never the
+/// node's.
+pub const WORKBENCH_DISK: &str = "workbench";
+
+/// The workbench's files, as its owner brought them (its root filesystem, its page's parts, its
+/// start): read by it and written by nobody; no directory of the box's; never the node's.
+pub const WORKBENCH_FILES: &str = "workbench-files";
 
 /// The HTTP edge device's own disk of leases, a key per lease's name, its value the lease's text
 /// (decision 0078); never the node's.
@@ -584,7 +709,7 @@ impl Ground {
 }
 
 /// The MAC of the box's own device number `n` (2: the meeting device, 3: the edge device, 5: the
-/// sign-in device) on the system segment of the box of index `index`.
+/// sign-in device, 6: the workbench) on the system segment of the box of index `index`.
 pub fn device_mac(index: u8, n: u8) -> String {
     format!("02:00:00:03:{:02x}:{n:02x}", u16::from(index) + 1)
 }
@@ -644,8 +769,15 @@ pub struct Wiring {
     pub config: BTreeMap<String, String>,
     /// Its app segment, `a<i>`: a switch of [`SEGMENT_PORTS`] ports the host makes.
     pub segment: String,
-    /// Its system segment, `s<i>`: a switch of [`SYSTEM_PORTS`] ports the host makes.
+    /// Its system segment, `s<i>`: a switch of [`Wiring::system_ports`] ports the host makes.
     pub system: String,
+    /// The system segment's ports: [`SYSTEM_PORTS`], and one for each device beside the workbench.
+    pub system_ports: u32,
+    /// The pairs of the system segment's ports that exchange no frame, as the switch's `blocks`
+    /// takes them: each device beside the workbench with every port but the node's. The same for each,
+    /// and no rule about who may do what: that is the access core's, which the node asks. `None`
+    /// without such a device.
+    pub system_blocks: Option<String>,
     /// Its router, `r<i>`: made by the node, not by the host.
     pub router: String,
     /// Its front, `f<i>`, if it may hold one: made by the node while it does.
@@ -655,6 +787,10 @@ pub struct Wiring {
     /// Its meeting device `m<i>` and its home router `h<i>`, if it meets for its place: started
     /// by the node at its boot.
     pub meet: Option<(String, String)>,
+    /// Its workbench, `w<i>`, if its owner brought one: started by the node at its boot.
+    pub workbench: Option<String>,
+    /// The devices beside it, `b<i>-<name>`, started by the node at its boot.
+    pub beside: Vec<String>,
     /// The node's two cables: port 0 to its LAN, port 1 to its system segment.
     pub cables: [Cable; 2],
 }
@@ -674,6 +810,10 @@ pub enum Refused {
     Meet(&'static str),
     /// A sign-in device needs an HTTP edge device that keeps secrets: the edge asks it.
     SignInWithoutEdge,
+    /// A workbench needs an HTTP edge device: its tunnels are opened there.
+    WorkbenchWithoutEdge,
+    /// A device beside the workbench whose name or port is none, or one too many: its name, and why.
+    Beside(String, &'static str),
     /// A port for the machine's browser needs the app space: it leads to the layer 7 router.
     BrowserWithoutApps,
     /// A drawn group of the system address is below `1000` (decision 0058: four hex digits, never 0).
@@ -694,6 +834,10 @@ impl fmt::Display for Refused {
             Refused::Meet(why) => write!(f, "a box that meets needs {why}"),
             Refused::SignInWithoutEdge => {
                 f.write_str("a sign-in device needs a way out whose edge keeps secrets")
+            }
+            Refused::WorkbenchWithoutEdge => f.write_str("a workbench needs a way out"),
+            Refused::Beside(name, why) => {
+                write!(f, "the device {name:?} beside the workbench: {why}")
             }
             Refused::BrowserWithoutApps => {
                 f.write_str("a port for the machine's browser needs the app space")
@@ -860,6 +1004,9 @@ pub fn wiring(place: &Place, parts: &Parts) -> Result<Wiring, Refused> {
     if let Some(site) = &parts.site {
         set(node_key("site"), site.clone());
     }
+    if parts.low_power {
+        set(node_key("low-power"), "yes".into());
+    }
     if let Some(name) = &parts.name {
         set(node_key("name"), name.clone());
     }
@@ -924,6 +1071,8 @@ pub fn wiring(place: &Place, parts: &Parts) -> Result<Wiring, Refused> {
 
     // The layer 7 way out (decision 0067): the out side on the system segment's own range.
     let mut edge = None;
+    let mut workbench = None;
+    let (mut beside, mut system_ports, mut system_blocks) = (Vec::new(), SYSTEM_PORTS, None);
     if let Some(out) = &parts.out {
         set("port1.ipv4".into(), format!("{NODE_ON_SEGMENT}/24"));
         set(
@@ -984,17 +1133,100 @@ pub fn wiring(place: &Place, parts: &Parts) -> Result<Wiring, Refused> {
             push_settings(&mut value, &s.settings);
             set(fabric_key("device.sign-in"), value);
         }
+        // The workbench (decision 0096): what it may reach is its node's to ask the access core
+        // about; the device is told its node's out side, where every connection of it goes. The
+        // router carries its lookups of names and nothing more.
+        if let Some(w) = &out.workbench {
+            if out.edge.is_none() {
+                return Err(Refused::WorkbenchWithoutEdge);
+            }
+            let name = format!("w{i}");
+            set(
+                node_key("workbench"),
+                if w.shut { "shut" } else { "on" }.into(),
+            );
+            if w.made_beside {
+                set(node_key("making"), "host".into());
+            }
+            if let Some(networks) = &w.networks {
+                set(node_key("networks"), networks.join(","));
+            }
+            let mut value = format!(
+                "{name} {WORKBENCH} mac={} ipv4={WORKBENCH_ON_SEGMENT}/24 \
+                 ipv6-link-local={WORKBENCH_LINK_LOCAL} \
+                 app.bramble-workbench.listen={WORKBENCH_ON_SEGMENT}:{WORKBENCH_PORT} \
+                 app.bramble-workbench.store={NODE_ON_SEGMENT}:{HTTP_PORT} \
+                 app.bramble.out={NODE_ON_SEGMENT}:{OUT_PORT} \
+                 @disk={WORKBENCH_DISK} @disk={WORKBENCH_FILES}",
+                device_mac(i, 6)
+            );
+            if parts.uplink.is_some() {
+                value.push_str(&format!(
+                    " ipv4-gateway={ROUTER_ON_SEGMENT} dns={}",
+                    inner.uplink()
+                ));
+            }
+            push_settings(&mut value, &w.settings);
+            // The devices beside it: known to the node by name, service and addresses, and to the
+            // workbench by name.
+            if w.beside.len() > MAX_BESIDE {
+                let name = w.beside.last().map(|b| b.name.clone());
+                return Err(Refused::Beside(name.unwrap_or_default(), "8 at most"));
+            }
+            // The node itself is `box` to it: its store, for what is deployed from here (decision 0104).
+            let (mut services, mut blocks) = (Vec::new(), Vec::new());
+            let mut hosts = Vec::from([format!("{NODE_ON_SEGMENT} box")]);
+            for (b, at) in w.beside.iter().zip(BESIDE_FIRST..) {
+                b.check()?;
+                let device = format!("b{i}-{}", b.name);
+                if beside.contains(&device) {
+                    return Err(Refused::Beside(b.name.clone(), "two of one name"));
+                }
+                let (ip, link_local) = (format!("169.254.1.{at}"), format!("fe80::{at:x}"));
+                services.push(format!("{} {ip}:{} {link_local}", b.name, b.port));
+                hosts.push(format!("{ip} {}", b.name));
+                blocks.extend((1..system_ports).map(|p| format!("{p} {system_ports}")));
+                set(
+                    fabric_key(&format!("device.{}", b.component())),
+                    format!(
+                        "{device} {} mac={} ipv4={ip}/24 ipv6-link-local={link_local} \
+                         app.bramble.out={NODE_ON_SEGMENT}:{OUT_PORT} \
+                         app.bramble-workbench.disk={disk} app.bramble.files={files} \
+                         @disk={disk} @disk={files} @0={}:{system_ports}",
+                        b.component(),
+                        device_mac(i, at),
+                        escape(&system_segment),
+                        disk = b.disk(),
+                        files = b.files(),
+                    ),
+                );
+                beside.push(device);
+                system_ports += 1;
+            }
+            if !beside.is_empty() {
+                set(node_key("beside"), services.join(","));
+                system_blocks = Some(blocks.join(", "));
+            }
+            value.push_str(&format!(
+                " app.bramble-workbench.hosts={}",
+                escape(&hosts.join(","))
+            ));
+            set(fabric_key("device.workbench"), value);
+            workbench = Some(name);
+        }
     }
 
     // The layer 4 way out (decision 0067, section 12.2a): the router with its uplink.
     if let Some(uplink) = &parts.uplink {
         set(fabric_key("component"), "router-uplink".into());
         set(fabric_key("way-out.address"), ROUTER_ON_SEGMENT.into());
-        set(
-            fabric_key("way-out.devices"),
-            format!("{MEETING_ON_SEGMENT},{EDGE_ON_SEGMENT}"),
-        );
+        let mut devices = [MEETING_ON_SEGMENT, EDGE_ON_SEGMENT].to_vec();
         let mut rules = UPLINK_RULES.to_vec();
+        if workbench.is_some() {
+            devices.push(WORKBENCH_ON_SEGMENT);
+            rules.push(WORKBENCH_NAMES_RULE);
+        }
+        set(fabric_key("way-out.devices"), devices.join(","));
         if matches!(uplink.stun, Some(Stun::Named(..))) {
             rules.push(MEETING_NAMES_RULE);
         }
@@ -1015,6 +1247,8 @@ pub fn wiring(place: &Place, parts: &Parts) -> Result<Wiring, Refused> {
                 format!("tcp 127.0.0.1:{port} to {to},tcp [::1]:{port} to {to}"),
             );
             set(node_key("ingress-loopback"), to);
+            let opened_at = (parts.out.as_ref()).and_then(|out| out.workbench.as_ref()?.opened_at);
+            set(node_key("page-port"), opened_at.unwrap_or(port).to_string());
             set("port1.ipv4".into(), format!("{NODE_ON_SEGMENT}/24"));
             set(
                 "routes".into(),
@@ -1099,10 +1333,14 @@ pub fn wiring(place: &Place, parts: &Parts) -> Result<Wiring, Refused> {
         config,
         segment,
         system: system_segment,
+        system_ports,
+        system_blocks,
         router,
         front,
         edge,
         meet,
+        workbench,
+        beside,
         cables,
     })
 }
@@ -1306,11 +1544,22 @@ mod tests {
         assert_eq!(wiring(&place(0, 1), &front), Err(Refused::FrontWithoutApps));
     }
 
+    /// A box says it is short of power only where its host does.
+    #[test]
+    fn a_box_short_of_power_says_so() {
+        let parts = Parts {
+            low_power: true,
+            ..Parts::default()
+        };
+        let w = wiring(&place(0, 1), &parts).unwrap();
+        assert_eq!(w.config["app.bramble-node.low-power"], "yes");
+    }
+
     #[test]
     fn a_box_without_an_app_space_routes_only_the_system_network() {
         let w = wiring(&place(0, 1), &Parts::default()).unwrap();
         assert_eq!(w.config["routes"], "fd62:7261:6d00::/48 via fe80::1 port 1");
-        for key in ["http", "apps-store", "ingress"] {
+        for key in ["http", "apps-store", "ingress", "low-power"] {
             assert!(!w.config.contains_key(&format!("app.bramble-node.{key}")));
         }
         assert!(!w.config.keys().any(|k| k.contains(".image.")));
@@ -1522,6 +1771,138 @@ mod tests {
     }
 
     #[test]
+    fn a_workbench_its_way_out_and_its_two_disks() {
+        let bench = Workbench {
+            networks: Some(vec!["192.168.1.7/24".into(), "2001:db8::7/64".into()]),
+            settings: vec![("app.bramble-workbench.roots".into(), "AAAA".into())],
+            beside: Vec::new(),
+            opened_at: None,
+            shut: false,
+            made_beside: false,
+        };
+        let out = |edge| Parts {
+            out: Some(WayOut {
+                edge,
+                workbench: Some(bench.clone()),
+                ..WayOut::default()
+            }),
+            ..Parts::default()
+        };
+        let mut with = out(Some(("bramble-http-edge".into(), Vec::new())));
+        with.uplink = Some(Uplink::default());
+        let w = wiring(&place(1, 2), &with).unwrap();
+        assert_eq!(w.workbench.as_deref(), Some("w1"));
+        assert_eq!(w.config["app.bramble-node.workbench"], "on");
+        assert_eq!(
+            w.config["app.bramble-node.networks"],
+            "192.168.1.7/24,2001:db8::7/64"
+        );
+        // The router looks its names up and carries nothing else of it.
+        assert_eq!(
+            w.config["app.bramble-fabric.device.workbench"],
+            "w1 workbench mac=02:00:00:03:02:06 ipv4=169.254.1.6/24 ipv6-link-local=fe80::6 \
+             app.bramble-workbench.listen=169.254.1.6:80 \
+             app.bramble-workbench.store=169.254.1.1:8080 app.bramble.out=169.254.1.1:3128 \
+             @disk=workbench @disk=workbench-files ipv4-gateway=169.254.1.254 \
+             dns=10.255.255.2 app.bramble-workbench.roots=AAAA \
+             app.bramble-workbench.hosts=169.254.1.1%20box"
+        );
+        assert!(w.config["app.bramble-fabric.way-out.devices"].ends_with(",169.254.1.6"));
+        let rules = &w.config["app.bramble-fabric.way-out.allow"];
+        let its: Vec<&str> = (rules.split(','))
+            .filter(|r| r.contains(WORKBENCH_ON_SEGMENT))
+            .collect();
+        assert_eq!(its, [WORKBENCH_NAMES_RULE]);
+        assert!(catalog(&w.config).contains(&WORKBENCH.to_owned()));
+        assert_eq!(
+            wiring(&place(1, 2), &out(None)).err(),
+            Some(Refused::WorkbenchWithoutEdge)
+        );
+        assert_eq!((w.system_ports, w.system_blocks), (SYSTEM_PORTS, None));
+    }
+
+    /// Devices beside the workbench: each on a port of its own that meets the node's alone, known
+    /// to the node by its service and to the workbench by its name, with two disks, no gateway and
+    /// no name service.
+    #[test]
+    fn a_device_beside_the_workbench_meets_the_node_alone() {
+        let beside = |all: &[(&str, u16)]| Parts {
+            out: Some(WayOut {
+                edge: Some(("bramble-http-edge".into(), Vec::new())),
+                workbench: Some(Workbench {
+                    made_beside: true,
+                    beside: (all.iter())
+                        .map(|(name, port)| Beside {
+                            name: (*name).into(),
+                            port: *port,
+                        })
+                        .collect(),
+                    ..Workbench::default()
+                }),
+                ..WayOut::default()
+            }),
+            uplink: Some(Uplink::default()),
+            ..Parts::default()
+        };
+        let w = wiring(&place(1, 2), &beside(&[("builder", 8080), ("lab", 80)])).unwrap();
+        assert_eq!(w.beside, ["b1-builder", "b1-lab"]);
+        assert_eq!(w.config["app.bramble-node.making"], "host");
+        assert_eq!(
+            w.config["app.bramble-node.beside"],
+            "builder 169.254.1.16:8080 fe80::10,lab 169.254.1.17:80 fe80::11"
+        );
+        assert_eq!(
+            w.config["app.bramble-fabric.device.beside-lab"],
+            "b1-lab beside-lab mac=02:00:00:03:02:11 ipv4=169.254.1.17/24 \
+             ipv6-link-local=fe80::11 app.bramble.out=169.254.1.1:3128 \
+             app.bramble-workbench.disk=beside-lab app.bramble.files=beside-lab.files \
+             @disk=beside-lab @disk=beside-lab.files @0=s1:9"
+        );
+        assert!(
+            w.config["app.bramble-fabric.device.workbench"].ends_with(
+                " app.bramble-workbench.hosts=169.254.1.1%20box,169.254.1.16%20builder,169.254.1.17%20lab"
+            )
+        );
+        // The way out carries nothing of theirs.
+        for (key, value) in &w.config {
+            assert!(
+                !key.contains("way-out") || !value.contains("169.254.1.16"),
+                "{key}"
+            );
+        }
+        assert!(catalog(&w.config).contains(&"beside-builder".to_owned()));
+
+        assert_eq!(w.system_ports, 10);
+        let blocks: Vec<(u32, u32)> = (w.system_blocks.as_deref().unwrap().split(", "))
+            .map(|pair| {
+                let (a, b) = pair.split_once(' ').unwrap();
+                (a.parse().unwrap(), b.parse().unwrap())
+            })
+            .collect();
+        for a in 0..10 {
+            for b in a + 1..10 {
+                let apart = b >= SYSTEM_PORTS && a != 0;
+                assert_eq!(blocks.contains(&(a, b)), apart, "{a} {b}");
+            }
+        }
+
+        let nine: Vec<_> = ["a", "b", "c", "d", "e", "f", "g", "h", "i"]
+            .map(|n| (n, 80))
+            .into();
+        for (all, why) in [
+            (vec![("Lab", 80)], "lower case"),
+            (vec![("lab2", 80)], "lower case"),
+            (vec![("-lab", 80)], "a letter first"),
+            (vec![("lab", 0)], "its port"),
+            (vec![("lab", 80), ("lab", 81)], "two of one name"),
+            (nine, "8 at most"),
+        ] {
+            let refused = wiring(&place(1, 2), &beside(&all)).unwrap_err();
+            assert!(refused.to_string().contains(why), "{refused}");
+        }
+    }
+
+    #[test]
     fn an_uplink_is_the_routers_image_its_rules_and_the_edges_gateway() {
         let parts = Parts {
             out: Some(WayOut {
@@ -1630,6 +2011,21 @@ mod tests {
             get("routes"),
             Some("fd00::/8 via fe80::1 port 1,192.0.2.254/32 via 169.254.1.254 port 1")
         );
+        // The workbench is told that port, or the one its owner's browser uses at the far end of a tunnel.
+        assert_eq!(get("app.bramble-node.page-port"), Some("47080"));
+        let far = Parts {
+            out: Some(WayOut {
+                edge: Some(("bramble-http-edge".into(), Vec::new())),
+                workbench: Some(Workbench {
+                    opened_at: Some(8024),
+                    ..Workbench::default()
+                }),
+                ..WayOut::default()
+            }),
+            ..on(47_080)
+        };
+        let w = wiring(&native, &far).unwrap();
+        assert_eq!(w.config["app.bramble-node.page-port"], "8024");
         // Not asked for: no such listener, no way in.
         let off = Parts {
             uplink: Some(Uplink::default()),

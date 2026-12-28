@@ -785,7 +785,7 @@ pub(crate) fn dec_target(d: &mut Dec<'_>) -> Result<Target, Bad> {
 /// A kind: a system kind's word, or `[service id, word]`.
 fn dec_any_kind(d: &mut Dec<'_>) -> Result<Kind, Bad> {
     match d.peek()? {
-        3 => SystemKind::from_word(d.text()?)
+        3 => SystemKind::in_record(d.text()?)
             .map(Kind::System)
             .ok_or(Bad::Text),
         4 => {
@@ -939,7 +939,7 @@ fn dec_stated(d: &mut Dec<'_>) -> Result<Stated, Bad> {
     let (mut kind, mut scope, mut name, mut thing, mut lease) = (None, None, None, None, false);
     d.closed_map(|d, key| {
         match key {
-            1 => kind = Some(SystemKind::from_word(d.text()?).ok_or(Bad::Text)?),
+            1 => kind = Some(SystemKind::in_record(d.text()?).ok_or(Bad::Text)?),
             2 => scope = Some(ScopeId(d.bytes_n()?)),
             3 => {
                 let n = d.text()?;

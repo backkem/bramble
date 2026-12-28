@@ -89,6 +89,8 @@ pub(crate) struct Apps {
     sites_given: BTreeMap<NodeId, Vec<u8>>,
     /// Desired state as the map holds it.
     desired: BTreeMap<Vec<u8>, Vec<u8>>,
+    /// The apps there that an app or the workbench made, each with its maker (decision 0077).
+    made: BTreeMap<String, String>,
     /// The boxes' endpoints of the reconciler, decoded.
     endpoints: BTreeMap<(NodeId, String), AppEndpoint>,
     next: u64,
@@ -98,6 +100,11 @@ pub(crate) struct Apps {
     lan_held: BTreeMap<String, String>,
     /// The box's app grant, if it was given one (decision 0077, a shortcut).
     grant: Option<bramble_access::AppGrant>,
+    /// The port of this machine's loopback the apps are opened at, if one is.
+    page_port: Option<u16>,
+    /// Why the last replica of an app failed on this box, since the app was last changed, and
+    /// whether the box gave up on it.
+    troubles: BTreeMap<String, (String, bool)>,
 }
 
 impl Apps {
@@ -124,12 +131,15 @@ impl Apps {
             sites: BTreeMap::new(),
             sites_given: BTreeMap::new(),
             desired: BTreeMap::new(),
+            made: BTreeMap::new(),
             endpoints: BTreeMap::new(),
             next: 1,
             asked: BTreeMap::new(),
             commands: BTreeMap::new(),
             lan_held: BTreeMap::new(),
             grant: None,
+            page_port: None,
+            troubles: BTreeMap::new(),
         }
     }
 
@@ -138,6 +148,61 @@ impl Apps {
     pub(crate) fn with_grant(mut self, grant: Option<bramble_access::AppGrant>) -> Apps {
         self.grant = grant;
         self
+    }
+
+    /// The port of this machine's loopback the apps are opened at (`page-port`), told with their list.
+    pub(crate) fn with_page_port(mut self, port: Option<u16>) -> Apps {
+        self.page_port = port;
+        self
+    }
+
+    /// The apps that an app or the workbench made, each with its maker.
+    pub(crate) fn made(&self) -> &BTreeMap<String, String> {
+        &self.made
+    }
+
+    /// The app host said why a replica of `app` failed.
+    pub(crate) fn failed(&mut self, app: String, why: String) {
+        self.troubles.entry(app).or_default().0 = why;
+    }
+
+    /// What is said of an app besides its replicas: its image, and why it does not run here.
+    fn more(&self, app: &str) -> Vec<(&'static str, String)> {
+        let text = self.desired.get(&bramble_apps::desired_key(app));
+        let image = (text.and_then(|t| Deployment::parse(t).ok()))
+            .map(|d| ("image", d.template().image().to_owned()));
+        let mut fields: Vec<_> = image.into_iter().collect();
+        if let Some((why, gave_up)) = self.troubles.get(app) {
+            fields.push(("why", why.clone()));
+            if *gave_up {
+                fields.push(("cannot-run", "yes".to_owned()));
+            }
+        }
+        fields
+    }
+
+    /// The list `by` asked for: what its grant gives it, and each of its apps; every app for the
+    /// owner.
+    fn list(&self, by: Option<&str>) -> String {
+        let apps: Vec<(String, Option<String>)> = crate::made::desired_apps(&self.desired)
+            .into_iter()
+            .filter(|(_, maker)| by.is_none() || maker.as_deref() == by)
+            .collect();
+        let mut head = vec![("boxes", self.members.len().max(1).to_string())];
+        if let (Some(_), Some(g)) = (by, &self.grant) {
+            head.push(("prefix", g.prefix().to_owned()));
+            head.push(("made", format!("{}/{}", apps.len(), g.count())));
+        }
+        head.extend(self.page_port.map(|p| ("page-port", p.to_string())));
+        let mut text = event_line("apps", &head);
+        for (name, _) in apps {
+            let status = self.machine.as_ref().and_then(|m| m.status(&name));
+            let ready = status.map_or(0, |s| s.ready.len());
+            let mut fields = vec![("name", name.clone()), ("ready", ready.to_string())];
+            fields.extend(self.more(&name));
+            text.push_str(&event_line("app", &fields));
+        }
+        text
     }
 
     /// The name visitors use for `app` on this box's LAN (decision 0030): the one this box's
@@ -260,6 +325,13 @@ impl Apps {
         for entry in entries {
             let key = entry.key();
             if key.starts_with(DESIRED_PREFIX) {
+                let app = key.get(DESIRED_PREFIX.len()..).unwrap_or_default();
+                let app = String::from_utf8_lossy(app).into_owned();
+                self.troubles.remove(&app);
+                match (entry.value()).and_then(crate::made::mark) {
+                    Some(maker) => self.made.insert(app, maker),
+                    None => self.made.remove(&app),
+                };
                 match entry.value() {
                     Some(v) => self.desired.insert(key.to_vec(), v.to_vec()),
                     None => self.desired.remove(key),
@@ -385,7 +457,8 @@ impl Apps {
                         .as_ref()
                         .and_then(|c| crate::made::maker(&self.desired, &c.app))
                         .flatten();
-                    let line = reply_line(command, reply, lan, made_by);
+                    let more = (command.as_ref()).map_or_else(Vec::new, |c| self.more(&c.app));
+                    let line = reply_line(command, reply, lan, made_by, more);
                     if let (Some(token), Request::Print(text)) = (token, &line) {
                         out.push(Request::Answer {
                             token,
@@ -398,7 +471,20 @@ impl Apps {
                     }
                     out.push(line);
                 }
-                Output::Event(event) => out.push(event_of(event)),
+                Output::Event(event) => {
+                    match &event {
+                        Event::Ready { app, .. } => drop(self.troubles.remove(app)),
+                        Event::CannotRun { app, .. } => {
+                            self.troubles.entry(app.clone()).or_default().1 = true;
+                        }
+                        Event::Unplaced { app, .. } => {
+                            let why = "no box here runs an app brought as a file".to_owned();
+                            self.troubles.insert(app.clone(), (why, true));
+                        }
+                        _ => {}
+                    }
+                    out.push(event_of(event));
+                }
                 _ => {}
             }
         }
@@ -485,22 +571,43 @@ impl Apps {
             out
         };
         // A made app's delete or status: only of one its maker made.
-        if let (Some(maker), Desire::Delete(name) | Desire::Status(name)) = (&by, &desire) {
+        if let (Some(maker), Desire::Delete(name) | Desire::Status(name) | Desire::Image(name)) =
+            (&by, &desire)
+        {
             let refusal = match &self.grant {
                 Some(g) => crate::made::change(g, &self.desired, name).err(),
                 None => Some("no app grant".to_owned()),
             };
             if let Some(why) = refusal {
-                let op = if matches!(desire, Desire::Status(_)) {
-                    "status"
-                } else {
-                    "delete"
+                let op = match desire {
+                    Desire::Status(_) => "status",
+                    Desire::Image(_) => "image",
+                    _ => "delete",
                 };
                 return bound(maker, op, name, why);
             }
         }
         let mut applied = None;
         let (input, word, app) = match desire {
+            Desire::List => {
+                let answer = Answer::Desired {
+                    status: 200,
+                    line: self.list(by.as_deref()),
+                    refused: None,
+                };
+                return vec![Request::Answer { token, answer }];
+            }
+            Desire::Image(name) => {
+                let text = self.desired.get(&bramble_apps::desired_key(&name));
+                let app = text.and_then(|t| Deployment::parse(t).ok());
+                let answer = match app.as_ref().map(|d| d.template().image_ref()) {
+                    Some(Some(image)) => Answer::Image(image.key()),
+                    // One of the boxes' own components: nobody brought a file.
+                    Some(None) => return answer(404, "app-image", "no file".to_owned(), None),
+                    None => return answer(404, "app-image", "no such app".to_owned(), None),
+                };
+                return vec![Request::Answer { token, answer }];
+            }
             Desire::Apply { name, mut text } => {
                 let named = Deployment::parse(&text).map(|d| d.name().to_owned());
                 if let Ok(named) = &named
@@ -665,6 +772,7 @@ fn reply_line(
     reply: Reply,
     lan: Option<String>,
     made_by: Option<String>,
+    more: Vec<(&'static str, String)>,
 ) -> Request {
     let (word, app) = command.map_or(("?", String::new()), |c| (c.word, c.app));
     let mut fields = vec![("command", word.to_owned()), ("app", app)];
@@ -684,6 +792,7 @@ fn reply_line(
             if let Some(lan) = lan {
                 fields.push(("lan-name", lan));
             }
+            fields.extend(more);
         }
         Reply::Refused(Error::Invalid(why)) => fields.push(("refused", why.to_string())),
         Reply::Refused(e) => fields.push(("refused", e.to_string())),

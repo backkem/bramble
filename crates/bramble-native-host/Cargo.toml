@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 # What a box is made of: its devices, cables and config from its number (decision 0057).
 bramble-box.workspace = true
+# The form of a development environment's one file (decision 0117).
+bramble-devenv.workspace = true
 # The rule of the name a box gives itself, for the embedder that types one.
 bramble-name.workspace = true
 # The fabric, its paced run and the wasmtime host that runs the components.
@@ -24,10 +26,21 @@ sha2.workspace = true
 # A meeting box's ground, drawn once from the operating system's generator (decision 0067).
 getrandom.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+# The room on a disk (`free`; decision 0117), by a safe call. wasmtime brings it already.
+rustix = { version = "1", default-features = false, features = ["std", "fs"] }
+
 [features]
 # `host probe` (decision 0067, section 11.7): a device that tries the way out, for the way out's
 # check. A release does not build it (`brambled`'s `release/pack.sh`).
 probe = []
 
-[lints]
-workspace = true
+# The workspace's lints, written out, but for `unsafe_code`: `deny` here, not `forbid`, so that `src/free.rs` (what a
+# Windows has free; decision 0117), and it alone, may allow it. Keep in step with `[workspace.lints]` in the root manifest.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

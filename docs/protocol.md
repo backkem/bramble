@@ -1218,7 +1218,8 @@ silent for at most 30 s at a time; there is no bound on its size but the disk's 
 InsufficientStorage` when the box that takes it has no room). A `GET` of more than a chunk is
 written a part at a time, its `Content-Length` the object's size, and is closed short of it if
 its source goes half way. A put waiting for `safe` that ends short of copies because the other
-members refuse it for room is answered `202`, `x-bramble-ack: stored`, `x-bramble-short: room`.
+members refuse it for room is answered `202`, `x-bramble-ack: stored`, `x-bramble-short: room`; one in a
+mesh of fewer than `copies` members at once, with `x-bramble-short: members`.
 
 Refusals: `400 AuthorizationHeaderMalformed` (the `Authorization` field or what it covers cannot
 be read); `403 AccessDenied` (no `x-amz-date`, a `PUT` without its body's hash, not allowed by the
@@ -1263,7 +1264,7 @@ time per connection.
 
 | Field | On | Meaning |
 |---|---|---|
-| `x-bramble-wait: safe` | `PUT` | answer once the object is safe, or once the wait is over |
+| `x-bramble-wait: safe` | `PUT` | answer once the object is safe, once the wait is over, or at once if too few members could hold it |
 | `x-bramble-wait-ms: <n>` | `PUT`, with the above | the wait, 1 to 60,000 ms; 10,000 if absent |
 | `x-amz-checksum-sha256: <base64>` | `PUT` | checked against the body: `400 BadDigest` |
 | `x-amz-content-sha256: <hex>` | `PUT` | checked against the body: `400 XAmzContentSHA256Mismatch`; `UNSIGNED-PAYLOAD` is taken; streaming values are `501` |
@@ -1783,7 +1784,8 @@ On the node's `ingress` address, HTTP/1.1, one request per connection.
   it back over its paths, where a LAN address would name a box on the replica's own LAN. The
   host routes the unique local range (`fd00::/8`) through the box router's system port.
 - A replica not connected within 300 ms, or closing before an answer, is left out for 5 s and
-  the next is tried, up to 3 replicas; once a request was sent, only `GET`, `HEAD`, `PUT`,
+  the next is tried, up to 3 replicas. The last one there is to try is given 3 s to connect, and
+  then the answer is `502`; one that refuses is not waited for. Once a request was sent, only `GET`, `HEAD`, `PUT`,
   `DELETE` and `OPTIONS` are sent again (`502` otherwise). No answer head within 10 s: `504`.
 - A replica that answers `503` to one of those methods is not left out, but the request goes to
   the next live replica in turn, within the same 3; when none is left, the last `503` is relayed
@@ -1863,7 +1865,10 @@ refused `403` before a byte is read):
 - `GET /held` (**a stopgap**, section 11.12): `200`, `text/plain`, the objects this box holds on
   its disk, one hash of 64 lower-case hex digits per line, ascending, at most 1,000 (the first of
   them: a box that holds more says fewer, an undercount); empty when it holds none. Not
-  journalled: the meeting asks every 2 s. It lets a box that is a place of one box (`brambled`,
+  journalled: the meeting asks for as long as it runs. Its `ETag` is the first 16 bytes of the text's
+  SHA-256, in hex. A request with that tag in `If-None-Match` is answered when the text is another, and
+  `304` if it is not after `Prefer: wait=<seconds>` (RFC 7240, section 4.3; at most 60, 0 without it):
+  decision 0110. It lets a box that is a place of one box (`brambled`,
   whose meeting device is given `app.bramble-meeting.held=node`) say in its `held` line what its
   place holds, as a tab's page writes it to the meeting's disk. It ends when the store's holders
   confirm each other and the node says itself whether a copy is held at another place (section

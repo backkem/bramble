@@ -43,7 +43,9 @@ use wasmnet_host::{
 
 use crate::compile::{EngineSettings, Machine};
 use crate::components::Components;
-use crate::files::Files;
+use crate::devenv::Part;
+use crate::files::{Brought, Files};
+use crate::host::{Bench, Brings};
 use crate::way_out::{Grant, ToRouter};
 
 /// What the node and each replica may spend in one virtual instant: the scenarios' budget.
@@ -79,6 +81,8 @@ pub(crate) struct Spec {
     pub(crate) discovery: bool,
     /// The name the box gives itself, if it is given one (`--name`, decision 0093).
     pub(crate) name: Option<String>,
+    /// It states that it is short of power (decision 0031).
+    pub(crate) low_power: bool,
     /// Images beyond the tree's (`bramble_box::images`), `(image, value)`: `--image`.
     pub(crate) images: Vec<(String, String)>,
     /// The box's way out and what the host grants it (`--way-out`).
@@ -92,12 +96,20 @@ pub(crate) struct Spec {
     /// Certificate authorities the box's HTTP client trusts besides Mozilla's (`--roots`), as
     /// `app.bramble-http-client.roots` takes them.
     pub(crate) roots: Option<String>,
+    /// The time zone, as the workbench takes it.
+    pub(crate) zone: Option<String>,
     /// The box meets its key's other places on this ground (`--meet`, decision 0067): its node
     /// starts the meeting device and the home router; `relay` is the meeting's.
     pub(crate) meet: Option<bramble_box::Ground>,
     /// The box's sign-in device (`--sign-in`, decision 0091): its node reads its image from the
     /// store and starts it, and the host serves it its disk `<dir>/sign-in/`.
     pub(crate) sign_in: Option<bramble_box::SignIn>,
+    /// The box's workbench (`--workbench`, decision 0096): its component and its files are its
+    /// owner's directory, its home the box's (`<dir>/workbench/`).
+    pub(crate) workbench: Option<(crate::host::Workbench, Bench)>,
+    /// The devices beside it (`--beside`, 0096, section 5): what lasts of each is the box's
+    /// (`<dir>/beside-<name>/`).
+    pub(crate) beside: Vec<Brings>,
     /// The port of the loopback, not 0, that leads this machine's browser to the box's layer 7 router
     /// (`--localhost`, decision 0092).
     pub(crate) localhost: Option<u16>,
@@ -109,6 +121,28 @@ impl Spec {
     fn sockets(&self) -> Option<Grant> {
         let grant = self.way_out.clone();
         grant.or_else(|| self.localhost.map(|_| Grant::default()))
+    }
+
+    /// The components its owner brought, by catalog name: the workbench's first, then those of the devices
+    /// beside it.
+    fn components(&self) -> Vec<(String, Part)> {
+        let bench = self.workbench.iter();
+        let beside = self.beside.iter();
+        (bench.map(|(_, b)| (bramble_box::WORKBENCH.to_owned(), b.component.clone())))
+            .chain(beside.map(|b| (b.device.component(), b.component.clone())))
+            .collect()
+    }
+
+    /// Their files, by the disk's name.
+    fn brought(&self) -> BTreeMap<String, Brought> {
+        let bench = self
+            .workbench
+            .iter()
+            .map(|(_, b)| (bramble_box::WORKBENCH_FILES.to_owned(), b.files.clone()));
+        let beside = self.beside.iter();
+        bench
+            .chain(beside.map(|b| (b.device.files(), b.files.clone())))
+            .collect()
     }
 }
 
@@ -123,7 +157,7 @@ pub(crate) struct Parts {
     /// The bytes of the visitor `host visit` makes, if the components have them.
     visitor: Option<Vec<u8>>,
     components: Components,
-    compiler: Rc<dyn Machine>,
+    compiler: Arc<dyn Machine>,
 }
 
 /// The image of the box's HTTP edge device on a box with a way out.
@@ -135,12 +169,20 @@ pub(crate) type Outbox = Arc<Mutex<Vec<(usize, Vec<u8>)>>>;
 /// Lines of the host's own for the console, from inside a step (the resolver's).
 pub(crate) type Notes = Rc<RefCell<Vec<String>>>;
 
+/// The components the resolver finds, by catalog name.
+pub(crate) type Entries = Rc<RefCell<BTreeMap<String, Entry>>>;
+
 /// The devices of the box's own that its node makes through the fabric: its router, and its
 /// edge device, meeting device and home router when it has them. Not its replicas.
 pub(crate) struct OwnDevices {
     /// The node device's name: the fabric's refusals of its requests are journalled on it.
     node: String,
     devices: Vec<String>,
+    /// The devices its owner brought, its workbench and those beside it: their lines are said, a
+    /// stop has them save what they keep, and the box runs on when one crashes.
+    pub(crate) brought: Vec<String>,
+    /// The same by their components' catalog names, which the node calls them by.
+    pub(crate) called: BTreeMap<String, String>,
 }
 
 /// The box, built.
@@ -151,6 +193,9 @@ pub(crate) struct Fabric<'h> {
     pub(crate) host: &'h Host,
     /// The node device's name: the console's lines go to it, its lines come from it.
     pub(crate) node: String,
+    /// The box's app segment's name, which its replicas' device names begin with, and its number.
+    pub(crate) segment: String,
+    pub(crate) n: u8,
     /// The box's router's name.
     pub(crate) router: String,
     /// The devices of the box's own ([`OwnDevices`]).
@@ -158,12 +203,16 @@ pub(crate) struct Fabric<'h> {
     /// Each edge device's port, by peer.
     pub(crate) edges: Vec<PortRef>,
     pub(crate) outbox: Outbox,
+    /// What its owner brought is not read by the resolver: it is put here when it is made (`making`).
+    pub(crate) entries: Entries,
+    /// The workbench and the devices beside it, to be made ready, by catalog name and in this order.
+    pub(crate) brought: Vec<(String, Part)>,
     /// The resolver's lines, said after each step.
     pub(crate) notes: Notes,
     /// What the resolver read: `name=<bytes>`, or `name=none` for a file that is not there.
     pub(crate) catalog: Vec<String>,
     /// What compiles the components the resolver finds; its counters are `host stats`'.
-    pub(crate) compiler: Rc<dyn Machine>,
+    pub(crate) compiler: Arc<dyn Machine>,
     /// The host's sockets are granted to the router: the loop wakes when one answers.
     pub(crate) sockets: bool,
     /// The device `host probe` makes, if the components directory has it.
@@ -230,7 +279,7 @@ impl HostExtension for Settings {
 pub(crate) fn load(
     host: &Host,
     components: &Components,
-    compiler: Rc<dyn Machine>,
+    compiler: Arc<dyn Machine>,
 ) -> Result<Parts, String> {
     let one = |name: &str| {
         let bytes = components.require(name)?;
@@ -265,6 +314,7 @@ fn wiring(spec: &Spec) -> Result<bramble_box::Wiring, String> {
         // Its peers are machines of a home: inside ranges no home uses (decision 0089).
         inner: bramble_box::Inner::NATIVE,
     };
+    let beside: Vec<_> = (spec.beside.iter().map(|b| b.device.clone())).collect();
     let mut images = bramble_box::images();
     images.extend(spec.images.iter().cloned());
     bramble_box::wiring(
@@ -278,6 +328,7 @@ fn wiring(spec: &Spec) -> Result<bramble_box::Wiring, String> {
             }),
             discovery: spec.discovery,
             name: spec.name.clone(),
+            low_power: spec.low_power,
             peers: spec.dial.clone(),
             // The layer 7 way out (decision 0067): the out side with its rule, and on a box with a
             // way out the edge device, its client the real one; the layer 4 way out under it. The
@@ -296,6 +347,32 @@ fn wiring(spec: &Spec) -> Result<bramble_box::Wiring, String> {
                     // Its secrets are files of the box's directory, the edge device's disk (0074).
                     keeps_secrets: true,
                     sign_in: spec.sign_in.clone(),
+                    workbench: spec
+                        .workbench
+                        .as_ref()
+                        .map(|(w, _)| bramble_box::Workbench {
+                            opened_at: w.opened_at,
+                            shut: w.shut,
+                            made_beside: true,
+                            networks: crate::networks::of_this_machine(),
+                            settings: spec
+                                .roots
+                                .iter()
+                                .map(|r| ("app.bramble-workbench.roots".to_owned(), r.clone()))
+                                .chain(
+                                    spec.zone.iter().map(|z| {
+                                        ("app.bramble-workbench.zone".to_owned(), z.clone())
+                                    }),
+                                )
+                                // What each development environment says of itself, for who works there (0117).
+                                .chain(spec.beside.iter().filter_map(|b| {
+                                    let key =
+                                        format!("app.bramble-workbench.devenv.{}", b.device.name);
+                                    Some((key, b.devenv.as_ref()?.text()))
+                                }))
+                                .collect(),
+                            beside: beside.clone(),
+                        }),
                 },
             ),
             uplink: spec.sockets().map(|g| bramble_box::Uplink {
@@ -369,7 +446,9 @@ pub(crate) fn build<'h>(host: &'h Host, parts: &Parts, spec: &Spec) -> Result<Fa
         .map_err(|e| fail("op states", e))?;
     network.set_capture_defaults(CaptureOptions::default().record(false).log(false));
     network.set_output_defaults(Keep::Newest(64 << 10));
-    network.add_extension(Files::new(spec.dir.clone(), wiring.node.clone()));
+    network.add_extension(
+        Files::new(spec.dir.clone(), wiring.node.clone()).with_brought(spec.brought()),
+    );
     // The host's sockets, as `--way-out` grants them, to the router the node makes, and to no
     // other device (decision 0067, section 12.2a).
     if let Some(grant) = spec.sockets() {
@@ -379,12 +458,14 @@ pub(crate) fn build<'h>(host: &'h Host, parts: &Parts, spec: &Spec) -> Result<Fa
         });
     }
     let notes = Notes::default();
-    let catalog = resolver(
+    let components = spec.components();
+    let (entries, catalog) = resolver(
         &mut network,
         host,
         &parts.components,
         &parts.compiler,
         &wiring.config,
+        &components,
         &notes,
     )?;
 
@@ -407,13 +488,18 @@ pub(crate) fn build<'h>(host: &'h Host, parts: &Parts, spec: &Spec) -> Result<Fa
         .device_with_config(LAN, &parts.switch, switch_config)
         .map_err(|e| fail("switch", e))?;
     let mut made: BTreeMap<String, DeviceId> = BTreeMap::from([(LAN.to_owned(), switch)]);
-    for (name, ports) in [
-        (&wiring.segment, bramble_box::SEGMENT_PORTS),
-        (&wiring.system, bramble_box::SYSTEM_PORTS),
+    for (name, ports, blocks) in [
+        (&wiring.segment, bramble_box::SEGMENT_PORTS, None),
+        (
+            &wiring.system,
+            wiring.system_ports,
+            wiring.system_blocks.clone(),
+        ),
     ] {
-        let ports = DeviceConfig::from([("ports".to_owned(), ports.to_string())]);
+        let mut config = DeviceConfig::from([("ports".to_owned(), ports.to_string())]);
+        config.extend(blocks.map(|b| ("blocks".to_owned(), b)));
         let segment = network
-            .device_with_config(name, &parts.switch, ports)
+            .device_with_config(name, &parts.switch, config)
             .map_err(|e| fail(name, e))?;
         made.insert(name.clone(), segment);
     }
@@ -503,36 +589,59 @@ pub(crate) fn build<'h>(host: &'h Host, parts: &Parts, spec: &Spec) -> Result<Fa
     if let Some((meeting, home)) = wiring.meet {
         devices.extend([meeting, home]);
     }
+    // The workbench first, as its component is.
+    let mut brought: Vec<String> = wiring.workbench.into_iter().collect();
+    brought.extend(wiring.beside);
+    let called = (components.iter().map(|(name, _)| name.clone()))
+        .zip(brought.iter().cloned())
+        .collect();
     let own = OwnDevices {
         node: wiring.node.clone(),
         devices,
+        brought,
+        called,
     };
     Ok(Fabric {
         router,
+        segment: wiring.segment,
+        n: spec.n,
         network,
         host,
         node: wiring.node,
         own,
         edges,
         outbox,
+        entries,
+        brought: components,
         notes,
         catalog,
-        compiler: Rc::clone(&parts.compiler),
+        compiler: Arc::clone(&parts.compiler),
         sockets: spec.sockets().is_some(),
         #[cfg(feature = "probe")]
         probe,
         visitor,
-        grant: spec
-            .grant
-            .as_ref()
-            .map_or_else(|| "host app-grant none".to_owned(), |g| g.line.clone()),
+        grant: spec.grant.as_ref().map_or_else(
+            || "host app-grant none".to_owned(),
+            crate::host::AppGrant::line,
+        ),
     })
 }
 
 impl OwnDevices {
     /// Whether `device` is the node or one of the box's own devices.
     pub(crate) fn holds(&self, device: &str) -> bool {
-        device == self.node || self.devices.iter().any(|d| d == device)
+        device == self.node
+            || self
+                .devices
+                .iter()
+                .chain(&self.brought)
+                .any(|d| d == device)
+    }
+
+    /// Whether `device` is one beside the box's workbench.
+    pub(crate) fn beside(&self, device: &str) -> bool {
+        let workbench = self.called.get(bramble_box::WORKBENCH);
+        workbench.is_none_or(|w| w != device) && self.brought.iter().any(|d| d == device)
     }
 
     /// What to say when wasmnet's event `kind` with `fields`, journalled on `device`, is the
@@ -540,7 +649,10 @@ impl OwnDevices {
     /// naming it), or one of them crashing (`device-crashed`, journalled on it): a box whose
     /// router, edge device, meeting device or home router could not be made or programmed, or
     /// trapped, does not work, and stops (decision 0067, sections 11.9 and 11.13). A replica's
-    /// failure is its app's, not the box's: the node's app host sees it and answers for it.
+    /// failure is its app's, not the box's: the node's app host sees it and answers for it. A device the box's
+    /// owner brought that cannot be made is left out ([`Self::unmade`]), and a crash of it is that owner's: the box runs on, without its workbench until its next
+    /// start, which the node says on the workbench's page (decision 0096), and a device beside it starts
+    /// again by itself ([`crate::pace`], decision 0117).
     pub(crate) fn failed(
         &self,
         device: &str,
@@ -573,10 +685,27 @@ impl OwnDevices {
             get("message").unwrap_or("?"),
         ))
     }
+
+    /// The same event for a device that its owner brought: its catalog name, and why the fabric could not make it.
+    pub(crate) fn unmade(
+        &self,
+        device: &str,
+        kind: &str,
+        fields: &[(String, String)],
+    ) -> Option<(&str, String)> {
+        let get = |key: &str| fields.iter().find(|(k, _)| k == key).map(|(_, v)| v);
+        if kind != "infra-failed" || device != self.node {
+            return None;
+        }
+        let name = get("name")?;
+        let (called, _) = self.called.iter().find(|(_, device)| *device == name)?;
+        Some((called, get("message").cloned().unwrap_or_default()))
+    }
 }
 
-/// A catalog name's component: its file's bytes as read when the box was built, then compiled.
-enum Entry {
+/// A catalog name's component: its file's bytes as read when the box was built, then compiled. One that its
+/// owner brought is here once it was made beside the box.
+pub(crate) enum Entry {
     Read(Vec<u8>),
     Compiled(Component),
 }
@@ -589,18 +718,25 @@ enum Entry {
 /// (wasmtime validates it then, and the linker checks its imports when it is instantiated). Any
 /// other name, a file that is not there or one that does not compile is refused: that device's
 /// start fails, not the box. A file that cannot be read, or that the manifest lists and that is
-/// missing or differs, refuses the box. Returns what was read.
+/// missing or differs, refuses the box. The components `brought`, by name, are the files of the box's
+/// owner, not the directory's (decision 0096): each is open since then, and made machine code beside the box
+/// (`making`), which puts it among the entries. Returns those, and what was read.
 fn resolver<'h>(
     network: &mut Network<'h>,
     host: &'h Host,
     components: &Components,
-    compiler: &Rc<dyn Machine>,
+    compiler: &Arc<dyn Machine>,
     config: &BTreeMap<String, String>,
+    brought: &[(String, Part)],
     notes: &Notes,
-) -> Result<Vec<String>, String> {
+) -> Result<(Entries, Vec<String>), String> {
     let mut entries = BTreeMap::new();
     let mut found = Vec::new();
     for name in bramble_box::catalog(config) {
+        if let Some((_, part)) = brought.iter().find(|(n, _)| *n == name) {
+            found.push(format!("{name}={}", part.sizes().0));
+            continue;
+        }
         let bytes = match bramble_box::component_file(&name) {
             Some(file) => components.read(&file)?,
             None => None,
@@ -613,9 +749,10 @@ fn resolver<'h>(
             None => found.push(format!("{name}=none")),
         }
     }
-    let entries = RefCell::new(entries);
+    let all = Entries::new(RefCell::new(entries));
+    let entries = Rc::clone(&all);
     let notes = Rc::clone(notes);
-    let compiler = Rc::clone(compiler);
+    let compiler = Arc::clone(compiler);
     network.set_component_resolver(Box::new(
         move |name: &str, instantiate: &mut Instantiate<'_, Host>| {
             let mut entries = entries.borrow_mut();
@@ -643,7 +780,7 @@ fn resolver<'h>(
             instantiate(&component)
         },
     ));
-    Ok(found)
+    Ok((all, found))
 }
 
 #[cfg(test)]
@@ -659,6 +796,11 @@ mod tests {
         let own = OwnDevices {
             node: "n0".into(),
             devices: vec!["r0".into(), "x0".into(), "m0".into(), "h0".into()],
+            brought: vec!["w0".into(), "b0-builder".into()],
+            called: BTreeMap::from([
+                ("workbench".into(), "w0".into()),
+                ("beside-builder".into(), "b0-builder".into()),
+            ]),
         };
         let fields = |name: &str| {
             vec![
@@ -694,6 +836,19 @@ mod tests {
             "{said}"
         );
         assert_eq!(own.failed("a0-pages-1", "device-crashed", &trap), None);
+        // The workbench and a device beside it are heard, and a crash of one does not stop the box.
+        assert!(own.holds("b0-builder") && own.holds("w0"));
+        assert_eq!(own.failed("w0", "device-crashed", &trap), None);
+        assert_eq!(own.failed("b0-builder", "device-crashed", &trap), None);
+        // Nor does one that cannot be made: it is left out.
+        for (called, device) in [("workbench", "w0"), ("beside-builder", "b0-builder")] {
+            let refused = fields(device);
+            assert_eq!(own.failed("n0", "infra-failed", &refused), None);
+            let (left_out, why) = own.unmade("n0", "infra-failed", &refused).unwrap();
+            assert_eq!((left_out, &*why), (called, "port sw:1 is already wired"));
+            assert_eq!(own.beside(device), device != "w0");
+        }
+        assert_eq!(own.unmade("n0", "infra-failed", &fields("r0")), None);
         assert!(own.holds("n0") && own.holds("h0") && !own.holds("a0-pages-1"));
     }
 
@@ -711,14 +866,18 @@ mod tests {
             seed: 0,
             discovery: true,
             name: None,
+            low_power: false,
             images: Vec::new(),
             way_out,
             relay: Some("https://relay.example".to_owned()),
             allow: Vec::new(),
             grant: None,
             roots: None,
+            zone: None,
             meet: meet.then(|| bramble_box::Ground::draw([7; 8])),
             sign_in: None,
+            workbench: None,
+            beside: Vec::new(),
             localhost: None,
             system: None,
         };
@@ -765,14 +924,18 @@ mod tests {
                 seed: 0,
                 discovery: true,
                 name: None,
+                low_power: false,
                 images: Vec::new(),
                 way_out: Some(crate::way_out::grant(value).unwrap()),
                 relay: Some("https://relay.example".to_owned()),
                 allow: Vec::new(),
                 grant: None,
                 roots: None,
+                zone: None,
                 meet: Some(bramble_box::Ground::draw([7; 8])),
                 sign_in: None,
+                workbench: None,
+                beside: Vec::new(),
                 localhost: None,
                 system: None,
             })

@@ -1,0 +1,41 @@
+// node-bramble-workbench = wasmnet's netstack + bramble-tcp-out + bramble-rootfs +
+// bramble-workbench: a box's workbench, a device its owner brings to work at (decision 0096).
+//
+// A box's owner copies this file to `workbench.wasm` in a directory of their own, beside
+// `files/`: the settings, the root filesystem image and the page's terminal. `brambled
+// --workbench <directory>` serves it as the device's image and `files/` as its disk
+// `workbench-files`, which nothing writes; what lasts of it is on its disk `workbench`.
+//
+// The workbench's `wasi:sockets/types` are `bramble-tcp-out`'s, over the netstack's: it connects to
+// nothing past its node. Names and the list of interfaces are the netstack's own; its root
+// filesystem is the files' (`linux:host`, through
+// `bramble-rootfs`). Every other import (clocks, random, stdio, arguments, wasi:config, its
+// disks, and the netstack's wasmnet:link wire and log) goes to the host with `...`. The device
+// exports the netstack's device side and the workbench's `wasi:cli/run`, renamed
+// `app-bramble-workbench`.
+package bramble:node-bramble-workbench;
+
+let net = new wasmnet:netstack { ... };
+
+let out = new bramble:tcp-out {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    "wasmnet:sockets-ext/tcp@0.1.0": net["wasmnet:sockets-ext/tcp@0.1.0"],
+    ...
+};
+
+let rootfs = new bramble:rootfs { ... };
+
+let workbench = new bramble:workbench {
+    "wasi:sockets/types@0.3.0": out["wasi:sockets/types@0.3.0"],
+    "bramble:tcp-out/tasks@0.1.0": out["bramble:tcp-out/tasks@0.1.0"],
+    "wasi:sockets/ip-name-lookup@0.3.0": net["wasi:sockets/ip-name-lookup@0.3.0"],
+    "wasmnet:sockets-ext/interfaces@0.1.0": net["wasmnet:sockets-ext/interfaces@0.1.0"],
+    "linux:host/blob@0.1.1": rootfs["linux:host/blob@0.1.1"],
+    "linux:host/blob-words@0.1.1": rootfs["linux:host/blob-words@0.1.1"],
+    ...
+};
+
+export net["wasmnet:link/device@0.1.0"];
+export net["wasmnet:link/lifecycle@0.1.0"];
+export net["wasmnet:link/counters@0.1.0"];
+export workbench["wasi:cli/run@0.3.0"] as "app-bramble-workbench";

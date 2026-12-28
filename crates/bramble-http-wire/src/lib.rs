@@ -37,7 +37,7 @@ mod sha1;
 pub use host::{Ending, Host, HostFault, Picked};
 pub use server_side::{
     Refusal, Request, RequestTarget, answer_head, request, request_or_tunnel, request_to_relay,
-    request_within, server, switch_head,
+    request_upto, request_within, server, switch_head,
 };
 
 use alloc::borrow::ToOwned;

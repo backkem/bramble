@@ -5,6 +5,13 @@ ok app-grant 1 app=agent prefix=agent-made- count=2 replicas=2 image=script:1
 ok app-grant 1 app=a prefix=a-b- count=1 replicas=1 image=x
 ok app-grant 1 app=agent prefix=agent-0- count=1000 replicas=16 image=script:1
 ok app-grant 1 app=agent prefix=agent-made-by-it- count=7 replicas=3 image=script:1
+ok app-grant 1 service=workbench prefix=lab- count=20 replicas=16 image=any
+ok app-grant 1 service=workbench prefix=workbench-made- count=3 replicas=1 image=script:1
+no app app-grant 1 service=Workbench prefix=lab- count=20 replicas=16 image=any
+no app app-grant 1 services=workbench prefix=lab- count=20 replicas=16 image=any
+no prefix app-grant 1 service=workbench prefix=lab count=20 replicas=16 image=any
+no prefix app-grant 1 service=workbench prefix=- count=20 replicas=16 image=any
+no prefix app-grant 1 app=workbench prefix=lab- count=20 replicas=16 image=any
 no grant app-grant1 app=agent prefix=agent-made- count=3 replicas=2 image=script:1
 no grant out-rule 1 app=agent prefix=agent-made- count=3 replicas=2 image=script:1
 no version app-grant 2 app=agent prefix=agent-made- count=3 replicas=2 image=script:1

@@ -207,7 +207,7 @@ destination with which secret), `--grant` (an app's grant, decision 0077) and `-
 image a box runs as its sign-in device, and its disk) each name a principal or an image with what
 it may do: a decision in the host, which the principle forbids. Each becomes records the owner
 signs, which every box's core reads: `--allow` grants on destinations and secrets (W7, V3),
-`--grant` a grant to the app's service (W4), `--sign-in` a grant of `manage` on the device under
+`--grant` a grant to the app's or the workbench's service (W4), `--sign-in` a grant of `manage` on the device under
 the image's hash and `read` and `write` on its disk (W8, "what an image may import"). N3
 (section 8) is their check. What stays a host argument is the ceiling and what only the machine
 knows: its addresses, its directory, its relay's address (from which the node states its local
@@ -226,12 +226,16 @@ grants), its compile cache.
 | Layer 7 between services | the layer 7 router, for a replica's request to another app | `invoke` on the service | `port`, and the context handed on | `403` | none |
 | Layer 7 out | the node's out side (`forward`) | `invoke` on a destination; with a secret, `invoke` on the secret `toward` it | `port` (system segment); `sigv4` (its second listener) | `403`, `413`, `429` | out rules (decisions 0067, 0074, 0075, 0078) |
 | Layer 7 out | the out side, for a `CONNECT` | `connect` on a destination | `port` | `403`, `429` | tunnel rules (decision 0091) |
+| Layer 7 out | the out side, for a `CONNECT` of the box's workbench (decision 0096) | `connect` on the kind `internet`, for the address it goes to, with the facts `lasts` and `networks`; again at its `until` | `port` | `403`; a tunnel that is open ends | asked: the node's local grant |
+| Layer 7 out | the out side, for a `CONNECT` of the workbench to a device beside it (decision 0096, section 5) | `connect` on the service `system/service/beside-<name>`, one port, with the fact `lasts`; again at its `until` | `port` | `403`; a tunnel that is open ends | asked: the node's local grant. The switch carries no frame between such a device and any but the node; that is wiring, the same for each, and decides nothing about who may |
+| Layer 7 in | the layer 7 router, for the workbench's page | `invoke` on the service `system/service/workbench` | none (`anyone`, `via` the machine's loopback, with the fact `page`) | `403`, in the core's form | asked: the node's local grant to whoever is at the machine |
+| System interface | whatever else the workbench, or a device beside it, opens to its node (the store, the visitors' listeners, the out side's requests) | `connect` on the service it opened, or the destination it named | `port` | `403`, before a byte of it is read further | asked: no grant names it |
 | Layer 7 out | the HTTP edge device | nothing: it carries out the terms its node's request carries (the secret or lease, its field, the fields dropped, the wait) | `port`: its node | it refuses what does not come from its node | it serves its node alone; its lease source holds a lease to its host |
 | Wasm runtime | the app host before a supply, and wasmnet's admission in the host | `manage` on the replica or device, under `image`; for each import that reaches a resource (a disk, `wasi:keyvalue`), `read` and `write` on it | `image` | `image-refused`, in the core's words; never started | `--sign-in`'s one hash may import a disk (decision 0091) |
 | Wasm runtime | the fabric starting a box's device (`start-device`) | `manage` on the device | the node | not started; `host failed` | the device declarations of `bramble-box` |
 | Wasm runtime | a disk served to a device (`brambled`'s `files`) | `read`, `write` on the disk | `port` | not served | a device opens the disks it declared |
-| System interface | the store interface (`bramble-node`'s `clients.rs`, `s3.rs`) | `read`, `write`, `delete` on a bucket, its object a subresource | `sigv4`; none for `anyone` | S3's status and code, the core's words | `bramble_access::allows` |
-| System interface | apply over HTTP (`/_apps/`) | `manage` on the deployment (with `image`, `replicas`, `count`); `read` for its status | `sigv4` | `403`, the core's words | the owner only; `AppGrant` (decision 0077) |
+| System interface | the store interface (`bramble-node`'s `clients.rs`, `s3.rs`) | `read`, `write`, `delete` on a bucket, its object a subresource | `sigv4`; none for `anyone` | S3's status and code, the core's words | `bramble_access::allows`; and who made an app gets and lists in that app's bucket (`AppGrant::reads`, decision 0104), as long as the app is there with its mark |
+| System interface | apply over HTTP (`/_apps/`) | `manage` on the deployment (with `image`, `replicas`, `count`); `read` for its status and its file (decision 0109) | `sigv4` | `403`, the core's words | the owner only; `AppGrant` (decision 0077) |
 | System interface | an image put (`_images/`) | `write` on the image | `sigv4` | `403` | the owner only (decision 0070) |
 | System interface | a box's console and `ctl` | what the line does: `manage` on a deployment, `write` on a secret, `manage` on a user | a record's own signature for a record; `sigv4` for a request the owner's tool signed; a line of the node's own (`id`, `leave`, `contact` from its meeting device) asks `invoke` on the node | the console's refusal line, the core's words | the console takes every command |
 | System interface | the secret manager (rung C3) | `read` on a set | `port` | the consumer is not started; the set refused whole | none |
@@ -280,7 +284,7 @@ frame, an image refused); the words and the line are the core's.
 
 | Part | What it says |
 |---|---|
-| `code` | one of a closed list: `no-credential`, `bad-credential` (with why: malformed, unknown key, signature, clock, taken once, before the box started), `not-granted`, `condition` (with which: `until`, `not-before`, `fresh`, `rate`, `via`, `page`, `methods`, `toward`, `body`, `image`, `replicas`, `count`, `ceiling`), `ambiguous`, `asked` (with the asking's outcome), `no-such-action`, `incomplete` (the box lacks records it was given; records.md, section 5) |
+| `code` | one of a closed list: `no-credential`, `bad-credential` (with why: malformed, unknown key, signature, clock, taken once, before the box started), `not-granted`, `condition` (with which: `until`, `not-before`, `fresh`, `rate`, `via`, `page`, `methods`, `toward`, `body`, `image`, `replicas`, `count`, `address`, `ceiling`), `ambiguous`, `asked` (with the asking's outcome), `no-such-action`, `incomplete` (the box lacks records it was given; records.md, section 5) |
 | `principal` | who asked, as the core made it (or `anyone`) |
 | `action`, `resource` | what was asked, the resource as a reference |
 | `missing` | what would have let it: a credential; a grant of that action on that resource; the condition that failed; and, where a person could give it, who |

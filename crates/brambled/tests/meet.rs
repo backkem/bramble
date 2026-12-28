@@ -16,8 +16,8 @@
 //! relay, and their peer connection (`bramble-peers`: the uplink's STUN answer naming the
 //! loopback's inside address, ICE, DTLS, the three channels) carries the place's frames over the
 //! host's real UDP sockets; the keeper's contact reaches the caller's node, and a value put on one
-//! box is read on the other. A box with `--meet` and no root waits and says what to type. A third
-//! box of another key at the same relay never meets them, and after a restart reads the root it
+//! box is read on the other, as is a file of 6 MiB. A box with `--meet` and no root waits and
+//! says what to type. A third box of another key at the same relay never meets them, and after a restart reads the root it
 //! holds. `--stun` (section 11.10): the first box asks a STUN server on the loopback address
 //! (this test's own, [`StunServer`]) and offers the address it saw, which the uplink's own answer
 //! names too; the second asks one that never answers, links by the uplink's answer and says that
@@ -34,6 +34,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+use sha2::{Digest as _, Sha256};
 
 use common::{BOOT, Host, STEP, field, fresh};
 use relay::{Relay, tls_file};
@@ -357,6 +359,48 @@ fn two_boxes_of_one_key_meet_at_a_relay_and_a_box_of_another_key_does_not() {
         assert!(Instant::now() < deadline, "never read across: {got}");
         std::thread::sleep(Duration::from_millis(500));
     }
+    // Something large, by the owner's tool: at rest on both boxes, so all of it crossed the link, and
+    // read back whole from the other. By hand, 60 of them one after another (decision 0067, section 11.16).
+    let files = std::env::var("BRAMBLE_MEET_FILES").map_or(1, |n| n.parse().unwrap());
+    let mut large: Vec<u8> = (0..6u32 << 20)
+        .map(|i| (i.wrapping_mul(2_246_822_519) >> 11) as u8)
+        .collect();
+    let file = root.join("large.bin");
+    let sent = Instant::now();
+    for n in 0..files {
+        large[..4].copy_from_slice(&u32::to_le_bytes(n));
+        std::fs::write(&file, &large).unwrap();
+        let mut tool = Host::spawn(
+            "ctl put",
+            &[
+                "ctl".into(),
+                dirs[0].clone().into(),
+                "put".into(),
+                key.clone().into(),
+                file.clone().into(),
+                format!("files/large-{n}").into(),
+            ],
+        );
+        let put = tool.exited(BOOT);
+        let both = [&a, &b];
+        let report = || format!("file {n}\n{}\n{}", tool.tail(), report(&both, &relay));
+        assert_eq!(put, Some(0), "{}", report());
+        assert!(tool.seen.join("\n").contains("ack=safe"), "{}", report());
+    }
+    let sum: String = (Sha256::digest(&large).iter())
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let ctl = std::fs::read_to_string(dirs[1].with_extension("ctl")).unwrap();
+    let store = ctl.lines().nth(3).unwrap();
+    let mark = b.mark();
+    let last = files - 1;
+    b.send(&format!("host visit get r1 {store} /files/large-{last}"));
+    let read = b.expect_after(mark, STEP, "the file read", |l| {
+        l.starts_with("host v") && l.contains(" response id=r1 ")
+    });
+    assert_eq!(field(&read, "hash"), Some(sum.as_str()), "{read}");
+    eprintln!("{files} of 6 MiB on both boxes after {:?}", sent.elapsed());
+
     // Both are `--box 1`, and each new box drew its system address once, kept in its directory: two
     // of their own, neither `::2` (decision 0089).
     let drawn: Vec<String> = (dirs.iter().take(2))

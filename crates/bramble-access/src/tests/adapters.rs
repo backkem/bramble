@@ -1340,6 +1340,140 @@ fn a_device_is_known_by_its_port_and_its_local_grants() {
     assert!(!bad(Limits::default(), &["invoke"]));
 }
 
+/// Decision 0096: a page of the box's own is opened to whoever is at its machine by the node's
+/// local grant, through the machine's loopback alone, to no page of another site, and to nothing
+/// else of the box; and a device's connection that lasts is asked about again and ends when the
+/// device does.
+#[test]
+fn a_page_of_the_boxs_own_is_its_machines_alone_and_what_lasts_is_asked_again() {
+    use crate::hook::{Page, Validity};
+    let Boxes { mut a, .. } = boxes();
+    let at = Port::Address(IpAddr::V4(Ipv4Addr::new(169, 254, 1, 6)));
+    let name = InstanceName::new("workbench").unwrap();
+    let bench = Instance::new(name.clone(), "system", "workbench")
+        .unwrap()
+        .at(at);
+    a.started(bench, [0x57; 32]);
+    let host = "tunnel:api.example:443";
+    let far = |id| named(Some("system"), "destination", id, None);
+    let mut local = LocalGrants::new();
+    local
+        .grant(
+            "system",
+            "workbench",
+            &["connect"],
+            &far(host),
+            Limits::default(),
+        )
+        .unwrap()
+        .at_this_machine("workbench")
+        .unwrap();
+    a.local_grants(local);
+    let own = Page {
+        host: b"workbench.localhost:8023",
+        origin: Some(b"http://workbench.localhost:8023"),
+        ..Page::default()
+    };
+    let other = Page {
+        origin: Some(b"https://elsewhere.example"),
+        ..own
+    };
+    let mut visit = |service, action, via, page| {
+        let facts = [Fact::Via(via), Fact::Method("POST"), Fact::Page(page)];
+        let n = named(Some("system"), "service", service, None);
+        a.ask(NOW, &asking(Point::Ingress, &[], None, action, n, &facts))
+    };
+    let yes = visit("workbench", "invoke", Via::Loopback, own);
+    assert!(yes.allowed(), "{:?}", yes.line());
+    assert_eq!(principal_of(&yes), "anyone");
+    assert_eq!(
+        code(&visit("workbench", "invoke", Via::Loopback, other)),
+        Some(Code::Condition(crate::hook::Which::Page))
+    );
+    assert_eq!(
+        code(&visit("workbench", "invoke", Via::Lan, own)),
+        Some(Code::Condition(crate::hook::Which::Via))
+    );
+    for (service, action) in [("workbench", "connect"), ("meeting", "invoke")] {
+        assert_eq!(
+            code(&visit(service, action, Via::Loopback, own)),
+            Some(Code::NotGranted),
+            "{service} {action}"
+        );
+    }
+    // The device's own connection out, to the host named and to no other, for ten seconds.
+    let mut out = |id| {
+        let facts = [Fact::Port(at), Fact::Lasts];
+        a.ask(
+            NOW,
+            &asking(Point::ConnectOut, &[], None, "connect", far(id), &facts),
+        )
+    };
+    let yes = out(host);
+    assert!(yes.allowed(), "{:?}", yes.line());
+    assert_eq!(yes.valid(), Validity::Until(NOW + 10_000));
+    for elsewhere in ["tunnel:api.example:80", "tunnel:other.example:443"] {
+        assert_eq!(code(&out(elsewhere)), Some(Code::NotGranted), "{elsewhere}");
+    }
+    // The Internet, all of it, once that is granted: public addresses, and none of the machine's
+    // networks, whoever asks.
+    let mut local = LocalGrants::new();
+    local
+        .grant(
+            "system",
+            "workbench",
+            &["connect"],
+            &named(Some("system"), "internet", "*", None),
+            Limits::default(),
+        )
+        .unwrap();
+    a.local_grants(local);
+    let own = [("2606:4700:aa::7".parse().unwrap(), 64)];
+    let mut dial = |id, networks: bool| {
+        let mut facts = alloc::vec![Fact::Port(at), Fact::Lasts];
+        facts.extend(networks.then_some(Fact::Networks(&own)));
+        let to = named(Some("system"), "internet", id, None);
+        a.ask(
+            NOW,
+            &asking(Point::ConnectOut, &[], None, "connect", to, &facts),
+        )
+    };
+    for id in ["8.8.8.8:22", "[2606:4700::1111]:443"] {
+        assert_eq!(
+            dial(id, true).valid(),
+            Validity::Until(NOW + 10_000),
+            "{id}"
+        );
+    }
+    for (id, networks, words) in [
+        ("192.168.1.1:80", true, "a private address"),
+        (
+            "[2606:4700:aa::1]:443",
+            true,
+            "of the network this machine is on",
+        ),
+        ("[2606:4700::1111]:443", false, "is not known"),
+        ("api.example:443", true, "no address and port"),
+    ] {
+        let no = dial(id, networks);
+        assert_eq!(
+            code(&no),
+            Some(Code::Condition(crate::hook::Which::Address)),
+            "{id}"
+        );
+        let said = no.permit().unwrap_err();
+        assert!(said.words().contains(words), "{}", said.words());
+    }
+    a.stopped(&name);
+    let facts = [Fact::Port(at), Fact::Lasts];
+    let gone = a.ask(
+        NOW,
+        &asking(Point::ConnectOut, &[], None, "connect", far(host), &facts),
+    );
+    assert_eq!(code(&gone), Some(Code::NotGranted));
+    assert!(LocalGrants::new().at_this_machine("Work bench").is_err());
+}
+
 /// A yes at box a for alice's request, forwarded to `instance` on box b: its context.
 pub(super) fn handed_by_a(
     a: &mut Core,

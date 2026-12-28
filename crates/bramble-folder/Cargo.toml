@@ -1,0 +1,19 @@
+[package]
+name = "bramble-folder"
+version = "0.0.0"
+description = "Files that lie in a WebAssembly component as data: put into it without any WebAssembly tool, found and read again without running it, and the project an app was made of beside them; sans-IO."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# The library is `no_std` with `alloc` and reads and writes nothing. The program (`src/bin/`) does: it runs at a
+# workbench (`cargo run -p xtask -- program bramble-folder app-source <file>`).
+[[bin]]
+name = "app-source"
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

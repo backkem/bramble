@@ -1,0 +1,64 @@
+// An app that is a folder (decision 0117) = wasmnet's netstack + codelib's JavaScript engine and the WASI 0.2 it gets from
+// `wasi` + the folder as data (`site`) + HTTP and the app's bucket (`app`).
+//
+// The engine gets `wasi:io`, the monotonic clock, stdio, `wasi:filesystem`, `wasi:http` and codelib's `host` from `wasi`; its
+// wall clock, random and terminal interfaces go to the host with `...`. The app gets the netstack's sockets, the
+// engine's `serve` and `incoming-handler`, `wasi`'s `exchange` and the types those use; its own Rust std's WASI 0.2.9
+// stdio goes to `wasi` too, since the component merges its 0.2.9 and 0.2.12 `wasi:io` into one, which must then
+// be `wasi`'s. Engine and app name `source` and `script-error` at their top level; they are given `wasi`'s, so that the
+// whole imports no type of its own: a box admits an image only if every import is an interface it serves (decision 0073).
+//
+// The folder stands after what is large and the same in every such app, so a store that cuts objects into chunks keeps
+// that once.
+package bramble:js-app-node;
+
+let net = new wasmnet:netstack { ... };
+
+let wasi = new bramble:js-wasi { ... };
+
+let engine = new codelib:engine {
+    "wasi:io/error@0.2.12": wasi["wasi:io/error@0.2.12"],
+    "wasi:io/poll@0.2.12": wasi["wasi:io/poll@0.2.12"],
+    "wasi:io/streams@0.2.12": wasi["wasi:io/streams@0.2.12"],
+    "wasi:clocks/monotonic-clock@0.2.12": wasi["wasi:clocks/monotonic-clock@0.2.12"],
+    "wasi:cli/stdin@0.2.12": wasi["wasi:cli/stdin@0.2.12"],
+    "wasi:cli/stdout@0.2.12": wasi["wasi:cli/stdout@0.2.12"],
+    "wasi:cli/stderr@0.2.12": wasi["wasi:cli/stderr@0.2.12"],
+    "wasi:filesystem/types@0.2.12": wasi["wasi:filesystem/types@0.2.12"],
+    "wasi:filesystem/preopens@0.2.12": wasi["wasi:filesystem/preopens@0.2.12"],
+    "wasi:http/types@0.2.12": wasi["wasi:http/types@0.2.12"],
+    "wasi:http/outgoing-handler@0.2.12": wasi["wasi:http/outgoing-handler@0.2.12"],
+    "codelib:runtime/types@0.1.0": wasi["codelib:runtime/types@0.1.0"],
+    "codelib:runtime/host@0.1.0": wasi["codelib:runtime/host@0.1.0"],
+    source: wasi["codelib:runtime/types@0.1.0"].source,
+    script-error: wasi["codelib:runtime/types@0.1.0"]["script-error"],
+    ...
+};
+
+let site = new bramble:site {};
+
+let app = new bramble:js-app {
+    "wasi:sockets/types@0.3.0": net["wasi:sockets/types@0.3.0"],
+    "wasi:io/error@0.2.12": wasi["wasi:io/error@0.2.12"],
+    "wasi:io/poll@0.2.12": wasi["wasi:io/poll@0.2.12"],
+    "wasi:io/streams@0.2.12": wasi["wasi:io/streams@0.2.12"],
+    "wasi:clocks/monotonic-clock@0.2.12": wasi["wasi:clocks/monotonic-clock@0.2.12"],
+    "wasi:http/types@0.2.12": wasi["wasi:http/types@0.2.12"],
+    "codelib:runtime/types@0.1.0": wasi["codelib:runtime/types@0.1.0"],
+    "bramble:javascript/exchange@0.1.0": wasi["bramble:javascript/exchange@0.1.0"],
+    "wasi:cli/stdin@0.2.9": wasi["wasi:cli/stdin@0.2.12"],
+    "wasi:cli/stdout@0.2.9": wasi["wasi:cli/stdout@0.2.12"],
+    "wasi:cli/stderr@0.2.9": wasi["wasi:cli/stderr@0.2.12"],
+    "wasi:http/incoming-handler@0.2.12": engine["wasi:http/incoming-handler@0.2.12"],
+    "site-size": site["size"],
+    "site-read": site["read"],
+    serve: engine.serve,
+    source: wasi["codelib:runtime/types@0.1.0"].source,
+    script-error: wasi["codelib:runtime/types@0.1.0"]["script-error"],
+    ...
+};
+
+export net["wasmnet:link/device@0.1.0"];
+export net["wasmnet:link/lifecycle@0.1.0"];
+export net["wasmnet:link/counters@0.1.0"];
+export app["wasi:cli/run@0.3.0"] as "app-js-app";

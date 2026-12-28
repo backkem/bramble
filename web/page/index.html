@@ -85,7 +85,7 @@
   <aside class="visitor" aria-labelledby="capvis">
     <p class="cap" id="capvis">What a visitor sees</p>
     <div class="win">
-      <div class="wintabs"><span class="dots"><i></i><i></i><i></i></span><span role="tablist" aria-label="In this window"><button type="button" role="tab" id="tabBoard" aria-controls="board" aria-selected="true">Noticeboard</button><button type="button" role="tab" id="tabGame" aria-controls="game" aria-selected="false" tabindex="-1">Thicket, a game</button></span></div>
+      <div class="wintabs"><span class="dots"><i></i><i></i><i></i></span><span role="tablist" id="winTabs" aria-label="In this window"><button type="button" role="tab" id="tabBoard" aria-controls="board" aria-selected="true">Noticeboard</button><button type="button" role="tab" id="tabGame" aria-controls="game" aria-selected="false" tabindex="-1">Thicket, a game</button></span><button type="button" class="addapp" id="addApp" hidden aria-label="Add an app" title="Add an app">+</button></div>
       <div id="board" role="tabpanel" aria-labelledby="tabBoard">
       <div class="winbar"><span class="reload" id="reload" aria-hidden="true"><svg viewBox="0 0 24 24"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg></span><span class="addr" id="addr">http://web/</span></div>
       <div class="loadtrack"></div>
@@ -102,7 +102,7 @@
       <div id="game" role="tabpanel" aria-labelledby="tabGame" hidden>
         <div class="gamebox" id="gameBox">
           <div class="gamepic" id="gamePicture"></div>
-          <div class="gamebar"><p id="gameLine" role="status"></p><button type="button" id="gameAgain">Start again</button><button type="button" id="gameWhole">Full screen</button><button type="button" id="gameLeave">Leave Thicket</button></div>
+          <div class="gamebar"><p class="gamehears" role="status" hidden></p><p class="gameline" id="gameLine" role="status"></p><button type="button" class="gameagain" id="gameAgain">Start again</button><button type="button" class="gamewhole" id="gameWhole">Full screen</button><button type="button" class="gameleave" id="gameLeave">Leave Thicket</button></div>
         </div>
       </div>
     </div>

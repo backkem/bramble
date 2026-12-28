@@ -19,7 +19,7 @@ use crate::place::{by_site, rank, reserve_last, walk};
 use crate::tree::{CHUNK, Tree};
 use crate::{
     Config, ContentType, Error, Event, Health, IndexRecord, Input, List, Listing, Named,
-    ObjectHash, Output, Reply,
+    ObjectHash, Output, Reply, Shortage,
 };
 
 /// Fetch messages a node keeps unanswered on one link, and fetches it serves at once per link.
@@ -103,10 +103,10 @@ pub struct Store {
     small_puts: BTreeMap<u64, (Vec<u8>, Named)>,
     /// Puts started with [`Input::PutStart`].
     uploads: BTreeMap<u64, Upload>,
-    /// Object keys stored here, by object, until the object is safe.
-    safe_wait: BTreeMap<ObjectHash, Vec<Vec<u8>>>,
-    /// Objects of `safe_wait` said to be short.
-    short: BTreeSet<ObjectHash>,
+    /// The puts made here, by object, until the object is safe.
+    unsafe_puts: BTreeMap<ObjectHash, UnsafePuts>,
+    /// [`Store::held_changes`].
+    held_changes: u64,
     /// Gets of objects of one chunk waiting for a read or a transfer: what the index named when
     /// each was asked.
     gets: BTreeMap<u64, Named>,
@@ -118,6 +118,25 @@ pub struct Store {
     /// Objects to look at again before the call ends, or all of them.
     dirty: BTreeSet<ObjectHash>,
     all_dirty: bool,
+}
+
+/// The keys an object that is not safe yet was put under here: what [`Event::Safe`] will name. A
+/// box alone may run for months without one safe object, so a put that was said to be short leaves
+/// nothing but the object and one key, however often the same bytes are put.
+#[derive(Clone, Default)]
+struct UnsafePuts {
+    /// Keys not said to be short.
+    keys: BTreeSet<Vec<u8>>,
+    /// The last key that was.
+    short: Option<Vec<u8>>,
+}
+
+impl UnsafePuts {
+    /// Every key kept, each once.
+    fn all(mut self) -> BTreeSet<Vec<u8>> {
+        self.keys.extend(self.short);
+        self.keys
+    }
 }
 
 #[derive(Clone)]
@@ -448,8 +467,8 @@ impl Store {
             pending: BTreeMap::new(),
             small_puts: BTreeMap::new(),
             uploads: BTreeMap::new(),
-            safe_wait: BTreeMap::new(),
-            short: BTreeSet::new(),
+            unsafe_puts: BTreeMap::new(),
+            held_changes: 0,
             gets: BTreeMap::new(),
             streams: BTreeMap::new(),
             stream_queue: VecDeque::new(),
@@ -563,10 +582,16 @@ impl Store {
             .map(|(h, _)| h)
     }
 
+    /// A count that moves whenever [`held`](Self::held) may have: who keeps what that said asks
+    /// again only once this is another.
+    pub fn held_changes(&self) -> u64 {
+        self.held_changes
+    }
+
     /// How many objects put here since the start are not safe yet: their wanted copies
     /// ([`Config::copies`]) were not confirmed by the boxes that hold them.
     pub fn unconfirmed(&self) -> usize {
-        self.safe_wait.len()
+        self.unsafe_puts.len()
     }
 
     /// How many objects this box should hold a copy of and does not hold whole: those it is
@@ -959,6 +984,7 @@ impl Store {
         if on_disk && obj.disk.is_none() {
             // On the disk already, as a file of a larger object this box holds.
             obj.disk = Some(size);
+            self.held_changes = self.held_changes.wrapping_add(1);
         }
         obj.size = size;
         obj.root = root;
@@ -1024,6 +1050,7 @@ impl Store {
             if on_disk {
                 // On the disk already, as a file of a larger object this box holds.
                 obj.disk = Some(size);
+                self.held_changes = self.held_changes.wrapping_add(1);
             } else {
                 if let Some(t) = self.transfers.remove(&hash) {
                     self.deliver(hash, t, &bytes, out);
@@ -1071,7 +1098,7 @@ impl Store {
         match pending {
             Pending::Put { key, hash } => {
                 out.reply(request, Reply::Stored(hash));
-                self.safe_wait.entry(hash).or_default().push(key);
+                self.unsafe_puts.entry(hash).or_default().keys.insert(key);
                 self.dirty.insert(hash);
             }
             Pending::Delete => out.reply(request, Reply::Deleted),
@@ -1226,6 +1253,7 @@ impl Store {
             && obj.root.is_none()
             && obj.disk.take().is_some()
         {
+            self.held_changes = self.held_changes.wrapping_add(1);
             self.dirty.insert(file);
         }
         let hit: Vec<ObjectHash> = self
@@ -1243,6 +1271,7 @@ impl Store {
                 o.disk = None;
                 o.tree.take()
             });
+            self.held_changes = self.held_changes.wrapping_add(1);
             if let Some(tree) = tree {
                 for f in tree.files().into_keys() {
                     self.release(f, out);
@@ -1339,6 +1368,7 @@ impl Store {
                         .entry(hash)
                         .or_insert_with(|| Obj::new(named.size));
                     obj.disk = Some(named.size);
+                    self.held_changes = self.held_changes.wrapping_add(1);
                     self.dirty.insert(hash);
                     out.index.push(Output::Index {
                         request,
@@ -1389,6 +1419,7 @@ impl Store {
             return;
         }
         obj.disk = Some(obj.size);
+        self.held_changes = self.held_changes.wrapping_add(1);
         let mut notify: BTreeSet<NodeId> = core::mem::take(&mut obj.hints);
         notify.extend(obj.origin);
         notify.extend(source);
@@ -1989,6 +2020,7 @@ impl Store {
                 // no object of its own, and nothing to drop.
                 if let Some(obj) = self.objects.get_mut(&hash) {
                     obj.disk = None;
+                    self.held_changes = self.held_changes.wrapping_add(1);
                 }
                 if let Some(since) = since {
                     self.garbage
@@ -2041,15 +2073,13 @@ impl Store {
             } else {
                 // Put here and let go at once, before its index entry was written, because
                 // enough holders already had it: the put is safe once they still say so.
-                if self.safe_wait.contains_key(&hash) {
+                if self.unsafe_puts.contains_key(&hash) {
                     let confirmed = all
                         .iter()
                         .filter(|p| self.links.get(p).is_some_and(|l| l.holds.contains(&hash)))
                         .count();
                     if confirmed >= usize::from(self.config.copies) {
-                        for key in self.safe_wait.remove(&hash).unwrap_or_default() {
-                            out.events.push(Event::Safe { key, hash });
-                        }
+                        self.say_safe(hash, out);
                     }
                 }
                 self.want.remove(&hash);
@@ -2081,7 +2111,7 @@ impl Store {
         }
         let mut holders = all.clone();
         holders.retain(|h| *h != self.id);
-        let waiting = self.safe_wait.contains_key(&hash);
+        let waiting = self.unsafe_puts.contains_key(&hash);
         let mut confirmed = 0usize;
         for peer in &holders {
             let Some(link) = self.links.get_mut(peer) else {
@@ -2099,25 +2129,32 @@ impl Store {
         }
         let copies = usize::from(self.config.copies);
         if waiting && confirmed.saturating_add(1) >= copies {
-            for key in self.safe_wait.remove(&hash).unwrap_or_default() {
-                out.events.push(Event::Safe { key, hash });
-            }
-            self.short.remove(&hash);
-        } else if waiting
-            && !self.short.contains(&hash)
-            && all.len() < copies
-            && confirmed == holders.len()
-            && self.refused_by_any(&hash)
-        {
-            // Fewer members than `copies` do not refuse it, and each of them holds it: it
-            // cannot become safe while they lack room (decision 0072).
-            self.short.insert(hash);
-            for key in self.safe_wait.get(&hash).cloned().unwrap_or_default() {
-                out.events.push(Event::Short { key, hash });
+            self.say_safe(hash, out);
+        } else if waiting && member && all.len() < copies && confirmed == holders.len() {
+            // Fewer members than `copies` could hold it (each that is `down` or unlinked is
+            // among them), and each of them does: it cannot become safe while the others lack
+            // room, or while there are no others (decision 0072).
+            let of = if self.refused_by_any(&hash) {
+                Shortage::Room
+            } else {
+                Shortage::Members
+            };
+            if let Some(puts) = self.unsafe_puts.get_mut(&hash) {
+                for key in core::mem::take(&mut puts.keys) {
+                    puts.short = Some(key.clone());
+                    out.events.push(Event::Short { key, hash, of });
+                }
             }
         }
         if member && !mine && confirmed >= copies {
             self.drop_copy(hash, out);
+        }
+    }
+
+    /// The puts of `hash` made here are safe: each key kept of them is said, and forgotten.
+    fn say_safe(&mut self, hash: ObjectHash, out: &mut Out) {
+        for key in self.unsafe_puts.remove(&hash).unwrap_or_default().all() {
+            out.events.push(Event::Safe { key, hash });
         }
     }
 
@@ -2128,6 +2165,7 @@ impl Store {
         if obj.disk.take().is_none() {
             return;
         }
+        self.held_changes = self.held_changes.wrapping_add(1);
         if let Some(since) = obj.unref_since.take() {
             self.garbage
                 .remove(&(since.saturating_add(self.config.grace), hash));
@@ -2150,8 +2188,7 @@ impl Store {
         for link in self.links.values_mut() {
             link.denied.remove(&hash);
         }
-        self.safe_wait.remove(&hash);
-        self.short.remove(&hash);
+        self.unsafe_puts.remove(&hash);
         if unreferenced {
             self.forget(hash);
         }
@@ -2160,8 +2197,7 @@ impl Store {
     /// Forgets an object nothing refers to and this box does not hold.
     fn forget(&mut self, hash: ObjectHash) {
         self.objects.remove(&hash);
-        self.safe_wait.remove(&hash);
-        self.short.remove(&hash);
+        self.unsafe_puts.remove(&hash);
         if self.refusing.remove(&hash).is_some() {
             self.refusal_news.insert(hash, false);
         }

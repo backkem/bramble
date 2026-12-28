@@ -516,6 +516,37 @@ actual number."
    eight consecutive characters of the key in any form are in those bytes, in a line the test typed
    into a box, in a box's command line or environment, in a line printed or in a file written.
 
+## Addendum: a mesh with too few members (2026-12-26)
+
+A box alone in its mesh, as a phone or a workshop is, answered every put that waits for `safe` when its
+wait was over: a press of a button took the 3 s that the app had asked for, though no second box could come
+within them. Section 11 already ends a wait that waiting cannot help; now the other case of the same law does too.
+
+- **The law**: a put is short once fewer than `copies` members could hold the object and each of them does.
+  Members refuse it for room (`Shortage::Room`, as before), or there are not `copies` members
+  (`Shortage::Members`: `short … why=members`, `x-bramble-short: members`). The put is answered at once `202`,
+  `stored`, never `safe`.
+- **A member that is `down`, cut off or not linked yet is a member**: it may come back within the wait, which stays as it
+  was. The members are the mesh's, never this box's view of their health. So a phone whose other box is switched off still
+  waits; once that box is taken back or left for good, no longer.
+- **Nothing is given up**: the object still waits for its copies. A member that joins takes them, and `Event::Safe` is
+  said then, as when room is freed. A put that waits for a box that is off is answered `safe` if another joins meanwhile.
+- **Said once per put, no longer once per object**: the same bytes put again under another key while the object is
+  short are answered at once too. Before, only the first put was, and the next ones waited their time out.
+- **What is remembered is bounded** (mended the same day). The store kept the key of every put until its object was
+  safe, for the event's text alone, and on a box alone nothing becomes safe: 46,080 puts of one note's bytes,
+  as many as the noticeboard makes in a day with 16 notes to follow, left 3.8 MB (measured, 64-bit, keys of 42
+  bytes). A put said to be short is now forgotten but for the object and the last such key, so `Event::Safe` names
+  one key for them all, and the same day leaves nothing; a put still waited for keeps its own key, once however
+  often it is put.
+- **An app that writes again until it hears `safe`** must wait itself after an answer that says it is short: it comes
+  without the wait that spaced the writes. The noticeboard did not and would have written without a pause; it now
+  waits as long as it had asked the store to. A box that joins meanwhile is given the note by the store at once; the
+  board says so when that wait is over, up to 30 s later, where a put still waiting was answered as the copy arrived.
+
+Not chosen: an answer given at once because the others are `down`, which turns a box's short sleep into puts that
+nobody waited for; `200` for a mesh of one box, which would call a single copy as good as the owner's stated number.
+
 ## Not chosen
 
 - **Chunks placed by their own hashes** (section 3): spreads one object's bytes and load over the

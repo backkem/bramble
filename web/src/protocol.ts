@@ -82,22 +82,25 @@ export type Action =
    */
   | { kind: 'leave' }
   /**
-   * The owner puts objects through box 0's node, typed as the page types the owner's other
-   * commands: an app's image as one object `_images/<hex>` (decisions 0070 and 0072), a site's
+   * The owner puts objects through the node of a box of the tab, typed as the page types the owner's
+   * other commands: an app's image as one object `_images/<hex>` (decisions 0070 and 0072), a site's
    * files. One of at most `OWNER_PUT_MAX` bytes is one `object-put`; a larger one, which must
    * name its SHA-256 (`sha256`, 64 lower-case hex), is `object-put-start` and its bytes in
-   * `object-put-more` lines of `OWNER_PUT_MAX`. Keys printable ASCII. Nothing on the page asks for
-   * it yet; the images check does (test/images.mjs, decision 0071).
+   * `object-put-more` lines of `OWNER_PUT_MAX`. Keys printable ASCII.
    */
   | { kind: 'put'; objects: { key: string; bytes: Uint8Array; type?: string; sha256?: string }[] }
-  /** The owner applies a Deployment (its JSON text) through box 0's node, as the page applies the noticeboard. */
+  /** The owner applies a Deployment (its JSON text) through the node of a box of the tab, as the page applies the noticeboard. */
   | { kind: 'apply'; text: string }
+  /** The owner takes an app away (its Deployment), or an image (`sha256:<hex>`) out of the store (decision 0108). What the app keeps stays. */
+  | { kind: 'remove'; app?: string; image?: string }
   /**
    * The visitor where the person stands asks app `app` for `path` at the way in of a box of its
    * place, by name (the layer 7 router's `Host`); its answer is the visitor's `response id=<id>`
-   * line. The id starts with `i`, apart from the page's own visits.
+   * line. The id starts with `i`, apart from the page's own visits. The answer's body is its first
+   * 4 KiB, or as much as the visitor reports, 64 KiB, if `whole`; with `form`, the text of a form is
+   * sent there and the status alone comes back.
    */
-  | { kind: 'visit'; id: string; app: string; path: string };
+  | { kind: 'visit'; id: string; app: string; path: string; whole?: boolean; form?: string };
 
 /** An action and the step at whose end the run carried it out. */
 export interface Applied {
@@ -354,6 +357,17 @@ export const TYPED_MAX = 200;
  * up to three characters in the node's text (`%XX`).
  */
 export const OWNER_PUT_MAX = 16 * 1024;
+/** An app's name: a DNS label. */
+export const APP_NAME = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+/** The longest text of a form, in characters: with the request around it it stays within a line of the visitor's. */
+export const FORM_MAX = 4_000;
+
+/** The mesh's apps as a box's `overview` line lists them (`<name>/<label>/<replicas>/<ready on>/<placed on>`): each with whether a replica of it answers. */
+export function appsOf(f: Record<string, string>): { name: string; ready: boolean }[] {
+  if (!f.apps || f.apps === 'none') return [];
+  return f.apps.split(',').map((a) => a.split('/')).map(([name = '', , , ready = '']) => ({ name, ready: ready !== '' }));
+}
+
 /** A typed line as the run takes it (one line of printable ASCII, trimmed), or why it is not taken. */
 export function typable(line: string): { line: string } | { refused: string } {
   const t = line.trim();

@@ -2,3 +2,6 @@
 *.wasm binary
 *.bin binary
 *.pcap binary
+*.vt binary
+*.rows -text
+*.ttf binary

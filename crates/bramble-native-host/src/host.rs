@@ -8,13 +8,15 @@
 //! order. Stats are console lines too: `host stats` in, `host stats ...` out.
 
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 use crate::compile::{EngineSettings, Machine};
 use crate::components::Components;
+use crate::devenv::{Devenv, Part, opened};
 use crate::edge::Edge;
+use crate::files::Brought;
 use crate::pace::Input;
 use crate::way_out::Grant;
 use bramble_name::Name;
@@ -35,6 +37,10 @@ pub struct Settings {
     /// before, at a start or by [`Handle::rename`], and a new box has none. A name every member
     /// is told, so an embedder that gives the machine's own says so to its owner.
     pub name: Option<Name>,
+    /// The box states that it is short of power (decision 0031): placement takes it last,
+    /// for what the others are too few to hold or run. Only for a machine that is never the mesh's
+    /// one lasting box.
+    pub low_power: bool,
     /// Images beyond the tree's, `(image, value)`.
     pub images: Vec<(String, String)>,
     /// The box's way out and what the host grants it (decision 0067).
@@ -48,10 +54,18 @@ pub struct Settings {
     /// Certificate authorities the box's HTTP client trusts besides Mozilla's, as
     /// `app.bramble-http-client.roots` takes them.
     pub roots: Option<String>,
+    /// The time zone its workbench is to have, by its name in the table of zones (`Europe/Brussels`), from who knows it
+    /// better than `TZ` and `/etc/localtime` say it here: an Android has neither.
+    pub zone: Option<String>,
     /// The box meets its key's other places (decision 0067).
     pub meet: Option<Meet>,
     /// The box's sign-in device (decision 0091).
     pub sign_in: Option<bramble_box::SignIn>,
+    /// The box's workbench (decision 0096). The box runs before it is ready, and without it if it cannot be made
+    /// ([`Console::making`]).
+    pub workbench: Option<Workbench>,
+    /// The devices beside it, at most [`bramble_box::MAX_BESIDE`] (decision 0096, section 5).
+    pub beside: Vec<Beside>,
     /// When the box draws its system address, if its directory keeps none (decision 0089).
     pub system: crate::Draw,
     /// The port of this machine's loopback, `127.0.0.1` and `::1`, where a browser on it opens the
@@ -63,17 +77,174 @@ pub struct Settings {
     pub overview: bool,
 }
 
-/// The owner's app grant (decision 0077, a shortcut): its text, which the node alone reads, and
-/// the line the console says of it at the start and to `host grant`, which the program words (the
-/// host reads no grant: it is no place that decides access). Nor does [`run`] refuse a grant whose
+/// The owner's app grant (decision 0077, a shortcut): its text, which the node alone reads: the
+/// host is no place that decides access, and repeats it on the console. Nor does [`run`] refuse a grant whose
 /// prefix covers an app an out rule names (a grant never widens a rule): that check is the
 /// program's to make before it starts the box, as `brambled` does.
 #[derive(Clone, Debug)]
 pub struct AppGrant {
     /// The grant, written whole (`app-grant 1 ...`).
     pub text: String,
-    /// What the console says of it (`host app-grant app=... (a shortcut: decision 0077)`).
-    pub line: String,
+}
+
+impl AppGrant {
+    /// What the console says of it at the start and to `host grant`.
+    pub(crate) fn line(&self) -> String {
+        let fields = self.text.strip_prefix("app-grant 1 ").unwrap_or(&self.text);
+        format!("host app-grant {fields} (a shortcut: decision 0077)")
+    }
+}
+
+/// A device the box's owner brings to work at (decision 0096). Its home is on the box's disk
+/// (`<dir>/workbench/`), so that another version of it, in a directory of its own, goes on where
+/// this one stopped.
+#[derive(Clone, Debug)]
+pub struct Workbench {
+    /// What its owner names: a directory with its component, `workbench.wasm`, and `files/`, which it reads
+    /// and nothing writes; or one file that is all of it (decision 0119).
+    pub from: PathBuf,
+    /// The port its owner's browser opens the box's pages at, if not [`Settings::localhost`]'s: one forwarded
+    /// from another machine.
+    pub opened_at: Option<u16>,
+    /// Started shut (decision 0096, section 7): it may connect to nothing until its owner opens it.
+    pub shut: bool,
+}
+
+/// A workbench, its files found: where its component is, its files, and what it says of itself if it is one
+/// file.
+#[derive(Clone, Debug)]
+pub(crate) struct Bench {
+    pub(crate) component: Part,
+    pub(crate) files: Brought,
+    pub(crate) says: Option<crate::devenv::Workbench>,
+}
+
+impl Workbench {
+    /// What there is of it, or why it is no workbench, in `brambled`'s words.
+    pub(crate) fn open(&self) -> Result<Bench, String> {
+        let shown = |e: String| format!("--workbench {}: {e}", self.from.display());
+        if self.from.is_file() {
+            let (says, component, inside) = opened(&self.from).map_err(shown)?;
+            return Ok(Bench {
+                component,
+                files: Brought::Inside(inside),
+                says: Some(says),
+            });
+        }
+        let (component, files) = (self.from.join("workbench.wasm"), self.from.join("files"));
+        if !component.is_file() || !files.is_dir() {
+            return Err(shown(
+                "a workbench's file is needed, or a directory with `workbench.wasm` and `files/`"
+                    .to_owned(),
+            ));
+        }
+        Ok(Bench {
+            component: Part::open(&component).map_err(shown)?,
+            files: Brought::Folder(files),
+            says: None,
+        })
+    }
+}
+
+/// A device its owner brings for the workbench to use (decision 0096, section 5): the workbench
+/// reaches its one port, through its node, as `<name>`. What lasts of it is on the box's disk
+/// (`<dir>/beside-<name>/`).
+#[derive(Clone, Debug)]
+pub struct Beside {
+    /// Its name, as [`bramble_box::Beside::name`] says one is.
+    pub name: String,
+    /// What its owner names: a directory with its component, `device.wasm`, `files/`, which it reads
+    /// and nothing writes, and `port`, the number of the port it serves on; or a development
+    /// environment's one file (decision 0117), which says its port itself.
+    pub from: PathBuf,
+}
+
+/// A device beside the workbench, its files found: what the box is told of it, where its component is,
+/// its files, and what it says of itself if it is a development environment.
+#[derive(Clone, Debug)]
+pub(crate) struct Brings {
+    pub(crate) device: bramble_box::Beside,
+    pub(crate) component: Part,
+    pub(crate) files: Brought,
+    pub(crate) devenv: Option<Devenv>,
+}
+
+impl Beside {
+    /// What there is of it, or why it is no such device, in `brambled`'s words.
+    pub(crate) fn open(&self) -> Result<Brings, String> {
+        let shown = format!("--beside {}={}", self.name, self.from.display());
+        let brings = if self.from.is_file() {
+            let (devenv, component, inside) =
+                crate::devenv::open(&self.from).map_err(|e| format!("{shown}: {e}"))?;
+            Brings {
+                device: bramble_box::Beside {
+                    name: self.name.clone(),
+                    port: devenv.port,
+                },
+                component,
+                files: Brought::Inside(inside),
+                devenv: Some(devenv),
+            }
+        } else {
+            let (component, files) = (self.from.join("device.wasm"), self.from.join("files"));
+            if !component.is_file() || !files.is_dir() {
+                return Err(format!(
+                    "{shown}: a development environment's file is needed, or a directory with \
+                     `device.wasm`, `files/` and `port`"
+                ));
+            }
+            let port = std::fs::read_to_string(self.from.join("port"));
+            let port = port.ok().and_then(|text| text.trim_end().parse().ok());
+            let port = port.ok_or_else(|| format!("{shown}: `port` holds no port's number"))?;
+            Brings {
+                device: bramble_box::Beside {
+                    name: self.name.clone(),
+                    port,
+                },
+                component: Part::open(&component).map_err(|e| format!("{shown}: {e}"))?,
+                files: Brought::Folder(files),
+                devenv: None,
+            }
+        };
+        brings.device.check().map_err(|e| e.to_string())?;
+        Ok(brings)
+    }
+}
+
+/// The devices beside the workbench of `settings`: those it names, and one for each development
+/// environment installed in the box that is not named so already. One that cannot be used is said and
+/// left out: what somebody installed does not keep the box from starting.
+fn beside(settings: &Settings, console: &dyn Console) -> Result<Vec<Brings>, String> {
+    let mut all: Vec<Brings> =
+        (settings.beside.iter().map(Beside::open)).collect::<Result<_, _>>()?;
+    if settings.workbench.is_none() {
+        return Ok(all);
+    }
+    for found in crate::devenv::installed(&settings.dir) {
+        let opened = found.and_then(|i| {
+            let name = i.devenv.name;
+            if all.iter().any(|b| b.device.name == name) {
+                return Err(format!("{name}: one of this name was given with --beside"));
+            }
+            if all.len() >= bramble_box::MAX_BESIDE {
+                return Err(format!("{name}: the box has {} already", all.len()));
+            }
+            Beside { name, from: i.file }.open()
+        });
+        match opened {
+            Ok(brings) => all.push(brings),
+            Err(why) => console.say(&format!("host devenv-left-out reason={why:?}")),
+        }
+    }
+    for b in &all {
+        if let Some(d) = &b.devenv {
+            console.say(&format!(
+                "host devenv name={} mark={} version={:?}",
+                b.device.name, d.mark, d.version
+            ));
+        }
+    }
+    Ok(all)
 }
 
 /// Where a box meets (decision 0067, section 11.9).
@@ -104,6 +275,18 @@ impl Settings {
         if self.sign_in.is_some() && self.way_out.is_none() {
             return Err("--sign-in needs a way out: give --way-out too".to_owned());
         }
+        if let Some(w) = &self.workbench {
+            if self.way_out.is_none() {
+                return Err("--workbench needs a way out: give --way-out too".to_owned());
+            }
+            w.open()?;
+        }
+        if !self.beside.is_empty() && self.workbench.is_none() {
+            return Err("--beside needs a workbench to use it: give --workbench too".to_owned());
+        }
+        for device in &self.beside {
+            device.open()?;
+        }
         Ok(())
     }
 }
@@ -116,6 +299,12 @@ pub trait Console {
     /// The box is built and its loop is about to run. An `Err` stops the box before it runs,
     /// and [`run`] returns it.
     fn ready(&self, ready: &Ready) -> Result<(), String>;
+
+    /// How far a device its owner brought is with being made ready, beside a box that runs: called between two steps of
+    /// the box's loop, so it must not wait. The console's line of it (`host making ...`) was said before.
+    fn making(&self, making: &crate::Making) {
+        let _ = making;
+    }
 
     /// How the mesh stands, whole, each time it is another than before, with
     /// [`Settings::overview`] on: called between two steps of the box's loop, so it must not wait.
@@ -143,7 +332,7 @@ pub struct Embedder<'a> {
     pub components: &'a Components,
     /// How a component becomes machine code: the host's [`Compiler`](crate::Compiler), or the
     /// embedder's own.
-    pub machine: Rc<dyn Machine>,
+    pub machine: Arc<dyn Machine>,
     /// The embedder's settings of the engine, if any: what its machine code was compiled for.
     pub engine: Option<EngineSettings>,
     /// The tunnel of frames to other hosts, if the box has one.
@@ -202,6 +391,15 @@ impl Handle {
         self.line("leave for-good".to_owned())
     }
 
+    /// Has the box make the code of the workbench `from` ready beside what it does, in the place of one asked for before; `None`
+    /// gives that one up. The box goes on with the workbench it has: the next box of this directory starts with the new one
+    /// at once, where one with the old engine's settings and compile cache would first have to make it. How far it is
+    /// comes by [`Console::making`], with [`Making::next`](crate::Making::next); [`Step::Failed`](crate::Step::Failed)
+    /// for what is no workbench. With a [`Machine`] that keeps nothing it is said to be ready at once.
+    pub fn makes(&self, from: Option<PathBuf>) -> bool {
+        self.0.send(Input::Makes(from)).is_ok()
+    }
+
     /// Bytes for the visitor's stdin as they are (`host visit-frame`).
     pub fn visit(&self, bytes: Vec<u8>) -> bool {
         self.0.send(Input::Visit(bytes)).is_ok()
@@ -254,17 +452,25 @@ pub fn run(settings: &Settings, with: &Embedder<'_>, inputs: Inputs) -> Result<(
         None => None,
     };
     if let Some(g) = &settings.grant {
-        with.console.say(&g.line);
+        with.console.say(&g.line());
     }
     if let Some(line) = with.machine.note() {
         with.console.say(line);
+    }
+    let bench = match &settings.workbench {
+        Some(w) => Some((w.clone(), w.open()?)),
+        None => None,
+    };
+    if let Some((_, Bench { says: Some(b), .. })) = &bench {
+        let (name, version) = (&b.name, &b.version);
+        (with.console).say(&format!("host workbench name={name} version={version:?}"));
     }
     let host = crate::fabric::host(
         settings.way_out.is_some() || settings.localhost.is_some(),
         &*with.machine,
         with.engine.as_ref(),
     )?;
-    let parts = crate::fabric::load(&host, with.components, Rc::clone(&with.machine))?;
+    let parts = crate::fabric::load(&host, with.components, Arc::clone(&with.machine))?;
     let load = started.elapsed();
     let mut spec = crate::fabric::Spec {
         n: settings.n,
@@ -274,6 +480,7 @@ pub fn run(settings: &Settings, with: &Embedder<'_>, inputs: Inputs) -> Result<(
         seed: os_seed(),
         discovery: settings.discovery,
         name: settings.name.as_ref().map(ToString::to_string),
+        low_power: settings.low_power,
         images: settings.images.clone(),
         // The STUN server is granted with the rest (an address: that address and port alone).
         way_out: settings.way_out.clone().map(|mut g| {
@@ -284,8 +491,11 @@ pub fn run(settings: &Settings, with: &Embedder<'_>, inputs: Inputs) -> Result<(
         allow: settings.allow.clone(),
         grant: settings.grant.clone(),
         roots: settings.roots.clone(),
+        zone: crate::zone::of_this_machine(settings.zone.as_deref()),
         meet: ground,
         sign_in: settings.sign_in.clone(),
+        workbench: bench,
+        beside: beside(settings, with.console)?,
         system: None,
         localhost: match settings.localhost {
             Some(0) => Some(crate::way_out::free_port()?),

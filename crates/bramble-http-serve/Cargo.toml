@@ -1,0 +1,18 @@
+[package]
+name = "bramble-http-serve"
+version = "0.0.0"
+description = "HTTP served by a component on its own device's sockets (`wasi:sockets` 0.3): a listener, a task for each visitor, one request each, and an answer that may be read as it leaves."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Request and answer heads.
+bramble-http-wire.workspace = true
+# The streams of the standard WASI 0.3 bindings.
+wit-bindgen = { workspace = true, features = ["async"] }
+wasip3 = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

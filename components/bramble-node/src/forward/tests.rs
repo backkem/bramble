@@ -11,7 +11,7 @@ use bramble_http_wire::{
 };
 use proptest::prelude::*;
 
-use super::{Ctx, Forward, Listener, MAX_AT_ONCE, Rule, Setup};
+use super::{Ctx, Forward, Listener, MAX_AT_ONCE, Rule, Setup, Who};
 use bramble_store::ObjectHash;
 
 use crate::clients::ClientId;
@@ -36,6 +36,8 @@ struct Harness {
     keys: BTreeMap<String, (String, String)>,
     /// How far the box's wall clock is from `WALL + now`, in ms.
     skew: i64,
+    /// The box's access core, if it is in a mesh.
+    core: Option<bramble_access::hook::Core>,
 }
 
 /// The wall clock at the out side's start, in ms since the Unix epoch.
@@ -66,6 +68,7 @@ fn harness_with(edge: bool, out_rules: &[&str]) -> Harness {
                     .iter()
                     .any(|r| r.starts_with("from=app:"))
                     .then(|| APPS.parse().unwrap()),
+                workbench: None,
             },
             WALL,
         ),
@@ -77,6 +80,7 @@ fn harness_with(edge: bool, out_rules: &[&str]) -> Harness {
         commands: Vec::new(),
         keys: BTreeMap::new(),
         skew: 0,
+        core: None,
     }
 }
 
@@ -101,12 +105,14 @@ impl Harness {
             now: Time::from_millis(self.now),
             contact: self.contact.clone(),
             held: &held,
+            held_changes: self.held.len() as u64,
             random: &mut random,
             effects: Vec::new(),
             commands: Vec::new(),
-            wall: self.wall(),
+            wall: (WALL + self.now).saturating_add_signed(self.skew),
             subnet: bramble_appnet::Prefix::new(SUBNET.parse().unwrap(), 64),
             keys: &self.keys,
+            core: self.core.as_mut(),
         };
         let r = g(&mut self.forward, &mut cx);
         let (effects, commands) = (cx.effects, cx.commands);
@@ -457,6 +463,55 @@ fn the_held_endpoint_says_what_the_box_holds() {
     h.send(id, b"POST /held HTTP/1.1\r\nContent-Length: 0\r\n\r\n");
     assert_eq!(read_answer(&h.written_to(id)).status, 404);
     assert!(h.lines().iter().all(|l| !l.contains("held")));
+}
+
+/// Asked with the tag of the answer the device has, it answers once that is another, and says
+/// `304` when it still is not after the wait asked for, a minute at most (decision 0110).
+#[test]
+fn the_held_endpoint_waits_for_another_answer() {
+    let mut h = harness(true);
+    let ask = |h: &mut Harness, tag: &str, prefer: &str| {
+        let id = h.accept(MEETING);
+        let ask = format!("GET /held HTTP/1.1\r\nIf-None-Match: {tag}\r\n{prefer}\r\n");
+        h.send(id, ask.as_bytes());
+        id
+    };
+    let answer = |h: &mut Harness, id| {
+        let a = read_answer(&h.written_to(id));
+        let tag = a.text("etag").unwrap().to_owned();
+        (a.status, a.body, tag)
+    };
+    let id = ask(&mut h, "\"another\"", "Prefer: wait=60\r\n");
+    let (status, _, tag) = answer(&mut h, id);
+    assert_eq!(status, 200, "it has another answer: no wait");
+    let id = ask(&mut h, &tag, "");
+    assert_eq!(
+        answer(&mut h, id),
+        (304, vec![], tag.clone()),
+        "no wait asked"
+    );
+
+    let id = ask(&mut h, &tag, "Prefer: respond-async, wait=600\r\n");
+    assert!(h.written_to(id).is_empty());
+    let changes = |h: &Harness| h.held.len() as u64;
+    assert!(!h.forward.held_moved(changes(&h)));
+    assert_eq!(h.forward.next_deadline(), Some(Time::from_millis(61_000)));
+    h.now = 30_000;
+    h.held = vec![ObjectHash::from_bytes([0x0a; 32])];
+    assert!(h.forward.held_moved(changes(&h)));
+    h.with(|f, cx| f.tick(cx));
+    let (status, body, other) = answer(&mut h, id);
+    assert_eq!((status, body.len()), (200, 65));
+    assert_ne!(other, tag);
+
+    let id = ask(&mut h, &other, "Prefer: wait=5\r\n");
+    h.now = 34_999;
+    h.with(|f, cx| f.tick(cx));
+    assert!(h.written_to(id).is_empty() && !h.closed(id));
+    h.now = 35_000;
+    h.with(|f, cx| f.tick(cx));
+    assert_eq!(answer(&mut h, id), (304, vec![], other));
+    assert!(h.closed(id) && h.lines().is_empty());
 }
 
 // ---- The owner's out rules (decision 0074). ----
@@ -1360,9 +1415,19 @@ const TO_EDGE: &[u8] = b"CONNECT api.anthropic.com:443 HTTP/1.1\r\nHost: api.ant
 /// A tunnel opened for `ip` and answered `200` by the edge, its first bytes each way taken.
 fn opened(h: &mut Harness, ip: &str) -> (ClientId, ClientId) {
     let id = h.accept(ip);
-    h.send(id, b"CONNECT api.anthropic.com:443 HTTP/1.1\r\n\r\n");
+    // The workbench asks for an address, the others for the host their rule names.
+    let to = if ip == BENCH {
+        "8.8.8.8:443"
+    } else {
+        "api.anthropic.com:443"
+    };
+    h.send(id, format!("CONNECT {to} HTTP/1.1\r\n\r\n").as_bytes());
     let up = h.edge_up();
-    assert_eq!(h.written_to(up), TO_EDGE);
+    let sent = String::from_utf8(h.written_to(up)).unwrap();
+    assert_eq!(
+        sent.replace(to, "api.anthropic.com:443").as_bytes(),
+        TO_EDGE
+    );
     h.send(up, b"HTTP/1.1 200 OK\r\n\r\n");
     assert_eq!(
         h.written_to(id),
@@ -1566,4 +1631,256 @@ fn a_tunnel_ends_idle_and_at_the_end_of_its_life() {
         "{:?}",
         h.lines()
     );
+}
+
+// ---- The workbench's tunnels (decision 0096): the core's yes, asked again. ----
+
+const BENCH: &str = "169.254.1.6";
+/// The device beside it.
+const BUILDER: &str = "169.254.1.16";
+const NOT_GRANTED: &str = "no grant lets it";
+
+/// A box with a workbench.
+fn harness_with_a_workbench() -> Harness {
+    let mut h = harness(true);
+    h.forward.setup.workbench = Some(crate::workbench::tests::bench());
+    h.core = Some(crate::workbench::tests::core(WALL));
+    h
+}
+
+impl Harness {
+    /// Time passes to the out side's next deadline, `n` times.
+    fn deadlines(&mut self, n: usize) {
+        for _ in 0..n {
+            let at = self.forward.next_deadline().expect("a deadline");
+            assert!(at.as_millis() > self.now, "no deadline that is past");
+            self.now = at.as_millis();
+            self.with(|f, cx| f.tick(cx));
+        }
+    }
+}
+
+/// Quiet for hours, it stays; the core is asked every ten seconds and nothing more is written.
+#[test]
+fn a_workbenchs_tunnel_lasts_while_the_core_says_yes() {
+    let mut h = harness_with_a_workbench();
+    let (id, up) = opened(&mut h, BENCH);
+    let start = h.now;
+    h.deadlines(1_080);
+    assert_eq!(h.now, start + 3 * 3_600_000);
+    assert!(!h.closed(id) && !h.closed(up));
+    h.send(id, b"still");
+    assert_eq!(h.written_to(up), b"still");
+    h.send(up, b"here");
+    assert_eq!(h.written_to(id), b"here");
+    h.with(|f, cx| f.eof(cx, id));
+    assert!(h.closed(id) && h.closed(up));
+    let lines = h.lines();
+    assert_eq!(lines.len(), 2, "{lines:?}");
+    assert!(
+        lines[0].starts_with("access yes point=connect-out principal=service:system/workbench#")
+            && lines[0].ends_with("action=connect resource=system/internet/8.8.8.8:443 by=local"),
+        "{lines:?}"
+    );
+    assert!(
+        lines[1].starts_with("tunnel-out device=169.254.1.6"),
+        "{lines:?}"
+    );
+    assert!(lines[1].ends_with("closed=ended"), "{lines:?}");
+}
+
+/// The core says no from some instant on: the tunnel ends within one of its intervals, busy or
+/// not, in the core's words. This stands where a sign-in device's tunnel has the end of its life.
+#[test]
+fn a_workbenchs_tunnel_ends_within_an_interval_of_the_cores_no() {
+    for taken_back in [
+        // The grant is taken back; the box is in no mesh any more.
+        (|h: &mut Harness| {
+            let core = h.core.as_mut().unwrap();
+            core.local_grants(bramble_access::hook::LocalGrants::new());
+        }) as fn(&mut Harness),
+        |h| h.core = None,
+    ] {
+        let mut h = harness_with_a_workbench();
+        let (id, up) = opened(&mut h, BENCH);
+        h.deadlines(3);
+        h.now += 1_234;
+        h.send(id, b"x");
+        h.written_to(up);
+        taken_back(&mut h);
+        let no = h.now;
+        // Busy through the interval: that keeps nothing open.
+        h.now += 5_000;
+        h.send(up, b"y");
+        h.written_to(id);
+        assert!(!h.closed(id));
+        h.deadlines(1);
+        assert!(h.closed(id) && h.closed(up));
+        assert!(h.now - no <= 10_000, "{} ms", h.now - no);
+        let last = h.lines().last().unwrap().clone();
+        assert!(last.ends_with("closed=refused"), "{last}");
+        // Nor is one opened from then on.
+        let id = h.accept(BENCH);
+        h.send(id, b"CONNECT 8.8.8.8:443 HTTP/1.1\r\n\r\n");
+        assert!(matches!(read_answer(&h.written_to(id)).status, 403 | 503));
+    }
+}
+
+/// An address that is not public, a name, and whatever else it asks of the out side, is refused in
+/// the core's words before anything goes out.
+#[test]
+fn a_workbench_reaches_the_internet_and_nothing_else() {
+    let mut h = harness_with_a_workbench();
+    h.held = vec![ObjectHash::from_bytes([9; 32])];
+    let connect = |to: &str| format!("CONNECT {to} HTTP/1.1\r\n\r\n").into_bytes();
+    let asks = [
+        (connect("example.com:443"), "no address and port"),
+        (connect("192.168.1.1:80"), "a private address"),
+        (connect("127.0.0.1:22"), "a loopback address"),
+        (connect("169.254.1.3:3128"), "a link-local address"),
+        (connect("[fd00::1]:80"), "a unique local address"),
+        (get("https://api.anthropic.com/v1/messages"), NOT_GRANTED),
+        (get("https://relay.example/v1/info"), NOT_GRANTED),
+        (b"GET /contact HTTP/1.1\r\n\r\n".to_vec(), NOT_GRANTED),
+        (b"GET /held HTTP/1.1\r\n\r\n".to_vec(), NOT_GRANTED),
+        (
+            b"POST http://169.254.1.1:3128/contact HTTP/1.1\r\nContent-Length: 1\r\n\r\nx".to_vec(),
+            NOT_GRANTED,
+        ),
+    ];
+    for (n, (asked, why)) in asks.iter().enumerate() {
+        let shown = String::from_utf8_lossy(asked).into_owned();
+        let id = h.accept(BENCH);
+        h.send(id, asked);
+        let a = read_answer(&h.written_to(id));
+        assert_eq!(a.status, 403, "{shown}");
+        let words = a.text("bramble-refused").unwrap_or_default();
+        assert!(words.contains(why), "{shown}: {words}");
+        assert!(h.closed(id));
+        let is_no = |l: &&String| l.starts_with("access no point=connect-out");
+        assert_eq!(h.lines().iter().filter(is_no).count(), n + 1, "{shown}");
+    }
+
+    let out = |e: &Effect| matches!(e, Effect::ClientConnect { .. });
+    assert!(!h.effects.iter().any(out));
+    assert!(h.commands.is_empty());
+    // The other devices have what they had.
+    let id = h.accept(MEETING);
+    h.send(id, b"GET /contact HTTP/1.1\r\n\r\n");
+    assert_eq!(read_answer(&h.written_to(id)).status, 200);
+}
+
+/// Its tunnels take no one else's place, and past their own bound the quietest gives way.
+#[test]
+fn a_workbenchs_quietest_tunnel_gives_way() {
+    let mut h = harness_with_a_workbench();
+    let mut ids = Vec::new();
+    for _ in 0..super::BENCH_AT_ONCE {
+        ids.push(opened(&mut h, BENCH).0);
+        h.now += 1;
+    }
+    let (first, second) = (ids[0], ids[1]);
+    h.send(first, b"busy");
+    let bench = Who::Device(BENCH.parse().unwrap());
+    assert_eq!(h.with(|f, _| f.at_once(bench)), super::BENCH_AT_ONCE);
+    let id = h.accept(MEETING);
+    h.send(id, b"GET /contact HTTP/1.1\r\n\r\n");
+    assert_eq!(read_answer(&h.written_to(id)).status, 200);
+    // Nor does a device beside it, however many it opens: past the bound it has no room of its own.
+    for n in 0..=super::BENCH_AT_ONCE {
+        let id = h.accept(BUILDER);
+        let said = h.written_to(id);
+        if n < super::BENCH_AT_ONCE {
+            assert!(said.is_empty(), "{n}");
+        } else {
+            assert_eq!(read_answer(&said).status, 503);
+        }
+    }
+    assert!(!h.closed(second));
+    h.now += 1;
+    opened(&mut h, BENCH);
+    assert!(h.closed(second) && !h.closed(first));
+    assert!(h.lines().iter().any(|l| l.ends_with("closed=room")));
+    assert_eq!(h.with(|f, _| f.at_once(bench)), super::BENCH_AT_ONCE);
+}
+
+/// The device beside the workbench: the node connects to its one port itself, once the core said yes
+/// for its service, and what the workbench sent meanwhile goes first. The device itself is let nothing.
+#[test]
+fn a_workbench_reaches_the_device_beside_it_through_the_node() {
+    const PORT: &str = "169.254.1.16:8080";
+    let mut h = harness_with_a_workbench();
+    let ask = |h: &mut Harness, from: &str| {
+        let id = h.accept(from);
+        h.send(
+            id,
+            format!("CONNECT {PORT} HTTP/1.1\r\n\r\nGET /").as_bytes(),
+        );
+        id
+    };
+    let id = ask(&mut h, BENCH);
+    let connects = |h: &Harness| -> Vec<(ClientId, SocketAddr)> {
+        (h.effects.iter())
+            .filter_map(|e| match e {
+                Effect::ClientConnect { client, to, .. } => Some((*client, *to)),
+                _ => None,
+            })
+            .collect()
+    };
+    let [(up, to)] = connects(&h)[..] else {
+        panic!("one connection");
+    };
+    assert_eq!(to, PORT.parse().unwrap(), "not the edge");
+    h.with(|f, cx| f.connected(cx, up));
+    assert_eq!(h.written_to(up), b"GET /", "no CONNECT of the node's");
+    assert_eq!(read_answer(&h.written_to(id)).status, 200);
+    h.send(up, b"built");
+    assert_eq!(h.written_to(id), b"built");
+    // Asked again while it lasts, and ended by a no.
+    h.deadlines(2);
+    assert!(!h.closed(id));
+    let core = h.core.as_mut().unwrap();
+    core.local_grants(bramble_access::hook::LocalGrants::new());
+    h.deadlines(1);
+    assert!(h.closed(id) && h.closed(up));
+    let lines = h.lines();
+    assert!(
+        lines[0].contains("principal=service:system/workbench#")
+            && lines[0].contains("resource=system/service/beside-builder"),
+        "{lines:?}"
+    );
+    assert!(
+        lines.last().unwrap().ends_with("closed=refused"),
+        "{lines:?}"
+    );
+
+    // Nobody listens there.
+    let mut h = harness_with_a_workbench();
+    let id = ask(&mut h, BENCH);
+    let (up, _) = connects(&h)[0];
+    h.with(|f, cx| f.connect_failed(cx, up));
+    assert_eq!(read_answer(&h.written_to(id)).status, 502);
+
+    // The device beside it, whatever it asks: by its own port or the Internet.
+    let mut h = harness_with_a_workbench();
+    for from in [BUILDER, "fe80::10"] {
+        for (to, why) in [
+            (PORT, NOT_GRANTED),
+            ("8.8.8.8:443", NOT_GRANTED),
+            ("169.254.1.6:80", "a link-local address"),
+        ] {
+            let id = h.accept(from);
+            h.send(id, format!("CONNECT {to} HTTP/1.1\r\n\r\n").as_bytes());
+            let a = read_answer(&h.written_to(id));
+            let words = a.text("bramble-refused").unwrap_or_default();
+            assert!(
+                a.status == 403 && words.contains(why),
+                "{from} {to}: {words}"
+            );
+        }
+        let id = h.accept(from);
+        h.send(id, b"GET /held HTTP/1.1\r\n\r\n");
+        assert_eq!(read_answer(&h.written_to(id)).status, 403);
+    }
+    assert!(connects(&h).is_empty());
 }

@@ -49,6 +49,8 @@ bramble-meeting-relay = { path = "../../components/bramble-meeting-relay" }
 siggy-binding.workspace = true
 # The lease's check (decision 0078): the provider's token endpoint and API, stood in.
 bramble-provider-standin.workspace = true
+# The devices beside a workbench as one file (decision 0117), made by hand.
+bramble-devenv.workspace = true
 
 [features]
 # `host probe` (decision 0067, section 11.7): a device that tries the way out, for the way out's
@@ -72,8 +74,8 @@ name = "cross_used"
 required-features = ["probe"]
 
 # The workspace's lints, written out, but for `unsafe_code`: `deny` here, not `forbid`, so that
-# `src/signals.rs`, and only it, may allow it (the system's own calls to catch a stop signal;
-# decision 0063). Keep in step with `[workspace.lints]` in the root manifest.
+# `src/signals.rs` (the system's own calls to catch a stop signal; decision 0063), and it alone, may allow it. Keep in
+# step with `[workspace.lints]` in the root manifest.
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"

@@ -52,13 +52,23 @@
 //!   are relayed both ways as they come, each end read once what was read from the other is
 //!   written. Anything else the edge answers comes back as a refusal in the box's words. An app
 //!   opens no tunnel; a `CONNECT` no rule names is `403`.
+//! - **The workbench's tunnels** (decision 0096, `workbench`) are the access core's to say, not a
+//!   rule's here: it is asked whether the device may `connect` to that address and port of the
+//!   Internet, before anything is opened and again each time its yes runs out (ten seconds). The
+//!   edge device connects to the address that was asked about; a name in its place is refused, for
+//!   nobody has looked at where it leads. Such a tunnel lasts, quiet or not, until an end closes
+//!   it, the core says no, or
+//!   the room is needed ([`BENCH_AT_ONCE`]). Anything else the workbench asks here is asked of the
+//!   core too, and refused in its words: no grant names it.
 //! - **Its three endpoints for the meeting device** (decision 0067, sections 12.2 and 11.12;
 //!   `docs/protocol.md`): a request for the out side itself, in origin form or with its own
 //!   address as the authority. `GET /contact` answers the node's contact (`200`, text), or `404`
 //!   if it has none; `POST /contact` with a contact's text in the body is the node's `contact`
 //!   command (`202`; `400` for a text that is not a contact). `GET /held` answers the objects
 //!   this box holds on its disk (`200`, text: one hash of 64 lower-case hex digits per line,
-//!   ascending, at most [`MAX_HELD`]): a stopgap, for a box that is a place of one box to say
+//!   ascending, at most [`MAX_HELD`]; its `ETag` a hash of that text; and, decision 0110, asked with
+//!   `If-None-Match` and `Prefer: wait=<seconds>` (RFC 9110, section 13.1.2; RFC 7240, section 4.3),
+//!   only once it is another text, or `304` after that long, at most [`HELD_WAIT`]): a stopgap, for a box that is a place of one box to say
 //!   what it holds to the tabs it meets, until the store's holders confirm each other (section
 //!   11.11). Nothing else (`404`).
 //!
@@ -66,15 +76,17 @@
 //!
 //! | what | bound | past it |
 //! |---|---|---|
-//! | exchanges at once, WebSockets included | [`MAX_AT_ONCE`] | `503`, closed |
+//! | exchanges at once, WebSockets included, but for the workbench's | [`MAX_AT_ONCE`] | `503`, closed |
+//! | the workbench's exchanges at once | [`BENCH_AT_ONCE`] | its tunnel quiet the longest is closed (`closed=room`), or `503` |
 //! | a request head | 8 KiB, 64 fields | `400`, closed |
 //! | a request body (`Content-Length`) | 64 KiB, or its out rule's `body` (at most 1 MiB) | `413` before it is read |
 //! | an answer's head; body | 8 KiB, 64 fields; 1 MiB, read whole | `502` |
 //! | a WebSocket message, either way | 64 KiB | closed both ways with `1009` |
 //! | a request, from its first byte; an answer, from the request's end | [`HEAD_TIME`]; [`ANSWER_TIME`], or its out rule's `wait` (told to the edge in `bramble-wait`) | `408`; `504` |
+//! | a `GET /held` that waits | what it asks, at most [`HELD_WAIT`] | `304` |
 //! | a WebSocket with nothing either way | [`SOCKET_IDLE`] | closed both ways with `1001` |
 //! | a tunnel's `CONNECT` answered by the edge | [`ANSWER_TIME`] | `504` |
-//! | a tunnel with nothing either way; a tunnel at all | [`SOCKET_IDLE`]; [`TUNNEL_LIFE`] | both ends closed |
+//! | a tunnel with nothing either way; a tunnel at all | [`SOCKET_IDLE`]; [`TUNNEL_LIFE`]; the workbench's as long as the core's yes | both ends closed |
 //!
 //! # Lines (13.5)
 //!
@@ -86,7 +98,7 @@
 //! when a WebSocket's handshake is answered, and `ws-out device=<a> closed=<code> messages=<in>/<out>` when it ends. The two
 //! endpoints print `node-contact device=<a> asked=<read|write> status=<n>`. A tunnel prints
 //! `tunnel-out device=<a> target=<host>:<port> status=200 bytes=<in>/<out> ms=<n>
-//! closed=<ended|idle|life>` when it ends, `refused=<words>` or `status=<n> reason=<words>` when it
+//! closed=<ended|idle|life|refused|room>` when it ends, `refused=<words>` or `status=<n> reason=<words>` when it
 //! does not open. An app's request is
 //! named `app=<name>` in place of `device=<a>`, and `from=<a>` until its signature is checked.
 
@@ -110,6 +122,7 @@ use bramble_store::ObjectHash;
 use crate::clients::ClientId;
 use crate::host::Effect;
 use crate::lines::event_line;
+use crate::workbench::{self, Workbench};
 
 /// The bit that marks the out side's connection ids, both its devices' and the edge's.
 pub const FORWARD_BIT: ClientId = 1 << 60;
@@ -117,11 +130,16 @@ pub const FORWARD_BIT: ClientId = 1 << 60;
 pub const PORT: u16 = 3128;
 /// The most exchanges at once.
 pub const MAX_AT_ONCE: usize = 16;
+/// The most of the workbench's at once (decision 0096), counted apart: its tunnels last, and
+/// must not take the others' places.
+pub const BENCH_AT_ONCE: usize = 256;
 /// How long a request may take from its first byte to the end of its body, in ms.
 pub const HEAD_TIME: u64 = 10_000;
 /// How long an answer may take from the end of its request, in ms; also how long a connection
 /// that is being closed waits for its last writes.
 pub const ANSWER_TIME: u64 = 30_000;
+/// How long a `GET /held` waits at most for its answer to change, in ms.
+pub const HELD_WAIT: u64 = 60_000;
 /// How long a WebSocket or a tunnel may carry nothing either way, in ms.
 pub const SOCKET_IDLE: u64 = 120_000;
 /// How long a tunnel may stay open at all, in ms (decision 0091): a sign-in's exchange and a
@@ -250,6 +268,8 @@ pub struct Setup {
     /// Where it listens for this box's apps, if some out rule names an app (decision 0075): the
     /// node's address on its LAN, [`PORT`].
     pub apps: Option<SocketAddr>,
+    /// The box's workbench (decision 0096): what it asks, the access core answers.
+    pub workbench: Option<Workbench>,
 }
 
 /// Which of its listeners a connection came in on.
@@ -291,6 +311,8 @@ pub(crate) struct Ctx<'a> {
     /// What `GET /held` answers: the hashes of the objects this box holds, ascending, at most
     /// [`MAX_HELD`]; asked only when that endpoint is.
     pub(crate) held: &'a dyn Fn() -> Vec<ObjectHash>,
+    /// A count that moves whenever those may have.
+    pub(crate) held_changes: u64,
     /// Random bytes: WebSocket keys and masks.
     pub(crate) random: &'a mut dyn FnMut(&mut [u8]),
     pub(crate) effects: Vec<Effect>,
@@ -302,6 +324,8 @@ pub(crate) struct Ctx<'a> {
     pub(crate) subnet: Option<Prefix>,
     /// The keys of the replicas this box runs, by id: each one's secret and app (decision 0052).
     pub(crate) keys: &'a BTreeMap<String, (String, String)>,
+    /// The access core of the box's mesh, if it is in one: asked for the workbench.
+    pub(crate) core: Option<&'a mut access::hook::Core>,
 }
 
 impl Ctx<'_> {
@@ -381,6 +405,8 @@ impl Tunnel {
             into: 0,
             out: 0,
             opened,
+            asked_until: None,
+            beside: false,
         }
     }
 }
@@ -411,8 +437,20 @@ enum Phase {
     TunnelWaiting(Tunnel, Vec<u8>),
     /// A tunnel open: bytes relayed both ways as they come.
     Tunnel(Tunnel),
+    /// A `GET /held` whose answer is what the device has already: until that changes.
+    Held(HeldWait),
     /// Last writes, then both ends closed.
     Closing,
+}
+
+/// A `GET /held` that waits (decision 0110).
+struct HeldWait {
+    /// The tag of the answer the device has.
+    has: String,
+    /// [`Ctx::held_changes`] when that was still the answer.
+    seen: u64,
+    /// How long it waits at most, in ms.
+    wait: u64,
 }
 
 /// A tunnel (decision 0091): what the node writes to its edge, and what it has relayed.
@@ -424,6 +462,11 @@ struct Tunnel {
     out: u64,
     /// When it opened, in ms: the start of its life ([`TUNNEL_LIFE`]).
     opened: u64,
+    /// For the workbench's: when the core's yes runs out, in ms, and it is asked again. No other
+    /// end of time holds for it.
+    asked_until: Option<u64>,
+    /// Its far end is a device beside the workbench, which the node connects to itself.
+    beside: bool,
 }
 
 struct Exchange {
@@ -451,6 +494,7 @@ pub(crate) struct Forward {
     counts: Vec<Count>,
     /// The apps' signatures taken, each once.
     seen: Seen,
+
     next: u64,
 }
 
@@ -464,6 +508,7 @@ impl Forward {
             setup,
             exchanges: BTreeMap::new(),
             ups: BTreeMap::new(),
+
             next: 0,
         }
     }
@@ -476,6 +521,39 @@ impl Forward {
     fn id(&mut self) -> ClientId {
         self.next += 1;
         FORWARD_BIT | self.next
+    }
+
+    /// Which service `who` stands for, if it is the box's workbench or a device beside it: one the
+    /// core is asked about.
+    fn service(&self, who: Who) -> Option<&str> {
+        match who {
+            Who::Device(ip) => self.setup.workbench.as_ref()?.service_at(ip),
+            _ => None,
+        }
+    }
+
+    /// The exchanges of `who`: a device the core is asked about has its own, all others one count.
+    fn at_once(&self, who: Who) -> usize {
+        let its = self.service(who);
+        let of = |x: &&Exchange| self.service(x.who) == its;
+        self.exchanges.values().filter(of).count()
+    }
+
+    /// Closes the tunnel of `who`, the workbench, that has been quiet the longest; false if it has
+    /// none open.
+    fn make_room(&mut self, cx: &mut Ctx<'_>, who: Who) -> bool {
+        let its = self.service(who);
+        let quietest = self
+            .exchanges
+            .iter()
+            .filter(|(_, x)| matches!(&x.phase, Phase::Tunnel(t) if t.asked_until.is_some()))
+            .filter(|(_, x)| self.service(x.who) == its)
+            .min_by_key(|(id, x)| (x.since, **id))
+            .map(|(id, _)| *id);
+        if let Some(id) = quietest {
+            self.tunnel_ended(cx, id, "room");
+        }
+        quietest.is_some()
     }
 
     /// Whether it listens for this box's apps (decision 0075).
@@ -513,7 +591,10 @@ impl Forward {
                 reading_up: false,
             },
         );
+        let bench = self.service(who).is_some();
         let refused = match listener {
+            // The core is asked about it once it has said what it asks.
+            Listener::System if bench => None,
             Listener::System if !on_system_segment(remote.ip()) => {
                 Some("not on the system segment")
             }
@@ -525,7 +606,9 @@ impl Forward {
         if let Some(why) = refused {
             cx.print("http-out", &[who.field(), ("refused", why.to_owned())]);
             self.answer(cx, id, 403, Some(why), b"", &[]);
-        } else if self.exchanges.len() > MAX_AT_ONCE {
+        } else if self.at_once(who) > if bench { BENCH_AT_ONCE } else { MAX_AT_ONCE }
+            && !(bench && self.make_room(cx, who))
+        {
             self.local(cx, id, 503, "too many at once");
         } else {
             self.read_down(cx, id);
@@ -702,14 +785,13 @@ impl Forward {
     pub(crate) fn connect_failed(&mut self, cx: &mut Ctx<'_>, id: ClientId) {
         if let Some(down) = self.ups.get(&id).copied() {
             self.drop_up(cx, down);
-            let tunnel = self
-                .exchanges
-                .get(&down)
-                .is_some_and(|x| matches!(x.phase, Phase::TunnelConnecting(_)));
-            if tunnel {
-                self.tunnel_failed(cx, down, 502, "the edge device was not reached");
-            } else {
-                self.fail_out(cx, down, 502, "the edge device was not reached");
+            let edge = "the edge device was not reached";
+            match self.exchanges.get(&down).map(|x| &x.phase) {
+                Some(Phase::TunnelConnecting(t)) if t.beside => {
+                    self.tunnel_failed(cx, down, 502, "nothing answers at that port");
+                }
+                Some(Phase::TunnelConnecting(_)) => self.tunnel_failed(cx, down, 502, edge),
+                _ => self.fail_out(cx, down, 502, edge),
             }
         }
     }
@@ -720,7 +802,10 @@ impl Forward {
         let due: Vec<ClientId> = self
             .exchanges
             .iter()
-            .filter(|(_, x)| deadline(x).is_some_and(|at| ms >= at))
+            .filter(|(_, x)| {
+                deadline(x).is_some_and(|at| ms >= at)
+                    || matches!(&x.phase, Phase::Held(w) if w.seen != cx.held_changes)
+            })
             .map(|(id, _)| *id)
             .collect();
         for id in due {
@@ -748,6 +833,21 @@ impl Forward {
                     self.drop_up(cx, id);
                     self.tunnel_failed(cx, id, 504, "no answer");
                 }
+                // The workbench's: the core's yes ran out. Asked again; only a no ends it, and
+                // only a no is written, or a quiet tunnel would write a line every ten seconds.
+                Phase::Tunnel(ref t) if t.asked_until.is_some() => {
+                    let (who, shown) = (x.who, t.shown.clone());
+                    match self.ask_tunnel_of(cx, who, &shown, false) {
+                        Ok(until) => {
+                            if let Some(Phase::Tunnel(t)) =
+                                self.exchanges.get_mut(&id).map(|x| &mut x.phase)
+                            {
+                                t.asked_until = Some(until);
+                            }
+                        }
+                        Err(_) => self.tunnel_ended(cx, id, "refused"),
+                    }
+                }
                 Phase::Tunnel(ref t) => {
                     let why = if ms >= t.opened + TUNNEL_LIFE {
                         "life"
@@ -755,6 +855,11 @@ impl Forward {
                         "idle"
                     };
                     self.tunnel_ended(cx, id, why);
+                }
+                Phase::Held(ref w) => {
+                    let (has, wait) = (w.has.clone(), w.wait);
+                    let over = ms >= x.since + wait;
+                    self.say_held(cx, id, Some((has, if over { 0 } else { wait })));
                 }
                 Phase::Closing => self.drop_exchange(cx, id),
             }
@@ -768,6 +873,12 @@ impl Forward {
             .filter_map(deadline)
             .min()
             .map(Time::from_millis)
+    }
+
+    /// Whether a device waits for what the box holds to change and it may have, by the count of
+    /// its changes: then [`tick`](Self::tick) is due.
+    pub(crate) fn held_moved(&self, changes: u64) -> bool {
+        (self.exchanges.values()).any(|x| matches!(&x.phase, Phase::Held(w) if w.seen != changes))
     }
 
     /// The node stops: everything is dropped.
@@ -866,6 +977,25 @@ impl Forward {
             x.buf.drain(..used);
             return self.open_tunnel(cx, id, who, listener, &host, port);
         }
+        // Whatever else the workbench or a device beside it asks here, before anything of it is read
+        // further.
+        if let (Who::Device(from), Some(_)) = (who, self.service(who)) {
+            let (kind, asked) = match &request.target {
+                RequestTarget::Absolute(t) if t.authority != self.setup.listen.to_string() => (
+                    "destination",
+                    format!("{}://{}:{}", t.scheme.as_str(), t.host(), t.port()),
+                ),
+                _ => ("service", workbench::OUT_SIDE.to_owned()),
+            };
+            let said = workbench::may_connect(cx.core.as_deref_mut(), cx.wall, from, kind, &asked);
+            cx.effects.extend(said.line.map(Effect::Print));
+            if let Err((status, why)) = said.yes {
+                return self.answer(cx, id, status, Some(&why), b"", &[]);
+            }
+        }
+        let Some(x) = self.exchanges.get_mut(&id) else {
+            return;
+        };
         let own = match &request.target {
             RequestTarget::Origin(path) => Some(path.clone()),
             RequestTarget::Absolute(t) if t.authority == self.setup.listen.to_string() => {
@@ -1109,6 +1239,7 @@ impl Forward {
             client: up,
             to: edge,
             from: None,
+            watched: false,
         });
     }
 
@@ -1154,16 +1285,47 @@ impl Forward {
                     self.local(cx, id, 400, "not a contact");
                 }
             }
-            // Not journalled: the meeting asks every two seconds.
+            // Not journalled: the meeting asks for as long as it runs.
             ("GET", "/held") => {
-                let mut body = String::new();
-                for hash in (cx.held)().iter().take(MAX_HELD) {
-                    body.push_str(&hash.to_string());
-                    body.push('\n');
-                }
-                self.answer(cx, id, 200, None, body.as_bytes(), &[]);
+                let text = |name| {
+                    Some(
+                        std::str::from_utf8(request.values(name).next()?)
+                            .ok()?
+                            .trim(),
+                    )
+                };
+                let has =
+                    text("if-none-match").map(|tag| (tag.to_owned(), held_wait(text("prefer"))));
+                self.say_held(cx, id, has);
             }
             _ => self.local(cx, id, 404, "nothing here"),
+        }
+    }
+
+    /// Answers a `GET /held` of a device that `has` the answer of that tag and waits this many ms
+    /// for another: at once if it has another or waits no longer, or else when that changes.
+    fn say_held(&mut self, cx: &mut Ctx<'_>, id: ClientId, has: Option<(String, u64)>) {
+        let mut body = String::new();
+        for hash in (cx.held)().iter().take(MAX_HELD) {
+            body.push_str(&hash.to_string());
+            body.push('\n');
+        }
+        let hash = Sha256::digest(body.as_bytes());
+        let hex: String = hash.iter().take(16).map(|b| format!("{b:02x}")).collect();
+        let tag = format!("\"{hex}\"");
+        let tagged = [("ETag".to_owned(), tag.clone().into_bytes())];
+        match has {
+            Some((has, 0)) if has == tag => self.answer(cx, id, 304, None, b"", &tagged),
+            Some((has, wait)) if has == tag => {
+                if let Some(x) = self.exchanges.get_mut(&id) {
+                    if !matches!(x.phase, Phase::Held(_)) {
+                        x.since = cx.ms();
+                    }
+                    let seen = cx.held_changes;
+                    x.phase = Phase::Held(HeldWait { has, seen, wait });
+                }
+            }
+            _ => self.answer(cx, id, 200, None, body.as_bytes(), &tagged),
         }
     }
 
@@ -1466,6 +1628,26 @@ impl Forward {
 
     // ---- A tunnel (decision 0091). ----
 
+    /// Asks the core whether the workbench `who` may keep a tunnel to `shown` (`host:port`): until
+    /// when, in ms by the node's own clock, or the status and words of its no. The core's line is
+    /// written for a no, and for a yes if `first`.
+    fn ask_tunnel_of(
+        &self,
+        cx: &mut Ctx<'_>,
+        who: Who,
+        shown: &str,
+        first: bool,
+    ) -> Result<u64, (u16, String)> {
+        let (Who::Device(from), Some(bench)) = (who, self.setup.workbench.as_ref()) else {
+            return Err((403, "a tunnel is a device's alone".to_owned()));
+        };
+        let said = bench.may_dial(cx.core.as_deref_mut(), cx.wall, from, shown);
+        if first || said.yes.is_err() {
+            cx.effects.extend(said.line.map(Effect::Print));
+        }
+        said.yes.map(|ms| cx.ms().saturating_add(ms))
+    }
+
     /// A `CONNECT` to `host` and `port`, read whole: held to the tunnel rules, counted against
     /// its rule's cap, then on to the edge device, or refused.
     fn open_tunnel(
@@ -1488,6 +1670,20 @@ impl Forward {
                 ],
             );
         };
+        // The workbench's: the core's answer in place of a rule (decision 0096), and the node itself
+        // at a device beside it.
+        if self.service(who).is_some() && listener == Listener::System {
+            return match self.ask_tunnel_of(cx, who, &shown, true) {
+                Ok(until) => {
+                    let beside = self.setup.workbench.as_ref().and_then(|w| w.beside(&shown));
+                    self.reach(cx, id, shown, Some(until), beside);
+                }
+                Err((status, why)) => {
+                    refused(cx, &why);
+                    self.answer(cx, id, status, Some(&why), b"", &[])
+                }
+            };
+        }
         // A device on the system segment alone: an app opens no tunnel.
         let device = match (who, listener) {
             (Who::Device(IpAddr::V4(a)), Listener::System) => a,
@@ -1524,11 +1720,24 @@ impl Forward {
             )];
             return self.answer(cx, id, 429, Some(&why), b"", &after);
         }
-        let Some(edge) = self.setup.edge else {
+        self.reach(cx, id, field, None, None);
+    }
+
+    /// A tunnel that may open, to `shown` (`host:port`): on to the edge device, or straight to
+    /// `beside`. `asked_until`: when the core's yes for it runs out, for the workbench's.
+    fn reach(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        id: ClientId,
+        shown: String,
+        asked_until: Option<u64>,
+        beside: Option<SocketAddr>,
+    ) {
+        let Some(to) = beside.or(self.setup.edge) else {
             let Some(x) = self.exchanges.get_mut(&id) else {
                 return;
             };
-            x.phase = Phase::TunnelWaiting(Tunnel::new(field, 0), Vec::new());
+            x.phase = Phase::TunnelWaiting(Tunnel::new(shown, 0), Vec::new());
             return self.tunnel_failed(cx, id, 502, "no way out");
         };
         let up = self.id();
@@ -1538,17 +1747,23 @@ impl Forward {
         };
         x.up = Some(up);
         x.since = ms;
-        x.phase = Phase::TunnelConnecting(Tunnel::new(field, ms));
+        x.phase = Phase::TunnelConnecting(Tunnel {
+            asked_until,
+            beside: beside.is_some(),
+            ..Tunnel::new(shown, ms)
+        });
         self.ups.insert(up, id);
         cx.effects.push(Effect::ClientConnect {
             client: up,
-            to: edge,
+            to,
             from: None,
+            watched: beside.is_some(),
         });
     }
 
     /// The connection to the edge is up: the node's own `CONNECT`, to the rule's host and port and
-    /// naming them in [`rules::TUNNEL_FIELD`]; nothing of the device's request goes on.
+    /// naming them in [`rules::TUNNEL_FIELD`]; nothing of the device's request goes on. One to a
+    /// device beside the workbench is the tunnel.
     fn tunnel_connected(&mut self, cx: &mut Ctx<'_>, down: ClientId, up: ClientId) {
         let Some(x) = self.exchanges.get_mut(&down) else {
             return;
@@ -1556,6 +1771,9 @@ impl Forward {
         let Phase::TunnelConnecting(t) = std::mem::replace(&mut x.phase, Phase::Closing) else {
             return;
         };
+        if t.beside {
+            return self.tunnel_opened(cx, down, t, &[]);
+        }
         let head = format!(
             "CONNECT {s} HTTP/1.1\r\nHost: {s}\r\n{}: {s}\r\n\r\n",
             rules::TUNNEL_FIELD,
@@ -1614,13 +1832,19 @@ impl Forward {
             cx.print("tunnel-out", &fields);
             return self.answer(cx, id, status, Some(&why), b"", &[]);
         }
-        let Phase::TunnelWaiting(mut t, buf) = std::mem::replace(&mut x.phase, Phase::Closing)
-        else {
+        let Phase::TunnelWaiting(t, buf) = std::mem::replace(&mut x.phase, Phase::Closing) else {
+            return;
+        };
+        self.tunnel_opened(cx, id, t, buf.get(used..).unwrap_or_default());
+    }
+
+    /// The far end of a tunnel is there: the device's `200`, with `early`, the first bytes of the far
+    /// end if any came.
+    fn tunnel_opened(&mut self, cx: &mut Ctx<'_>, id: ClientId, mut t: Tunnel, early: &[u8]) {
+        let Some(x) = self.exchanges.get_mut(&id) else {
             return;
         };
         let ms = cx.ms();
-        // The edge's first bytes of the far end, after its head, go with the device's `200`.
-        let early = buf.get(used..).unwrap_or_default();
         t.into = early.len() as u64;
         t.opened = ms;
         let mut to_device = b"HTTP/1.1 200 Connection established\r\n\r\n".to_vec();
@@ -1888,6 +2112,18 @@ fn unhex32(text: &[u8]) -> Option<[u8; 32]> {
     Some(out)
 }
 
+/// How long a `Prefer: wait=<seconds>` (RFC 7240, section 4.3) lets an answer wait, in ms: at most
+/// [`HELD_WAIT`], 0 without one.
+fn held_wait(prefer: Option<&str>) -> u64 {
+    prefer
+        .and_then(|p| {
+            p.split([',', ';'])
+                .find_map(|p| p.trim().strip_prefix("wait="))
+        })
+        .and_then(|s| s.parse::<u64>().ok())
+        .map_or(0, |s| s.saturating_mul(1_000).min(HELD_WAIT))
+}
+
 /// When an exchange's phase runs out, if it can.
 fn deadline(x: &Exchange) -> Option<u64> {
     let limit = match &x.phase {
@@ -1895,8 +2131,10 @@ fn deadline(x: &Exchange) -> Option<u64> {
         Phase::Connecting(out) | Phase::Waiting(out, _) => out.wait,
         Phase::Closing | Phase::TunnelConnecting(_) | Phase::TunnelWaiting(..) => ANSWER_TIME,
         Phase::Socket(_) => SOCKET_IDLE,
+        Phase::Held(w) => w.wait,
         Phase::Tunnel(t) => {
-            return Some((x.since + SOCKET_IDLE).min(t.opened + TUNNEL_LIFE));
+            let lasts = (x.since + SOCKET_IDLE).min(t.opened + TUNNEL_LIFE);
+            return Some(t.asked_until.unwrap_or(lasts));
         }
     };
     let from = match x.phase {

@@ -281,6 +281,7 @@ pub enum Fact<'a> {
     Secret(&'a str),                   // the name a caller gave
     Asking(AskingOutcome),             // secrets.md, section 4
     Lasts,                             // what is asked for goes on until the point ends it (below)
+    Networks(&'a [(IpAddr, u8)]),      // the networks the machine is on: what `internet` leaves out
     HandTo { node: [u8; 32], instance: &'a str, nonce: [u8; 16] },  // hand a context on: credentials.md, section 3
 }
 ```

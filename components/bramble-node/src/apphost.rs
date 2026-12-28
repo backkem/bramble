@@ -141,6 +141,8 @@ pub(crate) struct Ctx {
     pub(crate) subnet: Option<Prefix>,
     pub(crate) effects: Vec<Effect>,
     pub(crate) reports: Vec<(u64, ReplicaEvent)>,
+    /// Why a replica of an app failed, in words, by the app.
+    pub(crate) whys: Vec<(String, String)>,
     /// Reads of the store, each answered by [`AppHost::read`] with its token.
     pub(crate) reads: Vec<(u64, ClientOp)>,
 }
@@ -152,6 +154,7 @@ impl Ctx {
             subnet,
             effects: Vec::new(),
             reports: Vec::new(),
+            whys: Vec::new(),
             reads: Vec::new(),
         }
     }
@@ -358,6 +361,7 @@ impl AppHost {
     ) {
         let name = format!("{app}-{incarnation}-{id}");
         let refuse = |cx: &mut Ctx, why: String| {
+            cx.whys.push((app.to_owned(), why.clone()));
             cx.line(
                 "replica-failed",
                 &[
@@ -883,6 +887,7 @@ impl AppHost {
                 cx.effects.push(Effect::ClientConnect {
                     client: p,
                     from: None,
+                    watched: false,
                     to: SocketAddr::new(r.address.into(), r.port),
                 });
             }
@@ -983,6 +988,8 @@ impl AppHost {
         {
             cx.effects.push(Effect::ClientDrop { client: p });
         }
+        let words = why.map_or(reason.to_owned(), |why| format!("{reason}: {why}"));
+        cx.whys.push((r.app.clone(), words));
         let mut fields = vec![
             ("app", r.app.clone()),
             ("replica", r.name.clone()),

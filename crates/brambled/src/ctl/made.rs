@@ -179,7 +179,8 @@ fn grant_prefix(visit: &mut OwnerVisit, app: &str) -> Result<String, String> {
     let line = until(visit, "the box's grant", &|l| {
         l.starts_with("host app-grant")
     })?;
-    match (field(&line, "app"), field(&line, "prefix")) {
+    let who = field(&line, "app").or_else(|| field(&line, "service"));
+    match (who, field(&line, "prefix")) {
         (Some(a), Some(p)) if a == app => Ok(p.to_owned()),
         _ => Err(format!(
             "the box holds no app grant for {app} ({line}): name its prefix with --prefix"

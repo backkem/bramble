@@ -4,7 +4,7 @@
 
 mod common;
 
-use bramble_store::{CHUNK, Config, ContentType, Event, Input, ObjectHash, Reply};
+use bramble_store::{CHUNK, Config, ContentType, Event, Input, ObjectHash, Reply, Shortage};
 use common::*;
 use proptest::prelude::*;
 
@@ -244,7 +244,8 @@ fn a_mesh_where_no_member_but_the_putter_has_room_says_the_put_is_short() {
             0,
             Event::Short {
                 key: b"huge".to_vec(),
-                hash
+                hash,
+                of: Shortage::Room,
             }
         )]
     );
@@ -277,7 +278,8 @@ fn a_refusal_is_withdrawn_once_as_many_bytes_are_freed_and_the_copy_is_taken() {
                 0,
                 Event::Short {
                     key: b"new".to_vec(),
-                    hash
+                    hash,
+                    of: Shortage::Room,
                 }
             )
         ]

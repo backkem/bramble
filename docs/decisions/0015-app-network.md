@@ -144,7 +144,8 @@ byte pipes, told apart by a bit in their ids.
   replica on this box when there is one), which saves a hop but would leave the other replicas
   idle; it is a one-line change of order when the app host wants it.
 - **Failure mid-way.** A replica not connected within 300 ms, or closing before an answer, is
-  left out for 5 s and the request goes to the next, up to three replicas: nothing was sent, or
+  left out for 5 s and the request goes to the next, up to three replicas *(the last one is given
+  3 s: addendum of 2026-12-28)*: nothing was sent, or
   (for `GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`) sending it again is safe. `POST` and others
   are `502`. No answer head within 10 s is `504`, not retried (the replica may be alive and
   slow). A replica that fails after its answer head was relayed cuts the client short: the
@@ -442,3 +443,44 @@ no replica yet may go to one left out, while none is live otherwise. A retry nev
 that failed at one replica is not sent on to one that failed before. `endpoint-live` still says
 `live=no reason=failed-here` for the 5 s. The cost: a request to an only replica that is really gone
 waits for its own failure (the connection timeout, 300 ms) where it was refused at once.
+
+## Addendum (2026-12-28): a visitor who left is known by the end of what it sends
+
+**What went wrong.** 40 `GET /screen` on a workbench (0096), each opened and dropped: from the 32nd on every request at the
+machine's loopback was answered `503`, the page's and its keys' too, and four minutes later still. The router read a
+request and then no more of its visitor, so it could learn that one had left only by writing. A screen that stands still
+is one byte every ten seconds, and even that told nothing: the visitor's connection ends at the box's uplink, which hands
+its end on inside, and when a write to it fails later the uplink stops taking bytes and does not end its inside
+connection. The router's bytes went into that connection's buffer, 64 KiB, and each one that found room counted as an answer that
+moves ([`RELAY_IDLE`](../../components/bramble-node/src/ingress.rs)). The place came back once that buffer was full and
+30 s had passed: for a still screen, never. The apps share those 32 places, so theirs were gone as well.
+
+**Now** the router goes on reading from the visitor from the end of its request to the end of its answer, drops what it
+reads, and at the visitor's end lets go of it and of the replica's connection in the same instant. It holds at both
+listeners and for every app's answers.
+
+**What it asks of a visitor**: to keep its side open until it has the answer. One that ends its sending half first (`nc -N`, a
+socket shut down for writing) is taken for gone. nginx before a server behind it and Go's HTTP server do the same; no browser ends its half first, and
+nothing in this tree did towards this router. An answer that is whole already is still written to its end.
+
+**Not chosen**: a shorter time without a byte, which would end what is only quiet; more places, which would run out later; signs of
+life by each app, which every app would have to know about, and which did not help here. The uplink is wasmnet's: that
+it ends the inside connection when the host's fails is worth mending there too, for programs behind it that only write.
+
+## Addendum (2026-12-28): the last replica is waited for
+
+**What went wrong.** On a phone a browser starts beside the box, and for a moment the box has little of the processor. An app that ran answered `502`
+("no replica could be reached"). For the workbench, which is sent to as an app's one replica is, the lines said why: `connect timed out` after 571 and 593 ms.
+Its device was there and slow, and 300 ms is little. A box alone, which most phones are, has one replica of each app.
+
+**Now** a replica is given 300 ms to connect while another is left to try, as before, and the last one 3 s
+([`LAST_CONNECT_TIME`](../../components/bramble-node/src/ingress.rs)). Whether another is left is decided when the 300 ms are over, by the same rule that would pick it. So a
+request costs at most 300 ms for each of two silent replicas and 3 s for the third. One that refuses the connection is still told at once.
+
+**A slow connection no longer counts as a failure** of the only replica: it is not left out, and the box's own list of apps does not call it gone for 5 s. One that
+was not reached in 3 s is left out as before, which keeps no request from it while no other is live (above).
+
+**The cost**: a request whose last replica is really gone is told after 3 s and not after 0.3, and holds one of the router's places as long.
+
+**Not chosen**: more than 300 ms for each replica, which every request to a box just gone would pay; a second connection after 300 ms, which asks more of
+a device that has too much to do; going back to one of those that were silent when the last is too, which would need its connection kept beside the other's.

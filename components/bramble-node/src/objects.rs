@@ -25,7 +25,8 @@
 //! if the disk did not take it (a full disk, or any fault). A keep that fails is no stop: the
 //! machine refuses that put (`507` to a client) or that copy for room, and says so (`refused
 //! hash=… why=…`, the disk's words); a put that reaches fewer than `copies` members for want of
-//! room is said to be short (`short key=… hash=… why=room`). A read that fails is taken as "not on disk" (the machine fetches the object elsewhere); a
+//! room, or of members, is said to be short (`short key=… hash=… why=room` or `why=members`). A
+//! read that fails is taken as "not on disk" (the machine fetches the object elsewhere); a
 //! drop that fails is reported and otherwise ignored (the object is listed again at boot).
 //!
 //! **Who takes part.** A node that does not count itself a member refuses the owner's object
@@ -37,7 +38,8 @@
 //! instead of a `reply` line. A put prints `stored` either way. A client's put may ask to wait
 //! for `safe`: its answer is then held until the machine reports the object `Safe` (any
 //! `Safe` of the same hash will do: safety is the bytes'), or until the wait is over, when it
-//! is answered "stored, not yet safe". Waits are this consumer's own deadlines.
+//! is answered "stored, not yet safe": the deadline passed, which is this consumer's own, or
+//! the machine said the put is short, and waiting would change nothing.
 //!
 //! **Objects of more than one chunk** go as streams (decision 0072): a client's put of more than
 //! a chunk is begun with its size and hash ([`ClientOp::PutStart`]) and fed as its body arrives;
@@ -62,14 +64,14 @@ use bramble_keys::NodeId;
 use bramble_state::Entry;
 use bramble_store::{
     CHUNK, Config, ContentType, Event, Health, INDEX_PREFIX, IndexRecord, Input, List, Listed,
-    Listing, Named, ObjectHash, Output, Reply, Store,
+    Listing, Named, ObjectHash, Output, Reply, Shortage, Store,
 };
 use sha2::{Digest as _, Sha256};
 
 use crate::consumer::{Consumer, Note, Request};
 use crate::lines::event_line;
 use crate::link::Channel;
-use crate::s3::{Ack, Answer, Refusal};
+use crate::s3::{Ack, Answer, Refusal, shortage};
 use crate::store::{ObjectDisk, StoreError, held_all};
 use crate::text::{parse_value, value_text};
 
@@ -307,7 +309,7 @@ impl<D: ObjectDisk> Objects<D> {
                         )));
                         match event {
                             Event::Safe { hash, .. } => requests.extend(self.safe(hash)),
-                            Event::Short { hash, .. } => requests.extend(self.short(hash)),
+                            Event::Short { hash, of, .. } => requests.extend(self.short(hash, of)),
                             _ => {}
                         }
                     }
@@ -466,8 +468,8 @@ impl<D: ObjectDisk> Objects<D> {
     }
 
     /// Answers every client put that waits for `safe` on `hash`, which the machine reported
-    /// short of copies for room: stored, and short.
-    fn short(&mut self, hash: ObjectHash) -> Vec<Request> {
+    /// short of copies: stored, and what there is too little of.
+    fn short(&mut self, hash: ObjectHash, of: Shortage) -> Vec<Request> {
         let tokens: Vec<u64> = self
             .waiting
             .iter()
@@ -478,7 +480,7 @@ impl<D: ObjectDisk> Objects<D> {
             .into_iter()
             .filter_map(|token| {
                 let w = self.waiting.remove(&token)?;
-                let (hash, size, ack) = (w.hash, w.size, Ack::Short);
+                let (hash, size, ack) = (w.hash, w.size, Ack::Short(of));
                 Some(to_client(token, Answer::Stored { hash, size, ack }))
             })
             .collect()
@@ -523,6 +525,11 @@ impl<D: ObjectDisk> Objects<D> {
     /// The first `max` objects this box holds, ascending by hash (the out side's `GET /held`).
     pub(crate) fn held_hashes(&self, max: usize) -> Vec<ObjectHash> {
         self.store.held().take(max).copied().collect()
+    }
+
+    /// A count that moves whenever what this box holds may have.
+    pub(crate) fn held_changes(&self) -> u64 {
+        self.store.held_changes()
     }
 
     /// A client's request of the store interface, under the interface's `token`. Answered by
@@ -1184,12 +1191,12 @@ fn event_text(event: &Event, keep_error: Option<&str>) -> String {
                 ("why", keep_error.unwrap_or("full").to_owned()),
             ],
         ),
-        Event::Short { key, hash } => event_line(
+        Event::Short { key, hash, of } => event_line(
             "short",
             &[
                 ("key", value_text(key)),
                 ("hash", hash.to_string()),
-                ("why", "room".to_owned()),
+                ("why", shortage(*of).to_owned()),
             ],
         ),
         other => event_line("event", &[("text", format!("{other:?}"))]),

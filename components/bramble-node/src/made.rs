@@ -1,6 +1,6 @@
-//! Made apps (decision 0077, a shortcut): an app that applies apps of its own under the box's app
-//! grant. What its Deployment may say, checked against the grant and this box's view of the map,
-//! each bound refused in its own words; and the text the node writes for it, with the mark
+//! Made apps (decision 0077, a shortcut): an app, or the box's workbench (decision 0104), that
+//! applies apps of its own under the box's app grant. What its Deployment may say, checked against
+//! the grant and this box's view of the map, each bound refused in its own words; and the text the node writes for it, with the mark
 //! [`MADE_BY`] and the grant's image.
 //!
 //! The checks run in the record's order, at the apply, after `bramble-apps` took the Deployment
@@ -11,7 +11,7 @@
 //! 3. a Deployment of that name, if there is one, carries the maker's mark;
 //! 4. the maker's made apps, with this one, are at most the grant's count;
 //! 5. replicas, 1 to the grant's;
-//! 6. the image, `granted` or the grant's own;
+//! 6. the image, `granted` or the grant's own; any by its hash, if the grant says so (decision 0104);
 //! 7. one TCP port, and the container named as the app, with no arguments;
 //! 8. the environment, from a closed list of the runner's settings, each held to its value;
 //! 9. no annotation;
@@ -51,28 +51,31 @@ pub(crate) enum Refused {
 }
 
 /// The app names desired state holds, each with its maker if a made app.
-fn desired_apps(desired: &BTreeMap<Vec<u8>, Vec<u8>>) -> BTreeMap<String, Option<String>> {
+pub(crate) fn desired_apps(
+    desired: &BTreeMap<Vec<u8>, Vec<u8>>,
+) -> BTreeMap<String, Option<String>> {
     desired
         .iter()
         .filter_map(|(key, text)| {
             let name = std::str::from_utf8(key.strip_prefix(DESIRED_PREFIX)?).ok()?;
-            let made_by = Deployment::parse(text)
-                .ok()
-                .and_then(|d| d.made_by().map(str::to_owned));
+            let made_by = mark(text);
             Some((name.to_owned(), made_by))
         })
         .collect()
+}
+
+/// The maker that the Deployment `text` is marked with, if it is a made app's.
+pub(crate) fn mark(text: &[u8]) -> Option<String> {
+    Deployment::parse(text)
+        .ok()
+        .and_then(|d| d.made_by().map(str::to_owned))
 }
 
 /// The maker of app `name` in desired state: `None` if absent, `Some(None)` if the app is there
 /// and no app made it.
 pub(crate) fn maker(desired: &BTreeMap<Vec<u8>, Vec<u8>>, name: &str) -> Option<Option<String>> {
     let text = desired.get(&bramble_apps::desired_key(name))?;
-    Some(
-        Deployment::parse(text)
-            .ok()
-            .and_then(|d| d.made_by().map(str::to_owned)),
-    )
+    Some(mark(text))
 }
 
 /// A made app's delete or status, by the grant's app: refused if desired state holds `name` and
@@ -142,11 +145,13 @@ pub(crate) fn apply(
         ));
     }
     let t = d.template();
-    if t.image() != GRANTED && t.image() != grant.image() {
-        return bound(format!(
-            "a made app runs {}, the grant's image",
-            grant.image()
-        ));
+    let image = if t.image() == GRANTED {
+        grant.image()
+    } else {
+        t.image()
+    };
+    if !grant.takes(image) {
+        return bound(format!("a made app runs {}", grant.image_words()));
     }
     let port = match t.ports() {
         [p] if p.protocol == Protocol::Tcp && p.name.as_deref().is_none_or(|n| n == "http") => p,
@@ -175,7 +180,7 @@ pub(crate) fn apply(
             "a made app's labels and selector are app: {name}, and nothing else"
         ));
     }
-    let written = text_of(name, app, d.replicas(), grant.image(), t.env(), port);
+    let written = text_of(name, app, d.replicas(), image, t.env(), port);
     // What the node writes is a Deployment `bramble-apps` takes, with the mark.
     match Deployment::parse(written.as_bytes()) {
         Ok(w) if w.made_by() == Some(app) => Ok((written.into_bytes(), count)),

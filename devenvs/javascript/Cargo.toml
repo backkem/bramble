@@ -1,0 +1,39 @@
+# JavaScript's development environment for a box's workbench, and the app it makes of a folder (decision 0117).
+#
+# A workspace of its own, which the root's leaves out: it holds an engine nothing else of the tree needs. From the
+# root: `cargo run --release -p xtask -- build`, then `cargo run --release -p xtask -- javascript <file.wasm>`.
+[workspace]
+resolver = "3"
+members = ["wasi", "app", "devenv", "engine"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.98"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# As the root pins them: guest and host must agree on the async ABI.
+wit-bindgen = { version = "=0.61.1", default-features = false, features = ["macros", "realloc", "async"] }
+wasip3 = { version = "=0.8.0", default-features = false, features = ["std"] }
+bramble-folder = { path = "../../crates/bramble-folder" }
+bramble-http-serve = { path = "../../crates/bramble-http-serve" }
+bramble-http-wire = { path = "../../crates/bramble-http-wire" }
+bramble-replica = { path = "../../crates/bramble-replica" }
+# What the checks and tests are told, and the app's SHA-256.
+serde_json = "1"
+sha2 = { version = "0.11", default-features = false }
+
+# The root's lints, except that `unsafe_code` is `deny` instead of `forbid`: the code wit-bindgen generates needs
+# `unsafe`, and only `deny` can be lifted for that one module. Our own code stays free of it.
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+opt-level = "s"
+debug = "line-tables-only"

@@ -1,0 +1,24 @@
+[package]
+name = "bramble-js-wasi"
+version = "0.0.0"
+description = "The WASI 0.2 that codelib's JavaScript engine imports and a device on the fabric does not get, served inside the composition; and the script's bucket."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# Composed as `bramble:js-wasi`.
+crate-type = ["cdylib"]
+
+[dependencies]
+wit-bindgen.workspace = true
+# The monotonic clock (WASI 0.3), for the engine's clock.
+wasip3.workspace = true
+# The host's WASI 0.2.9 monotonic clock and poll, for the engine's timers: a wait inside a call of the engine's (all
+# synchronous, WASI 0.2) must block in the host, since a synchronous task may not block on a WASI 0.3 future before it
+# returns. The version Rust's std already imports.
+wasip2 = { version = "=1.0.3", default-features = false }
+
+[lints]
+workspace = true

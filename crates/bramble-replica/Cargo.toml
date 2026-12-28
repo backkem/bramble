@@ -1,0 +1,27 @@
+[package]
+name = "bramble-replica"
+version = "0.0.0"
+description = "The box as an app's replica reaches it, from within the app's component: the app's own bucket, the way out, its settings, and a line in the box's log."
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Request heads and answers.
+bramble-http-wire.workspace = true
+# Its requests signed with the key its box issued it (decision 0052).
+bramble-sigv4.workspace = true
+wit-bindgen = { workspace = true, features = ["macros", "realloc", "async"] }
+# The standard WASI 0.3 bindings: sockets, clocks, randomness, stdout.
+wasip3 = { workspace = true, features = ["std"] }
+
+# The workspace lints, except that `unsafe_code` is `deny` instead of `forbid`: the code that wit-bindgen generates
+# needs `unsafe`, and only `deny` can be lifted for that one module.
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

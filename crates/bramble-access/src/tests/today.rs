@@ -1,6 +1,6 @@
 //! Today's rules said in the model (`spec/moves.md`), and compared, for requests drawn at random,
 //! with the rules they replace: [`allows`](crate::allows) over every `Who`, `Reach` and `Act`;
-//! [`AppGrant::admits`](crate::AppGrant::admits), with the bounds decision 0077 has the node
+//! [`AppGrant::allows`](crate::AppGrant::allows), with the bounds decision 0077 has the node
 //! hold a made app's Deployment to; and the out rules' matching in `bramble-out-rules`
 //! (versions 1 to 4, the cap as `rate`).
 //!
@@ -159,7 +159,7 @@ proptest! {
         }
     }
 
-    /// `AppGrant::admits`, with the bounds the node holds a made app to, against the owner's
+    /// `AppGrant::allows`, with the bounds the node holds a made app to, against the owner's
     /// grant of `manage` on the deployments of a scope of the app's own.
     #[test]
     fn the_app_grant(
@@ -177,7 +177,7 @@ proptest! {
         // the grant's bounds.
         let today_name = if in_made { format!("{app}-made-{name}") } else { String::from(name) };
         let old = allows(who, reach, Act::Desire)
-            || (old_grant.admits(who)
+            || (old_grant.allows(who, Act::Desire)
                 && old_grant.covers(&today_name)
                 && image == format!("sha256:{}", crate::model::hex(&asked_image))
                 && asked_replicas <= u32::from(replicas)

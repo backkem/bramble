@@ -1,0 +1,134 @@
+/// Text for a view, from whatever the person writes with (decision 0112): an on-screen keyboard that
+/// composes, corrects and guesses, or a real one, and what they paste.
+///
+/// The view draws its text and its caret; the host has the keyboard. After the W3C's EditContext API: the
+/// view says what stands where it takes text, and is told each change that the keyboard makes to it.
+/// A view beside `bramble:screen`: a host calls `typing` as it calls `view` there, one call at a time,
+/// in the order in which things happened.
+package bramble:text@0.1.0;
+
+interface types {
+  /// A part of a text, from `start` to before `end`, counted in UTF-16 code units as the W3C does. Never
+  /// ends in the middle of a character. Where both are the same it is a place between two characters.
+  record range {
+    start: u32,
+    end: u32,
+  }
+
+  /// A place in the picture, in its pixels, from its left upper corner.
+  record place {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+  }
+
+  /// What is written here, so that a keyboard shows the letters for it: HTML's `inputmode`.
+  enum mode {
+    text,
+    decimal,
+    numeric,
+    tel,
+    search,
+    email,
+    url,
+  }
+
+  /// What the keyboard's Enter is called in a field of one line: HTML's `enterkeyhint`.
+  enum enter {
+    enter,
+    done,
+    go,
+    next,
+    previous,
+    search,
+    send,
+  }
+
+  /// Where the view takes text, whole.
+  record field {
+    /// Which one, by the view's own count. Another number is another field, and the one before is left.
+    id: u32,
+    /// What it is for, for who cannot see it.
+    label: string,
+    /// All that stands in it.
+    text: string,
+    /// What is chosen of it, or where the caret is.
+    selected: range,
+    /// The `count` of the last edit that is in this already; nought before the first.
+    taken: u32,
+    /// Where it is drawn, and its caret: the host keeps both in sight above an on-screen keyboard, by
+    /// `setting.covered`, and lays a list of guesses beside the caret.
+    place: place,
+    caret: place,
+    /// Whether it has several lines. In one that has, Enter writes a line's end.
+    lines: bool,
+    /// Whether it is a password: nothing of it is shown, learned or corrected by a keyboard.
+    secret: bool,
+    /// Whether words are put right and begun with capitals. False for a name, a command, an address.
+    corrected: bool,
+    mode: mode,
+    enter: enter,
+  }
+
+  /// A change to the text: the W3C's `textupdate`. `text` takes the place of what was at `replaced`.
+  record edit {
+    /// Counts the edits of this field, from one.
+    count: u32,
+    replaced: range,
+    text: string,
+    /// What is chosen after it.
+    selected: range,
+    /// What the keyboard still composes and may change: drawn with a line beneath.
+    composing: option<range>,
+  }
+
+  variant word {
+    /// The text, what is chosen or what is composed is another. Where a place in it lies past the end of the
+    /// text, the end is meant.
+    edit(edit),
+    /// Enter was pressed in a field of one line.
+    entered,
+    /// The person left the field: put the keyboard away, or went elsewhere. The host has it no more.
+    left,
+  }
+}
+
+/// What a view asks of its host.
+interface host {
+  use types.{field};
+
+  /// The person writes here from now on: the keyboard comes, if one is needed. Said again when the view
+  /// itself changes the field or draws it elsewhere, and not to repeat what an edit has made of it. Edits
+  /// it has not taken yet (after `taken`) stand: the host makes them again on the text that is said here, as
+  /// the view will when it hears of them.
+  ///
+  /// While there is a field, what a key does to its text is told as an edit and never as a key too.
+  /// Keys that do nothing to it come as `bramble:screen` says.
+  write: func(field: field);
+
+  /// The person writes nowhere now.
+  leave: func();
+
+  /// Puts a text on the clipboard. After the W3C's Clipboard API: done only soon after the person touched
+  /// or pressed something here, and otherwise nothing happens.
+  copy: func(text: string);
+
+  /// Puts what is on the clipboard in the place of what is chosen in the field, as an edit; on the same
+  /// condition. The view gets no other sight of the clipboard. A keyboard's own paste needs no asking.
+  paste: func();
+}
+
+/// What a host tells a view.
+interface typing {
+  use types.{word};
+
+  /// Something was done to the field of this number. One that the view has not is not meant any more.
+  hear: func(field: u32, word: word);
+}
+
+/// What a view that takes text adds to `bramble:screen/graphical`.
+world writes {
+  import host;
+  export typing;
+}
