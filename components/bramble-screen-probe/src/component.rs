@@ -312,12 +312,12 @@ fn sounds_on() {
     });
 }
 
-/// Hears half a second, says what it was, and closes the microphone.
-async fn hears() -> Result<String, microphone::Trouble> {
+/// Hears so many samples, says what they were, and closes the microphone.
+async fn hears(count: usize) -> Result<String, microphone::Trouble> {
     let mut sound = microphone::listen(RATE, false).await?;
     host::say("it hears");
     let mut all = Vec::new();
-    while all.len() < RATE as usize / 2 {
+    while all.len() < count {
         let (status, some) = sound.read(Vec::with_capacity(4800)).await;
         all.extend(some);
         if status == wit_bindgen::StreamResult::Dropped {
@@ -418,8 +418,14 @@ impl Guest for Probe {
             "KeyV" => text::paste(),
             "KeyS" => sounds(),
             "KeyZ" => sounds_on(),
-            "KeyR" => does(async {
-                let heard = hears().await;
+            "KeyR" | "KeyQ" => does(async move {
+                let half = RATE as usize / 2;
+                let count = if key.place == "KeyR" {
+                    half
+                } else {
+                    usize::MAX
+                };
+                let heard = hears(count).await;
                 host::say(&format!("heard: {heard:?}"));
             }),
             "KeyP" => BRUSH.with_borrow(|brush| {

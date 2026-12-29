@@ -14,6 +14,7 @@
 //!   `KeyV` pastes, `KeyE` leaves it.
 //! - `KeyS` begins a sound whose every sample says which it is, a tenth of a second long, and leaves it open;
 //!   `KeyZ` gives it a second tenth and its end. `KeyR` hears half a second of the microphone and says what it was.
+//!   `KeyQ` hears until the microphone is closed for it.
 //! - `KeyL` loses its device. It asks for another, as a view should.
 //! - `KeyH` hangs in an endless loop; `KeyX` traps.
 //! - `KeyP` gives the GPU a bind group layout whose buffer is bound with a least size of nought, which

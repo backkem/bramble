@@ -23,6 +23,7 @@
 //
 //   node test/game.mjs [phone | desktop | host | senses | without | gpu ...]   all by default, side by side
 //                      CHROMIUM=<path>  SHOTS (default: shots/)
+//                      SLOW=<n>: each page's own thread n times slower, as on a busy machine; nothing here counts on speed
 
 import { createHash } from 'node:crypto';
 import fs from 'node:fs';
@@ -52,6 +53,8 @@ const SHOTS = process.env.SHOTS ?? path.join(web, 'shots');
 fs.mkdirSync(SHOTS, { recursive: true });
 const { seed, rounds } = JSON.parse(fs.readFileSync(ROUNDS, 'utf8'));
 const FRAME = 1000 / 60;
+/** How long, in milliseconds, what is waited for may take on the slowest machine: nothing waits it out when all is well. */
+const LONG = 30_000;
 
 let failed = 0;
 const check = (ok, what, detail = '') => {
@@ -93,8 +96,9 @@ async function open(options, { before, chromium: from, at = url } = {}) {
   page.on('console', (m) => m.type() === 'error' && errors.push(m.text()));
   page.on('request', (r) => requested.push(new URL(r.url()).pathname));
   await before?.(context);
-  await page.goto(at);
   const cdp = await context.newCDPSession(page);
+  if (process.env.SLOW) await cdp.send('Emulation.setCPUThrottlingRate', { rate: Number(process.env.SLOW) });
+  await page.goto(at);
   const canvas = page.locator('#gamePicture canvas');
   return {
     page,
@@ -106,13 +110,26 @@ async function open(options, { before, chromium: from, at = url } = {}) {
     game: async (trial = {}) => {
       await page.evaluate(({ seed, stepped }) => void (window.bramble.game.trial = { ...(seed ? { seed: BigInt(seed) } : {}), stepped }), trial);
       await page.getByRole('tab', { name: 'Thicket' }).click();
-      await page.waitForSelector('#gameBox:is([data-state="on"],[data-state="failed"])', { timeout: 30_000 });
+      await page.waitForSelector('#gameBox:is([data-state="on"],[data-state="failed"])', { timeout: LONG });
       return page.getAttribute('#gameBox', 'data-state');
     },
     /** Leaves for the noticeboard. What is asked of the view from then on, it answers knowing that it is not shown. */
     board: async () => {
       await page.getByRole('tab', { name: 'Noticeboard' }).click();
-      await page.waitForFunction(() => window.bramble.game.host?.setting.shown !== true, null, { timeout: 10_000 });
+      await page.waitForFunction(() => window.bramble.game.host?.setting.shown !== true, null, { timeout: LONG });
+    },
+    /**
+     * The time given, and then for as long as it takes, on a busy machine: what the page observes has been
+     * seen, the view has heard of it, and a picture it wanted for that is drawn.
+     */
+    settle: async (ms = 120) => {
+      await page.waitForTimeout(ms);
+      await page.evaluate(async () => {
+        for (let i = 0; i < 2; i += 1) {
+          for (let j = 0; j < 2; j += 1) await new Promise((r) => requestAnimationFrame(r));
+          await window.bramble.game.host.ask({ kind: 'look' });
+        }
+      });
     },
     line: () => page.textContent('#gameLine'),
     state: () => page.getAttribute('#gameBox', 'data-state'),
@@ -136,6 +153,15 @@ async function open(options, { before, chromium: from, at = url } = {}) {
     shot: (name) => page.screenshot({ path: path.join(SHOTS, `game-${name}.png`) }),
     close: () => context.close(),
   };
+}
+/** A number once it stays the same for this long, or nothing if it never does. */
+async function rests(read, ms) {
+  for (let tries = 0; tries < 12; tries += 1) {
+    const now = await read();
+    await new Promise((r) => setTimeout(r, ms));
+    if ((await read()) === now) return now;
+  }
+  return undefined;
 }
 /** The boxes' clock, and how many visits of the noticeboard were answered. */
 const world = (page) => page.evaluate(() => (({ now, visits }) => ({ now, answered: visits.filter((v) => v.status === 200).length, last: visits.at(-1)?.at }))(window.bramble.view()));
@@ -211,7 +237,7 @@ async function played(name, options, by, vine) {
     return window.bramble.game.host.close();
   });
   await page.evaluate(() => document.getElementById('gameAgain').click());
-  await page.waitForFunction(() => document.getElementById('gameLine').textContent.startsWith('Steer'), null, { timeout: 30_000 });
+  await page.waitForFunction(() => document.getElementById('gameLine').textContent.startsWith('Steer'), null, { timeout: LONG });
   const fits = await page.evaluate(() => {
     const [box, card] = [document.getElementById('gameBox'), document.querySelector('.win')].map((e) => e.getBoundingClientRect());
     return { inside: box.left >= card.left && box.right <= card.right, wide: document.documentElement.scrollWidth <= innerWidth, height: Math.round(box.height), shown: innerHeight };
@@ -224,9 +250,8 @@ async function played(name, options, by, vine) {
   const [button, tab] = [await page.locator('#gameWhole').boundingBox(), await page.locator('#tabBoard').boundingBox()];
   check(button.y + button.height <= fits.shown && tab.y >= 0, `${name}: opened, all of it is in view, and the way to the noticeboard`, `from ${Math.round(tab.y)} to ${Math.round(button.y + button.height)} of ${fits.shown}`);
   await page.waitForTimeout(1800);
-  const still = (await v.look()).frames;
-  await page.waitForTimeout(600);
-  check((await v.look()).frames === still, `${name}: a sprout that stands costs nothing`, `${still} frames, then none in 0.6 s`);
+  const still = await rests(async () => (await v.look()).frames, 600);
+  check(still !== undefined, `${name}: a sprout that stands costs nothing`, `${still} frames, then none in 0.6 s`);
 
   if (finger) {
     const at = await v.canvas.boundingBox();
@@ -245,8 +270,8 @@ async function played(name, options, by, vine) {
 
   // The whole screen and back.
   const card = (await v.setting()).width;
-  const wide = () => page.waitForFunction(() => window.bramble.game.host.setting.width === Math.round(innerWidth * devicePixelRatio), null, { timeout: 5000 }).then(() => true, () => false);
-  const back = () => page.waitForFunction((w) => window.bramble.game.host.setting.width === w, card, { timeout: 5000 }).then(() => true, () => false);
+  const wide = () => page.waitForFunction(() => window.bramble.game.host.setting.width === Math.round(innerWidth * devicePixelRatio), null, { timeout: LONG }).then(() => true, () => false);
+  const back = () => page.waitForFunction((w) => window.bramble.game.host.setting.width === w, card, { timeout: LONG }).then(() => true, () => false);
   const full = page.getByRole('button', { name: 'Full screen', exact: true });
   const leave = page.getByRole('button', { name: 'Leave Thicket' });
   await full.click();
@@ -272,7 +297,7 @@ async function played(name, options, by, vine) {
   const [frames, before] = [(await v.look()).frames, await world(page)];
   await page.fill('#note-text', `from the ${name}`);
   await page.click('#add');
-  const noted = await page.waitForFunction((t) => [...document.querySelectorAll('#page .nt')].some((n) => n.textContent.includes(t)), `from the ${name}`, { timeout: 20_000 }).then(() => true, () => false);
+  const noted = await page.waitForFunction((t) => [...document.querySelectorAll('#page .nt')].some((n) => n.textContent.includes(t)), `from the ${name}`, { timeout: LONG }).then(() => true, () => false);
   const after = await world(page);
   check(noted && after.now > before.now, `${name}: the noticeboard took a note meanwhile`, `the boxes' clock ${Math.round(after.now - before.now)} ms on`);
   check((await v.look()).frames === frames, `${name}: the game out of sight is asked for nothing`);
@@ -295,24 +320,39 @@ async function waits(v, name, finger) {
       await page.keyboard.press('ArrowUp');
     }
   };
-  const line = (ends) => page.waitForFunction((e) => new RegExp(`^\\d+ berr(y|ies)${e}$`).test(document.getElementById('gameLine').textContent), ends, { timeout: 1000 }).then(() => true, () => false);
-  // A press may first plant the next sprout.
+  const line = (ends) => page.waitForFunction((e) => new RegExp(`^\\d+ berr(y|ies)${e}$`).test(document.getElementById('gameLine').textContent), ends, { timeout: LONG }).then(() => true, () => false);
+  // A press may first plant the next sprout. The round is left by the page itself as soon as it goes on: by the clock
+  // it would be over when a slow machine comes to it.
   let growing = false;
   for (let tries = 0; tries < 8 && !growing; tries += 1) {
+    const goes = page.evaluate(() => new Promise((done) => {
+      const line = document.getElementById('gameLine');
+      const over = (goes) => (seen.disconnect(), clearTimeout(none), done(goes));
+      const seen = new MutationObserver(() => {
+        const goes = /^\d+ berr(y|ies)$/.test(line.textContent);
+        if (goes) document.getElementById('tabBoard').click();
+        over(goes);
+      });
+      const none = setTimeout(() => over(false), 5000);
+      seen.observe(line, { childList: true });
+    }));
     await steer();
-    growing = await line('');
+    growing = await goes;
   }
   await v.board();
   await page.waitForTimeout(400);
   await page.getByRole('tab', { name: 'Thicket' }).click();
   const stands = await line('\\. Steer to go on\\.');
-  await page.waitForTimeout(150);
+  await v.settle();
   const { frames } = await v.look();
   await page.waitForTimeout(400);
   const later = (await v.look()).frames;
   check(growing && stands && later === frames, `${name}: a round left in the middle stands on the return`, `${await v.line()}, ${later - frames} frames in 0.4 s`);
   await steer();
-  check((await line('')) && (await v.look()).frames > later, `${name}: and goes on when it is steered`, await v.line());
+  const goes = await line('');
+  const from = Date.now();
+  while ((await v.look()).frames <= later && Date.now() - from < LONG) await page.waitForTimeout(50);
+  check(goes && (await v.look()).frames > later, `${name}: and goes on when it is steered`, await v.line());
 }
 
 /** Has the probe served in the game's place. */
@@ -323,17 +363,7 @@ const inPlace = (context) => context.route('**/components/thicket/*', (route) =>
 async function host() {
   const v = await open({ ...DESK, hasTouch: true }, { before: inPlace });
   const { page } = v;
-  // The time given, and then for as long as it takes, on a busy machine: what the page observes has been
-  // seen, the view has heard of it, and a picture it wanted for that is drawn.
-  const settle = async (ms = 120) => {
-    await page.waitForTimeout(ms);
-    await page.evaluate(async () => {
-      for (let i = 0; i < 2; i += 1) {
-        for (let j = 0; j < 2; j += 1) await new Promise((r) => requestAnimationFrame(r));
-        await window.bramble.game.host.ask({ kind: 'look' });
-      }
-    });
-  };
+  const { settle } = v;
   await v.running();
   await page.evaluate(() => {
     // All that the view says, for the check: the line shows the last alone.
@@ -413,7 +443,7 @@ async function host() {
   await page.keyboard.press('KeyM');
   const since = Date.now();
   await page.keyboard.down('Escape');
-  const out = await page.waitForFunction(() => !document.getElementById('gameBox').classList.contains('whole'), null, { timeout: 10_000 }).then(() => true, () => false);
+  const out = await page.waitForFunction(() => !document.getElementById('gameBox').classList.contains('whole'), null, { timeout: LONG }).then(() => true, () => false);
   const held = Date.now() - since;
   await page.keyboard.up('Escape');
   check(out && held >= 800, 'held, Escape leads out whatever the view said', `after ${held} ms`);
@@ -421,7 +451,7 @@ async function host() {
 
   await focus();
   await page.keyboard.press('KeyL');
-  await page.waitForFunction(() => document.getElementById('gameLine').textContent === 'another device', null, { timeout: 5000 }).catch(() => {});
+  await page.waitForFunction(() => document.getElementById('gameLine').textContent === 'another device', null, { timeout: LONG }).catch(() => {});
   await page.evaluate(() => document.activeElement.blur());
   await settle(250);
   check((await v.state()) === 'on' && (await triangle()), 'a view that lost its device draws with another');
@@ -501,36 +531,36 @@ async function host() {
   const before = await world(page);
   let t0 = Date.now();
   await page.keyboard.down('Escape');
-  await page.waitForFunction(() => !document.getElementById('gameBox').classList.contains('whole'), null, { timeout: 3000 }).catch(() => {});
+  await page.waitForFunction(() => !document.getElementById('gameBox').classList.contains('whole'), null, { timeout: LONG }).catch(() => {});
   await page.keyboard.up('Escape');
   check(!(await v.whole()), 'a view in an endless loop is left by Escape', `after ${Date.now() - t0} ms`);
-  await page.waitForSelector('#gameBox[data-state="failed"]', { timeout: 6000 }).catch(() => {});
+  await page.waitForSelector('#gameBox[data-state="failed"]', { timeout: LONG }).catch(() => {});
   check((await v.line()) === 'It hung, and was ended.', 'and it is ended', `${await v.line()} After ${Date.now() - t0} ms`);
   const after = await world(page);
   check(after.now > before.now + 1000 && after.last > before.last, 'the boxes and the noticeboard ran on', `${Math.round(after.now - before.now)} ms of their clock, ${after.answered - before.answered} more answers`);
   await v.shot('ended');
   await page.getByRole('button', { name: 'Start again' }).click();
-  await page.waitForSelector('#gameBox[data-state="on"]', { timeout: 30_000 }).catch(() => {});
+  await page.waitForSelector('#gameBox[data-state="on"]', { timeout: LONG }).catch(() => {});
   check((await v.state()) === 'on', 'started again');
   await full();
   await page.keyboard.press('KeyH');
   t0 = Date.now();
   await page.getByRole('button', { name: 'Leave Thicket' }).click();
   check(!(await v.whole()), 'a view in an endless loop is left by the button', `after ${Date.now() - t0} ms`);
-  await page.waitForSelector('#gameBox[data-state="failed"]', { timeout: 6000 }).catch(() => {});
+  await page.waitForSelector('#gameBox[data-state="failed"]', { timeout: LONG }).catch(() => {});
   await page.getByRole('button', { name: 'Start again' }).click();
-  await page.waitForSelector('#gameBox[data-state="on"]', { timeout: 30_000 }).catch(() => {});
+  await page.waitForSelector('#gameBox[data-state="on"]', { timeout: LONG }).catch(() => {});
   await focus();
   await page.keyboard.press('KeyH');
   await v.board();
-  await page.waitForSelector('#gameBox[data-state="failed"]', { state: 'attached', timeout: 6000 }).catch(() => {});
+  await page.waitForSelector('#gameBox[data-state="failed"]', { state: 'attached', timeout: LONG }).catch(() => {});
   check((await v.state()) === 'failed', 'and one whose tab is left is ended too');
   await page.getByRole('tab', { name: 'Thicket' }).click();
   await page.getByRole('button', { name: 'Start again' }).click();
-  await page.waitForSelector('#gameBox[data-state="on"]', { timeout: 30_000 }).catch(() => {});
+  await page.waitForSelector('#gameBox[data-state="on"]', { timeout: LONG }).catch(() => {});
   await focus();
   await page.keyboard.press('KeyX');
-  await page.waitForSelector('#gameBox[data-state="failed"]', { timeout: 10_000 }).catch(() => {});
+  await page.waitForSelector('#gameBox[data-state="failed"]', { timeout: LONG }).catch(() => {});
   check((await v.line()).startsWith('It stopped'), 'a view that stops is said to have', await v.line());
   await v.close();
 }
@@ -590,11 +620,11 @@ async function senses() {
     new MutationObserver(() => window.said.push(document.getElementById('gameLine').textContent)).observe(document.getElementById('gameLine'), { childList: true });
   });
   check((await v.game()) === 'on' && !v.requested.some((r) => /view-(text|audio|worklet)\.js/.test(r)), 'a view that takes text, sounds and hears: nothing for that is fetched before it asks');
-  /** Until the view has said such a thing; all it said since the last time. */
-  const until = async (what) => {
-    const came = await page.waitForFunction((w) => window.said.some((s) => s.includes(w)), what, { timeout: 5000 }).then(() => true, () => false);
+  /** Until the view has said such a thing, and each of the others, in whatever order; all it said since the last time. */
+  const until = async (...what) => {
+    const came = await page.waitForFunction((all) => all.every((w) => window.said.some((s) => s.includes(w))), what, { timeout: LONG }).then(() => true, () => false);
     const said = await page.evaluate(() => window.said.splice(0));
-    if (!came) console.log(`  waited for ${what}, heard ${JSON.stringify(said.slice(-6))}`);
+    if (!came) console.log(`  waited for ${what.join(' and ')}, heard ${JSON.stringify(said.slice(-6))}`);
     return said;
   };
   /** A key of the probe's, past the box that the person writes in. */
@@ -606,7 +636,7 @@ async function senses() {
   // Text.
   await v.canvas.focus();
   await page.keyboard.press('KeyT');
-  await box.waitFor({ state: 'attached', timeout: 5000 }).catch(() => {});
+  await box.waitFor({ state: 'attached', timeout: LONG }).catch(() => {});
   check((await page.evaluate(() => document.activeElement.className)) === 'viewtext' && (await v.setting()).focused, 'a field: the keyboard writes in it, and the view still has the focus');
   await until('KeyT');
   await page.keyboard.type('two');
@@ -627,31 +657,39 @@ async function senses() {
   // The view changes the text while the person writes on: both have the same in the end.
   await Promise.all([page.keyboard.type(' and more', { delay: 4 }), press('KeyU'), page.waitForTimeout(12).then(() => press('KeyU'))]);
   await press('KeyU');
-  await page.waitForTimeout(200);
+  await page.waitForFunction((text) => document.querySelector('.viewtext')?.value === text, 'ONE TOO\u4f60 AND MORE', { timeout: LONG }).catch(() => {});
+  await v.settle(0);
   const both = [(await until('stands')).filter((s) => s.startsWith('stands')).at(-1), await box.inputValue()];
   check(both[1] === 'ONE TOO\u4f60 AND MORE' && both[0].toUpperCase() === `STANDS: "${both[1]}"`, 'the view changes the text while it is written: both have the same', both.join(' | '));
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
   await page.keyboard.press('End');
   await press('KeyY');
-  await page.waitForTimeout(100);
+  await page.waitForFunction(async (text) => (await navigator.clipboard.readText()) === text, both[1], { timeout: LONG }).catch(() => {});
   await press('KeyV');
   check(await stands(both[1] + both[1]), 'copied and pasted, at the view\'s word');
   // What can be done with the text, by a finger that is held on it.
   const over = await v.canvas.boundingBox();
-  const held = async (ms) => {
-    await v.touch('touchStart', [{ x: over.x + 30, y: over.y + 50, id: 1 }]);
-    await page.waitForTimeout(ms);
+  const buttons = page.locator('[role=toolbar] button');
+  const down = { type: 'touchStart', touchPoints: [{ x: over.x + 30, y: over.y + 50, id: 1 }] };
+  const tapped = async () => { // up at once: nothing is waited for between, or a slow machine makes it a long press
+    await Promise.all([down, { type: 'touchEnd', touchPoints: [] }].map((touch) => cdp.send('Input.dispatchTouchEvent', touch)));
+    await v.settle();
+    return (await buttons.allTextContents()).join();
+  };
+  const held = async () => { // for as long as it takes
+    await v.touch(down.type, down.touchPoints);
+    await buttons.first().waitFor({ timeout: LONG }).catch(() => {});
     await v.touch('touchEnd', []);
-    return (await page.locator('[role=toolbar] button').allTextContents()).join();
+    return (await buttons.allTextContents()).join();
   };
   const offer = (what) => page.getByRole('button', { name: what, exact: true }).click();
-  const offered = [await held(100), await held(600)];
+  const offered = [await tapped(), await held()];
   await offer('Select all');
-  offered.push((await page.locator('[role=toolbar] button').allTextContents()).join());
+  offered.push((await buttons.allTextContents()).join());
   check(offered.join('|') === '|Paste,Select all|Cut,Copy,Paste', 'a finger held on the text: what can be done with it is offered', offered.join('|'));
   await offer('Cut');
   const gone = await stands('');
-  await held(600);
+  await held();
   await offer('Paste');
   check(gone && (await stands(both[1] + both[1])), 'cut, and pasted again');
   await page.keyboard.press('ArrowUp');
@@ -662,17 +700,17 @@ async function senses() {
   await until('Word::Left');
   check((await box.count()) === 0 && (await page.evaluate(() => document.activeElement.tagName)) === 'CANVAS' && (await v.setting()).focused, 'the text left by Escape, the view not');
   await page.keyboard.press('KeyG');
-  await box.waitFor({ state: 'attached', timeout: 5000 }).catch(() => {});
+  await box.waitFor({ state: 'attached', timeout: LONG }).catch(() => {});
   await page.keyboard.type('a');
   await page.keyboard.press('Enter');
   await page.keyboard.type('b');
   check(await stands('a\nb'), 'several lines');
   await press('KeyJ');
-  await page.waitForSelector('.viewtext[type="password"]', { state: 'attached', timeout: 5000 }).catch(() => {});
+  await page.waitForSelector('.viewtext[type="password"]', { state: 'attached', timeout: LONG }).catch(() => {});
   await page.keyboard.type('pw');
   check((await stands('pw')) && (await box.getAttribute('autocorrect')) === 'off', 'a password is a password to the browser');
   await press('KeyE');
-  await page.waitForFunction(() => !document.querySelector('.viewtext'), null, { timeout: 5000 }).catch(() => {});
+  await page.waitForFunction(() => !document.querySelector('.viewtext'), null, { timeout: LONG }).catch(() => {});
   check((await v.setting()).focused && !(await until('KeyE')).some((s) => s.includes('Word::Left')), 'left by the view itself');
 
   // Sound.
@@ -692,29 +730,31 @@ async function senses() {
   await v.canvas.focus();
   await page.keyboard.press('KeyS');
   await until('a tenth is written');
-  await page.waitForTimeout(400);
+  // The whole of it was played, and a tenth of a second of the silence after it.
+  await page.waitForFunction(() => {
+    const all = window.taped.flatMap(({ data }) => [...data]);
+    const from = all.findIndex((s) => s !== 0);
+    return from >= 0 && all.length - from >= 9600;
+  }, null, { timeout: LONG }).catch(() => {});
   let { all, after } = await taped();
   check(run(all, 0, 4800) === 4800 && all[0] === 1 / 65_536, 'a sound, every sample of it in its place', `the first ${Math.round(after)} ms after the key`);
   await v.board();
-  await page.waitForTimeout(150);
-  const still = await page.evaluate(() => window.taped.length);
-  await page.waitForTimeout(300);
-  check((await page.evaluate(() => window.taped.length)) === still, 'out of sight it stands still');
+  check((await rests(() => page.evaluate(() => window.taped.length), 300)) !== undefined, 'out of sight it stands still');
   await page.getByRole('tab', { name: 'Thicket' }).click();
   await page.waitForFunction(() => window.bramble.game.host.setting.shown);
   await v.canvas.focus();
   await page.keyboard.press('KeyZ');
   const ended = await until('sounded');
+  await page.waitForFunction(() => window.taped.some(({ data }) => data.includes(9600 / 65_536)), null, { timeout: LONG }).catch(() => {});
   ({ all } = await taped());
   const second = all.findIndex((s, i) => i > 4800 && run(all, i, 1000) === 1000 && Math.round(s * 65_536) > 4800);
-  const steps = all.slice(1).map((s, i) => Math.abs(s - all[i]));
+  const step = all.reduce((most, s, i) => (i ? Math.max(most, Math.abs(s - all[i - 1])) : 0), 0);
   check(ended.some((s) => s === 'sounded: Ok(())') && second > 4800 && second + 9600 - Math.round(all[second] * 65_536) + 1 <= all.length && run(all, second, 1e9) === 9601 - Math.round(all[second] * 65_536), 'late, it is a gap, and then goes on to its end', `${second - Math.round(all[second] * 65_536) + 1} samples of it`);
-  check(Math.max(...steps) < 0.01, 'and no crackle', `the greatest step ${Math.max(...steps).toFixed(4)}`);
+  check(step < 0.01, 'and no crackle', `the greatest step ${step.toFixed(4)}`);
   await page.keyboard.press('KeyS');
   await until('a tenth is written');
   await page.keyboard.press('KeyS');
-  const first = (await until('sounded')).filter((s) => s.startsWith('sounded'));
-  await until('a tenth is written');
+  const first = (await until('sounded', 'a tenth is written')).filter((s) => s.startsWith('sounded'));
   ({ after } = await taped());
   check(first.length === 1 && first[0].includes('name: "aborted"'), 'another sound takes its place', `its first ${Math.round(after)} ms after the key`);
   await page.keyboard.press('KeyZ');
@@ -726,14 +766,20 @@ async function senses() {
   check(no.length === 1 && no[0].includes('name: "not-allowed"') && !(await mark.isVisible()), 'a No to the microphone is an answer', no.join());
   await page.context().grantPermissions(['clipboard-read', 'clipboard-write', 'microphone']);
   await page.keyboard.press('KeyR');
-  await until('it hears');
-  const [shown, words] = [await mark.isVisible(), await mark.textContent()];
-  await v.shot('hears');
   const heard = (await until('heard: ')).find((s) => s.startsWith('heard: '));
   const [, samples, ups, loud, lost] = /"(\d+) samples, (\d+) times up through nought, at most ([\d.]+), (\d+) lost"/.exec(heard ?? '')?.map(Number) ?? [];
   check(samples >= 24_000 && Math.abs(ups / (samples / 48) - 1) < 0.1 && Math.abs(loud - 0.5) < 0.03 && lost === 0, 'a made-up tone is heard', heard);
-  await mark.waitFor({ state: 'hidden', timeout: 3000 }).catch(() => {});
-  check(shown && words === 'Thicket hears you' && !(await mark.isVisible()), 'and while it is open the page says so', words);
+  await mark.waitFor({ state: 'hidden', timeout: LONG }).catch(() => {});
+  const quiet = !(await mark.isVisible());
+  // One that hears until it is closed: there is time to look at it.
+  await page.keyboard.press('KeyQ');
+  await until('it hears');
+  const [shown, words] = [await mark.isVisible(), await mark.textContent()];
+  await v.shot('hears');
+  check(quiet && shown && words === 'Thicket hears you', 'and while it is open the page says so', words);
+  await v.board();
+  const cut = (await until('heard: ')).find((s) => s.startsWith('heard: '));
+  check(/ended after \d+ samples/.test(cut ?? '') && (await mark.evaluate((e) => e.hidden)), 'out of sight it is closed', cut);
   // Chromium's made-up device has holes of its own: that ours has none is seen without it, a second and a half
   // late, which is half a second too much.
   const late = await page.evaluate(async () => {
@@ -760,20 +806,22 @@ async function senses() {
     return { from, heard, lost, whole: got.slice(0, heard).every((s, i) => s === (from + i) / 131_072) };
   });
   check(late.whole && late.from + late.heard === 72_001 && late.lost > 23_000 && late.lost < 26_000, 'read too late, the oldest is lost and counted, the rest is whole', JSON.stringify(late));
-  await page.keyboard.press('KeyR');
-  await until('it hears');
-  await v.board();
-  const cut = (await until('heard: ')).find((s) => s.startsWith('heard: '));
-  check(/ended after \d+ samples/.test(cut ?? '') && (await mark.evaluate((e) => e.hidden)), 'out of sight it is closed', cut);
   await page.getByRole('tab', { name: 'Thicket' }).click();
   await page.waitForFunction(() => window.bramble.game.host.setting.shown);
   await v.canvas.focus();
-  await page.keyboard.press('KeyR');
+  await page.keyboard.press('KeyQ');
   await until('it hears');
+  // How the view was at the moment its microphone was closed: by the page while it still hung, not by its end.
+  const closed = page.evaluate(() => new Promise((done) => {
+    new MutationObserver(() => done(document.getElementById('gameBox').dataset.state)).observe(document.querySelector('#gameBox .gamehears'), { attributes: true });
+  }));
   await page.keyboard.press('KeyH');
   await v.board();
-  check(await mark.evaluate((e) => new Promise((r) => setTimeout(() => r(e.hidden), 200))), 'also from a view that hangs');
-  check(v.errors.length === 0, 'no errors', v.errors.slice(0, 3).join(' | '));
+  const was = await Promise.race([closed, new Promise((r) => setTimeout(() => r('open'), LONG).unref())]);
+  check(was === 'on', 'also from a view that hangs', was);
+  // On a slow machine it has been ended by now, which is told as an error.
+  const errors = v.errors.filter((e) => e !== 'the view gave no sign of life');
+  check(errors.length === 0, 'no errors', errors.slice(0, 3).join(' | '));
   await v.close();
 }
 
@@ -861,7 +909,7 @@ async function without() {
   ]) {
     const v = await open(options, how);
     await v.page.getByRole('tab', { name: 'Thicket' }).click();
-    await v.page.waitForSelector('#gameBox[data-state="missing"]', { timeout: 10_000 });
+    await v.page.waitForSelector('#gameBox[data-state="missing"]', { timeout: LONG });
     const buttons = await v.page.locator('#gameBox button:visible').count();
     check((await v.line()) === want && buttons === 0 && (await v.canvas.count()) === 0, `${name}: said in one line`, await v.line());
     check(!v.requested.some((r) => /\/view\.js$|gfx-shim|components\/thicket/.test(r)), `${name}: and nothing of the game is fetched`);

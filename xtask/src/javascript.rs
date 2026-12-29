@@ -21,6 +21,8 @@ const PARTS: [(&str, &str); 3] = [
     ("bramble-js-app", "bramble:js-app"),
     ("bramble-js-devenv", "bramble:js-devenv"),
 ];
+/// codelib's JavaScript engine, in the compositions: the one part that is not built here.
+const ENGINE: &str = "codelib:engine";
 /// What is only for debuggers. The names of functions stay, and the mark by which the folder's place is found.
 const DEBUG: &str = "^(producers|target_features|sourceMappingURL|[.]debug.*)$";
 
@@ -72,7 +74,7 @@ pub(crate) fn make(to: &Path) -> Result<()> {
 
     let mut deps = vec![
         ("wasmnet:netstack", netstack),
-        ("codelib:engine", engine),
+        (ENGINE, engine),
         ("bramble:site", site),
     ];
     let built = work.join(TARGET).join("release");
@@ -82,6 +84,13 @@ pub(crate) fn make(to: &Path) -> Result<()> {
             built.join(package.replace('-', "_")).with_extension("wasm"),
         ));
     }
+    // Read for paths before they are composed: the engine was built elsewhere, says where, and is known by its SHA-256.
+    let ours: Vec<_> = deps
+        .iter()
+        .filter(|(name, _)| *name != ENGINE)
+        .map(|(_, file)| file.clone())
+        .collect();
+    ws.places().check(&ours)?;
     let [app, environment] = ["app", "devenv"].map(|name| work.join(name).with_extension("wasm"));
     for made in [&app, &environment] {
         let mut wac = Command::new("wac");
@@ -105,7 +114,6 @@ pub(crate) fn make(to: &Path) -> Result<()> {
             "validating it",
         )?;
     }
-    ws.places().check(&[app.clone(), environment.clone()])?;
 
     // An app says who made it by the bytes that go around its folder.
     let template = fs::read(&app)?;
