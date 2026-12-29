@@ -87,12 +87,13 @@ fn serve(conn: &mut StreamOwned<ServerConnection, TcpStream>, lines: &Mutex<Vec<
                 }
             }
             Ok(Some(Received::Close(code, _))) => {
+                // Written down first: whoever hears the close may look at once.
+                lines.lock().unwrap().push("close".to_owned());
                 let _ = conn.write_all(&bramble_http_wire::server::close_frame(
                     code.unwrap_or(1000),
                     "",
                 ));
                 let _ = conn.flush();
-                lines.lock().unwrap().push("close".to_owned());
                 return;
             }
             Ok(Some(_)) => {}
