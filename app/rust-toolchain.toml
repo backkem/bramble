@@ -1,0 +1,4 @@
+# Newer than the rest of the tree's: Xilem's crates need it.
+[toolchain]
+channel = "1.100"
+components = ["rustfmt", "clippy"]

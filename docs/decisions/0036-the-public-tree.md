@@ -254,3 +254,11 @@ Linux environment used), the runner's own machine, and GitHub Pages serving this
 For the owner: the README and the design notes in `public/` (O10), to read and change before
 anything is published; whether to keep Pages in the public tree; and the version of `bramble:node`
 (later, 2).
+
+## Addendum, 2026-12-29: no browser on GitHub
+
+The owner: "we should probably disable ui tests on GitHub for now". `ci.yml` has no `page` job any more, and `pages.yml`
+builds the page and publishes it without opening it in Chromium. Two pushes had each run the page's checks twice, on a machine
+slower than those they were written on. They are run by hand instead, all of them, on the export and before a push that changes
+the page or a component it runs (`AGENTS.md`). What is given up: a pull request from outside is not told that it breaks the
+page, and a push made without the checks publishes what it breaks.

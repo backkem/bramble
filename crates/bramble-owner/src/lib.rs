@@ -52,6 +52,8 @@ mod root;
 mod text;
 
 pub use answer::{JoinAnswer, JoinAnswerError, take_join_answer};
+/// What the page of a box's workbench is opened by: a program that its owner uses makes the address for a browser with it.
+pub use bramble_access::hook::PageKey;
 /// What a box's workbench may put on the mesh unless the owner says otherwise, for a program that starts one.
 pub use bramble_access::hook::WORKBENCH_GRANT;
 pub use bramble_keys::{OwnerKey, OwnerSecret};

@@ -73,18 +73,6 @@ impl Host {
         self
     }
 
-    /// Whether it names the machine itself and nothing more: `localhost`, or a loopback address
-    /// (`127.0.0.1`, `[::1]`). A browser sends such a `Host` only for a URL that says so: no name
-    /// a stranger can have resolved gives it.
-    pub fn is_loopback(&self) -> bool {
-        self.name == "localhost"
-            || self.name == "[::1]"
-            || self
-                .name
-                .parse::<core::net::Ipv4Addr>()
-                .is_ok_and(|a| a.is_loopback())
-    }
-
     /// The port it names, if it names one.
     pub fn port(&self) -> Option<u16> {
         self.port

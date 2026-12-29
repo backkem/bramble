@@ -104,7 +104,7 @@ impl Asks {
         let (mut to, sent) = wasip3::wit_stream::new();
         let _sent = socket.send(sent);
         let (says, _got) = socket.receive();
-        let asks = request(method, &place.host, path, body);
+        let asks = request(method, &place.host, place.key.as_deref(), path, body);
         to.write_all(asks).await.is_empty().then_some(Self {
             says,
             _to: to,

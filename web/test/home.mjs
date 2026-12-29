@@ -1,10 +1,12 @@
 // "Take it home" (decision 0066, "As built": the page's section; decision 0067, section 11.14), in
 // headless Chromium: the section is below the playground, never above the title; with a Windows
 // user agent the
-// PowerShell line shows, with a macOS and a Linux one the `curl` line, on a phone both; the
-// switch in the card's bar shows the other; each Copy puts exactly the README's line on the
+// PowerShell line shows, with a macOS and a Linux one the `curl` line, on an iPhone and a tablet both; the
+// switch in the card's bar shows the other; on a page built with the phone's app (BRAMBLE_APK) an Android
+// phone is shown that file alone, and one built without has no word of Android; each Copy puts exactly the README's line on the
 // clipboard; its links name places the README has; and the page asks for nothing but its own
-// files, nothing more for the section. Screenshots of the section at 390 by 844 and at 1360 wide.
+// files, nothing more for the section. Screenshots of the section at 390 by 844 and at 1360 wide, light
+// and dark.
 //
 // The lines are read out of the public README, so the page and the README cannot drift: its copy
 // in inputs/public/README.md, which `cargo run -p xtask -- web` stages from public/README.md (the
@@ -18,6 +20,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chromium } from 'playwright-core';
 
+import { apkSettings, withApk } from '../scripts/apk.mjs';
 import { serve } from '../scripts/serve.mjs';
 import { site } from '../scripts/site.mjs';
 
@@ -67,7 +70,10 @@ const MEET = {
 };
 check(MEET.meet !== null && MEET.unix !== null && MEET.win !== null, 'the README gives the box’s line, and the key’s line for each system once, as lines of their own', JSON.stringify(MEET));
 /** The relay this page was built for (its `bramble-relay` meta), or null. */
-const RELAY = /<meta name="bramble-relay" content="([^"]+)">/.exec(fs.readFileSync(path.join(site, 'index.html'), 'utf8'))?.[1] ?? null;
+const built = fs.readFileSync(path.join(site, 'index.html'), 'utf8');
+const RELAY = /<meta name="bramble-relay" content="([^"]+)">/.exec(built)?.[1] ?? null;
+/** The phone's app this page was built with: its address, or null. */
+const APK = /href="([^"]+\.apk)"/.exec(built)?.[1] ?? null;
 /** GitHub's anchor for a heading: lower case, punctuation but hyphens gone, spaces as hyphens. */
 const slug = (h) => h.trim().toLowerCase().replace(/[^\p{L}\p{N}\s-]/gu, '').replace(/\s/g, '-');
 const anchors = new Set(lines.filter((l) => /^#{1,6} /.test(l)).map((l) => slug(l.replace(/^#+ /, ''))));
@@ -75,6 +81,30 @@ const installers = {
   unix: fs.readFileSync(path.join(pub, 'install.sh'), 'utf8'),
   win: fs.readFileSync(path.join(pub, 'install.ps1'), 'utf8'),
 };
+
+// ---- the phone's app, as the build takes it ----
+{
+  const page = fs.readFileSync(path.join(web, 'page', 'index.html'), 'utf8');
+  const url = 'https://github.com/backkem/bramble/releases/download/v0.1.0-preview.6/bramble-v0.1.0-preview.6-android.apk';
+  const apk = apkSettings({ BRAMBLE_APK: url, BRAMBLE_APK_BYTES: '31400000' });
+  check(apk?.url === url && apk.version === 'v0.1.0-preview.6' && apk.size === '31 MB' && apkSettings({}) === null, 'the build takes the app’s file by its release’s address, its version from there', JSON.stringify(apk));
+  const taken = [
+    { BRAMBLE_APK: url },
+    { BRAMBLE_APK: url, BRAMBLE_APK_BYTES: '0' },
+    { BRAMBLE_APK: url.replace('bramble-v0.1.0-preview.6', 'bramble-v0.1.0-preview.5'), BRAMBLE_APK_BYTES: '1' },
+    { BRAMBLE_APK: url.replace('github.com', 'example.com'), BRAMBLE_APK_BYTES: '1' },
+    { BRAMBLE_APK: `${url}"><script>`, BRAMBLE_APK_BYTES: '1' },
+  ].filter((env) => {
+    try {
+      return apkSettings(env);
+    } catch {
+      return false;
+    }
+  });
+  check(taken.length === 0, 'and refuses one without a size, of two versions, from elsewhere, or with more behind it', JSON.stringify(taken));
+  check(!/android|\{\{apk/i.test(withApk(page, null)) && !/\{\{apk/.test(withApk(page, apk)), 'without a file the page has no word of Android');
+  check(APK ? !/\{\{/.test(built) : !/android|\{\{/i.test(built), `this page is built ${APK ? 'with' : 'without'} one`, APK ?? '');
+}
 
 // ---- the browser ----
 const server = await serve(site, { port: 0 });
@@ -89,6 +119,8 @@ const AGENTS = {
   macos: `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) ${CHROME} Safari/537.36`,
   linux: `Mozilla/5.0 (X11; Linux x86_64) ${CHROME} Safari/537.36`,
   phone: `Mozilla/5.0 (Linux; Android 10; K) ${CHROME} Mobile Safari/537.36`,
+  tablet: `Mozilla/5.0 (Linux; Android 10; K) ${CHROME} Safari/537.36`,
+  iphone: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile/15E148 Safari/604.1',
 };
 const errors = [];
 /** Every request any page made, by URL: each must be one of the page's own files. */
@@ -115,6 +147,7 @@ const shown = (page) =>
       lines: [...home.querySelectorAll('.oscmd')].filter(on).map((b) => b.dataset.os),
       pressed: [...home.querySelectorAll('.ostabs button[aria-pressed="true"]')].map((b) => b.dataset.os),
       where: on(document.getElementById('installWhere')),
+      app: [...home.querySelectorAll('.apk a')].filter(on).map((a) => a.href).join(),
     };
   });
 /** Clicks the Copy of `os`'s line; answers the clipboard and what the button said. */
@@ -124,6 +157,38 @@ async function copy(page, os) {
   await page.waitForFunction((o) => document.querySelector(`#home .oscmd[data-os="${o}"] .copy`).textContent !== 'Copy', os, { timeout: 5_000 }).catch(() => {});
   return page.evaluate((o) => navigator.clipboard.readText().then((clip) => ({ clip, said: document.querySelector(`#home .oscmd[data-os="${o}"] .copy`).textContent })), os);
 }
+/** Pictures of the section, light and dark: cut from the whole page, since the sticky bead bar would be drawn across the element alone. */
+async function picture(page, name) {
+  for (const colorScheme of ['light', 'dark']) {
+    await page.emulateMedia({ colorScheme });
+    await page.evaluate(() => window.scrollTo(0, 0));
+    const clip = await page.evaluate(() => {
+      const r = document.getElementById('home').getBoundingClientRect();
+      return { x: r.x + window.scrollX, y: r.y + window.scrollY, width: r.width, height: r.height };
+    });
+    await page.screenshot({ path: path.join(SHOTS, `home-${name}${colorScheme === 'dark' ? '-dark' : ''}.png`), fullPage: true, clip });
+  }
+  await page.emulateMedia({ colorScheme: 'light' });
+}
+/** Whether the header's row, the card's bar and the width of the page hold at a phone's width; the bar at a narrow phone's too. */
+const fits = async (page) => {
+  await page.setViewportSize({ width: 360, height: 800 });
+  const narrow = await page.evaluate(() => {
+    const tabs = Math.max(...[...document.querySelectorAll('#home .ostabs button')].map((b) => b.getBoundingClientRect().right));
+    return { tabs, card: document.getElementById('install').getBoundingClientRect().right };
+  });
+  await page.setViewportSize({ width: 390, height: 844 });
+  const fit = await page.evaluate(() => {
+    const row = document.querySelector('.brandrow').getBoundingClientRect();
+    const home = document.getElementById('home').getBoundingClientRect();
+    const card = document.getElementById('install').getBoundingClientRect();
+    const bar = document.querySelector('#home .termbar').getBoundingClientRect();
+    const tabs = Math.max(...[...document.querySelectorAll('#home .ostabs button')].map((b) => b.getBoundingClientRect().right));
+    return { row: row.height, scroll: document.documentElement.scrollWidth, home: home.right, bar: bar.height, tabs, card: card.right };
+  });
+  fit.narrow = narrow;
+  return { ok: fit.row < 48 && fit.scroll <= 390 && fit.home <= 390 && fit.bar < 40 && fit.tabs <= fit.card && narrow.tabs <= narrow.card, fit: JSON.stringify(fit) };
+};
 const NAMES = { unix: 'the curl line', win: 'the PowerShell line' };
 /** On a page built with a relay: waits until the key's lines name this tab's key file (it is made once the page has loaded). */
 async function markFilled(page) {
@@ -153,7 +218,13 @@ for (const [agent, mine, other] of [
   if (agent === 'macos') {
     await page.click('#home .ostabs button[data-os="unix"]');
     await markFilled(page);
-    await (await page.$('#home')).screenshot({ path: path.join(SHOTS, 'home-wide-1360.png') });
+    await picture(page, 'wide-1360');
+    if (APK) {
+      await page.click('#home .ostabs button[data-os="android"]');
+      const on = await shown(page);
+      check(on.lines.length === 0 && on.app === APK && on.pressed.join() === 'android', 'at a computer the switch shows the phone’s app', JSON.stringify(on));
+      await picture(page, 'android-1360');
+    }
   }
   if (agent === 'linux') {
     // Where it sits, what it says, where it leads, and that it asks for nothing.
@@ -172,7 +243,7 @@ for (const [agent, mine, other] of [
         down: document.querySelector('.down a')?.textContent,
         text: home.innerText,
         title: home.querySelector('h2')?.textContent,
-        links: [...home.querySelectorAll('a')].map((a) => ({ text: a.textContent, href: a.href })),
+        links: [...home.querySelectorAll('a')].filter((a) => a.getClientRects().length > 0).map((a) => ({ text: a.textContent, href: a.href })),
         out: Object.fromEntries([...home.querySelectorAll('.oscmd')].map((b) => [b.dataset.os, b.querySelector('.termout').textContent])),
       };
     });
@@ -262,7 +333,7 @@ for (const [agent, mine, other] of [
     await copy(page, 'win');
     await page.click('#home .ostabs button[data-os="unix"]');
     await copy(page, 'unix');
-    await page.hover('#home a');
+    await page.hover('#home a:visible');
     await page.waitForTimeout(1_500);
     ctx.off('request', count);
     check(during === 0, 'using the section asks for nothing: the switch both ways, each Copy, a link hovered', `(${during} requests while it was used; ${before} distinct before)`);
@@ -270,29 +341,47 @@ for (const [agent, mine, other] of [
   await ctx.close();
 }
 
-// ======== 2. a phone, 390 by 844: both lines, a word that it runs on a computer ========
-{
-  const { ctx, page } = await open('phone', { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
+// ======== 2. a phone, 390 by 844 ========
+const PHONE = { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true };
+// An Android phone, on a page built with the app: its file alone, and the README's section on it.
+if (APK) {
+  const { ctx, page } = await open('phone', PHONE);
   const at = await shown(page);
-  check(at.os === 'both' && at.lines.join() === 'unix,win' && at.pressed.length === 0 && at.where, 'on a phone both lines show, with the word that it runs on a computer', JSON.stringify(at));
+  check(at.os === 'android' && at.lines.length === 0 && at.pressed.join() === 'android' && !at.where && at.app === APK, 'on an Android phone the app alone shows, its tab pressed', JSON.stringify(at));
+  const said = await page.evaluate(() => ({
+    text: document.getElementById('install').innerText,
+    links: [...document.querySelectorAll('#home a')].filter((a) => a.getClientRects().length > 0).map((a) => a.href),
+    steps: [...document.querySelectorAll('#home .step, #home .copy')].filter((e) => e.getClientRects().length > 0).length,
+    high: document.querySelector('#home .apk a').getBoundingClientRect().height,
+  }));
+  const version = /\/download\/([^/]+)\//.exec(APK)[1];
+  check(said.text.includes(`${version} · `) && / MB/.test(said.text) && said.steps === 0 && said.high >= 40, 'with its version and size, no line for a terminal, and a link a finger finds', JSON.stringify(said));
+  check(said.links.length === 3 && said.links[0].endsWith('#on-your-phone') && anchors.has('on-your-phone'), 'and it leads to the README’s section on it, which is there', JSON.stringify(said.links));
+  const fit = await fits(page);
+  check(fit.ok, 'at 390 wide its header and bar stay one line each, and nothing scrolls sideways', fit.fit);
+  await picture(page, 'android-390');
+  await page.click('#home .ostabs button[data-os="unix"]');
+  const line = await shown(page);
+  check(line.lines.join() === 'unix' && line.app === '', 'a tab shows a computer’s line there too', JSON.stringify(line));
+  await ctx.close();
+}
+// One the page has nothing for: both lines, and a word that it runs on a computer.
+for (const agent of APK ? ['tablet'] : ['tablet', 'phone']) {
+  const { ctx, page } = await open(agent, PHONE);
+  const at = await shown(page);
+  check(at.os === 'both' && at.lines.join() === 'unix,win' && at.app === '' && at.where, `on an Android ${agent}${APK ? '' : ', the page built without the app,'} both lines show`, JSON.stringify(at));
+  await ctx.close();
+}
+{
+  const { ctx, page } = await open('iphone', PHONE);
+  const at = await shown(page);
+  check(at.os === 'both' && at.lines.join() === 'unix,win' && at.pressed.length === 0 && at.where, 'on an iPhone both lines show, with the word that it runs on a computer', JSON.stringify(at));
   const c = await copy(page, 'win');
   check(c.clip === README.win && c.said === 'Copied', 'on a phone, each line still has its Copy', `(“${c.clip}”)`);
-  const fit = await page.evaluate(() => {
-    const row = document.querySelector('.brandrow').getBoundingClientRect();
-    const home = document.getElementById('home').getBoundingClientRect();
-    const bar = document.querySelector('#home .termbar').getBoundingClientRect();
-    return { row: row.height, scroll: document.documentElement.scrollWidth, home: home.right, bar: bar.height, nav: [...document.querySelectorAll('header nav a')].filter((a) => a.getClientRects().length > 0).map((a) => a.textContent) };
-  });
-  check(fit.row < 48 && fit.scroll <= 390 && fit.home <= 390 && fit.bar < 40, 'at 390 wide the header’s row stays one line, the card’s bar one line, and nothing scrolls sideways', JSON.stringify(fit));
-  // The whole page, cut to the section: a picture of the element alone, taller than the window, would
-  // have the sticky bead bar drawn across it.
-  await page.evaluate(() => window.scrollTo(0, 0));
-  const clip = await page.evaluate(() => {
-    const r = document.getElementById('home').getBoundingClientRect();
-    return { x: r.x + window.scrollX, y: r.y + window.scrollY, width: r.width, height: r.height };
-  });
+  const fit = await fits(page);
+  check(fit.ok, 'at 390 wide the header’s row stays one line, the card’s bar one line, and nothing scrolls sideways', fit.fit);
   await markFilled(page);
-  await page.screenshot({ path: path.join(SHOTS, 'home-phone-390.png'), fullPage: true, clip });
+  await picture(page, 'phone-390');
   await page.click('#home .ostabs button[data-os="unix"]');
   const one = await shown(page);
   check(one.lines.join() === 'unix' && !one.where, 'on a phone a tab narrows it to one line', JSON.stringify(one));
@@ -309,7 +398,7 @@ const foreign = [...asked].filter((u) => {
 });
 check(asked.size > 0 && foreign.length === 0, 'every page asked for its own files alone: nothing of GitHub, no API, nothing the build did not make', `(${asked.size} distinct requests; ${foreign.slice(0, 5).join(' ')})`);
 check(errors.length === 0, 'no page errors', errors.slice(0, 5).join(' | '));
-console.log(`  screenshots in ${SHOTS}: home-wide-1360.png, home-phone-390.png`);
+console.log(`  screenshots in ${SHOTS}: home-*.png`);
 await browser.close();
 server.close();
 console.log(failed ? `${failed} checks failed` : 'all checks passed');

@@ -168,3 +168,23 @@ by about 110, to win at most those 0.8 s. It stays packed.
 
 - Why a first screen now and then takes twice as long, in either form: most likely a wait of the program's own, not shown.
 - The phone's app takes such a file (0120, "On a phone"), and was not tried on a phone yet with one of hundreds of megabytes.
+
+## Addendum, 2026-12-29: the plain shell's curl
+
+`xtask shell` took the image of the page's terminal, and with it a curl made in 2024 of an OpenSSL without fixes since 2023, and no certificate
+authorities. In the page that curl meets a LAN that is made up; at a workbench it is on the Internet. So the shell has a recipe of its own,
+`components/bramble-workbench/image/shell.toml`: toybox, and Alpine 3.24's curl 8.23.0 with OpenSSL 3.5.10, the authorities, and what they are linked with.
+The terminal's image is as it was.
+
+Tried on a box of its own, before and after: `https://example.com` was refused (curl's 77, no authorities) and is answered; a server's certificate for another name is
+refused; an app in JavaScript is tested, deployed and opened with either. `shell.wasm` went from 10.1 to 14.2 MB, and `curl --version` from 0.07 to 0.18 s.
+
+- **Its addresses do not last.** Alpine's mirrors keep a package's newest file alone. No address of theirs keeps the old ones: what a release holds for good are its
+  installation images, of hundreds of megabytes, which the packer cannot read. So a day comes when `xtask shell` finds one gone, and it says then what to put
+  into the recipe. The public CI makes no shell any more: nothing of it is published, and it would fail on a day of Alpine's choosing.
+- **Two of its libraries are under the LGPL or the GPL**, libidn2 and libunistring, as files of their own. We publish no `shell.wasm`; whoever gives one to others gives
+  their source too, or says where it is, which the recipe does.
+
+Not chosen: `stunnel/static-curl`, one file, newer yet, with those two linked in, which asks more of whoever passes it on, and one person's work;
+Debian's packages from snapshot.debian.org, which keeps every file for good and which the packer can read: a second C library, and a curl with more libraries still; a
+static curl that we build ourselves and would have to keep somewhere.

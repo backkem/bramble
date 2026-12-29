@@ -1,0 +1,53 @@
+# Crates that say a licence and carry no text of it: where the text is. `cargo run -p xtask -- licences` takes it from here, and fails at a
+# crate that has none and no line. A line is a crate, then:
+#
+#   as <crate>     the text that this other crate carries: they come from one repository, or the text is the same and names nobody
+#   <file>...      files beside this one, from the crate's repository, and from those that its source says it took from
+
+accesskit                              MIT-no-name.txt accesskit-APACHE.txt accesskit-chromium.txt
+auditable-serde                        auditable-serde-MIT.txt auditable-serde-APACHE.txt
+clipboard-win                          as error-code
+cranelift-assembler-x64                as cranelift-codegen
+cranelift-bitset                       as cranelift-codegen
+crc-catalog                            crc-catalog-MIT.txt crc-catalog-APACHE.txt
+etherparse                             etherparse-MIT.txt etherparse-APACHE.txt
+is                                     as str0m
+karyon_async_rustls                    karyon.txt
+karyon_core                            karyon.txt
+karyon_eventemitter                    karyon.txt
+karyon_net                             karyon.txt
+karyon_p2p                             karyon.txt
+masonry_core                           as masonry
+oxc-browserslist                       oxc-browserslist.txt
+oxc_allocator                          oxc.txt oxc-third-party.txt
+oxc_ast                                oxc.txt oxc-third-party.txt
+oxc_ast_visit                          oxc.txt oxc-third-party.txt
+oxc_codegen                            oxc.txt oxc-third-party.txt
+oxc_compat                             oxc.txt oxc-third-party.txt
+oxc_data_structures                    oxc.txt oxc-third-party.txt
+oxc_diagnostics                        oxc.txt oxc-third-party.txt tower-lsp-server.txt
+oxc_ecmascript                         oxc.txt oxc-third-party.txt urlencoding.txt boa.txt
+oxc_estree                             oxc.txt oxc-third-party.txt
+oxc_index                              oxc-index.txt oxc-index-MIT.txt
+oxc_mangler                            oxc.txt oxc-third-party.txt
+oxc_minifier                           oxc.txt oxc-third-party.txt
+oxc_parser                             oxc.txt oxc-third-party.txt
+oxc_regular_expression                 oxc.txt oxc-third-party.txt
+oxc_semantic                           oxc.txt oxc-third-party.txt
+oxc_span                               oxc.txt oxc-third-party.txt
+oxc_str                                oxc.txt oxc-third-party.txt
+oxc_syntax                             oxc.txt oxc-third-party.txt
+oxc_traverse                           oxc.txt oxc-third-party.txt babel.txt
+profiling                              profiling-MIT.txt profiling-APACHE.txt
+pulley-interpreter                     as wasmtime
+spirv                                  rspirv.txt
+str0m-proto                            as str0m
+str0m-rust-crypto                      as str0m
+understory_timing                      as understory_virtual_list
+wasi-gfx-runtime-shared                as wasmtime
+wasi-webgpu-wasmtime                   as wasmtime
+wasmtime-internal-component-util       as wasmtime
+wasmtime-internal-core                 as wasmtime
+wasmtime-internal-jit-icache-coherence as wasmtime
+wasmtime-wasi-io                       as wasmtime
+xilem_masonry                          as masonry

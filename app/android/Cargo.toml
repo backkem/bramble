@@ -1,0 +1,69 @@
+# Bramble's app for an Android phone, and what makes its APK. README.md says what each part is.
+#
+# A workspace of its own beside `app/`: Wasmtime is patched here (below), and nothing else of the tree is to have that.
+[workspace]
+resolver = "3"
+members = ["make", "phone", "reader", "stage"]
+
+[workspace.package]
+# The app's version: AndroidManifest.xml says the same, and a versionCode of its own.
+version = "0.15.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# Bramble's: the box and its host, the screens, and the host of a view.
+bramble-home-node = { path = "../node" }
+bramble-native-host = { path = "../../crates/bramble-native-host" }
+bramble-screen-host = { path = "../screen-host" }
+bramble-screens = { path = "../screens" }
+# Android from Rust, with no SDK, no NDK and no Java: at the revision that `app/Cargo.toml` names too.
+oxidroid-activity = { git = "https://github.com/backkem/oxidroid", rev = "2b9bc647a55ff509f37a73737ee3d3b369720ad4" }
+# Without its opening of a keytool store: what is made here is signed with a key of the machine.
+oxidroid-build = { default-features = false, git = "https://github.com/backkem/oxidroid", rev = "2b9bc647a55ff509f37a73737ee3d3b369720ad4" }
+camera = { package = "oxidroid-camera", git = "https://github.com/backkem/oxidroid", rev = "2b9bc647a55ff509f37a73737ee3d3b369720ad4" }
+framework = { package = "oxidroid-framework", git = "https://github.com/backkem/oxidroid", rev = "2b9bc647a55ff509f37a73737ee3d3b369720ad4" }
+jrt = { package = "oxidroid-jni", git = "https://github.com/backkem/oxidroid", rev = "2b9bc647a55ff509f37a73737ee3d3b369720ad4" }
+oxidroid-layer = { git = "https://github.com/backkem/oxidroid", rev = "2b9bc647a55ff509f37a73737ee3d3b369720ad4" }
+oxidroid-sound = { git = "https://github.com/backkem/oxidroid", rev = "2b9bc647a55ff509f37a73737ee3d3b369720ad4" }
+oxidroid-typing = { git = "https://github.com/backkem/oxidroid", rev = "2b9bc647a55ff509f37a73737ee3d3b369720ad4" }
+oxidroid-xilem = { git = "https://github.com/backkem/oxidroid", rev = "2b9bc647a55ff509f37a73737ee3d3b369720ad4" }
+# wasmnet's host at the revision the root Cargo.toml pins: `make` makes the box's engine as `bramble-native-host` does.
+wasmnet-host = { git = "https://github.com/backkem/wasmnet", rev = "481e9a93d28ba831db00486a536c6f6506d8fb21" }
+wasmnet-disk = { git = "https://github.com/backkem/wasmnet", rev = "481e9a93d28ba831db00486a536c6f6506d8fb21", features = ["wasmtime"] }
+wasmtime = { version = "=50.0.1", default-features = false }
+# At the version that `bramble-native-host` has already.
+sha2 = { version = "0.11", default-features = false }
+
+[workspace.lints.rust]
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+# Wasmtime as published, but for `wasmtime-50.0.1-no-c.patch`: its build compiles no C for Android, which would want a C
+# compiler for it. `cargo run -p xtask -- android ready`, in the tree's root, makes this directory out of the published crate,
+# known by its SHA-256; `-- android <file.apk>` does it by itself.
+[patch.crates-io]
+wasmtime = { path = "patched/wasmtime-50.0.1" }
+
+# It unwinds: a picture may break the reader of codes, and is then lost alone. A panic anywhere else ends the
+# app as one does that aborts (`panics`, in `phone/src/lib.rs`).
+[profile.release]
+opt-level = 2
+# Seen as a whole, what nothing calls is left out: a third less to download.
+lto = true
+codegen-units = 1
+panic = "unwind"
+debug = false
+
+# The tests of the reader look at thousands of pictures.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+# As in an app: what overflows there wraps.
+overflow-checks = false

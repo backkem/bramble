@@ -494,7 +494,7 @@ pub fn run(settings: &Settings, with: &Embedder<'_>, inputs: Inputs) -> Result<(
         zone: crate::zone::of_this_machine(settings.zone.as_deref()),
         meet: ground,
         sign_in: settings.sign_in.clone(),
-        workbench: bench,
+        workbench: None,
         beside: beside(settings, with.console)?,
         system: None,
         localhost: match settings.localhost {
@@ -502,6 +502,11 @@ pub fn run(settings: &Settings, with: &Embedder<'_>, inputs: Inputs) -> Result<(
             port => port,
         },
     };
+    if let Some((w, bench)) = bench {
+        let opened_at = w.opened_at.or(spec.localhost);
+        let key = crate::WorkbenchKey::at_start(dir, opened_at, spec.localhost)?;
+        spec.workbench = Some((w, bench, key.key));
+    }
     // A directory with no node state yet is a new box: no mesh holds it.
     let new_box = !dir.join("state").is_dir();
     spec.system = crate::system::drawn(dir, settings.system, new_box)?;

@@ -137,6 +137,7 @@ mod make;
 #[cfg(feature = "mutation")]
 pub mod mutation;
 mod once;
+mod opened;
 mod page;
 mod reconcile;
 #[cfg_attr(not(test), allow(dead_code))]

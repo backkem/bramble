@@ -80,6 +80,8 @@ interface around {
     port: u16,
     /// The host those requests are for.
     host: string,
+    /// What they show, where that host answers nobody who shows nothing: `Authorization: Bearer <key>`. Said to nobody else.
+    key: option<string>,
   }
 
   /// What there is to say.

@@ -404,5 +404,63 @@ at 390 wide with nothing scrolling sideways, and that every page asked for its o
 and the section, used, for nothing.
 
 Not chosen: the newest release's version on the page (a request to GitHub from every visitor, and
-a number that goes stale); a link between a tab and a box on the visitor's machine (not built:
+a number that goes stale; for the phone’s app the build asks instead, below); a link between a tab and a box on the visitor's machine (not built:
 the line says so rather than promising it).
+
+## The phone's app (2026-12-29)
+
+The owner asked for the Android app to be published by GitHub, and for the page to lead to it. The file is
+`bramble-<tag>-android.apk` with its `.sha256`, on the release that has `brambled`'s archives, put there after them, so that a release
+may be without one. "Take it home" has a third system for it, Android: chosen by itself on an Android phone, a tap away
+elsewhere; the file with its version and size, that Android asks before it installs, and how to join. All else is in the README's
+"On your phone".
+
+- **The page still asks nobody.** `pages.yml` asks GitHub, as it builds, for the newest release that has such a file
+  (`releases/latest` finds no pre-release), and gives the build its address and size (`BRAMBLE_APK`, `BRAMBLE_APK_BYTES`;
+  `web/scripts/apk.mjs` takes a release's own file of one version and nothing else). None, or no answer: the page is built without a
+  word of Android, and an Android phone is shown the two lines for a computer, as before.
+- **The page is built again when a release is done**: `pages.yml` runs at the end of the workflow `release` too, since a release made with a
+  workflow's own token starts none. Only after one that a tag started and that succeeded. The end of any other builds nothing, and
+  stands outside the one-at-a-time group, where it would take the place of a push that waits. It needs no permission that the workflow
+  did not have: reading the repository's releases is `contents: read`.
+
+Not chosen: an address without a version (`releases/latest/download/…` leaves out pre-releases, and all of ours are); the
+file served by the page itself (tens of megabytes in each build, and a second place to trust).
+
+## The licences of others (2026-12-29)
+
+Every archive released until now holds programs made of some 300 crates, and Bramble's two licences alone. MIT, BSD, ISC and the others ask one thing of
+who passes a binary on: that their text, and the names in it, go along. From the next release on each archive, the app kit and the APK (0126) has them in one
+file, `THIRD-PARTY-LICENCES`.
+
+`cargo run -p xtask -- licences` makes it, and `pack.sh` and `xtask android` call that; nobody keeps it by hand. It takes the crates that `cargo tree` has for the
+binary and for each component beside it (their build and their tests left out), each crate's own files from cargo's sources, and the crates in Rust's own library from
+the file that comes with the compiler. The same words are there once, under all the names. The same input gives the same bytes on any system.
+
+**It fails**, and so does the release, at a crate that says no licence, one on no list of ours (`ALLOWED`), or one without a text. What carries none
+is said in `xtask/licences/by-hand.txt`, with where its text comes from. So a crate that asks for more does not come in unseen.
+
+What it found: 25 crates that carry no text of the licence they say; four crates in Rust's library that the compiler's own file leaves out (`addr2line`, `adler2`,
+`miniz_oxide`, `object`); and what no lock file knows, since it is C: wasi-libc in every component, musl in the Linux archives, LLVM's libunwind and compiler-rt.
+
+Not chosen: `cargo-about` or `cargo-deny` (a tool more to install and pin, which knows neither the components nor Rust's library); a list of names with links (the
+licences ask for the text).
+
+Open: the archives of the releases before are as they were.
+
+**The page** serves binaries too, and has the same file beside it, `licences.txt`, which one word in its footer leads to; nothing asks for it before
+that. It is made in two steps. `cargo run -p xtask -- licences <file> page`, which `xtask web` runs, has the components, wasmnet's page simulator and what is in the
+terminal's image; the page's build (`web/scripts/licences.mjs`) adds each npm package of which it took a file, by the package's own texts and the same
+list of licences.
+
+- **A program that others built** (toybox and curl, in that image) says nothing of itself to a tool. `PROGRAMS` in `xtask/src/licences.rs` has what each is made
+  of, by the SHA-256 that the recipe pins, as read in the file: this curl 8.11.0 holds OpenSSL 1.1.1t, libssh2 1.9.0, nghttp2 1.43.0, zlib 1.2.12 and musl. A recipe that takes
+  another file stops the build until somebody has read that one.
+- **OpenSSL's licence before version 3** wants more than its text along: a sentence of its own, and one naming Eric Young, wherever the program goes and in any
+  advertisement of what it does. They are the file's first lines. That licence and curl's own are taken for that one program by name (`FOR_ONE`), and are on no list. Nothing in either program
+  wants its source offered: GCC's parts in them come with an exception that asks nothing.
+- **WebAssembly in an npm package** is made of crates that npm does not know: the translator's, of 60 and more (oxc, wasm-tools, ICU's tables). The package has jco's licence and
+  not one of theirs, so what it was made of is a text of its own, `web/licences/<package>-<version>.txt`. A package with WebAssembly in it and no such text for its version stops the
+  build. `licences <file> of <workspace> <target> <package>...` makes one from the package's source; `web/README.md` says how. For the translator it lists 151
+  crates, among them each of the 62 that the modules' own strings name. Oxc's crates carry no text, and say in their source what they took from others: those texts are in
+  `xtask/licences`, from the commits named there. Rust's library in those modules is of another compiler than ours; its texts are those of ours, beside them in the file.

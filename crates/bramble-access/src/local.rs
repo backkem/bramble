@@ -10,7 +10,7 @@ use core::fmt;
 
 use sha2::{Digest as _, Sha256};
 
-use crate::hook::{Millis, Named, NamedId, Port, Via};
+use crate::hook::{Millis, Named, NamedId, PageKey, Port, Via};
 use crate::model::{Action, is_word};
 
 /// An instance's name on its box: 1 to 64 of `a-z`, `0-9`, `.` and `-` (`spec/records.md`,
@@ -170,6 +170,8 @@ pub(crate) struct LocalGrant {
     pub(crate) resource: Option<LocalId>,
     pub(crate) sub: Option<String>,
     pub(crate) limits: Limits,
+    /// What opens the page it is to, if it is to one.
+    pub(crate) opened: Option<PageKey>,
 }
 
 /// A box's local grants: what its node says its own instances may do on that box
@@ -254,15 +256,20 @@ impl LocalGrants {
             resource: id,
             sub: resource.subresource.map(str::to_owned),
             limits,
+            opened: None,
         });
         Ok(self)
     }
 
     /// Opens the service `service` of scope `system`, which an instance of this box stands for,
-    /// to whoever is at the machine the box runs on: `anyone`, `invoke`, `via` its loopback alone
-    /// (decision 0096). The one local grant whose subject is no service: a page of the box's own,
+    /// at the machine the box runs on to whoever its owner opens it for: `anyone`, `invoke`, `via` its loopback alone
+    /// (decision 0096), and with what `key` makes (decision 0127). The one local grant whose subject is no service: a page of the box's own,
     /// opened there as G6 opens every app's (decision 0092).
-    pub fn at_this_machine(&mut self, service: &str) -> Result<&mut LocalGrants, BadLocalGrant> {
+    pub fn at_this_machine(
+        &mut self,
+        service: &str,
+        key: PageKey,
+    ) -> Result<&mut LocalGrants, BadLocalGrant> {
         if !is_word(service) {
             return Err(BadLocalGrant("the scope and the service are words"));
         }
@@ -279,6 +286,7 @@ impl LocalGrants {
             resource: Some(LocalId::Text(service.to_owned())),
             sub: None,
             limits,
+            opened: Some(key),
         });
         Ok(self)
     }

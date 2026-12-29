@@ -74,7 +74,7 @@ do is to be said by the worlds it is given, for all of them alike, and is not be
 
 ### Outside a browser
 
-`spikes/screen/host` knows no system's keyboard and no sound device; its caller has both.
+`app/screen-host` knows no system's keyboard and no sound device; its caller has both.
 
 - **Text**: `Word::Write` says where the view writes, `View::hear` tells it what was done there. `text::Writing` stands between a view that
   is behind and an editor that does not wait, and makes the least edit from what stands in it: whatever a system's field is, it need

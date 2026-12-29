@@ -27,10 +27,13 @@ pub const LISTENS: u16 = 7771;
 /// Bytes of a tenth of a second of what is said: so much goes at once.
 pub const TENTH: usize = 3200;
 
-/// A request to the program's host, whole: an answer ends its connection.
+/// A request to the program's host, whole: an answer ends its connection. `key` is what it shows there, if anything.
 #[must_use]
-pub fn request(method: &str, host: &str, path: &str, body: &[u8]) -> Vec<u8> {
+pub fn request(method: &str, host: &str, key: Option<&str>, path: &str, body: &[u8]) -> Vec<u8> {
     let mut out = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+    if let Some(key) = key {
+        out += &format!("Authorization: Bearer {key}\r\n");
+    }
     if method == "POST" {
         out += &format!("Content-Length: {}\r\n", body.len());
     }

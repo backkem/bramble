@@ -1,0 +1,39 @@
+[package]
+name = "bramble-home-node"
+description = "A person's own Bramble box behind the app's screens: runs it, takes it into a mesh by a code or by the owner's key, lets others in, and says what there is to show of it."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "home"
+
+[dependencies]
+# What the screens show, which this makes of what the box says.
+bramble-screens = { path = "../screens" }
+# The box, on wasmnet's fabric.
+bramble-native-host = { path = "../../crates/bramble-native-host" }
+# The owner's key and what it signs; the codes that let a box in.
+bramble-owner = { path = "../../crates/bramble-owner" }
+# Its signature of a request to the box's store, which holds for that one, and the hash of what is sent.
+bramble-sigv4 = { path = "../../crates/bramble-sigv4" }
+sha2 = { version = "0.11", default-features = false }
+# What an app of the mesh answers when it is asked for its view, read as the boxes read it.
+bramble-http-wire = { path = "../../crates/bramble-http-wire" }
+# A new key: 32 bytes of the system's.
+getrandom = "0.4.3"
+
+[dev-dependencies]
+# The relay of the checks that meet, on the loopback address: the module `brambled`'s checks have it from, with what it
+# is made of, at the versions of the tree's own lock.
+bramble-meeting-relay = { path = "../../components/bramble-meeting-relay" }
+bramble-box = { path = "../../crates/bramble-box" }
+# A workbench in one file.
+bramble-devenv = { path = "../../crates/bramble-devenv" }
+siggy-binding = { git = "https://github.com/backkem/siggy", rev = "412424c85135e91cb138fe4e00b25b4529f29980" }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+
+[lints]
+workspace = true

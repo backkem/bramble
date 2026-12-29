@@ -1,0 +1,32 @@
+[package]
+name = "bramble-screen-host"
+description = "The host of a view outside a browser: runs a component of the world bramble:screen/graphical in wasmtime and shows its pictures on a surface of the caller's."
+# Written out, not taken from this workspace: it is built on the tree's own Rust too, which is older.
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.98"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[features]
+# Compiles components here. Without it, only what was compiled before for this machine is loaded.
+compile = ["wasmtime/cranelift", "wasmtime/parallel-compilation"]
+# For checks: a view whose clock is stepped, whose seed is given, and whose pictures are kept and read.
+trial = ["wasmtime/call-hook"]
+
+[dependencies]
+raw-window-handle = "0.6.2"
+tokio = { version = "1.51", default-features = false, features = ["macros", "rt", "sync", "time"] }
+wasi-webgpu-wasmtime = "=0.8.0"
+wasmtime = { version = "=50.0.1", default-features = false, features = ["async", "component-model", "component-model-async", "runtime", "std"] }
+wasmtime-wasi = { version = "=50.0.1", default-features = false, features = ["p2", "p3"] }
+# What a file is, before it is compiled: the reader of components that wasmtime itself reads them with, at its version.
+wasmparser = { version = "=0.261.0", default-features = false, features = ["component-model", "std"] }
+
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+unreachable_pub = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }

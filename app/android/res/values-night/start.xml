@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="under">#0B0C0F</color>
+    <style name="Node" parent="@android:style/Theme.DeviceDefault.NoActionBar">
+        <item name="android:windowBackground">@color/under</item>
+        <item name="android:windowSplashScreenBackground">@color/under</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/start</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">@color/ground</item>
+    </style>
+</resources>

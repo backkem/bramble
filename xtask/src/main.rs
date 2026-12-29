@@ -29,6 +29,8 @@
 //!                                   after a build, JavaScript's development environment (`devenvs/javascript`), one file
 //! cargo run --release -p xtask -- shell <file.wasm>
 //!                                   after a build, a workbench whose work is a plain shell, one file
+//! cargo run -p xtask -- licences <file> brambled <target>
+//!                                   the licences of what others wrote and a release's archive holds (`android`: the APK; `desktop`: the program for a computer; `page`: what the page serves)
 //! ```
 //!
 //! `build --without-image` leaves out the root filesystem images members ask for (the
@@ -90,8 +92,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 use std::time::Instant;
 
+mod android;
 mod devenv;
 mod javascript;
+mod licences;
 mod pages;
 mod paths;
 mod shell;
@@ -246,6 +250,8 @@ fn main() -> ExitCode {
         ["workbench", rest @ ..] => workbench::make(rest),
         ["devenv", rest @ ..] => devenv::make(rest),
         ["javascript", to] => javascript::make(Path::new(to)),
+        ["android", to] => android::make(to),
+        ["licences", rest @ ..] => licences::make(rest),
         ["shell", to] => shell::make(Path::new(to)),
         _ => Err(USAGE.into()),
     };
@@ -258,7 +264,7 @@ fn main() -> ExitCode {
     }
 }
 
-const USAGE: &str = "usage: cargo run -p xtask -- build [--without-image] | view <package> | program | wit | web | workbench | pages | devenv | javascript | shell
+const USAGE: &str = "usage: cargo run -p xtask -- build [--without-image] | view <package> | program | wit | web | workbench | pages | devenv | javascript | shell | android | licences
   build      build wasmnet's netstack, switch and router and our components, compose and validate them
              (--without-image: no root filesystem image, so nothing downloaded but crates, and no
              composition that needs one: what a release of brambled holds, decision 0066)
@@ -276,7 +282,11 @@ const USAGE: &str = "usage: cargo run -p xtask -- build [--without-image] | view
              a development environment's one file (0117), or a workbench's (0119)
   javascript <file.wasm>: after build, JavaScript's development environment, one file for a box with a workbench (0117; `devenvs/javascript`;
              wants the target `program` does)
-  shell      <file.wasm>: after build, a workbench whose work is a plain shell, one file for `brambled --workbench` (0096; the same target)";
+  shell      <file.wasm>: after build, a workbench whose work is a plain shell, one file for `brambled --workbench` (0096; the same target)
+  android    <file.apk>: after build, Bramble's app for an Android phone, signed with a key of this machine (0114; `app/android`)
+             ready: what cargo wants there before it builds, and no more
+  licences   <file> brambled <target> | <file> kit | <file> android | <file> desktop | <file> page | <file> of <workspace> <target> <package>...: the licences of all that others wrote and that a release's archive,
+             the app kit, the app's APK, its program for a computer or the page holds: one file that goes with it";
 
 /// What `cargo metadata` says about this workspace and the wasmnet checkout.
 /// Where wasmnet's own crates are built: a directory per wasmnet source. In one shared directory
@@ -1170,6 +1180,7 @@ fn web() -> Result<()> {
     )?;
     web_on_demand(&ws, &inputs)?;
     web_views(&ws, &inputs)?;
+    licences::stage(&ws, &inputs)?;
     // The page's library components: the owner key's admission component (decision 0081, "The
     // page") and the QR code's (decision 0090), instantiated by the page's main thread, never
     // handed to the run; with their interfaces, for the machine room's Components.

@@ -1,15 +1,22 @@
 name: pages
 
-# Builds the playground (web/: the components, wasmnet's page simulator and the page), tests it
-# in headless Chromium, and publishes it to the repository's GitHub Pages, from main. The page
+# Builds the playground (web/: the components, wasmnet's page simulator and the page) and publishes
+# it to the repository's GitHub Pages, from main. Its checks in a browser are run by hand before a
+# push (AGENTS.md), and by no workflow. The page
 # loads everything by paths relative to itself, so it works under the repository's path
 # (https://<owner>.github.io/<repository>/), and it needs no headers GitHub Pages cannot set.
 #
 # Repository settings: Pages > Build and deployment > Source: GitHub Actions.
 
+# It is built again once a release is done, to lead to that release's app for a phone. A release made
+# with a workflow's own token starts no workflow, so this one waits for the end of `release`.
+
 on:
   push:
     branches: [main]
+  workflow_run:
+    workflows: [release]
+    types: [completed]
   workflow_dispatch:
 
 permissions:
@@ -17,9 +24,15 @@ permissions:
   pages: write
   id-token: write
 
-# One deployment at a time; a newer push waits for the one in progress.
+# One deployment at a time; a newer run waits for the one in progress, and takes the place of one that
+# waits: it builds a newer main, with the newest app there is by then. The end of a `release` that
+# released nothing (it failed, or was a manual run) builds nothing, and stands apart so that it takes no
+# waiting run's place.
 concurrency:
-  group: pages
+  group: >-
+    ${{ github.event_name == 'workflow_run'
+    && (github.event.workflow_run.conclusion != 'success' || github.event.workflow_run.event != 'push')
+    && format('pages-nothing-{0}', github.run_id) || 'pages' }}
   cancel-in-progress: false
 
 env:
@@ -27,6 +40,9 @@ env:
 
 jobs:
   build:
+    if: >-
+      github.event_name != 'workflow_run'
+      || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -47,6 +63,23 @@ jobs:
 
       - name: The components and wasmnet's page simulator, staged in web/
         run: cargo run -p xtask -- web
+      # The app for a phone that "Take it home" leads to: the newest release's that has one, asked for
+      # here so that the page asks nobody. `releases/latest` knows no pre-release. Without an answer,
+      # or without one, the page is built without a word of it.
+      - name: The newest release's app for a phone
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          apk=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '
+            [.[] | select(.draft | not) | .tag_name as $tag | .published_at as $at | .assets[]
+              | select(.name == "bramble-\($tag)-android.apk" and .state == "uploaded")
+              | {$at, url: .browser_download_url, bytes: .size}]
+            | max_by(.at) // empty | "\(.url) \(.bytes)"') \
+            || { apk=; echo "::warning::GitHub did not say which releases there are: the page is built without the app"; }
+          echo "${apk:-none}"
+          if [ -n "$apk" ]; then
+            printf 'BRAMBLE_APK=%s\nBRAMBLE_APK_BYTES=%s\n' "${apk% *}" "${apk#* }" >> "$GITHUB_ENV"
+          fi
       # The signaller's browser package (decision 0060): on no registry, so packed here from the
       # revision web/signaller.json pins and checked against its SHA-256 there and in the lockfile.
       # The relay and the STUN server the published page uses are set here, when it is built (the
@@ -54,7 +87,7 @@ jobs:
       # STUN server tells tabs on two networks their outside addresses. Empty, the page has no
       # signaller. `BRAMBLE_MEETING=device`: a tab that expands meets through its own node, the same
       # Rust code a `brambled` box runs (decision 0067, section 11.13), so that a tab and a box of
-      # one key are one mesh; the public CI's `page` job builds and tests this same page.
+      # one key are one mesh.
       - name: Build the page
         working-directory: web
         env:
@@ -65,15 +98,6 @@ jobs:
           node scripts/signaller.mjs
           pnpm install --frozen-lockfile
           pnpm run build
-      - name: Chromium for the test
-        working-directory: web
-        run: |
-          pnpm exec playwright-core install --with-deps chromium
-          echo "CHROMIUM=$(node -p "require('playwright-core').chromium.executablePath()")" >> "$GITHUB_ENV"
-      # Nothing is published that does not pass the test.
-      - name: Test the page in headless Chromium
-        working-directory: web
-        run: pnpm test
 
       - uses: actions/configure-pages@45bfe0192ca1faeb007ade9deae92b16b8254a0d # v6.0.0
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0

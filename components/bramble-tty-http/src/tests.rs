@@ -2,11 +2,17 @@ use super::*;
 
 #[test]
 fn a_request_is_a_programs_and_says_how_long_it_is() {
-    let keys = request("POST", "workbench.localhost:8023", "/keys", b"ls\r");
+    let keys = request(
+        "POST",
+        "workbench.localhost:8023",
+        Some("4b4b"),
+        "/keys",
+        b"ls\r",
+    );
     let text = String::from_utf8(keys.clone()).unwrap();
     assert_eq!(
         text,
-        "POST /keys HTTP/1.1\r\nHost: workbench.localhost:8023\r\nConnection: close\r\nContent-Length: 3\r\n\r\nls\r"
+        "POST /keys HTTP/1.1\r\nHost: workbench.localhost:8023\r\nConnection: close\r\nAuthorization: Bearer 4b4b\r\nContent-Length: 3\r\n\r\nls\r"
     );
     let (read, head) = bramble_http_wire::request(&keys).unwrap().unwrap();
     assert_eq!(
@@ -17,7 +23,7 @@ fn a_request_is_a_programs_and_says_how_long_it_is() {
     for field in ["origin", "sec-fetch-site"] {
         assert_eq!(read.values(field).count(), 0);
     }
-    let screen = request("GET", "h", "/screen", b"");
+    let screen = request("GET", "h", None, "/screen", b"");
     assert!(screen.ends_with(b"close\r\n\r\n"));
 }
 

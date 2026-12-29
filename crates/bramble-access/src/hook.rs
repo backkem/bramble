@@ -25,6 +25,7 @@ pub use crate::local::{
 };
 pub use crate::make::Issuer;
 pub use crate::model::{MeshId, RecordId};
+pub use crate::opened::{Entry, PageKey, Shown};
 pub use crate::page::Page;
 pub use crate::sealed::{Sealed, SecretVersion};
 pub use crate::text::{Admission, BadText, Invite, JOIN_TAG, Records, join_tag};
@@ -230,6 +231,8 @@ pub enum Fact<'a> {
     Method(&'a str),
     /// What a request says of the page that made it ([`Page`]).
     Page(Page<'a>),
+    /// What a request shows that opens a page of the box's own ([`Shown`]).
+    Shown(Shown<'a>),
     /// The request body's length, when it is stated before the body.
     BodyLength(u64),
     /// Where a request out goes.
@@ -435,6 +438,8 @@ pub enum Which {
     Via,
     /// Another site's page made the request, by its browser's word ([`Page`]).
     Page,
+    /// It shows nothing by which a page of the box's own opens ([`PageKey`]).
+    Opened,
     /// Not with a method the grant names.
     Methods,
     /// Not toward a destination the grant names.
@@ -463,6 +468,7 @@ impl Which {
             Which::Rate => "rate",
             Which::Via => "via",
             Which::Page => "page",
+            Which::Opened => "opened",
             Which::Methods => "methods",
             Which::Toward => "toward",
             Which::Body => "body",
@@ -680,6 +686,8 @@ pub struct Answer {
     /// A context to hand on, as the field `bramble-context` carries it.
     pub(crate) handed: Option<String>,
     pub(crate) root_or_local: bool,
+    /// What a browser with a ticket is answered in the page's place.
+    pub(crate) entry: Option<Entry>,
 }
 
 impl Answer {
@@ -698,6 +706,11 @@ impl Answer {
     /// states [`Fact::HandTo`].
     pub fn handed(&self) -> Option<&[u8]> {
         self.handed.as_deref().map(str::as_bytes)
+    }
+
+    /// For a yes to a browser that came with a ticket ([`PageKey::address`]): what it is answered, in the place of what it asked for.
+    pub fn entry(&self) -> Option<&Entry> {
+        self.entry.as_ref()
     }
 
     /// For a no, the refusal.

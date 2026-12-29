@@ -29,7 +29,7 @@ use crate::{Result, TARGET, cargo, run};
 const WASMSHIM_PACKAGE: &str = "wasmshim-linux-node";
 
 /// wasmshim's image provider: its package, and the stem of the artifact cargo writes.
-const PROVIDER: (&str, &str) = ("wasmshim-linux-image", "wasmshim_linux_image");
+pub(crate) const PROVIDER: (&str, &str) = ("wasmshim-linux-image", "wasmshim_linux_image");
 
 /// The providers' package namespace in compositions: `wasmshim:<recipe>-image`, at
 /// `<deps>/wasmshim/<recipe>-image.wasm`.
@@ -40,7 +40,7 @@ pub(crate) struct Image {
     /// The member that asks for it.
     pub(crate) package: String,
     /// Its recipe.
-    recipe: PathBuf,
+    pub(crate) recipe: PathBuf,
     /// Its provider's name in compositions, after `wasmshim:`: `<recipe>-image`.
     pub(crate) wac_name: String,
     /// The root of the wasmshim repository cargo checked out (or the local override).

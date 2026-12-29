@@ -351,10 +351,16 @@ h1{font:500 clamp(1.8rem,1.1rem + 2.1vw,2.7rem)/1.1 var(--serif);letter-spacing:
 .home[data-os="both"] .step[data-os="win"] .stepcap{display:none}
 .home[data-os="both"] .step[data-os="win"] .copy{top:10px}
 .home[data-os="win"] .step .ln::before{content:"PS> "}
+/* The phone's app: its file in the place of the lines, on a page built with one. */
+.home:not([data-os="android"]) .droid,.home[data-os="android"] :is(.oscmd,.step,.pc){display:none}
+.install .apk{display:flex;flex-wrap:wrap;align-items:center;gap:8px 14px;margin:0;padding:12px 16px 4px;font:400 12.5px var(--mono);color:#9C97B0}
+.install .apk a{padding:12px 18px;border-radius:9px;background:#7C5DF2;color:#fff;font:600 14px var(--mono);text-decoration:none}
+.install .say{margin:0;padding:8px 16px 14px;font:400 12.5px/1.6 var(--mono);color:#B9B4CB}
+.install .droid>.meetonly{border-top:1px solid #2F2A40}
 @media (max-width:940px){ .two.home>div+div{margin-top:20px} }
 /* On a phone the header's row keeps its two links, as before (the link below the stage names this
    one too), and the card's bar keeps the switch. */
-@media (max-width:520px){ .brandrow nav .navhome{display:none} .two.home{padding:20px 16px} .install .tlab{display:none} }
+@media (max-width:520px){ .brandrow nav .navhome{display:none} .two.home{padding:20px 16px} .install :is(.tlab,.dots){display:none} .install .termbar{padding-inline:8px} .install .ostabs button{padding-inline:6px} }
 .term{background:#0E0C16;border:1px solid #2F2A40;border-radius:12px;overflow:hidden;color:#ECE8F7;box-shadow:0 14px 30px -18px rgba(0,0,0,.6)}
 .termbar{display:flex;align-items:center;gap:10px;padding:8px 10px 8px 12px;background:#1B1827;font:400 12px var(--mono);color:#9C97B0}
 .termbar .dots i{background:#4B4662}
@@ -419,6 +425,7 @@ h1{font:500 clamp(1.8rem,1.1rem + 2.1vw,2.7rem)/1.1 var(--serif);letter-spacing:
 /* footer: where the bramble lives */
 .foot{background:var(--band)}
 .foot svg{display:block;width:100%;height:110px}
+.foot a{color:inherit}
 .foot .wrap{padding-block:0 30px;display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;font:400 12.5px var(--mono);color:var(--muted)}
 .fcane{fill:none;stroke:var(--cane);stroke-width:3;stroke-linecap:round}
 .fleaf .a{fill:var(--cane-hi)} .fleaf .b{fill:var(--cane)}

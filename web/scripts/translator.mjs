@@ -68,7 +68,7 @@ function exportsFile(dir, subpath) {
 /** Static and dynamic imports, by pattern: it also meets `import … from '…'` in comments and strings, and leaves those that name no package as written. */
 const IMPORT = /((?:^|[;\s])(?:import|export)\s(?:[^'"`;]*?\sfrom\s)?)(["'])([^"']+)\2|(\bimport\(\s*)(["'])([^"']+)\5(\s*\))/gm;
 
-/** Copies the translator's modules into `tx` (dist/tx/); answers its files (relative to `tx`), bytes and the versions. */
+/** Copies the translator's modules into `tx` (dist/tx/); answers its files (relative to `tx`), bytes, the versions, and its packages by name and directory. */
 export function copyTranslator(tx, fromFile) {
   const require = createRequire(fromFile);
   const kitRoot = dirname(realpathSync(require.resolve('codelib-web/package.json')));
@@ -124,5 +124,5 @@ export function copyTranslator(tx, fromFile) {
   writeFileSync(join(tx, 'versions.js'), `// Written by scripts/build.mjs from the installed packages.\nexport const KIT = ${JSON.stringify(versions.kit)};\nexport const JCO = ${JSON.stringify(versions.jco)};\n`);
   const walk = (dir) => readdirSync(dir).flatMap((n) => (statSync(join(dir, n)).isDirectory() ? walk(join(dir, n)) : [join(dir, n)]));
   const files = walk(tx).map((f) => relative(tx, f).split(sep).join('/')).sort();
-  return { files, bytes: walk(tx).reduce((n, f) => n + statSync(f).size, 0), versions, packages: [...packages.values()] };
+  return { files, bytes: walk(tx).reduce((n, f) => n + statSync(f).size, 0), versions, packages: [...packages.values()], dirs: [...packages.keys()] };
 }

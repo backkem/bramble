@@ -223,6 +223,11 @@ begins shut.
   who works at the bench waits for minutes. A device beside it could have what the bench leaves. Less pressing since the builder, the
   one such device there is, does nothing at its start (0095, section 4).
 
+## Addendum, 2026-12-29: the page, for its owner alone
+
+Section 2 let in whoever is at the machine. That is every user of it, and on a phone every app. The page now answers who shows what the box's key makes
+(0127), by the name `workbench.localhost` alone: the bare addresses are closed. What runs in the workbench has no part in it, and a workbench made before works as it is.
+
 ## Not chosen
 
 - **A route between the two devices**, with a rule at the switch or in `bramble-tcp-out`: a second place that

@@ -1,0 +1,268 @@
+# The plain workbench's root filesystem: a recipe for wasmshim's packer, which `cargo run -p xtask -- shell` runs. Every
+# download is pinned by URL and SHA-256, checked before use; nothing downloaded is executed or extracted on the host.
+#
+# - toybox 0.8.15, as in the page's terminal (`components/bramble-terminal/image/terminal.toml`): 0BSD, with musl in it (MIT).
+# - curl 8.23.0 with OpenSSL 3.5.10 and the authorities that browsers trust, as Alpine Linux 3.24 packs them, with all that this curl is linked
+#   with. The terminal's own curl is of 2023 inside and knows no authority: right for a LAN that is made up, and not for the Internet.
+#
+# Alpine keeps the newest file of a package alone: a fix in one of these takes this one's address away. Then `xtask shell` says
+# so. To mend it, for each package that is gone: its newest name in the directory of its address, and that file's SHA-256, here.
+#
+# Passing on what is made of this: libidn2 and libunistring are under the LGPL (version 3 or later) or the GPL (2 or later), as one chooses,
+# and are files of their own in the image. Whoever gives the image to others gives their source too, or says how to get it (it is Alpine's:
+# https://gitlab.alpinelinux.org/alpine/aports, branch 3.24-stable, main/libidn2 and main/libunistring). The others want their texts to go along.
+
+description = "toybox 0.8.15 and curl 8.23.0 (aarch64): a plain workbench"
+
+[[artifact]]
+url = "https://landley.net/toybox/downloads/binaries/0.8.15/toybox-aarch64"
+sha256 = "be360e78774c9ad599f2c0a606a2a7579840f9957ffccdc9898b0dd8e3f87e88"
+kind = "file"
+path = "bin/toybox"
+
+# musl 1.2.6-r3 (417730 bytes)
+[[artifact]]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/musl-1.2.6-r3.apk"
+sha256 = "2e17864102278d9049c3a56f1bceed9e8cf287065617e579325123443daed8a5"
+kind = "apk"
+
+# libcrypto3 3.5.10-r0 (2288433 bytes)
+[[artifact]]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/libcrypto3-3.5.10-r0.apk"
+sha256 = "98038bb712e8e3e9c89e892760c509c4ae2f48a8052d5a5d10973b69c0379ee2"
+kind = "apk"
+
+# libssl3 3.5.10-r0 (374376 bytes)
+[[artifact]]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/libssl3-3.5.10-r0.apk"
+sha256 = "48f49e5943321632c10d331fe6b27e4e5340df1573f5ee3a42fbe37b63311dc4"
+kind = "apk"
+
+# zlib 1.4-r0 (55056 bytes)
+[[artifact]]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/zlib-1.4-r0.apk"
+sha256 = "d3e30d012a3445222b0b4a28f1d4d97ce67387f8b48561921111696da174f0de"
+kind = "apk"
+
+# ca-certificates-bundle 20261020-r0 (107099 bytes)
+[[artifact]]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/ca-certificates-bundle-20261020-r0.apk"
+sha256 = "d0a573c27d337c369ad3abe3f39f09ffe67b95af23861577a8d134738375176a"
+kind = "apk"
+
+# curl 8.23.0-r0 (180122 bytes)
+[[artifact]]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/curl-8.23.0-r0.apk"
+sha256 = "3748c544ab475033cb028e415858b8a671ca7d43756e0149732c860588882ced"
+kind = "apk"
+
+# brotli-libs 1.2.1-r0 (424994 bytes)
+[[artifact]]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/brotli-libs-1.2.1-r0.apk"
+sha256 = "f802b9d5a329c216f02e73607cb8f662c434767e41686367ac0afcf6d0d45d64"
+kind = "apk"
+
+# c-ares 1.34.9-r0 (111041 bytes)
+[[artifact]]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/c-ares-1.34.9-r0.apk"
+sha256 = "1bda7f36597a3f6d616b0c8bd25cd611299bf353ec5ee2ae102e97694885c2f1"
+kind = "apk"
+
+# nghttp2-libs 1.70.0-r0 (63644 bytes)
+[[artifact]]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/nghttp2-libs-1.70.0-r0.apk"
+sha256 = "7ef451f4dcdc065aa872c2f3c78b9d9bb4348caa5bcc70dee0c9e1fcf8e4c1fd"
+kind = "apk"
+
+# zstd-libs 1.6.0-r1 (337611 bytes)
+[[artifact]]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/zstd-libs-1.6.0-r1.apk"
+sha256 = "923a9b5fffbc8272ce65b67fa7f768a9e3ea55c395b36030dc11635f29645eae"
+kind = "apk"
+
+# libcurl 8.23.0-r0 (365707 bytes)
+[[artifact]]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/libcurl-8.23.0-r0.apk"
+sha256 = "64ae89f6e5d318ed5209778232191806ce49644ce9e09540b7d7830a5330d127"
+kind = "apk"
+
+# libidn2 2.3.8-r0 (105430 bytes)
+[[artifact]]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/libidn2-2.3.8-r0.apk"
+sha256 = "d02ffda4510652f89c5fb89cd2e7ff721afb0c74e7d75476ad60bebe7ac0ae20"
+kind = "apk"
+
+# libpsl 0.21.5-r3 (55302 bytes)
+[[artifact]]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/libpsl-0.21.5-r3.apk"
+sha256 = "b31e91371425d5f80c1db5cba2a849956b65c802add0b49de844b2ca961aa8da"
+kind = "apk"
+
+# libunistring 1.4.2-r0 (746169 bytes)
+[[artifact]]
+url = "https://dl-cdn.alpinelinux.org/alpine/v3.24/main/aarch64/libunistring-1.4.2-r0.apk"
+sha256 = "58abfcbce2459071c505771a572a79953d6043d72b643ed0d5285ca39cdaf85c"
+kind = "apk"
+
+[[symlink]]
+path = "bin/sh"
+target = "toybox"
+
+[[symlink]]
+path = "bin/ping"
+target = "toybox"
+
+[[symlink]]
+path = "bin/ping6"
+target = "toybox"
+
+[[symlink]]
+path = "bin/wget"
+target = "toybox"
+
+[[symlink]]
+path = "bin/nc"
+target = "toybox"
+
+[[symlink]]
+path = "bin/host"
+target = "toybox"
+
+[[symlink]]
+path = "bin/hostname"
+target = "toybox"
+
+[[symlink]]
+path = "bin/uname"
+target = "toybox"
+
+[[symlink]]
+path = "bin/cat"
+target = "toybox"
+
+[[symlink]]
+path = "bin/echo"
+target = "toybox"
+
+[[symlink]]
+path = "bin/ls"
+target = "toybox"
+
+[[symlink]]
+path = "bin/grep"
+target = "toybox"
+
+[[symlink]]
+path = "bin/head"
+target = "toybox"
+
+[[symlink]]
+path = "bin/sleep"
+target = "toybox"
+
+[[symlink]]
+path = "bin/base64"
+target = "toybox"
+
+[[symlink]]
+path = "bin/chmod"
+target = "toybox"
+
+[[symlink]]
+path = "bin/clear"
+target = "toybox"
+
+[[symlink]]
+path = "bin/cp"
+target = "toybox"
+
+[[symlink]]
+path = "bin/cut"
+target = "toybox"
+
+[[symlink]]
+path = "bin/find"
+target = "toybox"
+
+[[symlink]]
+path = "bin/id"
+target = "toybox"
+
+[[symlink]]
+path = "bin/ln"
+target = "toybox"
+
+[[symlink]]
+path = "bin/mkdir"
+target = "toybox"
+
+[[symlink]]
+path = "bin/mv"
+target = "toybox"
+
+[[symlink]]
+path = "bin/rm"
+target = "toybox"
+
+[[symlink]]
+path = "bin/sed"
+target = "toybox"
+
+[[symlink]]
+path = "bin/sha256sum"
+target = "toybox"
+
+[[symlink]]
+path = "bin/tail"
+target = "toybox"
+
+[[symlink]]
+path = "bin/tar"
+target = "toybox"
+
+[[symlink]]
+path = "bin/touch"
+target = "toybox"
+
+[[symlink]]
+path = "bin/wc"
+target = "toybox"
+
+[[symlink]]
+path = "bin/curl"
+target = "../usr/bin/curl"
+
+[[dir]]
+path = "root"
+mode = "700"
+
+[[dir]]
+path = "tmp"
+mode = "1777"
+
+[[file]]
+path = "etc/hosts"
+content = "127.0.0.1\tlocalhost\n::1\tlocalhost\n"
+
+# The node's DNS stub, as in the terminal's.
+[[file]]
+path = "etc/resolv.conf"
+content = "nameserver 127.0.0.53\n"
+
+[[file]]
+path = "etc/os-release"
+content = """
+NAME="Bramble workbench"
+ID=toybox
+VERSION_ID=0.8.15
+PRETTY_NAME="toybox 0.8.15 and curl 8.23.0 on wasmshim"
+"""
+
+# Somebody who is not root.
+[[file]]
+path = "etc/passwd"
+content = "root:x:0:0:root:/root:/bin/sh\nme:x:1000:1000::/me:/bin/sh\n"
+
+[[file]]
+path = "etc/group"
+content = "root:x:0:\nme:x:1000:\n"

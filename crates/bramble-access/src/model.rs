@@ -423,6 +423,8 @@ pub(crate) struct Conditions {
     pub(crate) fresh: Option<u64>,
     pub(crate) rate: Option<Rate>,
     pub(crate) via: Option<BTreeSet<Via>>,
+    /// A local grant's alone: no record has it, and none could keep it to itself.
+    pub(crate) opened: Option<crate::hook::PageKey>,
     pub(crate) methods: Option<BTreeSet<String>>,
     pub(crate) toward: Option<Target>,
     pub(crate) image: Option<BTreeSet<[u8; 32]>>,

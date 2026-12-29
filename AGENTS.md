@@ -114,7 +114,9 @@ Every crate is written to be read by a stranger.
   components' generated bindings, and `brambled`'s `signals` (two system calls declared by hand;
   its Unix half is checked by sending signals to a box, its Windows half by no test; decision 0063),
   `bramble-native-host`'s `free` (three that ask Windows what is free and what this program takes, tests asking them; decisions 0117
-  and 0124), and `bramble-workbench-commands`' `first` (one, `waitpid`; decision 0104).
+  and 0124), `bramble-workbench-commands`' `first` (one, `waitpid`; decision 0104), and the phone's app
+  (`app/android`): its machine code run where it lies in the library (`machine`, `in_place`), the
+  entry from Java, and `stage`'s window and compiled views.
 - **Tests state laws**, not examples only: property tests for algebraic laws and round trips,
   plus a few readable examples that double as documentation.
 - **Dependencies:** a high-quality dependency is welcome where it carries real weight
@@ -127,7 +129,7 @@ Every crate is written to be read by a stranger.
 ## Checks
 
 A change is done when these pass. The `ci` workflow runs them on every push to `main` and on
-pull requests (the page's checks it does not run are named below).
+pull requests (none of the page's, which are run by hand: below).
 
 The component build needs `wac` and `wasm-tools` on `PATH`, and `wasmtime` for the tests run as
 wasm, at the versions the wasmnet revision uses:
@@ -205,7 +207,8 @@ cargo run -p xtask -- build
 # another site's page refused, `::1` too, the other box killed, no flag no port, a port in use at `::1`
 # said and opened once free, a box that left for good joining anew;
 # a box's workbench (decision 0096, `tests/workbench.rs`, `--workbench`): the general device with the
-# terminal's root filesystem: its page by its name and by the address, another site's requests and a
+# terminal's root filesystem: its page by its name, for who shows what the box's key makes (decision 0127: every path refused without,
+# with a wrong one, an old ticket and a used one; `ctl workbench address`, the cookie, both after a kill; the key in no line and no other file), another site's requests and a
 # stranger's name refused, a line typed and its answer on the screen, a hundred pages that come and go while it stands still, five kinds of address that are not
 # the Internet's refused in the access core's words, and the box killed and back with the home kept;
 # and two devices beside it (`--beside`): one it asks by its name, which reaches nobody itself, refused in
@@ -253,8 +256,9 @@ is made with changes; after `xtask -- build`, with `rustup target add aarch64-un
 ```sh
 (cd devenvs/javascript && cargo fmt --all --check && cargo clippy --all-targets -- -D warnings && cargo test \
   && cargo clippy --target wasm32-wasip2 -p bramble-js-wasi -p bramble-js-app -p bramble-js-devenv -- -D warnings)
-# The file, and the plain shell to try it at (`crates/brambled/README.md`, "A workbench"); the first fetches xterm.js once,
-# checked by SHA-256.
+# The file, and the plain shell to try it at (`crates/brambled/README.md`, "A workbench"); the first fetches xterm.js, toybox
+# and 14 of Alpine's packages once, checked by SHA-256. The CI does not make that one: Alpine takes a package's old file away when a
+# newer comes, and `xtask shell` then says what to do.
 cargo run --release -p xtask -- shell target/shell.wasm
 cargo run --release -p xtask -- javascript target/javascript.wasm
 ```
@@ -327,15 +331,14 @@ pnpm run test:restarts
 pnpm run test:game
 ```
 
-The `ci` workflow runs all of these but `test:tabs`, `test:signaller`, `test:passkey`, `test:images`
-and `test:restarts`, which are run by hand when the page's link, its key or what runs an image change
-(`test:images` needs the components' build); `test:passkey` holds the check that the
-key is never shown on the page. The `pages` workflow, which publishes the page, runs `pnpm test`
-only before it does.
+No workflow runs these: they are run by hand before a push that changes the page or a component it runs.
+`test:tabs`, `test:signaller`, `test:passkey`, `test:images` and `test:restarts` only when the page's link, its key or
+what runs an image changes (`test:images` needs the components' build); `test:passkey` holds the check that the
+key is never shown on the page. The `pages` workflow builds the page and publishes it.
 
 `brambled`'s releases (decision 0066), when `crates/brambled`, `crates/brambled/release/`, the
 installers (`install.sh`, `install.ps1`) or `.github/workflows/release.yml` change. The `release`
-workflow does it all on a tag, for five targets each on its own platform, and on a manual run,
+workflow does it all on a tag, for five targets each on its own platform and for an Android phone, and on a manual run,
 which releases nothing: run it by hand from the Actions tab before tagging. Locally, in a Linux
 environment with `musl-tools` (for `musl-gcc`), `wasm-tools` and `wac` as above:
 
@@ -353,6 +356,12 @@ done
 # The app kit of the same build (decision 0068).
 sh crates/brambled/release/pack.sh kit v0.0.1-test.1 target/components dist/components dist/out
 shellcheck install.sh crates/brambled/release/*.sh
+# The licences of what others wrote and an archive holds, as `pack.sh` puts them in: when a crate comes or goes. It fails at one whose licence is on no
+# list or whose text is nowhere, and says which: `xtask/licences/by-hand.txt` is where to say it. Seconds:
+cargo run -p xtask -- licences target/licences.txt brambled x86_64-unknown-linux-musl
+cargo run -p xtask -- licences target/licences.txt android
+# What the page serves; `xtask web` makes the same, and the page's build adds its npm packages (`web/scripts/licences.mjs`):
+cargo run -p xtask -- licences target/licences.txt page
 ```
 
 `cargo test --release -p bramble-access --lib -- --ignored --nocapture measure_resolution`
@@ -362,6 +371,28 @@ the whole resolve from nothing), and the bytes that bring a new box in step, not
 20 s; `BRAMBLE_MEASURE_N=<n>` measures one size alone, to read its memory, and
 `BRAMBLE_MEASURE_SECS=<s>` stops making a set after that long, 900 by default, and says where; the
 same under wasmtime with the runner above).
+
+Bramble's app (`app/`, decisions 0114 and 0115) is a workspace of its own on a newer Rust, which rustup fetches, and its part for an Android phone
+(`app/android/README.md`) one more. No workflow lints or tests them; `release` builds the APK. After `cargo run -p xtask -- build --without-image`, and `-- web`, on a machine with a GPU:
+
+```sh
+# Every screen drawn at a computer's three widths and a phone's, by day and by night, and pressed; boxes that meet by a code on the
+# loopback address; and the window on a computer and its program by their remote control, with nothing shown or sounded (Windows alone: on Linux those two do not
+# build yet, so there `-p bramble-screens -p bramble-home-node` in the place of `--workspace`). Pictures in target/pictures/.
+(cd app && cargo fmt --all --check && cargo clippy --workspace --all-targets --features bramble-screens/made-up -- -D warnings \
+  && cargo test --workspace --features bramble-screens/made-up)
+# app/android: the app for a phone, a workspace of its own whose Wasmtime is patched (its README.md): what cargo wants there first, then its lints for this machine
+# and for a phone, and its tests, which start no Android. About 5 minutes cold, seconds warm:
+cargo run -p xtask -- android ready
+(cd app/android && cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings \
+  && cargo clippy --target aarch64-linux-android -p bramble-android -p bramble-android-stage -p bramble-code-reader -- -D warnings \
+  && cargo test --workspace)
+# Its APK, signed with a key of this machine, after `cargo run -p xtask -- build --without-image`. The `release` workflow builds the published one
+# and signs it in a job of its own, the only one that has the key:
+cargo run --release -p xtask -- android target/bramble.apk
+# The licences of what is in the program for a computer, whoever gives one to somebody:
+cargo run -p xtask -- licences target/licences.txt desktop
+```
 
 The seeded simulator, the scenario tests on wasmnet and the measures that the decision records
 cite are kept in the development tree and are not part of these checks yet

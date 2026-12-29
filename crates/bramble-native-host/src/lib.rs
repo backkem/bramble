@@ -63,6 +63,7 @@ mod networks;
 mod outdated;
 pub mod overview;
 mod pace;
+mod page_key;
 #[cfg(feature = "probe")]
 mod probe;
 mod secrets;
@@ -82,6 +83,7 @@ pub use host::{
 };
 pub use making::{Making, Step};
 pub use overview::Overview;
+pub use page_key::WorkbenchKey;
 pub use system::Draw;
 
 /// The runtime the host runs its components on, for an embedder's [`Machine`] and [`EngineSettings`].

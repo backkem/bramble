@@ -1,0 +1,15 @@
+[package]
+name = "bramble-motion"
+description = "Values that move towards a target: springs and eases in closed form, no clock, nothing drawn"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+
+[lib]
+name = "motion"
+
+[lints]
+workspace = true

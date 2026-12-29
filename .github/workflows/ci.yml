@@ -1,8 +1,8 @@
 name: ci
 
 # The checks in AGENTS.md, on every push to main and every pull request: the Rust tree (format,
-# lints, the component build, the tests natively and as wasm, the docs), and the page (its build
-# and its test in headless Chromium).
+# lints, the component build, the tests natively and as wasm, the docs). The page is built by
+# `pages.yml`; its checks in a browser are run by hand before a push, and by no workflow.
 
 on:
   push:
@@ -87,7 +87,7 @@ jobs:
                    bramble-folder bramble-http-serve bramble-replica karyon-wasi; do
             cargo test --target wasm32-wasip2 -p "$p"
           done
-      # JavaScript's development environment (decision 0117), a workspace of its own, and the plain workbench it is tried at.
+      # JavaScript's development environment (decision 0117), a workspace of its own.
       - name: The development environment, checked and made
         run: |
           rustup target add aarch64-unknown-linux-musl
@@ -98,56 +98,4 @@ jobs:
             cargo clippy --locked --target wasm32-wasip2 -p bramble-js-wasi -p bramble-js-app -p bramble-js-devenv -- -D warnings
             cargo test --locked
           )
-          cargo run --release -p xtask -- shell target/shell.wasm
           cargo run --release -p xtask -- javascript target/javascript.wasm
-
-  page:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
-        with:
-          rustflags: ""
-          build-warnings: ""
-      - uses: cargo-bins/cargo-binstall@4d49f1d1ac88532b821c23d8f99c7ead3753d536 # v1.29.0
-      - name: wasm-tools and wac, at the versions AGENTS.md names
-        run: cargo binstall --no-confirm --locked wasm-tools@1.261.0 wac-cli@0.12.0
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 24
-      # pnpm at the version web/package.json pins (`packageManager`), through the corepack that
-      # Node 24 ships. No cache: the lockfile names every package and its integrity.
-      - name: pnpm, through corepack
-        run: corepack enable
-
-      - name: The components and wasmnet's page simulator, staged in web/
-        run: cargo run -p xtask -- web
-      # The signaller's browser package (decision 0060): on no registry, so packed here from the
-      # revision web/signaller.json pins and checked against its SHA-256 there and in the lockfile.
-      # Built as the published page is (`pages.yml`: its relay, its STUN server, and
-      # `BRAMBLE_MEETING=device`), so that this job checks what is published. Nothing here contacts
-      # the relay or the STUN server: `pnpm test` never expands a tab.
-      - name: Build the page
-        working-directory: web
-        env:
-          BRAMBLE_RELAY: "https://siggy.backkem.me"
-          BRAMBLE_STUN: "stun:stun.cloudflare.com:3478"
-          BRAMBLE_MEETING: "device"
-        run: |
-          node scripts/signaller.mjs
-          pnpm install --frozen-lockfile
-          pnpm run build
-      # Playwright's Chromium, at the version playwright-core pins, named for the test so that it
-      # does not pick another Chromium the runner has.
-      - name: Chromium for the test
-        working-directory: web
-        run: |
-          pnpm exec playwright-core install --with-deps chromium
-          echo "CHROMIUM=$(node -p "require('playwright-core').chromium.executablePath()")" >> "$GITHUB_ENV"
-      - name: Test the page in headless Chromium
-        working-directory: web
-        run: pnpm test
-      # The game's tab, on Chromium's WebGPU in software (decision 0098): about a minute.
-      - name: Test the game's tab in headless Chromium
-        working-directory: web
-        run: pnpm run test:game

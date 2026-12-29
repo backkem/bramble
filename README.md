@@ -9,7 +9,7 @@
 
 **The computers you own, working as one: a personal compute mesh with no master.**
 
-Bramble joins mismatched machines into one mesh: home servers, an old laptop, later a phone or a
+Bramble joins mismatched machines into one mesh: home servers, an old laptop, a phone or a
 browser tab, in one room or at two places joined over the internet. Your apps and data belong
 to the mesh, not to any one machine. Pull a plug, or cut the places apart, and what is left
 keeps working, then catches up when it is back.
@@ -184,9 +184,34 @@ downloaded; [`crates/brambled`](crates/brambled/README.md#a-workbench-and-apps-m
 
 **A box's name.** `--name "the attic"` gives a box a name for people to read, shown beside its id.
 
-**Updating?** From v0.1.0-preview.4, one box at a time, with nothing to type. Boxes of v0.1.0-preview.3 or earlier do not
+**Updating?** From v0.1.0-preview.4 or later, one box at a time, with nothing to type. Boxes of v0.1.0-preview.3 or earlier do not
 link to later ones: update them together, then type one command. [`UPGRADING.md`](crates/brambled/release/UPGRADING.md)
 has it.
+
+### On your phone
+
+A box as an app for Android 14 or newer, on an arm64 phone: `bramble-<version>-android.apk`, beside a release's archives in
+[Releases](https://github.com/backkem/bramble/releases) where it has one. The [playground](https://backkem.github.io/bramble/)
+leads to the newest under **Take it home**. It is a preview, in no app store, and it does not update itself: install a newer
+file over it, and its box stays.
+
+- **Install.** Open the file on the phone. Android asks once whether that browser may install apps, and Play Protect may warn of
+  a developer it does not know.
+- **Join.** Open the playground in a browser on a computer: **Expand mesh**, **Add a phone**; in the app, **Scan a code**. Both show the same
+  short code, and the box is in once you say yes on the page. **Enter from clipboard** takes the text of **Copy code** instead.
+- **What it asks.** Nothing at its start; then each thing when it is first needed: the camera to scan, nearby devices to meet your
+  mesh (Android 17), notifications to keep running, the microphone when an app wants to hear.
+- **Remove.** Uninstall it like any app. Its box and what that kept go with it; copies on your other boxes stay.
+
+The cautious way: compare the file's SHA-256 with the `.sha256` beside it, which proves that the download is whole, and not who
+made it. Who signed it is told by its certificate, whose SHA-256 is
+
+```text
+84347eb6d7914f24650d1f2addd81059dc5b988dba7a979263332fe3957ff763
+```
+
+as `apksigner verify --print-certs <file>`, of Android's build tools, prints it. Android itself takes an update only if the same
+certificate signed it.
 
 ## The ethos
 
@@ -291,7 +316,8 @@ formats, [`docs/glossary.md`](docs/glossary.md) the words, and
 
 Said once, here:
 
-- **Nothing has run across real machines.** `brambled` starts a node of your own as a process,
+- **Little has run across real machines.** A phone and a tab on a computer, in one home network, have been one mesh and
+  shared the noticeboard's notes; not more than that. `brambled` starts a node of your own as a process,
   and its checks run several of them on one machine. Its releases are built and their first five
   minutes run on GitHub's runners for each platform; on macOS, and on arm64 Linux, those runners
   are the only place it has run so far. Boxes find each other by themselves over the loopback
@@ -299,6 +325,8 @@ Said once, here:
   can send to them becomes a peer. Between machines a box links with `--meet` alone, which the
   checks show on one machine. Two machines on a real LAN, and anything lived on, are still
   ahead.
+- **On a machine that others use, the mesh's apps are theirs too.** Whoever has an account on it, and on a phone any app that may use the Internet, can open them at the
+  port that `--localhost` or Bramble's app opens there. Do not run a box with it on such a machine. A workbench answers its owner alone.
 - **Links are not encrypted.** Each end proves its node id when a link opens; after that the
   traffic has no encryption and no integrity.
 - **The owner's key guards the store's HTTP interface, and nothing else.** A write through a

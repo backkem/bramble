@@ -1,0 +1,34 @@
+[package]
+name = "bramble-screens"
+description = "The screens of Bramble's app on a phone or a computer that is a box of its owner's mesh, drawn from a plain value and wishing by a plain one"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bramble-look = { path = "../look" }
+# The code another device scans to be let into the mesh.
+bramble-qr = { path = "../../crates/bramble-qr" }
+oxidroid-xilem = { workspace = true }
+xilem_masonry = { workspace = true }
+masonry = { workspace = true }
+
+[dev-dependencies]
+# The pictures are PNG files; already in Masonry's tree.
+png = "=0.18.1"
+
+[[test]]
+name = "desk"
+required-features = ["made-up"]
+
+[features]
+# A state nobody's box has, to look at and to test with.
+made-up = []
+
+[lib]
+name = "screens"
+
+[lints]
+workspace = true

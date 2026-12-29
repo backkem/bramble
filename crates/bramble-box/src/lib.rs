@@ -411,10 +411,12 @@ pub struct WayOut {
 /// the owner names. The node starts it at its boot. It reaches the Internet and nothing of the
 /// networks the machine is on, by tunnels that last ([`WORKBENCH_NAMES_RULE`] looks names up); it
 /// serves one page, which the machine's own browser opens
-/// at `http://workbench.localhost:<port>/`; and it keeps what lasts on its own disk,
+/// at `http://workbench.localhost:<port>/`, once it was given what [`Workbench::key`] makes; and it keeps what lasts on its own disk,
 /// [`WORKBENCH_DISK`]. Needs a way out with an HTTP edge device.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Workbench {
+    /// What its page is opened by (decision 0127): 64 hexadecimal digits, which the host keeps for the box's owner alone.
+    pub key: String,
     /// The networks the machine is on, each an address of it and the prefix's length
     /// (`192.168.1.7/24`), if the host knows them: the Internet is what is on none of them.
     pub networks: Option<Vec<String>>,
@@ -1145,6 +1147,7 @@ pub fn wiring(place: &Place, parts: &Parts) -> Result<Wiring, Refused> {
                 node_key("workbench"),
                 if w.shut { "shut" } else { "on" }.into(),
             );
+            set(node_key("workbench-key"), w.key.clone());
             if w.made_beside {
                 set(node_key("making"), "host".into());
             }
@@ -1773,6 +1776,7 @@ mod tests {
     #[test]
     fn a_workbench_its_way_out_and_its_two_disks() {
         let bench = Workbench {
+            key: "4b".repeat(32),
             networks: Some(vec!["192.168.1.7/24".into(), "2001:db8::7/64".into()]),
             settings: vec![("app.bramble-workbench.roots".into(), "AAAA".into())],
             beside: Vec::new(),
@@ -1793,6 +1797,7 @@ mod tests {
         let w = wiring(&place(1, 2), &with).unwrap();
         assert_eq!(w.workbench.as_deref(), Some("w1"));
         assert_eq!(w.config["app.bramble-node.workbench"], "on");
+        assert_eq!(w.config["app.bramble-node.workbench-key"], bench.key);
         assert_eq!(
             w.config["app.bramble-node.networks"],
             "192.168.1.7/24,2001:db8::7/64"

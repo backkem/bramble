@@ -1,0 +1,35 @@
+[package]
+name = "bramble-android-stage"
+description = "Shows a view on a layer of an Android app: the glue between the host of a view, which has no word of Android, and oxidroid, which has none of a view"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "stage"
+
+[features]
+# Views can be added while the app runs, and are compiled on the phone.
+compile = ["bramble-screen-host/compile"]
+
+[dependencies]
+oxidroid-xilem.workspace = true
+oxidroid-layer.workspace = true
+# A view is known by its file's SHA-256.
+sha2.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+bramble-screen-host.workspace = true
+oxidroid-activity = { workspace = true, features = ["timelines"] }
+# The keyboard for a view that draws its own text; the speaker and the microphone.
+oxidroid-typing.workspace = true
+oxidroid-sound.workspace = true
+framework.workspace = true
+jrt.workspace = true
+# How a window is named to whoever draws on it: the host's own, and wgpu's.
+raw-window-handle = "0.6.2"
+
+[lints]
+workspace = true

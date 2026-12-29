@@ -7,6 +7,13 @@ name: release
 # attestation and the release, and keeps the archives as the run's artifacts (named `dev-<commit>`),
 # so the workflow can be tried before any tag.
 #
+# Bramble's app for an Android phone goes the same way beside them (`app/android`), and none of the above waits for it: the APK is
+# added to the release once that is there, and a release whose APK failed is whole without it.
+# The key that updates the app never meets what is built: `android` signs with a key it makes for itself,
+# `android-sign` puts the real signature in its place and builds nothing of the app. Only that job, on tags,
+# has the environment `android-signing`, with one secret, `ANDROID_KEY`: the file that
+# `oxidroid-build key new` made, as it is. Without it the job fails and says so.
+#
 # Each job asks for only what it needs: `contents: write` only to make the release, `id-token` and
 # `attestations` only to attest. The release is made with `gh`, which the runner has.
 
@@ -23,6 +30,9 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The SHA-256 of the certificate every published APK is signed with, as `apksigner verify --print-certs` prints it.
+  # A phone takes an update only from the same one.
+  ANDROID_CERTIFICATE: "84347eb6d7914f24650d1f2addd81059dc5b988dba7a979263332fe3957ff763"
 
 jobs:
   # The components a box reads, built once: WebAssembly, the same bytes for every platform. The
@@ -58,6 +68,12 @@ jobs:
         with:
           name: components
           path: dist/components/
+          if-no-files-found: error
+      # What the app for a phone has beside those: the terminal by which one sits at a workbench.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: terminal-view
+          path: target/components/node-bramble-tty-view.wasm
           if-no-files-found: error
 
   # brambled for each target, each built and run on a runner of its own platform.
@@ -205,3 +221,136 @@ jobs:
           --title "brambled $GITHUB_REF_NAME"
           --generate-notes
           dist/*.tar.gz dist/*.zip dist/*.sha256
+
+  # The app for an Android phone, built with Rust alone (no SDK, no NDK, no Java) and looked over by oxidroid, which
+  # packs it. Signed with a key made here and thrown away: good for trying, and the end of a manual run.
+  android:
+    needs: components
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          rustflags: ""
+          build-warnings: ""
+          cache: false
+      - name: The app's own Rust, with its libraries for a phone
+        working-directory: app/android
+        run: env -u RUSTUP_TOOLCHAIN rustup toolchain install
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: components
+          path: target/components
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: terminal-view
+          path: target/components
+      - name: The components are the ones built
+        working-directory: target/components
+        env:
+          MANIFEST: ${{ needs.components.outputs.manifest }}
+        run: |
+          echo "$MANIFEST  SHA256SUMS" | sha256sum -c -
+          sha256sum -c SHA256SUMS
+      - name: The release's name
+        run: |
+          case "$GITHUB_REF" in
+            refs/tags/*) tag="$GITHUB_REF_NAME" ;;
+            *) tag="dev-${GITHUB_SHA:0:7}" ;;
+          esac
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+      - name: Build, sign with a key of this run's and check
+        env:
+          # Where a mesh meets that is entered by its key: the page's relay (`pages.yml`).
+          BRAMBLE_RELAY: "https://siggy.backkem.me"
+        run: cargo run --release --locked -p xtask -- android "dist/out/bramble-$TAG-android.apk"
+      # Beside the APK, its library with the names of its functions, which reads the trace of a crash.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android
+          path: dist/out/
+          if-no-files-found: error
+
+  # The APK signed with the key that updates the app. Tags only. The one job with that key: it compiles
+  # oxidroid's tool, at the revision the app is built with, before the key is there, and nothing of the app.
+  android-sign:
+    needs: android
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    environment: android-signing
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions-rust-lang/setup-rust-toolchain@a188e68d0fd2bd36ad51dccb2b07ba6e75105f30 # v2.0.1
+        with:
+          rustflags: ""
+          build-warnings: ""
+          cache: false
+      - name: The tool that signs
+        run: |
+          set -eu
+          rev=$(sed -n 's/^oxidroid-build = .*rev = "\([0-9a-f]\{40\}\)".*/\1/p' app/android/Cargo.toml)
+          cargo install --locked --git https://github.com/backkem/oxidroid --rev "$rev" \
+            --root "$RUNNER_TEMP/oxidroid" oxidroid-build
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android
+          path: built
+      - name: Sign
+        env:
+          ANDROID_KEY: ${{ secrets.ANDROID_KEY }}
+        run: |
+          set -eu
+          if [ -z "$ANDROID_KEY" ]; then
+            echo "The environment android-signing has no ANDROID_KEY: this release gets no APK." \
+              "Set it, then run this job again." >&2
+            exit 1
+          fi
+          tool="$RUNNER_TEMP/oxidroid/bin/oxidroid-build"
+          apk="bramble-$GITHUB_REF_NAME-android.apk"
+          key="$RUNNER_TEMP/key"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$ANDROID_KEY" > "$key")
+          mkdir -p dist
+          "$tool" sign "built/$apk" --key "$key" --out "dist/$apk"
+          "$tool" check "dist/$apk" | grep -Fx "signed by $ANDROID_CERTIFICATE" || {
+            echo "signed with another key than the app's: no phone would take it as an update" >&2
+            exit 1
+          }
+          cd dist
+          sha256sum "$apk" > "$apk.sha256"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*.apk
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: android-signed
+          path: dist/
+          if-no-files-found: error
+
+  # The sixth asset, added to the release once both are there. Tags only.
+  android-release:
+    needs: [release, android-sign]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: android-signed
+          path: dist
+      - name: Add the APK to the release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eu
+          apk="bramble-$GITHUB_REF_NAME-android.apk"
+          sha256sum -c "$apk.sha256"
+          gh release upload "$GITHUB_REF_NAME" "$apk" "$apk.sha256" --repo "$GITHUB_REPOSITORY"

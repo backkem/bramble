@@ -21,10 +21,11 @@ use sha2::{Digest as _, Sha256};
 use crate::eval::{Moment, Resolved, Tally, evaluate, incomplete, refused, resolve};
 use crate::evidence::{Bad, Checking, Proved, verify_evidence};
 use crate::hook::{
-    Agree, Answer, Ask, Code, Fact, Millis, Named, Point, Port, Refusal, Sign, Validity, Which, Why,
+    Agree, Answer, Ask, Code, Fact, Millis, Named, NamedId, Point, Port, Refusal, Sign, Validity,
+    Which, Why,
 };
 use crate::local::{
-    Instance, InstanceCredential, InstanceName, LocalGrants, LocalId, LocalSubject,
+    Instance, InstanceCredential, InstanceName, LocalGrant, LocalGrants, LocalId, LocalSubject,
 };
 use crate::make::Issuer;
 use crate::model::{
@@ -429,6 +430,8 @@ pub struct Core {
     yeses: BTreeMap<RecordId, Vec<Millis>>,
     /// The second the core started: what is dated at or before it may have been taken before.
     start_s: u64,
+    /// The same to the millisecond, as a ticket is dated: a box may be back within the second.
+    start: Millis,
     once: Once,
     running: BTreeMap<InstanceName, Running>,
     local: LocalGrants,
@@ -543,6 +546,7 @@ fn local_grant(
         methods: (!l.methods.is_empty()).then(|| l.methods.iter().cloned().collect()),
         rate: l.rate.map(|(n, period_s)| Rate { n, period_s }),
         toward,
+        opened: g.opened.clone(),
         ..Conditions::default()
     };
     Some(Grant {
@@ -595,6 +599,7 @@ impl Core {
             in_step: None,
             yeses: BTreeMap::new(),
             start_s: start / 1_000,
+            start,
             once: Once::new(ONCE_AT_MOST),
             running: BTreeMap::new(),
             local: LocalGrants::new(),
@@ -1375,6 +1380,26 @@ impl Core {
         if let (Validity::Until(until), Some(end)) = (answer.valid, ends) {
             answer.valid = Validity::Until(until.min(end));
         }
+        if answer.allowed()
+            && let Some(opened) = self
+                .page_key(&ask.resource)
+                .and_then(|key| crate::opened::opened(key, ask.facts, now))
+        {
+            // The ticket goes once, now that nothing else is in its way.
+            if let Some((made, until)) = opened.ticket {
+                let again = |why| refuse(why, crate::opened::WORDS);
+                if made < self.start {
+                    return again(Why::BeforeStart);
+                }
+                let mut hash = Sha256::new();
+                hash.update(b"bramble-access page ticket\0");
+                hash.update(made.to_be_bytes());
+                if self.once.take(hash.finalize().into(), until, now).is_err() {
+                    return again(Why::TakenOnce);
+                }
+            }
+            answer.entry = opened.entry;
+        }
         if answer.allowed() {
             answer.terms.content_sha256 = verified.as_ref().and_then(|v| v.content_sha256);
             let hand_to = ask.facts.iter().find_map(|f| match *f {
@@ -1399,6 +1424,21 @@ impl Core {
             }
         }
         answer
+    }
+
+    /// What opens this page of the box's own, if it is one.
+    fn page_key(&self, asked: &Named<'_>) -> Option<&crate::hook::PageKey> {
+        let (Some("system"), "service", NamedId::Text(id), None) =
+            (asked.scope, asked.kind, asked.id, asked.subresource)
+        else {
+            return None;
+        };
+        let its = |g: &&LocalGrant| matches!(&g.resource, Some(LocalId::Text(t)) if t == id);
+        self.local
+            .grants
+            .iter()
+            .filter(its)
+            .find_map(|g| g.opened.as_ref())
     }
 
     /// Answers an ask whose context is made already (the tests judge contexts directly).

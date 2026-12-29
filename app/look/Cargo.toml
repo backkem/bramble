@@ -1,0 +1,20 @@
+[package]
+name = "bramble-look"
+description = "A thin layer on Xilem for the app's screens: its tokens, surfaces to press, rows and tabs, and its drawings"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bramble-motion = { path = "../motion" }
+oxidroid-xilem = { workspace = true }
+xilem_masonry = { workspace = true }
+masonry = { workspace = true }
+
+[lib]
+name = "look"
+
+[lints]
+workspace = true

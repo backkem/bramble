@@ -1,0 +1,61 @@
+[package]
+name = "bramble-android"
+description = "Bramble on a phone: one box of the owner's mesh, let in by a code another of their screens shows, its screens, the apps of the phone's own and a workbench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+# The cdylib is the app; the rlib is what of it a build machine can test.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The box, as Bramble's app has it on a computer too, and its screens.
+bramble-home-node.workspace = true
+bramble-screens.workspace = true
+bramble-native-host.workspace = true
+# wasmnet's host, whose names for the pieces of a component's code are the box's.
+wasmnet-host.workspace = true
+# The engine the box runs on, with the component model (the host's, re-exported, is the same), and with Cranelift: what
+# this build holds no machine code for is compiled where it runs, a workbench that its owner brings among it.
+wasmtime = { workspace = true, features = ["runtime", "std", "component-model", "cranelift"] }
+# A component's SHA-256, by which its machine code is found.
+sha2.workspace = true
+
+[dev-dependencies]
+# A join code drawn, for a made-up camera whose pictures are read here.
+bramble-owner = { path = "../../../crates/bramble-owner" }
+bramble-qr = { path = "../../../crates/bramble-qr" }
+camera.workspace = true
+codereader = { package = "bramble-code-reader", path = "../reader" }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# The screens' host, and the activity under it.
+oxidroid-xilem.workspace = true
+oxidroid-activity.workspace = true
+# The apps of the phone's own: views on a layer, those added from a file compiled here.
+stage = { package = "bramble-android-stage", path = "../stage", features = ["compile"] }
+# The camera, and the reader of the codes it sees (rqrr's, wrapped).
+camera.workspace = true
+codereader = { package = "bramble-code-reader", path = "../reader" }
+# Java's runtime from Rust, and the bindings to Android's own classes.
+jrt.workspace = true
+framework.workspace = true
+# Xilem's, by which these screens are the app's; and the memory that machine code lies in. Both are in the tree already, at
+# these versions, through the screens and through wasmtime.
+xilem_masonry = "=0.5.0"
+rustix = { version = "1.1", default-features = false, features = ["mm", "param"] }
+# How a processor hears of new instructions, as wasmtime itself does it (it is in the tree through that, at this version).
+wasmtime-internal-jit-icache-coherence = "=50.0.1"
+
+[lints]
+workspace = true
+
+# For oxidroid's build: beside the app's crates, not in this one.
+[package.metadata.oxidroid]
+manifest = "../AndroidManifest.xml"
+resources = "../res"
+# What others wrote of what is in it: `cargo run -p xtask -- android` makes the file before it builds.
+notices = ["../patched/THIRD-PARTY-LICENCES"]

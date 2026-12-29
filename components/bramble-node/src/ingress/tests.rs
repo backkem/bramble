@@ -138,8 +138,8 @@ fn beside<R>(
     (r, cx.effects, lines.collect())
 }
 
-/// The workbench's page (decision 0096): at the machine's loopback alone, by its name or the
-/// machine's own names for itself, each request asked of the core, no other site's page let in.
+/// The workbench's page (decisions 0096 and 0127): at the machine's loopback alone, by its name, each request asked of the
+/// core, no other site's page let in, and nobody who shows nothing.
 #[test]
 fn the_workbenchs_page_is_its_machines_alone() {
     const YES: &str = "access yes point=ingress principal=anyone action=invoke \
@@ -150,7 +150,10 @@ fn the_workbenchs_page_is_its_machines_alone() {
         |door, from: &str, host: &str, more: &str| -> (Result<SocketAddr, String>, String) {
             let mut i = Ingress::default();
             let from = SocketAddr::new(from.parse().unwrap(), 50_000);
-            let head = format!("POST /keys HTTP/1.1\r\nHost: {host}\r\n{more}\r\n");
+            let shows = workbench::tests::key().text();
+            let head = format!(
+                "POST /keys HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {shows}\r\n{more}\r\n"
+            );
             let (_, effects, lines) = within(&mut i, Some(&mut core), 5, |i, cx| {
                 let id = i.accepted(cx, door, from);
                 i.bytes(cx, id, head.as_bytes());
@@ -170,13 +173,7 @@ fn the_workbenchs_page_is_its_machines_alone() {
         };
     let uplink = "192.0.2.254";
     let page: SocketAddr = "169.254.1.6:80".parse().unwrap();
-    for host in [
-        "workbench.localhost:8023",
-        "WORKBENCH.localhost.:8023",
-        "127.0.0.1:8023",
-        "[::1]:8023",
-        "localhost:8023",
-    ] {
+    for host in ["workbench.localhost:8023", "WORKBENCH.localhost.:8023"] {
         let own = format!("Origin: http://{host}\r\nSec-Fetch-Site: same-origin\r\n");
         for more in ["", own.as_str()] {
             let (to, line) = ask(Door::Loopback, uplink, host, more);
@@ -197,11 +194,19 @@ fn the_workbenchs_page_is_its_machines_alone() {
             assert!(line.contains("code=condition missing=page"), "{line}");
         }
     }
-    // A name a stranger pointed at the machine; and the LAN's door, where it is no name.
-    assert_eq!(
-        ask(Door::Loopback, uplink, "evil.example:8023", "").0,
-        Err("421".into())
-    );
+    // A name a stranger pointed at the machine, and the machine's own, whose cookies go to other ports' programs; and the LAN's door, where it is no name.
+    for (host, no) in [
+        ("evil.example:8023", "421"),
+        ("127.0.0.1:8023", "421"),
+        ("[::1]:8023", "421"),
+        ("localhost:8023", "404"),
+    ] {
+        assert_eq!(
+            ask(Door::Loopback, uplink, host, "").0,
+            Err(no.into()),
+            "{host}"
+        );
+    }
     assert_eq!(
         ask(Door::Lan, "10.0.0.9", "127.0.0.1", "").0,
         Err("421".into())
@@ -220,6 +225,118 @@ fn the_workbenchs_page_is_its_machines_alone() {
     }
 }
 
+/// Every path of the workbench's wants what the box's key makes (decision 0127): a browser gets the cookie for a ticket, on a page that leads on, and
+/// none of it goes to the device; a refusal is a page for a browser and words for a program.
+#[test]
+fn the_workbench_opens_by_the_boxs_key_alone() {
+    let mut core = workbench::tests::core(0);
+    let key = workbench::tests::key();
+    // What is connected to, what is sent there, and what is answered.
+    let mut ask = |line: &str, more: &str| -> (bool, String) {
+        let mut i = Ingress::default();
+        let from = SocketAddr::from(([192, 0, 2, 254], 50_000));
+        let head = format!("{line} HTTP/1.1\r\nHost: workbench.localhost:8023\r\n{more}\r\n");
+        let (_, effects, lines) = within(&mut i, Some(&mut core), 5_000, |i, cx| {
+            let id = i.accepted(cx, Door::Loopback, from);
+            i.bytes(cx, id, head.as_bytes());
+        });
+        assert!(
+            lines
+                .iter()
+                .all(|l| !l.contains("ticket") && !l.contains(&key.text())),
+            "{lines:?}"
+        );
+        let up = effects.iter().find_map(|e| match e {
+            Effect::ClientConnect { client, .. } => Some(*client),
+            _ => None,
+        });
+        let effects = match up {
+            Some(up) => within(&mut i, Some(&mut core), 5_000, |i, cx| i.connected(cx, up)).1,
+            None => effects,
+        };
+        let said = effects.iter().find_map(|e| match e {
+            Effect::ClientWrite { bytes, .. } => Some(String::from_utf8_lossy(bytes).into_owned()),
+            _ => None,
+        });
+        (up.is_some(), said.expect("sent on or answered"))
+    };
+    let html = "Accept: text/html,*/*\r\n";
+    let every = [
+        "GET /",
+        "GET /?view",
+        "GET /screen",
+        "POST /keys",
+        "POST /size",
+        "GET /hears",
+        "POST /hears/1",
+        "DELETE /hears/1",
+        "GET /apps/a.wasm",
+        "GET /anything/else",
+        "PUT /files/a",
+        "HEAD /",
+        "OPTIONS /keys",
+    ];
+    let address = key.address("/", 5_000);
+    let (sent, entry) = ask(&format!("GET {address}"), html);
+    assert!(!sent && entry.starts_with("HTTP/1.1 200 "), "{entry}");
+    for field in [
+        "Refresh: 0; url=/\r\n",
+        "Referrer-Policy: no-referrer\r\n",
+        "Cache-Control: no-store\r\n",
+        "; HttpOnly; SameSite=Strict\r\n",
+    ] {
+        assert!(entry.contains(field), "{field}: {entry}");
+    }
+    let cookie = entry
+        .split_once("Set-Cookie: ")
+        .unwrap()
+        .1
+        .split_once(';')
+        .unwrap()
+        .0;
+    let other = "bramble-00000000=0000000000000000000000000000000000000000000000000000000000000000";
+    for line in every {
+        for no in [
+            String::new(),
+            format!("Cookie: {other}\r\n"),
+            format!("Authorization: Bearer {}\r\n", "0".repeat(64)),
+        ] {
+            let (sent, said) = ask(line, &no);
+            assert!(
+                !sent && said.starts_with("HTTP/1.1 403 ") && said.contains("text/plain"),
+                "{line}: {said}"
+            );
+        }
+        for yes in [
+            format!("Cookie: a=b; {cookie}\r\n"),
+            format!("Authorization: Bearer {}\r\n", key.text()),
+        ] {
+            let (sent, said) = ask(line, &yes);
+            assert!(sent && said.starts_with(line), "{line}: {said}");
+            let lower = said.to_lowercase();
+            assert!(
+                !lower.contains("cookie") && !lower.contains("authorization"),
+                "{said}"
+            );
+        }
+        // The cookie that a page of another site has its browser send.
+        let cross = format!(
+            "Cookie: {cookie}\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: no-cors\r\n"
+        );
+        assert!(ask(line, &cross).1.starts_with("HTTP/1.1 403 "), "{line}");
+    }
+    // The ticket again; and what a person reads.
+    let (sent, said) = ask(&format!("GET {address}"), html);
+    assert!(
+        !sent && said.starts_with("HTTP/1.1 403 ") && said.contains("text/html"),
+        "{said}"
+    );
+    assert!(
+        said.contains("ctl &lt;the box's directory> workbench address"),
+        "{said}"
+    );
+}
+
 /// While its host makes it ready, the workbench's page says how far it is and asks again by itself, and so it does
 /// while the device starts; an app's never does.
 #[test]
@@ -228,7 +345,9 @@ fn the_workbenchs_page_says_how_far_it_is() {
     let mut bench = workbench::tests::bench();
     let mut ask = |bench: &Workbench, host: &str, ms: u64| {
         let mut i = Ingress::default();
-        let head = format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        let shows = workbench::tests::key().text();
+        let head =
+            format!("GET / HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {shows}\r\n\r\n");
         let from = SocketAddr::from(([192, 0, 2, 254], 50_000));
         let (id, mut effects, _) = beside(&mut i, bench, Some(&mut core), ms, |i, cx| {
             let id = i.accepted(cx, Door::Loopback, from);
@@ -322,6 +441,10 @@ fn a_reader_that_stops_is_let_go() {
 /// connection, and the next is let in.
 #[test]
 fn who_leaves_a_long_answer_gives_the_place_back() {
+    let shows = workbench::tests::key().text();
+    let asks = format!(
+        "GET /screen HTTP/1.1\r\nHost: workbench.localhost\r\nAuthorization: Bearer {shows}\r\n\r\n"
+    );
     let mut core = workbench::tests::core(0);
     let mut i = Ingress::default();
     let from = SocketAddr::from(([192, 0, 2, 254], 50_000));
@@ -336,7 +459,7 @@ fn who_leaves_a_long_answer_gives_the_place_back() {
         let mut id = 0;
         let asked = does(&mut i, &mut |i, cx| {
             id = i.accepted(cx, Door::Loopback, from);
-            i.bytes(cx, id, b"GET /screen HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
+            i.bytes(cx, id, asks.as_bytes());
         });
         let up = asked.iter().find_map(|e| match e {
             Effect::ClientConnect { client, .. } => Some(*client),

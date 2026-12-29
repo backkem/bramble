@@ -207,7 +207,7 @@ that every picture makes. The component was to be under 600 KB and is; with a pl
 - What the GPU was told is compared with the terminal after every step of made-up sessions, with numbers taken back and with more
   letters than there is room for (`components/bramble-vt-view/src/tests`).
 - The GPU's picture is compared, pixel by pixel, with one drawn without a GPU from the same bytes, at four sizes and with
-  four cursors: at most 0.6 of 255 off (`spikes/screen/play/tests/terminal.rs`). The page's differs from the native one by 1 at most.
+  four cursors: at most 0.6 of 255 off (a check of the development tree's `spikes/screen`). The page's differs from the native one by 1 at most.
 
 - What is typed, composed, pasted, chosen, copied and scrolled is played over a program that writes down what it is given, in the
   workbench's own page at a desktop's width and a phone's (`spikes/terminal/bench.mjs`, 20 s).

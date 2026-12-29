@@ -223,6 +223,7 @@ fn constrain(v: &View, d: &Drawn) -> (Conditions, GrantTerms) {
         until: d.until.map(seconds),
         not_before: d.not_before.map(seconds),
         fresh: d.fresh,
+        opened: None,
         rate: d.rate.map(|(n, period_s)| Rate { n, period_s }),
         via: d.via.map(|m| {
             vias.iter()

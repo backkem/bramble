@@ -1,0 +1,51 @@
+# Bramble's app: its look and its screens, which a phone and a computer share, and the box behind them.
+#
+# A workspace of its own: not a member of the tree's, for Xilem's crates need a newer Rust, and `brambled` has none of
+# them. README.md says what each part is and how they are checked.
+[workspace]
+resolver = "3"
+members = [
+    "desktop",
+    "look",
+    "motion",
+    "node",
+    "screen-host",
+    "screens",
+    "window",
+]
+# The app for a phone, a workspace of its own: Wasmtime is patched there.
+exclude = ["android"]
+
+[workspace.package]
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+# What runs a Xilem view, on whatever shows its pixels.
+oxidroid-xilem = { git = "https://github.com/backkem/oxidroid", rev = "2b9bc647a55ff509f37a73737ee3d3b369720ad4" }
+# Xilem's views and the widgets under them, without a window of theirs.
+xilem_masonry = "=0.5.0"
+masonry = { version = "=0.5.0", default-features = false }
+
+[workspace.lints.rust]
+missing_docs = "warn"
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+
+[profile.release]
+debug = false
+strip = "debuginfo"
+
+# The tests draw whole windows: unoptimised, the renderer is too slow for them.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = false

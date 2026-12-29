@@ -137,6 +137,9 @@ leaves with no link is, to them, one that is down, and the owner removes it.
 **Addendum, 2026-12-27** (0115): a workbench's home and what the devices beside it kept (0096) stay. A person made them on this machine; nothing
 of them came from the mesh.
 
+**Addendum, 2026-12-29** (0127): "whoever is at this machine" is every user of it, and on a phone every app. The workbench's page now opens to its owner alone. The
+mesh's apps are still open to all of them; the same for those is what 0127 leaves.
+
 ## What was not chosen
 
 - **A relay in the native host** (a listener of its own, its bytes to a device of the fabric): more

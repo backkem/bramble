@@ -14,6 +14,7 @@
 //                                  0039): <key>.wasm, .imports.json, .wit, .wac, and stage.json
 //                                  with each key's file name and the wasmshim commit
 //   inputs/views/<name>.wasm       the views, components that draw (decision 0098): the game
+//   inputs/licences/               the licences of what others wrote in all these, and the list of those we take
 //   src/network.ts, src/codec.ts   wasmnet's browser binding
 //   vendor/codelib-web-*.tgz       the host kit (its transpiler and browser modules)
 //
@@ -32,6 +33,7 @@
 //   dist/gfx-shim/                 the browser's half of wasi:webgpu, for the views
 //   dist/files/<file>              each staged component file, as it is (the machine room's)
 //   dist/wit/, dist/compositions/  their interfaces and compositions
+//   dist/licences.txt              the licences of what others wrote and the page serves (scripts/licences.mjs)
 //   dist/assets.json               what the page downloads, with sizes (`onDemand`: what it
 //                                  fetches only when asked); the files' SHA-256
 
@@ -44,6 +46,8 @@ import { fileURLToPath } from 'node:url';
 
 import { transpile } from 'codelib-web/transpile';
 
+import { apkSettings, withApk } from './apk.mjs';
+import { licences, packageOf } from './licences.mjs';
 import { linkSettings, pageHead, policy } from './policy.mjs';
 import { site } from './site.mjs';
 import { copyTranslator } from './translator.mjs';
@@ -75,7 +79,7 @@ const walk = (dir) => readdirSync(dir).flatMap((n) => (statSync(join(dir, n)).is
  * and that relay's two origins, nothing else; both settings as `<meta>`
  * (read only by a linked tab); and an import map for the signaller's browser package and the three
  * packages it imports, whose modules it copies to dist/siggy/. The map fetches nothing: a page
- * that never imports the package fetches none of it.
+ * that never imports the package fetches none of it. Answers the files it copied.
  */
 function signaller() {
   const fail = (why) => {
@@ -136,6 +140,7 @@ function signaller() {
   if (end < 0) fail('page/index.html has no viewport <meta> to put the policy after');
   writeFileSync(index, `${html.slice(0, end + 1)}${head}\n${html.slice(end + 1)}`);
   console.log(`  signaller: ${(bytes / 1e3).toFixed(0)} kB in ${seen.size} modules in siggy/; relay ${settings.relay ?? '(none)'}; STUN ${settings.stun.join(', ') || '(none)'}; ${policy(settings)}`);
+  return [...seen];
 }
 
 const require = createRequire(import.meta.url);
@@ -147,7 +152,17 @@ try {
   process.exit(1);
 }
 cpSync(join(web, 'page'), out, { recursive: true });
-signaller();
+const signallers = signaller();
+// The phone's app in "Take it home", where the build is told of one (scripts/apk.mjs).
+try {
+  const apk = apkSettings(process.env);
+  const index = join(out, 'index.html');
+  writeFileSync(index, withApk(readFileSync(index, 'utf8'), apk));
+  console.log(`  the phone's app: ${apk ? `${apk.version}, ${apk.size}` : '(none)'}`);
+} catch (err) {
+  console.error(`build: ${err.message}`);
+  process.exit(2);
+}
 
 const kitCli = join(dirname(require.resolve('codelib-web/package.json')), 'dist', 'cli.js');
 execFileSync(process.execPath, [kitCli, 'browser-files', '-o', join(out, 'codelib-web', 'dist')], { encoding: 'utf8' });
@@ -282,5 +297,19 @@ for (const key of DEMAND) {
   assets.machine.files.push({ key, file, path: `files/${file}`, bytes: statSync(wasm).size, sha256: sha256(wasm), wit: `wit/${key}.wit`, wac: hasWac ? `compositions/${key}.wac` : null, cores: assets.onDemand[key].coreModules.map((c) => c.path), patches: assets.onDemand[key].patches, onDemand: true });
 }
 writeFileSync(join(out, 'assets.json'), `${JSON.stringify(assets, null, 2)}\n`);
+// What others wrote of all this, and under which licences.
+try {
+  const said = (file) => readFileSync(join(inputs, 'licences', file), 'utf8');
+  const packages = [...signallers.map(packageOf), ...translator.dirs, packageOf(fileURLToPath(import.meta.resolve('@wasi-gfx/wasi-gfx-shim/webgpu')))];
+  const text = licences(said('built.txt'), JSON.parse(said('allowed.json')), packages, join(web, 'licences'));
+  writeFileSync(join(out, 'licences.txt'), text);
+  const size = `${Math.ceil(Buffer.byteLength(text) / 1e3)} kB`;
+  const index = join(out, 'index.html');
+  writeFileSync(index, readFileSync(index, 'utf8').replace('{{licences.size}}', size));
+  console.log(`  licences: ${size} in licences.txt, of ${new Set(packages).size} npm packages among others`);
+} catch (err) {
+  console.error(`build: ${err.message}`);
+  process.exit(1);
+}
 const total = walk(out).reduce((n, f) => n + statSync(f).size, 0);
 console.log(`build: ${KEYS.length} components, ${(total / 1e6).toFixed(1)} MB -> ${relative(web, out)}`);

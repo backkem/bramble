@@ -113,19 +113,20 @@ fn rank(which: Which) -> u8 {
     match which {
         Which::Via => 0,
         Which::Page => 1,
-        Which::Methods => 2,
-        Which::Toward => 3,
-        Which::Image => 4,
-        Which::Replicas => 5,
-        Which::Body => 6,
-        Which::NotBefore => 7,
-        Which::Until => 8,
-        Which::Fresh => 9,
-        Which::Count => 10,
-        Which::Rate => 11,
+        Which::Opened => 2,
+        Which::Methods => 3,
+        Which::Toward => 4,
+        Which::Image => 5,
+        Which::Replicas => 6,
+        Which::Body => 7,
+        Which::NotBefore => 8,
+        Which::Until => 9,
+        Which::Fresh => 10,
+        Which::Count => 11,
+        Which::Rate => 12,
         // Judged before any grant is.
-        Which::Address => 12,
-        Which::Ceiling => 13,
+        Which::Address => 13,
+        Which::Ceiling => 14,
     }
 }
 
@@ -300,6 +301,11 @@ fn first_failing(
     }
     if !crate::page::holds(facts) {
         return fail(Which::Page);
+    }
+    if let Some(key) = &c.opened
+        && crate::opened::opened(key, facts, at.now).is_none()
+    {
+        return fail(Which::Opened);
     }
     if let Some(methods) = &c.methods {
         let ok = facts
@@ -803,10 +809,12 @@ fn refusal_words(
         (Part::User, Code::NotGranted) => format!("{what} for {user}: {user} may not"),
         (_, Code::NotGranted) => format!("{what}: no grant lets it; the owner may grant it"),
         (_, Code::Asked(_)) => format!("{what}: it was asked, and not given"),
+        (_, Code::Condition(Which::Opened)) => crate::opened::WORDS.to_owned(),
         (_, Code::Condition(which)) => {
             let why = match which {
                 Which::Via => "not through this listener",
                 Which::Page => "not for a page of another site",
+                Which::Opened => "not opened from Bramble",
                 Which::Methods => "not with this method",
                 Which::Toward => "not toward this destination",
                 Which::Image => "not with this image",
@@ -897,6 +905,7 @@ fn respond(
         counted,
         root_or_local,
         handed: None,
+        entry: None,
     }
 }
 

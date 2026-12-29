@@ -99,8 +99,8 @@ itself").
 
 One local grant has no service for its subject (decision 0096): a node may open a service of scope
 `system` that an instance of the box stands for to whoever is **at the box's machine**: `anyone`,
-`invoke`, `via` the machine's loopback alone. It opens a page of the box's own as G6 opens every
-app's, and nothing else: no other action, no other way in, no service of the mesh's.
+`invoke`, `via` the machine's loopback alone, and `opened` by what the box's key for that page makes (section 6; decision 0127), since
+whoever is at the machine may be another user of it. It opens a page of the box's own, and nothing else: no other action, no other way in, no service of the mesh's.
 
 ## 2. Principals
 
@@ -470,6 +470,7 @@ carries, the core's view and the time the ask gives.
 | `rate` (n per period) | condition | the answering box's count of yeses under this grant | an out rule's cap (decision 0074) |
 | `via` | condition | the network or listener the ask arrived through, as the point knows it | `Reach::Lan`; the out side's second listener (decision 0075) |
 | `page` | condition of every grant, stated by none | what the request says of the page that made it, by its browser's word: `Sec-Fetch-Site` with its mode and destination (Fetch Metadata Request Headers), else `Origin` against `Host` (RFC 6454); an ask through the machine's loopback must state it ([enforcement.md](enforcement.md), section 2) | nothing: the layer 7 router let every page in (decision 0092) |
+| `opened` (a key) | condition of the local grant to a page of the box's own (section 1), of no record | what the request shows (the fact `shown`): the key, as `Authorization: Bearer` (RFC 6750, section 2.1); or, in its target's query on a `GET`, `ticket=<ms>-<hex>`, the time it was made and HMAC-SHA-256 under the key of `bramble page ticket`, a zero byte and that time in 8 bytes, big-endian: taken once, for ten minutes, and not one from before the core's start; or the cookie `bramble-<8 hex digits>` (RFC 6265), whose value is HMAC-SHA-256 under the key of `bramble page cookie` and a zero byte. Compared in constant time. A yes to a target with a ticket carries the cookie to set and the target without it | nothing: whoever reached the port was let in (decision 0127) |
 | `address` | condition of the kind `internet`, stated by none | the address asked for, and the networks the machine is on | |
 | `methods` | condition | the request's method | an out rule's methods |
 | `toward` (a destination selector) | condition | the destination the request goes to | an out rule that names a secret |
@@ -485,7 +486,7 @@ When several grants let an ask, the answer is yes and carries the widest terms a
 them would let it), counted against that one grant's `rate`; between equals, the grant with the
 lowest record id. Wider is the larger `body`, then the longer `wait`; a term a grant leaves out is
 wider than any it states. When no grant lets an ask, the refusal is the nearest: a grant's first
-condition that fails, in the order `via`, `page`, `methods`, `toward`, `image`, `replicas`, `body`,
+condition that fails, in the order `via`, `page`, `opened`, `methods`, `toward`, `image`, `replicas`, `body`,
 `not-before`, `until`, `fresh`, `count`, `rate` (what the ask is, then its time, then counts);
 across grants, the one whose failing condition comes latest, between equals the lowest record id;
 `not-granted` when no grant's subject, action and target match. A `count` is as exact as the

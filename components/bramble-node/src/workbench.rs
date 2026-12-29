@@ -5,7 +5,8 @@
 //! - **It stands for the service `workbench`** of scope `system`, at its two addresses on the
 //!   segment. The node says so to its core, with the local grants of a workbench: `connect` on the
 //!   Internet (the kind `internet`: public addresses, nothing of the networks the machine is on),
-//!   and its page to whoever is at the box's machine (`invoke`, through the loopback alone).
+//!   and its page to whoever its owner opens it for at the box's machine (`invoke`, through the loopback alone,
+//!   and with what the box's key for it makes: decision 0127).
 //! - **A tunnel of its** (`forward`) is to an address, never to a name: the device looks a name up
 //!   first, and the address the core is asked about is the one the edge device connects to. It
 //!   lasts as long as the core says yes: it is asked about before it opens, and again each time the
@@ -26,8 +27,8 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use bramble_access::hook::{
-    Ask, Core, Fact, Instance, InstanceName, Limits, LocalGrants, Millis, Named, NamedId, Point,
-    Port, Refusal,
+    Ask, Core, Fact, Instance, InstanceName, Limits, LocalGrants, Millis, Named, NamedId, PageKey,
+    Point, Port, Refusal,
 };
 
 /// The service it stands for, and the name its page is opened under at the machine
@@ -112,8 +113,12 @@ const STARTS: u64 = 120_000;
 
 impl Workbench {
     /// The workbench of a box on a machine that is on `networks` (`<address>/<length>,...`), with
-    /// the devices `beside` it (`<name> <address>:<port> <link-local address>,...`), or why not.
-    pub fn new(networks: Option<&str>, beside: Option<&str>) -> Result<Workbench, String> {
+    /// the devices `beside` it (`<name> <address>:<port> <link-local address>,...`), its page opened by `key`; or why not.
+    pub fn new(
+        networks: Option<&str>,
+        beside: Option<&str>,
+        key: PageKey,
+    ) -> Result<Workbench, String> {
         let beside = beside
             .into_iter()
             .flat_map(|all| all.split(','))
@@ -132,7 +137,8 @@ impl Workbench {
             })
             .transpose()?;
         let mut page = LocalGrants::new();
-        page.at_this_machine(SERVICE).map_err(|e| e.to_string())?;
+        page.at_this_machine(SERVICE, key)
+            .map_err(|e| e.to_string())?;
         let mut open = page.clone();
         let internet = named(INTERNET, "*");
         open.grant(SYSTEM, SERVICE, &["connect"], &internet, Limits::default())
@@ -385,7 +391,13 @@ pub(crate) mod tests {
 
     /// A workbench with a device beside it, `builder`.
     pub(crate) fn bench() -> Workbench {
-        Workbench::new(Some(""), Some("builder 169.254.1.16:8080 fe80::10")).unwrap()
+        let beside = "builder 169.254.1.16:8080 fe80::10";
+        Workbench::new(Some(""), Some(beside), key()).unwrap()
+    }
+
+    /// What its page opens by.
+    pub(crate) fn key() -> PageKey {
+        PageKey::new([0x4b; 32])
     }
 
     /// The core of a box that is a member of its owner's mesh at `wall`, told of its workbench.
@@ -451,11 +463,11 @@ pub(crate) mod tests {
     #[test]
     fn the_internet_and_not_the_lan() {
         for bad in ["10.0.0.1", "a/8", "10.0.0.0/x"] {
-            assert!(Workbench::new(Some(bad), None).is_err(), "{bad}");
+            assert!(Workbench::new(Some(bad), None, key()).is_err(), "{bad}");
         }
         const NOW: Millis = 1_000_000;
         let mut core = core(NOW);
-        let bench = Workbench::new(Some("192.168.1.7/24,2606:4700:aa::7/64"), None).unwrap();
+        let bench = Workbench::new(Some("192.168.1.7/24,2606:4700:aa::7/64"), None, key()).unwrap();
         let mut dial =
             |from: &str, to: &str| bench.may_dial(Some(&mut core), NOW, from.parse().unwrap(), to);
         for from in ["169.254.1.6", "fe80::6"] {
@@ -510,7 +522,7 @@ pub(crate) mod tests {
             "Builder 169.254.1.16:8080 fe80::10",
             "",
         ] {
-            assert!(Workbench::new(None, Some(bad)).is_err(), "{bad:?}");
+            assert!(Workbench::new(None, Some(bad), key()).is_err(), "{bad:?}");
         }
         const NOW: Millis = 1_000_000;
         let (mut core, bench) = (core(NOW), bench());

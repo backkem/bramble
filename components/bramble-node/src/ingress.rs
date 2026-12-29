@@ -23,10 +23,11 @@
 //!   page that made it. A no is answered in the core's status and words, and each answer's line is
 //!   written. The LAN's listener asks nothing yet (`spec/enforcement.md`, section 4).
 //! - **The workbench's page** (decision 0096), on a box that has one and at the loopback's listener
-//!   alone: `workbench.localhost`, which no app has then, and the machine's own names for itself
-//!   (`127.0.0.1`, `[::1]`, `localhost`), which no stranger's name gives a request. Asked about as an
-//!   app's (`invoke` on the service `workbench` of scope `system`), then sent to the one device, once;
-//!   a device that is not reached is answered for in words.
+//!   alone: `workbench.localhost`, which no app has then, and no other name: a cookie of `localhost` or `127.0.0.1` would go to
+//!   whatever listens at another port there. Asked about as an app's (`invoke` on the service `workbench` of scope `system`), and
+//!   with what the request shows, for it opens by the box's own key alone (decision 0127); then sent to the one device, once, without
+//!   what it showed; a device that is not reached is answered for in words. A browser that came with a ticket
+//!   is answered by the node itself: the cookie, and the way on. A refusal is a small page for a browser and words for a program.
 //! - **The replica** is the next in turn of the app's live replicas (`Net::pick`): round
 //!   robin per app on each box, over the replicas in key order, so a run replays and the shares
 //!   are equal within one request; only those at this box's site while any of them is live and
@@ -78,7 +79,9 @@
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 
-use bramble_access::hook::{Ask, Core, Fact, Millis, Named, NamedId, Page, Point, Refusal, Via};
+use bramble_access::hook::{
+    Ask, Core, Entry, Fact, Millis, Named, NamedId, Page, Point, Refusal, Shown, Via,
+};
 use bramble_appnet::Name;
 use bramble_gossip::Time;
 use bramble_http_wire::{Ending, Host, Picked};
@@ -174,9 +177,11 @@ impl AppNames for Net {
     }
 }
 
-/// What a request says of the page that made it, as the access core is told it.
+/// What a request says of the page that made it, and what it shows, as the access core is told it.
 #[derive(Default)]
 struct Sender {
+    shown: Vec<(String, Vec<u8>)>,
+    target: String,
     host: Vec<u8>,
     origin: Option<Vec<u8>>,
     site: Option<Vec<u8>>,
@@ -191,11 +196,23 @@ impl Sender {
             (!values.is_empty()).then(|| values.join(&b","[..]))
         };
         Sender {
+            shown: (h.fields.iter())
+                .filter(|(name, _)| Shown::takes(name))
+                .cloned()
+                .collect(),
+            target: h.target.clone(),
             host: field("host").unwrap_or_default(),
             origin: field("origin"),
             site: field("sec-fetch-site"),
             mode: field("sec-fetch-mode"),
             dest: field("sec-fetch-dest"),
+        }
+    }
+
+    fn shown(&self) -> Shown<'_> {
+        Shown {
+            fields: &self.shown,
+            target: &self.target,
         }
     }
 
@@ -211,8 +228,8 @@ impl Sender {
 }
 
 /// Asks the access core whether the request `asked` through the machine's loopback may reach its
-/// app, and writes the core's line. The LAN's listener asks nothing yet (rung W8).
-fn may_visit(cx: &mut Ctx<'_>, asked: &Asked) -> Result<(), (u16, String)> {
+/// app, and writes the core's line; and what its browser is answered in the app's place, if it came with a ticket. The LAN's listener asks nothing yet (rung W8).
+fn may_visit(cx: &mut Ctx<'_>, asked: &Asked) -> Result<Option<Entry>, (u16, String)> {
     let Some(core) = cx.core.as_deref_mut() else {
         return Err((503, "this box is in no mesh".to_owned()));
     };
@@ -230,6 +247,7 @@ fn may_visit(cx: &mut Ctx<'_>, asked: &Asked) -> Result<(), (u16, String)> {
         Fact::Via(Via::Loopback),
         Fact::Method(&asked.method),
         Fact::Page(asked.sender.page()),
+        Fact::Shown(asked.sender.shown()),
     ];
     let answer = core.ask(
         cx.wall,
@@ -246,10 +264,11 @@ fn may_visit(cx: &mut Ctx<'_>, asked: &Asked) -> Result<(), (u16, String)> {
         cx.requests.push(Request::Print(line.to_owned()));
     }
     let refused = |r: Refusal| (r.status(), r.words().to_owned());
+    let entry = answer.entry().cloned();
     let permit = answer.permit().map_err(refused)?;
     permit
         .spend("invoke", &resource, cx.wall)
-        .map(|_| ())
+        .map(|_| entry)
         .map_err(refused)
 }
 
@@ -281,6 +300,8 @@ struct Asked {
     app: Name,
     /// It is for the workbench's page, not for an app's replicas.
     workbench: bool,
+    /// Its answer is read by a person: it takes a page.
+    reads: bool,
     sender: Sender,
     /// The request as it goes to a replica: the rewritten head and the body.
     bytes: Vec<u8>,
@@ -668,11 +689,14 @@ impl Ingress {
                     Err((status, why)) => self.answer(cx, id, status, why, None),
                     Ok((mut asked, length, expect)) => {
                         asked.started = cx.now.as_millis();
-                        if door == Door::Loopback
-                            && let Err((status, why)) = may_visit(cx, &asked)
-                        {
-                            self.answer_for(cx, id, status, &why, &asked, None);
-                            return;
+                        if door == Door::Loopback {
+                            match may_visit(cx, &asked) {
+                                Ok(None) => {}
+                                Ok(Some(entry)) => return self.enters(cx, id, &asked, &entry),
+                                Err((status, why)) => {
+                                    return self.answer_for(cx, id, status, &why, &asked, None);
+                                }
+                            }
                         }
                         if !asked.workbench && !cx.net.knows(&asked.app) {
                             self.answer_for(cx, id, 404, "no such app", &asked, None);
@@ -1003,7 +1027,7 @@ impl Ingress {
             ),
         };
         cx.requests.push(Request::Print(line));
-        self.respond(cx, id, status, why, again);
+        self.respond(cx, id, status, why, false, refresh(again, status));
     }
 
     /// [`answer`](Self::answer) for a request already read.
@@ -1020,11 +1044,35 @@ impl Ingress {
             let line = request_line(d.remote, asked, status, pick, cx.now.as_millis(), Some(why));
             cx.requests.push(Request::Print(line));
         }
-        self.respond(cx, id, status, why, asks_again(cx, asked));
+        let more = refresh(asks_again(cx, asked), status);
+        let page = asked.workbench && asked.reads && status == 403;
+        self.respond(cx, id, status, why, page, more);
     }
 
-    /// `again`: a page that shows this asks once more by itself, if what it asked for was not there.
-    fn respond(&mut self, cx: &mut Ctx<'_>, id: ClientId, status: u16, why: &str, again: bool) {
+    /// Answers a browser that opened the workbench by a ticket: with the cookie, and the way to the page without it.
+    fn enters(&mut self, cx: &mut Ctx<'_>, id: ClientId, asked: &Asked, entry: &Entry) {
+        if let Some(d) = self.downs.get(&id) {
+            let line = request_line(d.remote, asked, 200, None, cx.now.as_millis(), None);
+            cx.requests.push(Request::Print(line));
+        }
+        let fields = vec![
+            ("Set-Cookie", entry.cookie.clone()),
+            ("Refresh", format!("0; url={}", entry.to)),
+            ("Referrer-Policy", "no-referrer".to_owned()),
+        ];
+        self.respond(cx, id, 200, "The workbench opens.", true, fields);
+    }
+
+    /// `page`: as a small page, for a person.
+    fn respond(
+        &mut self,
+        cx: &mut Ctx<'_>,
+        id: ClientId,
+        status: u16,
+        why: &str,
+        page: bool,
+        more: Vec<(&'static str, String)>,
+    ) {
         let Some(d) = self.downs.get_mut(&id) else {
             return;
         };
@@ -1036,11 +1084,16 @@ impl Ingress {
         let Some(d) = self.downs.get_mut(&id) else {
             return;
         };
-        let mut fields = vec![("Content-Type", "text/plain".to_owned())];
-        if again && status > 500 {
-            fields.push(("Refresh", "2".to_owned()));
+        let (kind, body) = match page {
+            true => ("text/html; charset=utf-8", as_page(why)),
+            false => ("text/plain", format!("{why}\n")),
+        };
+        let mut fields = vec![("Content-Type", kind.to_owned())];
+        if page {
+            fields.push(("Cache-Control", "no-store".to_owned()));
         }
-        let mut r = Response::new(status, fields, format!("{why}\n").into_bytes());
+        fields.extend(more);
+        let mut r = Response::new(status, fields, body.into_bytes());
         r.close = true;
         d.phase = DownPhase::Answering;
         d.since = cx.now.as_millis();
@@ -1061,6 +1114,21 @@ impl Ingress {
             cx.effects.push(Effect::ClientDrop { client: id });
         }
     }
+}
+
+/// `again`: a page that shows this asks once more by itself, if what it asked for was not there.
+fn refresh(again: bool, status: u16) -> Vec<(&'static str, String)> {
+    let field = (again && status > 500).then(|| ("Refresh", "2".to_owned()));
+    field.into_iter().collect()
+}
+
+/// These words as a page, readable on a phone too.
+fn as_page(words: &str) -> String {
+    let words = words.replace('&', "&amp;").replace('<', "&lt;");
+    format!(
+        "<!doctype html><meta charset=utf-8><meta name=viewport content=\"width=device-width\"><title>Bramble</title>\
+         <body style=\"font:1rem/1.6 system-ui,sans-serif;max-width:34rem;margin:3rem auto;padding:0 1rem\"><p>{words}\n"
+    )
 }
 
 /// A read of a client whose request is whole: nothing is wanted of it but its end.
@@ -1099,8 +1167,7 @@ fn read_request(
     };
     let host = host.without_root();
     let picked = host.pick(&NAMES);
-    let workbench =
-        workbench && (host.is_loopback() || picked == Picked::Label(workbench::SERVICE, LOCALHOST));
+    let workbench = workbench && picked == Picked::Label(workbench::SERVICE, LOCALHOST);
     let app = match picked {
         _ if workbench => Name::new(workbench::SERVICE).ok_or(NO_APP)?,
         Picked::Label(name, LAN) => names.local(name).ok_or((404, "no app has this LAN name"))?,
@@ -1128,6 +1195,10 @@ fn read_request(
         if HOP_BY_HOP.contains(&name.as_str()) || name == "expect" || name == "x-forwarded-for" {
             continue;
         }
+        // What opens the workbench is not for what runs there.
+        if workbench && Shown::takes(name) {
+            continue;
+        }
         bytes.extend_from_slice(name.as_bytes());
         bytes.extend_from_slice(b": ");
         bytes.extend_from_slice(value);
@@ -1139,8 +1210,12 @@ fn read_request(
         h.method.as_str(),
         "GET" | "HEAD" | "PUT" | "DELETE" | "OPTIONS"
     );
+    let mut accepts = h.all("accept");
+    let reads = accepts.any(|v| v.windows(9).any(|w| w == b"text/html"));
+    drop(accepts);
     Ok((
         Asked {
+            reads,
             sender: Sender::of(&h),
             method: h.method,
             app,

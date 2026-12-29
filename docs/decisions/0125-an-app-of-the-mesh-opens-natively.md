@@ -57,8 +57,8 @@ opening; the next version compiled anew, with what the first kept, and the first
 
 - The computer's program keeps no compiled code, of these views as of others: each start compiles.
 - An app without an address (no HTTP) has no view that could be found. None is made so.
-- On the emulated phone "In the browser" opened the browser, which was told "no replica could be reached" (`502`). Why is not known: the same app answers a browser's request on a PC, and the way in
-  gives a replica 300 ms to be reached, which a busy machine may not keep. The phone's refusal for want of memory has not been seen for such a view.
+- On the emulated phone "In the browser" opened the browser, which was told "no replica could be reached" (`502`): the way in gave a replica 300 ms to be reached, which a busy machine did not keep. Since then the last
+  replica that is left to ask is given 3 s. It was not opened on that phone again. The phone's refusal for want of memory has not been seen for such a view.
 
 ## Not chosen
 

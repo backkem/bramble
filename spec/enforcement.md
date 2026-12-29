@@ -43,6 +43,7 @@ The **facts** a point may state, each only when it knows it for certain:
 | `point` | which enforcement point asks (a fixed name) | every point |
 | `via` | the listener or network the thing arrived through: the system segment, the app segment, the LAN, a link, a console, the machine's loopback (a fact only: no record names it) | the out side; the store interface; the layer 7 router |
 | `page` | what a request says of the page that made it: `Host`, `Origin` and the `Sec-Fetch-` fields, as they arrived | the layer 7 router, for a request through the machine's loopback |
+| `shown` | what a request shows that a page of the box's own may open by: `Authorization`, `Cookie` and its target, as they arrived | the layer 7 router, for a request through the machine's loopback |
 | `port` | the fabric port or the address on a segment its box binds to one device | the out side's system listener; the layer 7 router for a replica |
 | `method` | the request's method | layer 7 points |
 | `body-length` | the request body's length, when it is stated before the body | layer 7 points |
@@ -228,7 +229,7 @@ grants), its compile cache.
 | Layer 7 out | the out side, for a `CONNECT` | `connect` on a destination | `port` | `403`, `429` | tunnel rules (decision 0091) |
 | Layer 7 out | the out side, for a `CONNECT` of the box's workbench (decision 0096) | `connect` on the kind `internet`, for the address it goes to, with the facts `lasts` and `networks`; again at its `until` | `port` | `403`; a tunnel that is open ends | asked: the node's local grant |
 | Layer 7 out | the out side, for a `CONNECT` of the workbench to a device beside it (decision 0096, section 5) | `connect` on the service `system/service/beside-<name>`, one port, with the fact `lasts`; again at its `until` | `port` | `403`; a tunnel that is open ends | asked: the node's local grant. The switch carries no frame between such a device and any but the node; that is wiring, the same for each, and decides nothing about who may |
-| Layer 7 in | the layer 7 router, for the workbench's page | `invoke` on the service `system/service/workbench` | none (`anyone`, `via` the machine's loopback, with the fact `page`) | `403`, in the core's form | asked: the node's local grant to whoever is at the machine |
+| Layer 7 in | the layer 7 router, for the workbench's page | `invoke` on the service `system/service/workbench` | none (`anyone`, `via` the machine's loopback, with the facts `page` and `shown`) | `403`, in the core's form; a yes that carries a cookie is answered by the router, with a page that leads on; `Authorization` and `Cookie` go no further | asked: the node's local grant, `opened` by the box's key (decision 0127) |
 | System interface | whatever else the workbench, or a device beside it, opens to its node (the store, the visitors' listeners, the out side's requests) | `connect` on the service it opened, or the destination it named | `port` | `403`, before a byte of it is read further | asked: no grant names it |
 | Layer 7 out | the HTTP edge device | nothing: it carries out the terms its node's request carries (the secret or lease, its field, the fields dropped, the wait) | `port`: its node | it refuses what does not come from its node | it serves its node alone; its lease source holds a lease to its host |
 | Wasm runtime | the app host before a supply, and wasmnet's admission in the host | `manage` on the replica or device, under `image`; for each import that reaches a resource (a disk, `wasi:keyvalue`), `read` and `write` on it | `image` | `image-refused`, in the core's words; never started | `--sign-in`'s one hash may import a disk (decision 0091) |
@@ -284,7 +285,7 @@ frame, an image refused); the words and the line are the core's.
 
 | Part | What it says |
 |---|---|
-| `code` | one of a closed list: `no-credential`, `bad-credential` (with why: malformed, unknown key, signature, clock, taken once, before the box started), `not-granted`, `condition` (with which: `until`, `not-before`, `fresh`, `rate`, `via`, `page`, `methods`, `toward`, `body`, `image`, `replicas`, `count`, `address`, `ceiling`), `ambiguous`, `asked` (with the asking's outcome), `no-such-action`, `incomplete` (the box lacks records it was given; records.md, section 5) |
+| `code` | one of a closed list: `no-credential`, `bad-credential` (with why: malformed, unknown key, signature, clock, taken once, before the box started), `not-granted`, `condition` (with which: `until`, `not-before`, `fresh`, `rate`, `via`, `page`, `opened`, `methods`, `toward`, `body`, `image`, `replicas`, `count`, `address`, `ceiling`), `ambiguous`, `asked` (with the asking's outcome), `no-such-action`, `incomplete` (the box lacks records it was given; records.md, section 5) |
 | `principal` | who asked, as the core made it (or `anyone`) |
 | `action`, `resource` | what was asked, the resource as a reference |
 | `missing` | what would have let it: a credential; a grant of that action on that resource; the condition that failed; and, where a person could give it, who |

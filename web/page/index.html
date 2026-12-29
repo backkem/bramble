@@ -131,12 +131,22 @@
         <p class="cap">Run it yourself</p>
         <h2 class="hometitle">Take it home</h2>
         <p class="homep" id="homeSay">Run a box on your machine and join it to this tab’s mesh.</p>
-        <p class="homelinks"><a href="https://github.com/backkem/bramble#brambled-on-your-machine">What this does, and the cautious way</a><a href="https://github.com/backkem/bramble/releases">Releases</a><a href="https://github.com/backkem/bramble#try-it:~:text=The%20first%20five%20minutes">The first five minutes</a></p>
+        <p class="homelinks"><!-- android --><a class="droid" href="https://github.com/backkem/bramble#on-your-phone">What this is, and the cautious way</a><!-- /android --><a class="pc" href="https://github.com/backkem/bramble#brambled-on-your-machine">What this does, and the cautious way</a><a href="https://github.com/backkem/bramble/releases">Releases</a><a class="pc" href="https://github.com/backkem/bramble#try-it:~:text=The%20first%20five%20minutes">The first five minutes</a></p>
       </div>
       <div>
         <div class="term install" id="install">
-          <div class="termbar"><span class="dots"><i></i><i></i><i></i></span><span class="tlab">your terminal</span><span class="ostabs" role="group" aria-label="Your system"><button type="button" data-os="unix" aria-pressed="false">macOS and Linux</button><button type="button" data-os="win" aria-pressed="false">Windows</button></span></div>
+          <div class="termbar"><span class="dots"><i></i><i></i><i></i></span><span class="tlab">your terminal</span><span class="ostabs" role="group" aria-label="Your system"><button type="button" data-os="unix" aria-pressed="false">macOS and Linux</button><button type="button" data-os="win" aria-pressed="false">Windows</button><!-- android --><button type="button" data-os="android" aria-pressed="false">Android</button><!-- /android --></span></div>
           <p class="stepcap meetonly">1 · Install</p>
+          <!-- android -->
+          <div class="droid">
+            <p class="apk"><a href="{{apk.url}}">Bramble for Android</a><span>{{apk.version}} · {{apk.size}}</span></p>
+            <p class="say">Android asks whether this browser may install apps.</p>
+            <div class="meetonly">
+              <p class="stepcap">2 · Join a mesh</p>
+              <p class="say">This page on a computer: Expand mesh, Add a phone. Scan it with the app.</p>
+            </div>
+          </div>
+          <!-- /android -->
           <div class="oscmd" data-os="unix">
             <p class="oscap">macOS and Linux</p>
             <pre class="iline"><span class="ln">curl -fsSL https://raw.githubusercontent.com/<wbr>backkem/bramble/main/<wbr>install.sh | sh</span></pre>
@@ -249,7 +259,7 @@ bramble: to use it in this PowerShell window, run:
 
 <footer class="foot">
   <svg id="fsvg" viewBox="0 0 1000 150" preserveAspectRatio="xMidYMid meet" aria-hidden="true"></svg>
-  <div class="wrap"><span>Bramble · a mesh of home servers with no master</span></div>
+  <div class="wrap"><span>Bramble · a mesh of home servers with no master</span><a href="licences.txt" target="_blank" rel="noopener" title="The licences of others’ work in this page: a text of {{licences.size}}">licences</a></div>
 </footer>
 
 <!--

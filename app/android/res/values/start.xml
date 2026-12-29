@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- What Android shows while the app starts: the icon on the ground of the app's own screens, by day
+     and by night (values-night). Its dialogs in the app are light by day and dark by night as well. -->
+<resources>
+    <color name="under">#F1F1EC</color>
+    <style name="Node" parent="@android:style/Theme.DeviceDefault.Light.NoActionBar">
+        <item name="android:windowBackground">@color/under</item>
+        <item name="android:windowSplashScreenBackground">@color/under</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@drawable/start</item>
+        <item name="android:windowSplashScreenIconBackgroundColor">@color/ground</item>
+    </style>
+</resources>

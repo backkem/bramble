@@ -1,8 +1,8 @@
 # 0102: a view outside a browser
 
 Rung G5 of the screen ladder, its first part: the game of the page, the same file, on a machine's own GPU without a
-browser. A PC runs the checks; a test app has it on a phone. The code is in `spikes/screen`; nothing of it is in the tree's
-workspace. The contract is decision 0098's and did not change.
+browser. A PC runs the checks; a test app has it on a phone. The host is `app/screen-host` since 2026-12-29, a member of `app`'s workspace; its checks stayed in the development
+tree's `spikes/screen`, where it was. The contract is decision 0098's and did not change.
 
 ## Question
 

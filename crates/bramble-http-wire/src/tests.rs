@@ -583,31 +583,3 @@ proptest! {
 
 mod routing;
 mod server_half;
-
-/// The machine itself, and no name a stranger may have resolved to it.
-#[test]
-fn a_host_that_is_the_machine_itself() {
-    let read = |v: &str| {
-        crate::Host::read([v.as_bytes()].into_iter())
-            .unwrap()
-            .is_loopback()
-    };
-    for own in [
-        "localhost:8023",
-        "127.0.0.1:8023",
-        "127.0.0.1",
-        "[::1]:8023",
-        "LOCALHOST:1",
-    ] {
-        assert!(read(own), "{own}");
-    }
-    for other in [
-        "board.localhost:8023",
-        "10.0.0.1:8023",
-        "127.0.0.1.example:80",
-        "example",
-        "",
-    ] {
-        assert!(!read(other), "{other}");
-    }
-}

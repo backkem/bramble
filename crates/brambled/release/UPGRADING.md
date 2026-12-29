@@ -1,10 +1,13 @@
 # Upgrading
 
-## From v0.1.0-preview.4
+## From v0.1.0-preview.4 or later
 
 Update your boxes one at a time, in any order: stop a box, update `brambled` and its `components/`,
 as the installer does, and start it as before. Boxes of both releases link and share everything
 meanwhile. There is nothing to `cross` and nothing to type.
+
+A workbench of v0.1.0-preview.5 or earlier opened to every program on its machine. It now opens by the link that
+`brambled ctl <box> workbench address` prints, once in each browser.
 
 ## From v0.1.0-preview.3 and earlier
 

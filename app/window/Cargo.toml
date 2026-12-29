@@ -1,0 +1,34 @@
+[package]
+name = "bramble-window"
+description = "A window on a PC that runs a view of Bramble's, and a remote control for it: a script or an agent opens a view, touches it, types, waits and takes pictures, with the window or without one."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+bramble-screen-host = { path = "../screen-host", features = ["compile", "trial"] }
+# The answers of the remote control, and its secrets.
+getrandom = "0.4.3"
+serde_json = "1.0"
+# The window, and what happens in it. Without its parts for Linux, and so there is none there yet.
+winit = { version = "=0.30.13", default-features = false, features = ["rwh_06"] }
+
+[target.'cfg(windows)'.dependencies]
+# The clipboard, by the crate that Xilem's own window takes.
+copypasta = { version = "=0.10.2", default-features = false }
+# The speaker (WASAPI). The GPU's library brings it already, at this version.
+windows = { version = "0.62.2", default-features = false, features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Multimedia",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_Variant",
+] }
+
+[lints]
+workspace = true

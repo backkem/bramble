@@ -1,6 +1,6 @@
 # 0113. A window on the PC, and its remote control
 
-Status: accepted, 2026-12-27 (rung G3 of the screen ladder, its first stage). Built: `spikes/screen/window`. Builds on 0098 (a
+Status: accepted, 2026-12-27 (rung G3 of the screen ladder, its first stage). Built: `app/window` (until 2026-12-29 `spikes/screen/window`). Builds on 0098 (a
 view and its screen), 0102 (a view outside a browser), 0107 (what a view keeps) and 0112 (text and sound).
 
 ## Context
@@ -23,6 +23,12 @@ picture that stands still, and words beside the picture. `picture` writes the vi
 **It is reached as `brambled`'s console is** (0053): a port of the loopback address, whose number and token are in a file of
 the person's own directory. Whoever can read that file is that person already. The file goes with the program.
 
+**It is steered only where somebody said so** (2026-12-29, when the program went public). A window takes the step `show` alone, by which a second start brings
+it back; the rest wants `--steered`, or no window (`--unseen`, `play`). A program of the same person's could drive it before, at any time: type at the workbench, press Yes, and have
+files written by it. The file is no less readable for that program now, but there is nothing behind it. And **the program proves itself too**, by a second secret of the
+file: a port may be another program's by the time a step is sent, and that one heard the token and what was typed. Both secrets are the system's random bytes. The directory is made for
+its person alone where the system says that of a directory; elsewhere the program says at its start if others may be able to read it.
+
 **Time that is let pass.** With `--stepped` the view's clock and frames move by the steps alone, and with a seed the same
 steps give the same pictures, byte for byte on one machine. Without it time is the wall's.
 
@@ -43,10 +49,10 @@ own window takes too. `windows` was in the tree by `wgpu`. The PNG is written by
 - **An MCP server.** A command that prints a line is used by an agent, a script and a person alike. One can be put before it.
 - **A pipe or a socket of the system's**: another way on each system, for what 0053 does on all.
 - **`cpal`** for sound: a crate more for one stream on one system.
-- **A second copy of the script player for tests**: `play`'s rounds are said as steps, and go through the program.
+- **A second copy of the script player for tests**: the rounds of the host's own checks are said as steps, and go through the program.
 
 ## Open
 
 - A view's last picture stays in the window after its end. With the app around it (0114) it goes.
-- Only on Windows is there a speaker; the window was seen on Windows alone.
-- The larger games take 2.5 to 3.7 s in their own start before the first picture. Why was not looked into.
+- Only on Windows is there a speaker; the window was seen on Windows alone. On Linux it does not build: `winit`'s parts for X11 and Wayland are not taken.
+- Larger views take 2.5 to 3.7 s in their own start before the first picture. Why was not looked into.

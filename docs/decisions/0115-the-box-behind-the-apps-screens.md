@@ -6,7 +6,7 @@ the machine's browser).
 
 ## Context
 
-0114's window had a made-up mesh. The phone's app has a box behind the same screens, in another repository and mixed with its
+0114's window had a made-up mesh. The phone's app had a box behind the same screens, in another repository and mixed with its
 system. A computer needs that box, and more: a phone only joins, a computer is also where a mesh is begun and others are let in.
 
 ## Decision
@@ -19,8 +19,8 @@ the build (`Place::machine`), no key kept there.
 
 **A box rests when nothing keeps it** (`home::away`): out of sight for 5 s, it stops, unless it is on its way into a mesh, a page of its is open, or its
 workbench is in the middle of something. That is what the box says of it: `at-work`, when some ten seconds long more than 30 million instructions a second were computed there or a
-connection to elsewhere is open, `at-rest` otherwise. A program that waits for its person ticks: Claude Code, signed in nowhere, with no network and asked for
-nothing, is over that bound for 6 to 12 s of every 13 to 19 s (2026-12-28, on the owner's PC). So it is taken to be in the middle of something once it has been at work for half
+connection to elsewhere is open, `at-rest` otherwise. A program that waits for its person ticks: one of them, a large one, signed in nowhere, with no network and asked for
+nothing, is over that bound for 6 to 12 s of every 13 to 19 s (2026-12-28, on a PC). So it is taken to be in the middle of something once it has been at work for half
 a minute, which no tick is. What is given up: work that begins in the last half minute of a phone's ten (0120) may be cut; it is saved, and goes on at the next start. A stop waits for as long as what was worked on takes to be saved (`Shown::saving`), and not for a time set beforehand.
 A computer's app asks for none of this: its window's end is its owner's word.
 

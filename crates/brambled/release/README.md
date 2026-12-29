@@ -34,4 +34,5 @@ A box's sign-in device (decision 0091) is no part of a release: it is a componen
 brings, put into a box's store with `brambled ctl <dir> image` and started with `--sign-in
 sha256:<its SHA-256> --sign-in-host <host>:<port>`; `crates/brambled/README.md` says how.
 
-Licensed under either of Apache-2.0 (`LICENSE-APACHE`) or MIT (`LICENSE-MIT`), at your option.
+Licensed under either of Apache-2.0 (`LICENSE-APACHE`) or MIT (`LICENSE-MIT`), at your option. What others wrote and this
+holds is under its own licences: `THIRD-PARTY-LICENCES`.

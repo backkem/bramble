@@ -1340,13 +1340,86 @@ fn a_device_is_known_by_its_port_and_its_local_grants() {
     assert!(!bad(Limits::default(), &["invoke"]));
 }
 
+/// Decision 0127: what a page of the box's own is opened by, through the core: nothing shown, a ticket once and not over a start of the box, the
+/// cookie it brings, and a page of another site with all of that.
+#[test]
+fn a_page_of_the_boxs_own_opens_by_what_its_key_makes() {
+    use crate::hook::{Page, PageKey, Shown, Which};
+    let Boxes { mut a, .. } = boxes();
+    let bench = InstanceName::new("workbench").unwrap();
+    a.started(
+        Instance::new(bench, "system", "workbench").unwrap(),
+        [0x57; 32],
+    );
+    let key = PageKey::new([0x4b; 32]);
+    let mut local = LocalGrants::new();
+    local.at_this_machine("workbench", key.clone()).unwrap();
+    a.local_grants(local);
+    let page = "http://workbench.localhost:8023";
+    let own = Page {
+        host: b"workbench.localhost:8023",
+        ..Page::default()
+    };
+    let mut visit_at = |now, target: &str, cookie: Option<&str>, site| {
+        let cookie = cookie.map(|its| ("cookie".to_owned(), its.as_bytes().to_vec()));
+        let facts = [
+            Fact::Via(Via::Loopback),
+            Fact::Method("GET"),
+            Fact::Page(Page { site, ..own }),
+            Fact::Shown(Shown {
+                fields: cookie.as_slice(),
+                target,
+            }),
+        ];
+        let n = named(Some("system"), "service", "workbench", None);
+        a.ask(now, &asking(Point::Ingress, &[], None, "invoke", n, &facts))
+    };
+    // Made before the box started, an hour before this, and in time by the clock.
+    let start = NOW - 3_600_000;
+    for (made, taken) in [(start - 60_000, false), (start - 1, false), (start, true)] {
+        let ticket = key.address(page, made).replace(page, "/");
+        let came = visit_at(start + 1_000, &ticket, None, None);
+        assert_eq!(came.allowed(), taken, "{made}");
+        let why = (!taken).then_some(Code::BadCredential(Why::BeforeStart));
+        assert_eq!(code(&came), why);
+    }
+    let mut visit = |target: &str, cookie: Option<&str>, site| visit_at(NOW, target, cookie, site);
+    let ticket = |made| key.address(page, made).replace(page, "/");
+    let no = visit("/", None, None);
+    assert_eq!(code(&no), Some(Code::Condition(Which::Opened)));
+    let words = no.refusal().unwrap();
+    assert!(words.status() == 403 && words.words().contains("workbench address"));
+    // A page of another site does not spend it.
+    let cross: Option<&[u8]> = Some(b"cross-site");
+    let spends = visit(&ticket(NOW), None, cross);
+    assert_eq!(code(&spends), Some(Code::Condition(Which::Page)));
+    let yes = visit(&ticket(NOW), None, None);
+    let entry = yes.entry().expect("it is sent on").clone();
+    assert_eq!(entry.to, "/");
+    let (used, cookie) = (
+        visit(&ticket(NOW), None, None),
+        entry.cookie.split(';').next(),
+    );
+    assert_eq!(code(&used), Some(Code::BadCredential(Why::TakenOnce)));
+    assert!(used.entry().is_none() && !used.line().unwrap().contains(&key.text()));
+    let has = visit("/screen", cookie, None);
+    assert!(has.allowed() && has.entry().is_none());
+    assert_eq!(
+        code(&visit("/screen", cookie, cross)),
+        Some(Code::Condition(Which::Page))
+    );
+    assert!(visit(&ticket(NOW), cookie, None).entry().is_some());
+    let old = visit(&ticket(NOW - 601_000), None, None);
+    assert_eq!(code(&old), Some(Code::Condition(Which::Opened)));
+}
+
 /// Decision 0096: a page of the box's own is opened to whoever is at its machine by the node's
 /// local grant, through the machine's loopback alone, to no page of another site, and to nothing
 /// else of the box; and a device's connection that lasts is asked about again and ends when the
 /// device does.
 #[test]
 fn a_page_of_the_boxs_own_is_its_machines_alone_and_what_lasts_is_asked_again() {
-    use crate::hook::{Page, Validity};
+    use crate::hook::{Page, PageKey, Shown, Validity};
     let Boxes { mut a, .. } = boxes();
     let at = Port::Address(IpAddr::V4(Ipv4Addr::new(169, 254, 1, 6)));
     let name = InstanceName::new("workbench").unwrap();
@@ -1356,6 +1429,13 @@ fn a_page_of_the_boxs_own_is_its_machines_alone_and_what_lasts_is_asked_again() 
     a.started(bench, [0x57; 32]);
     let host = "tunnel:api.example:443";
     let far = |id| named(Some("system"), "destination", id, None);
+    let key = PageKey::new([0x4b; 32]);
+    let bearer = format!("Bearer {}", key.text()).into_bytes();
+    let bearer = [("authorization".to_owned(), bearer)];
+    let shows = Shown {
+        fields: &bearer,
+        target: "/keys",
+    };
     let mut local = LocalGrants::new();
     local
         .grant(
@@ -1366,7 +1446,7 @@ fn a_page_of_the_boxs_own_is_its_machines_alone_and_what_lasts_is_asked_again() 
             Limits::default(),
         )
         .unwrap()
-        .at_this_machine("workbench")
+        .at_this_machine("workbench", key.clone())
         .unwrap();
     a.local_grants(local);
     let own = Page {
@@ -1379,7 +1459,12 @@ fn a_page_of_the_boxs_own_is_its_machines_alone_and_what_lasts_is_asked_again() 
         ..own
     };
     let mut visit = |service, action, via, page| {
-        let facts = [Fact::Via(via), Fact::Method("POST"), Fact::Page(page)];
+        let facts = [
+            Fact::Via(via),
+            Fact::Method("POST"),
+            Fact::Page(page),
+            Fact::Shown(shows),
+        ];
         let n = named(Some("system"), "service", service, None);
         a.ask(NOW, &asking(Point::Ingress, &[], None, action, n, &facts))
     };
@@ -1471,7 +1556,11 @@ fn a_page_of_the_boxs_own_is_its_machines_alone_and_what_lasts_is_asked_again() 
         &asking(Point::ConnectOut, &[], None, "connect", far(host), &facts),
     );
     assert_eq!(code(&gone), Some(Code::NotGranted));
-    assert!(LocalGrants::new().at_this_machine("Work bench").is_err());
+    assert!(
+        LocalGrants::new()
+            .at_this_machine("Work bench", key)
+            .is_err()
+    );
 }
 
 /// A yes at box a for alice's request, forwarded to `instance` on box b: its context.

@@ -2,17 +2,22 @@
 // install line of `brambled` for the visitor's system, chosen from what the browser says of its
 // platform, the other a tap away in the card's bar; on a page built with a relay, the line that
 // starts a box meeting at that relay and the line that enters it with this tab's key file; a Copy
-// beside each. The lines are in the page (page/index.html), as the public README has them; this
+// beside each. On an Android phone it is the app's file instead, on a page built with one
+// (scripts/apk.mjs). The lines are in the page (page/index.html), as the public README has them; this
 // chooses which shows and fills in the relay and the key's mark. It fetches nothing.
 
-/** Which install line shows: macOS and Linux's, Windows', or both (a phone, or a system the page does not know). */
-export type Os = 'unix' | 'win' | 'both';
+/**
+ * What shows: macOS and Linux's install line, Windows', the phone's app, or both lines (for a system the
+ * page has nothing for, or does not know).
+ */
+export type Os = 'unix' | 'win' | 'android' | 'both';
 
 /**
- * The system a user agent string names. A phone or a tablet, ChromeOS and anything unnamed get
+ * The system a user agent string names. An iPhone, a tablet, ChromeOS and anything unnamed get
  * both lines: the installer runs on a computer, and the page does not guess which.
  */
 export function osOf(ua: string): Os {
+  if (/Android.*Mobile/.test(ua)) return 'android';
   if (/Android|iPhone|iPad|iPod|Mobile|CrOS/.test(ua)) return 'both';
   if (/Windows/.test(ua)) return 'win';
   if (/Macintosh|Mac OS X|Linux|X11/.test(ua)) return 'unix';
@@ -46,11 +51,14 @@ export function takeItHome(relay: string | null, mark: () => string | null): voi
   keyLine();
   if (relay) window.setInterval(keyLine, 1_000);
   const tabs = [...home.querySelectorAll<HTMLButtonElement>('.ostabs button[data-os]')];
+  const label = home.querySelector('.tlab');
   const show = (os: Os) => {
     home.dataset.os = os;
+    if (label) label.textContent = os === 'android' ? 'your phone' : 'your terminal';
     for (const b of tabs) b.setAttribute('aria-pressed', String(b.dataset.os === os));
   };
-  show(osOf(navigator.userAgent));
+  const mine = osOf(navigator.userAgent);
+  show(tabs.some((b) => b.dataset.os === mine) ? mine : 'both');
   for (const b of tabs) b.addEventListener('click', () => show(b.dataset.os as Os));
   for (const block of home.querySelectorAll<HTMLElement>('.oscmd, .step')) {
     const button = block.querySelector<HTMLButtonElement>('.copy');

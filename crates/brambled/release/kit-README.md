@@ -47,4 +47,5 @@ host visit get g1 203.0.113.1:80 / host=<the Deployment's name> body=head
 
 and the answer comes back as `host v<n> response id=g1 ... status=200 ... body=...`.
 
-Licensed under either of Apache-2.0 (`LICENSE-APACHE`) or MIT (`LICENSE-MIT`), at your option.
+Licensed under either of Apache-2.0 (`LICENSE-APACHE`) or MIT (`LICENSE-MIT`), at your option. What others wrote of
+`netstack.wasm` is under its own licences: `THIRD-PARTY-LICENCES`.

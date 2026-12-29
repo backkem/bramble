@@ -37,7 +37,7 @@ before is deleted once the box has let go of it.
   card counts the parts ("Being made ready, 3 of 17"), and where there is one already, that one is sat at meanwhile ("The next one, 3 of 17 ready"). One that
   cannot be made leaves the one before in its place, with the reason. From joining until the program has something on its screen the view says "Starting", in
   the app and in the page.
-- `--workbench <file>` runs the one in that file where it lies, and `--workbench <port>` sits at a `brambled`'s on this computer.
+- `--workbench <file>` runs the one in that file where it lies, and `--workbench <directory>` sits at the one of the `brambled` whose box is in that directory, on this computer (until 0127 it took the port).
 
 - **Escape is the program's**, on the whole screen too; held for 0.8 s it leads out, as of any app.
 - **A link** a program wrote opens in the person's browser if it is an address of the web of plain letters, and nothing else a system would open.
@@ -69,7 +69,7 @@ out: from letting it fall on the window to a card that can be opened 9.4 s, seve
 were answered. The window closed and shown again: its screen 0.9 s after "Open". The program started again: the card after 0.6 s, the first screen 18 s after "Open". Of its own the program held
 1,140 MB at rest the first time, 850 without a window, 820 once started again. One run each, with 0096's pace of today.
 
-Checked by the remote control, with no window shown, no real microphone and no sound: a made-up workbench (`spikes/screen/play/src/bench.rs`) typed to, pasted into, its
+Checked by the remote control, with no window shown, no real microphone and no sound: a made-up workbench (`app/desktop/tests/bench`) typed to, pasted into, its
 wheel, link, notice and microphone, within the window, in a window of its own and on the whole screen; and a real one, a shell in one file, let fall on the window of a box of its own:
 what ran there went on while no window was open for 8 s, another version took its place with what was worked on, and it was removed both ways.
 

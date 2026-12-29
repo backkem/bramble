@@ -16,14 +16,17 @@
 #       Checks <components dir> against its manifest (and against BRAMBLE_COMPONENTS_SHA256, if
 #       set: the manifest hash the components job published), builds brambled for <target> with
 #       the tag, the commit and the manifest's hash compiled in, and writes
-#       <out dir>/brambled-<tag>-<target>.tar.gz (.zip for Windows) and its .sha256.
+#       <out dir>/brambled-<tag>-<target>.tar.gz (.zip for Windows) and its .sha256. In it is
+#       THIRD-PARTY-LICENCES: the licences of all that others wrote and it holds, the components
+#       too (`cargo run -p xtask -- licences`, which fails at a crate whose licence it does not know).
 #
 #   pack.sh kit <tag> <built dir> <components dir> <out dir>
 #       The app kit of that release (decision 0068): what building and composing an app needs and
 #       nothing of the system's source. From <built dir>, the full build <components dir> was
 #       copied from (checked: each of its components is there, the same bytes): wasmnet's
 #       netstack (the visitor, `node-bramble-client.wasm`, is in the release itself: decision
-#       0070); from the tree: `wit/` and the apps' recipes (compositions/bramble-app-*.wac);
+#       0070), with its THIRD-PARTY-LICENCES; from the tree: `wit/` and the apps' recipes
+#       (compositions/bramble-app-*.wac);
 #       `RELEASE`, naming the tag, the commit and the SHA-256 of <components dir>/SHA256SUMS (the
 #       release it goes with); and `SHA256SUMS` of every other file. Writes
 #       <out dir>/bramble-app-kit-<tag>.tar.gz and its .sha256.
@@ -91,6 +94,13 @@ archive() {
     fi
     commit=${GITHUB_SHA:-$(git rev-parse HEAD)}
 
+    name="brambled-$tag-$target"
+    stage="$out/$name"
+    rm -rf "$stage"
+    mkdir -p "$stage/components"
+    # Before what the target asks of cargo below: this is a program for the machine that builds.
+    cargo run --locked -p xtask -- licences "$stage/THIRD-PARTY-LICENCES" brambled "$target" >&2
+
     case $target in
         *-windows-msvc)
             exe=brambled.exe
@@ -109,10 +119,6 @@ archive() {
     BRAMBLE_RELEASE=$tag BRAMBLE_COMMIT=$commit BRAMBLE_COMPONENTS_SHA256=$manifest \
         cargo build --release --locked -p brambled --target "$target"
 
-    name="brambled-$tag-$target"
-    stage="$out/$name"
-    rm -rf "$stage"
-    mkdir -p "$stage/components"
     cp "${CARGO_TARGET_DIR:-target}/$target/release/$exe" "$stage/$exe"
     cut -c67- "$from/SHA256SUMS" | while read -r file; do
         cp "$from/$file" "$stage/components/$file"
@@ -173,6 +179,7 @@ kit() {
     cp compositions/bramble-app-*.wac "$stage/compositions/"
     cp "$here/kit-README.md" "$stage/README.md"
     cp LICENSE-APACHE LICENSE-MIT "$stage/"
+    cargo run --locked -p xtask -- licences "$stage/THIRD-PARTY-LICENCES" kit >&2
     printf 'release=%s commit=%s components=%s\n' "$tag" "$commit" "$manifest" > "$stage/RELEASE"
     (
         cd "$stage"

@@ -27,11 +27,10 @@ The records were written in the development tree, which holds more than the publ
   to a page and between two boxes, carrying the fabric's frames;
 - the first screen spike's code, `spikes/screen` (decisions 0094 and 0098), removed when the game came to the page
   (`apps/thicket`, `components/wgpu-wasi`); it is in this tree's history;
-- the view's host outside a browser, `spikes/screen` (decision 0102), under the same name since, with a window on the PC and its
-  remote control (0113);
+- the checks of a view's host outside a browser, `spikes/screen` (decision 0102), under the same name since; that host is `app/screen-host` in this tree since
+  2026-12-29, and the window that was beside it `app/window` (decision 0113);
 - the terminal's bench, `spikes/terminal` (decision 0116), under the name of the spike above: recorded sessions, xterm.js to compare with, a
   player behind the view;
-- the app for a phone and a computer, `app/` (decisions 0114, 0115, 0120, 0123, 0124 and 0125);
 - the page's mock-up, `docs/target/`, which the page in `web/` has replaced (decision 0022);
 - the working plan, `PLAN.md`, with its ladders and their rungs (O1, O2, ...: opening up; S1 to
   S13: the mesh building its own apps; R1 to R11: real boxes; T1 to T6, with T4b, T4c and T5p:

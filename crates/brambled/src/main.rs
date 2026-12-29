@@ -29,6 +29,7 @@
 //! brambled ctl <box dir> lease <name> set <setting>=<value>...|show|--remove
 //! brambled ctl <box dir> sign-in <lease> [--workspace <id>] [--remove]
 //! brambled ctl <box dir> devenv [add <file.wasm> | remove <name>]
+//! brambled ctl <box dir> workbench address
 //! brambled ctl jwks <box dir>...
 //! brambled key new <key file>
 //! brambled admit [--meet <relay URL>] <key file> <node id>
@@ -87,14 +88,17 @@
 //! address, and leads each connection to the box's own layer 7 router: `http://noticeboard.localhost:<port>/` is the app that states the LAN
 //! name `noticeboard`, or the app of that name, wherever its replicas run. The host says each app
 //! it opens: `host app name=board url=http://noticeboard.localhost:47080/ ready=1 wanted=2`. Port
-//! 0 is any free one. A port another program has at either address is said and tried again. Every program of this machine reaches the port, as every device of a LAN
-//! reaches a box there; a page of another web site open in the browser does not (the access core
+//! 0 is any free one. A port another program has at either address is said and tried again. Every program of this machine reaches the port, whoever's it is, as every device of a LAN
+//! reaches a box there, so an app of the mesh is open to all who have an account on it: do not open it on a machine others use; a page of another web site open in the browser does not (the access core
 //! refuses it).
 //!
 //! **A workbench** (decision 0096), off by default. `--workbench <dir>` starts the device in that
 //! directory, which its owner works at: `workbench.wasm`, composed with its netstack, and `files/`,
-//! which it reads and nothing writes. Its page is at `http://workbench.localhost:<port>/` and
-//! `http://127.0.0.1:<port>/`, the port `--localhost`'s. It reaches the Internet, by `--way-out`,
+//! which it reads and nothing writes. Its page is at `http://workbench.localhost:<port>/`,
+//! the port `--localhost`'s, and answers only the box's owner (decision 0127): `brambled ctl <dir> workbench address`
+//! prints the address that opens it, good once and for ten minutes; the browser it was opened in stays let in. Every request
+//! to it wants what `<box>/workbench-key` makes: a file for its owner alone (`0600`; on Windows whoever may read the
+//! box's directory reads it, so keep that within your own user's). It reaches the Internet, by `--way-out`,
 //! and nothing of the networks this machine is on, whatever `--way-out` names. What lasts of it is
 //! in `<box>/workbench/`: another version of it is another directory over the same box. One file may be all of
 //! it, `--workbench <file.wasm>` (decision 0119): it stays where it is, and is read as it is needed.
@@ -234,6 +238,7 @@ mod release;
 mod secrets;
 mod sign_in;
 mod signals;
+mod workbench;
 
 use std::cell::OnceCell;
 use std::io::{BufRead as _, Write as _};
@@ -364,6 +369,7 @@ const USAGE: &str = "usage: brambled ctl <box dir>, brambled ctl <box dir> enter
      federation --issuer <url> [--subject <subject>], set <setting>=<value>..., show \
      or --remove, brambled ctl <box dir> sign-in <lease> [--workspace <id>] [--remove], \
      brambled ctl <box dir> devenv [add <file.wasm> | remove <name>], \
+     brambled ctl <box dir> workbench address, \
      or brambled ctl jwks <box dir>...";
 
 /// `ctl <dir> cross <key file> [--leave-out <node id>]...`'s arguments.
@@ -476,6 +482,8 @@ brambled ctl <box dir> sign-in <lease> [--workspace <id>] [--remove]
 brambled ctl <box dir> devenv                 the development environments installed beside the
                                               workbench (devenv add <file.wasm>, devenv remove
                                               <name>); one counts from the next start
+brambled ctl <box dir> workbench address      the address that opens the box's workbench in a
+                                              browser: good once, for ten minutes
 brambled ctl jwks <box dir>...
 brambled --version
 A removed box, and one that left for good, can never be a member again under its key: start it
@@ -524,6 +532,9 @@ fn main() {
             }
             (Some(d), Some(s), Some(n), Some(f)) if s == "secret" => {
                 secrets::secret(&d, &n, &f, argv)
+            }
+            (Some(d), Some(word), Some(what), None) if word == "workbench" && what == "address" => {
+                workbench::address(&d)
             }
             (Some(d), Some(word), first, second) if word == "devenv" => {
                 let words: Vec<_> = first.into_iter().chain(second).chain(argv).collect();
@@ -847,6 +858,7 @@ fn run() -> Result<(), String> {
         n: settings.n,
         dir: settings.dir.clone(),
         daemon: args.daemon,
+        workbench: settings.workbench.is_some(),
         handle,
         listen: args.ctl,
         edge: &edge,
@@ -883,6 +895,8 @@ struct Program<'a> {
     n: u8,
     dir: PathBuf,
     daemon: bool,
+    /// The box has one, and says how it is opened.
+    workbench: bool,
     handle: Handle,
     /// Where the ctl server listens (`--ctl`).
     listen: SocketAddr,
@@ -982,6 +996,9 @@ impl Console for Program<'_> {
         );
         if ready.new_box {
             println!("{}", new_box_line(&self.dir));
+        }
+        if self.workbench {
+            println!("{}", workbench::line(&self.dir));
         }
         Ok(())
     }

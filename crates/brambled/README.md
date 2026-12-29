@@ -180,8 +180,8 @@ its own. The box says each: `host app name=board url=http://noticeboard.localhos
 wanted=2`. Port 0 is any free one. A port that another program has, at either
 address, is said (`host localhost refused: port 47080 is in use by another program`), and the box
 runs on without it and tries again by itself, at most a minute later each time; the lines with the
-addresses follow once it is open. A machine without IPv6 has `127.0.0.1` alone. Every program of this machine can use the port, as every device
-of a LAN can use a box there; a page of another web site open in your browser cannot. It needs no
+addresses follow once it is open. A machine without IPv6 has `127.0.0.1` alone. Whoever has an account on this machine can open the
+mesh's apps at that port, so do not run a box with it on a machine that others use; a page of another web site open in your browser cannot. It needs no
 way out.
 
 ## A workbench, and apps made there
@@ -200,7 +200,13 @@ brambled --dir boxes/one --box 1 --localhost 47080 --way-out any --workbench she
 brambled ctl boxes/one devenv add javascript.wasm                # it counts from the box's next start
 ```
 
-It opens at `http://workbench.localhost:47080/`, on this machine alone. There, in a box that is in a mesh:
+```sh
+brambled ctl boxes/one workbench address
+```
+
+prints the address it opens at in this machine's browser, `http://workbench.localhost:47080/?ticket=...`, good once and for ten minutes. That browser is let in from
+then on; nobody else on the machine is (decision 0127). What lets them in is in `boxes/one/workbench-key`: delete it, and start the box again, to shut out every browser that
+was. The apps made there are open as all the mesh's are, above. At the workbench, in a box that is in a mesh:
 
 ```sh
 dev guide app      # how an app is written, with the whole of a small one
@@ -213,7 +219,8 @@ The plain shell has no editor: paste a file into `cat > server.js`, Ctrl-D ends 
 workbench reaches the Internet, by `--way-out`, and nothing of the networks this machine is on; `--shut` starts it with no way out at all. What is
 kept is under `/me`, in the box's directory; another version of the file finds it there. `devenv` alone lists what is installed, `devenv
 remove <name>` takes one away. What the file with JavaScript holds of others' work is in
-[`devenvs/javascript`](../../devenvs/javascript/README.md).
+[`devenvs/javascript`](../../devenvs/javascript/README.md); what the shell's holds, and what giving it to others asks of you, in
+[its recipe](../../components/bramble-workbench/image/shell.toml).
 
 ## The box's name
 

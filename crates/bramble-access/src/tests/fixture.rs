@@ -274,6 +274,7 @@ pub(super) fn every_kind() -> EveryKind {
             period_s: 3_600,
         }),
         via: Some([Via::Lan, Via::Link].into_iter().collect()),
+        opened: None,
         methods: Some(
             ["GET", "POST"]
                 .into_iter()

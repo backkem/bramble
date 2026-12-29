@@ -1,0 +1,10 @@
+# Every permission the app's manifest asks, and must: `make` compares the two both ways, and refuses one missing or
+# one more.
+android.permission.ACCESS_LOCAL_NETWORK              # the devices on the same Wi-Fi, asked when the box is first to reach the others
+android.permission.ACCESS_NETWORK_STATE              # which network the phone is on, read when no link to another box came
+android.permission.CAMERA                            # a join code read from another screen, asked when one is to be scanned
+android.permission.FOREGROUND_SERVICE                # Keep running's service
+android.permission.FOREGROUND_SERVICE_SPECIAL_USE    # its type
+android.permission.INTERNET                          # the meeting: the relay and the peers (decision 0089)
+android.permission.POST_NOTIFICATIONS                # Keep running's notice, asked once on its press
+android.permission.RECORD_AUDIO                      # an app of the phone's own hears the person, asked when it first wants to

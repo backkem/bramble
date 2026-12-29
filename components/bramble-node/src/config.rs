@@ -23,7 +23,8 @@
 //! | `http-edge` | the box's **HTTP edge device** on its system segment (`169.254.1.3:3128`), which the node asks its fabric to start at its boot (`start-device edge`): the box's way out, to which allowed requests go; needs `http-out` | none: every allowed request is answered `502` |
 //! | `meeting` | the meeting device's address on the system segment and its relay's base URL (`169.254.1.2 https://relay.example`; plain `http:` only at a loopback host, a check's relay reached by a tab's `fetch`): the out side's one rule, that device to that scheme, host and port, every path; needs `http-out` | none: the out side refuses every request |
 //! | `sign-in` | the box's **sign-in device** (decision 0091): its image by reference and the host and port of its tunnel (`sha256:<hex> api.example:443`). The node writes the device's one out rule itself, `out-rule 4 from=169.254.1.5 to=tunnel://<host>:<port> cap=60`, after the owner's; reads the image from its store (`crate::apphost`) and then asks its fabric to start it (`start-device sign-in`); and takes the owner's `sign-in` command (`crate::signin`); needs `http-out` and `http-edge` | none: no sign-in device, and `sign-in` is refused |
-//! | `workbench` | the box's **workbench** (decision 0096): `on`, or `shut`, with no grant to connect to anything until its owner opens it (section 7). The node starts it at its boot (`start-device workbench`), tells its access core of it with a local grant on the Internet and one for its page (`crate::workbench`), and asks the core for whatever it opens; needs `http-out` and `http-edge` | none: no workbench |
+//! | `workbench` | the box's **workbench** (decision 0096): `on`, or `shut`, with no grant to connect to anything until its owner opens it (section 7). The node starts it at its boot (`start-device workbench`), tells its access core of it with a local grant on the Internet and one for its page (`crate::workbench`), and asks the core for whatever it opens; needs `http-out`, `http-edge` and `workbench-key` | none: no workbench |
+//! | `workbench-key` | what the workbench's page is opened by (decision 0127): 64 hexadecimal digits, which the box's host keeps and hands to its owner's own programs; never in a line, an error among them | none |
 //! | `networks` | the networks the box's machine is on, each an address of it and the prefix's length (`192.168.1.7/24,2001:db8::7/64`), said by its host: the core leaves them out of the Internet | none: not known, and the workbench reaches no IPv6 address |
 //! | `beside` | the devices beside the workbench (decision 0096, section 5), each `<name> <address>:<port> <link-local address>`, a comma between: the node starts each at its boot (`start-device beside-<name>`), grants the workbench `connect` on its service, `system/service/<name>`, and connects there itself; without a workbench nothing | none |
 //! | `making` | `host`: the code of the workbench and of the devices beside it is made ready by the box's host while the node runs (decision 0119, section 5): the node starts each once its host types `making <role> ready`, and says on the workbench's page how far that one is | none: they are started at the boot |
@@ -45,6 +46,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
+use bramble_access::hook::PageKey;
 use bramble_keys::NodeId;
 
 /// A reachable box as a newcomer is told of it, beside its invite: its node id, where its node
@@ -559,14 +561,23 @@ impl NodeConfig {
         let networks = keys.remove("networks");
         let beside = keys.remove("beside");
         let making = keys.remove("making");
+        let key = keys.remove("workbench-key");
         let workbench = match keys.remove("workbench") {
             None => None,
             Some(v) if v != "on" && v != "shut" => {
                 return Err(ConfigError::invalid("workbench", &v, "`on` or `shut`"));
             }
             Some(v) => {
+                let key = key.and_then(|text| PageKey::decode(&text));
+                let key = key.ok_or_else(|| {
+                    ConfigError::invalid(
+                        "workbench",
+                        &v,
+                        "a key: set `workbench-key` to 64 hexadecimal digits",
+                    )
+                })?;
                 let mut bench =
-                    crate::workbench::Workbench::new(networks.as_deref(), beside.as_deref())
+                    crate::workbench::Workbench::new(networks.as_deref(), beside.as_deref(), key)
                         .map_err(|why| ConfigError::invalid("workbench", &v, &why))?;
                 bench.set_shut(v == "shut", None);
                 if let Some(by) = &making {

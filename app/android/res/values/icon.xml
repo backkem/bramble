@@ -1,0 +1,4 @@
+<!-- Bramble's mark, as Android draws it. -->
+<resources>
+    <color name="ground">#FF15161A</color>
+</resources>

@@ -467,7 +467,8 @@ of 4 modules, in both themes: nothing of the page's colours.
   `file:`, its local-network permission at "prompt" with no question seen, sent 229 checks to the
   phone's one offered address (not its Wi-Fi's, so none was answered). That browser did not hold
   the checks back for a page from `file:`. For a page from a public `https` address it is untried.
-- The node app's half: the code's text under "Enter from clipboard" (the node app, private). Its
+- The node app's half: the code's text under "Enter from clipboard" (the node app, a file of our releases since
+  2026-12-29: 0066, "The phone's app"; its sources are not public). Its
   host takes the answer as `ctl join` does, by `bramble_owner::take_join_answer`: the admission and
   the meeting line decoded, the relay the code's, then the core asked whether the admission is of
   the owner the tag names. The asking is written once, there: no host holds a copy, and the app

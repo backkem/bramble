@@ -1,6 +1,6 @@
 //! A box's workbench (decision 0096, `--workbench`): the general device with the terminal's root
-//! filesystem, one box on this machine. Its page opens at the loopback's port by its name and by the
-//! address; another site's page and a name that is not the machine's are refused; what is typed comes
+//! filesystem, one box on this machine. Its page opens at the loopback's port by its name, for who shows what the box's key
+//! makes and nobody else (decision 0127); another site's page and any other name are refused; what is typed comes
 //! back on the screen; pages that come and go give their places back; what it asks of the LAN or the machine is refused in the access core's words and
 //! nothing is sent; and killed or stopped, the box comes back with the workbench's home, the second time from one file
 //! that is all of the workbench (decision 0119); a workbench that fails leaves the
@@ -12,12 +12,17 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::process::Command;
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use common::{BOOT, Host, STEP, booted_id, components, enter, field, free_port, fresh};
+use bramble_access::hook::PageKey;
+
+use common::{BOOT, Host, STEP, booted_id, components, enter, field, free_port, fresh, list};
 
 /// What runs: the terminal's shell, its home kept.
 const SETTINGS: &str = "bramble-workbench 1\n\
@@ -64,7 +69,25 @@ fn start(dir: &Path, bench: &Path, beside: &[&str]) -> (Host, u16) {
     let at: SocketAddr = field(&open, "listen")
         .and_then(|a| a.parse().ok())
         .expect("listen=");
+    KEYS.lock().unwrap().insert(at.port(), key(dir).text());
     (host, at.port())
+}
+
+/// What opens the workbench of the box at a port.
+static KEYS: Mutex<BTreeMap<u16, String>> = Mutex::new(BTreeMap::new());
+
+/// The field that a program of the owner's shows it by, for a request to this host.
+fn shows(port: u16, host: &str) -> String {
+    match host.starts_with("workbench.localhost:") {
+        true => format!("Authorization: Bearer {}\r\n", KEYS.lock().unwrap()[&port]),
+        false => String::new(),
+    }
+}
+
+/// The key of the box in this directory.
+fn key(dir: &Path) -> PageKey {
+    let text = std::fs::read_to_string(dir.join("workbench-key")).expect("the box's file");
+    PageKey::decode(text.lines().next().expect("a line")).expect("a key")
 }
 
 fn connect(port: u16) -> TcpStream {
@@ -74,8 +97,14 @@ fn connect(port: u16) -> TcpStream {
     s
 }
 
-/// One request, its fields after `Host` as given: the whole answer.
+/// One request, its fields after `Host` as given, and what opens the workbench if it is to that: the whole answer.
 fn ask(port: u16, method: &str, path: &str, host: &str, more: &str, body: &str) -> String {
+    let shows = shows(port, host);
+    asks(port, method, path, host, &format!("{shows}{more}"), body)
+}
+
+/// The same, showing nothing.
+fn asks(port: u16, method: &str, path: &str, host: &str, more: &str, body: &str) -> String {
     let mut s = connect(port);
     let length = body.len();
     write!(
@@ -91,7 +120,7 @@ fn ask(port: u16, method: &str, path: &str, host: &str, more: &str, body: &str) 
 
 /// Types `line`, once the workbench is ready to take it, and waits until the screen says `want`.
 fn shell(port: u16, line: &str, want: &str) {
-    let host = format!("127.0.0.1:{port}");
+    let host = format!("workbench.localhost:{port}");
     let until = Instant::now() + BOOT;
     loop {
         let typed = ask(port, "POST", "/keys", &host, "", &format!("{line}\n"));
@@ -106,7 +135,12 @@ fn shell(port: u16, line: &str, want: &str) {
         std::thread::sleep(Duration::from_millis(100));
     }
     let mut screen = connect(port);
-    write!(screen, "GET /screen HTTP/1.1\r\nHost: {host}\r\n\r\n").expect("asked");
+    let shows = shows(port, &host);
+    write!(
+        screen,
+        "GET /screen HTTP/1.1\r\nHost: {host}\r\n{shows}\r\n"
+    )
+    .expect("asked");
     let mut got = Vec::new();
     let mut piece = [0u8; 4096];
     while !String::from_utf8_lossy(&got).contains(want) {
@@ -126,6 +160,84 @@ fn shell(port: u16, line: &str, want: &str) {
     }
 }
 
+fn now() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    u64::try_from(now.expect("a clock").as_millis()).expect("a time")
+}
+
+/// Nobody else at this machine: every path refused to who shows nothing, a wrong thing, an old one or one that was used; the address that
+/// `ctl` prints lets a browser in once, whose cookie opens it from then on, and not for a page of another site. Gives back the cookie.
+fn opens_to_its_owner_alone(dir: &Path, port: u16) -> String {
+    let here = format!("workbench.localhost:{port}");
+    let html = "Accept: text/html\r\n";
+    let key = key(dir);
+    let every = [
+        ("GET", "/"),
+        ("GET", "/?view"),
+        ("GET", "/screen"),
+        ("POST", "/keys"),
+        ("POST", "/size"),
+        ("GET", "/hears"),
+        ("POST", "/hears/1"),
+        ("GET", "/apps/lab-board.wasm"),
+        ("GET", "/workbench.js"),
+        ("PUT", "/anything"),
+    ];
+    let wrong = [
+        String::new(),
+        format!("Authorization: Bearer {}\r\n", "0".repeat(64)),
+        format!("Cookie: bramble-00000000={}\r\n", "0".repeat(64)),
+    ];
+    for (method, path) in every {
+        for no in &wrong {
+            let no = asks(port, method, path, &here, no, "");
+            assert!(
+                no.starts_with("HTTP/1.1 403") && no.contains("workbench address"),
+                "{path}: {no}"
+            );
+        }
+    }
+    for old in [now() - 601_000, now() + 60_000] {
+        let no = asks(port, "GET", &key.address("/", old), &here, html, "");
+        assert!(
+            no.starts_with("HTTP/1.1 403") && no.contains("text/html"),
+            "{no}"
+        );
+    }
+
+    let said = Command::new(env!("CARGO_BIN_EXE_brambled"))
+        .arg("ctl")
+        .arg(dir)
+        .args(["workbench", "address"])
+        .output()
+        .expect("brambled ctl");
+    let said = String::from_utf8(said.stdout).expect("text");
+    let path = said.trim().strip_prefix(&format!("http://{here}"));
+    let path = path.unwrap_or_else(|| panic!("{said}"));
+    assert!(!said.contains(&key.text()), "it holds no key");
+    let entry = asks(port, "GET", path, &here, html, "");
+    assert!(
+        entry.starts_with("HTTP/1.1 200") && !entry.contains("workbench.js"),
+        "{entry}"
+    );
+    assert!(entry.contains("\r\nRefresh: 0; url=/\r\n"), "{entry}");
+    let cookie = entry.split_once("\r\nSet-Cookie: ").expect("a cookie").1;
+    let cookie = cookie.split_once(';').expect("its rules").0.to_owned();
+    let again = asks(port, "GET", path, &here, html, "");
+    assert!(again.starts_with("HTTP/1.1 403"), "{again}");
+
+    let with = format!("Cookie: other=1; {cookie}\r\n");
+    let page = asks(port, "GET", "/", &here, &with, "");
+    assert!(
+        page.starts_with("HTTP/1.1 200") && page.contains("workbench.js"),
+        "{page}"
+    );
+    let cross = format!("{with}Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: no-cors\r\n");
+    let no = asks(port, "GET", "/screen", &here, &cross, "");
+    assert!(no.starts_with("HTTP/1.1 403"), "{no}");
+    cookie
+}
+
 #[test]
 fn a_workbench_has_a_page_a_way_out_and_a_home_that_lasts() {
     let root = fresh("workbench");
@@ -138,19 +250,26 @@ fn a_workbench_has_a_page_a_way_out_and_a_home_that_lasts() {
         l.starts_with("host making component=workbench ready")
     });
 
-    // The page, by the device's name and by the address a forwarded port keeps.
-    for name in ["workbench.localhost", "127.0.0.1", "localhost"] {
-        let until = Instant::now() + BOOT;
-        loop {
-            let page = ask(port, "GET", "/", &format!("{name}:{port}"), "", "");
-            if page.starts_with("HTTP/1.1 200") && page.contains("workbench.js") {
-                break;
-            }
-            assert!(Instant::now() < until, "{name}: {page}");
-            std::thread::sleep(Duration::from_millis(250));
+    // The page, by the device's name alone.
+    let here = format!("workbench.localhost:{port}");
+    let until = Instant::now() + BOOT;
+    loop {
+        let page = ask(port, "GET", "/", &here, "", "");
+        if page.starts_with("HTTP/1.1 200") && page.contains("workbench.js") {
+            break;
         }
+        assert!(Instant::now() < until, "{page}");
+        std::thread::sleep(Duration::from_millis(250));
     }
-    let here = format!("127.0.0.1:{port}");
+    let shown = shows(port, &here);
+    for (name, status) in [("127.0.0.1", "421"), ("localhost", "404"), ("[::1]", "421")] {
+        let no = asks(port, "GET", "/", &format!("{name}:{port}"), &shown, "");
+        assert!(
+            no.starts_with(&format!("HTTP/1.1 {status}")),
+            "{name}: {no}"
+        );
+    }
+    let cookie = opens_to_its_owner_alone(&dir, port);
     for (path, method) in [("/keys", "POST"), ("/screen", "GET")] {
         for other in [
             "Origin: https://elsewhere.example",
@@ -170,7 +289,11 @@ fn a_workbench_has_a_page_a_way_out_and_a_home_that_lasts() {
     // Pages that come and go while the screen stands still, more than may be open at once: each gives its place back.
     for n in 0..100 {
         let mut screen = connect(port);
-        write!(screen, "GET /screen HTTP/1.1\r\nHost: {here}\r\n\r\n").expect("asked");
+        write!(
+            screen,
+            "GET /screen HTTP/1.1\r\nHost: {here}\r\n{shown}\r\n"
+        )
+        .expect("asked");
         let mut head = [0; 12];
         screen.read_exact(&mut head).expect("an answer");
         let head = String::from_utf8_lossy(&head);
@@ -233,6 +356,25 @@ fn a_workbench_has_a_page_a_way_out_and_a_home_that_lasts() {
         "done",
     );
     std::thread::sleep(Duration::from_secs(5));
+    // What opens it is in no line, and in no file but its own.
+    let secrets = [
+        key(&dir).text(),
+        cookie.rsplit('=').next().unwrap().to_owned(),
+    ];
+    let before = host.mark();
+    let mut files = Vec::new();
+    list(&root, &mut files);
+    for secret in &secrets {
+        let said = host.wait_after(0, Duration::ZERO, |l| l.contains(secret));
+        assert!(said.is_none(), "of {before} lines one has it");
+    }
+    for file in files {
+        let bytes = std::fs::read(&file).unwrap_or_default();
+        let has = |s: &String| bytes.windows(s.len()).any(|w| w == s.as_bytes());
+        let its = file.ends_with("workbench-key");
+        assert!(its || !secrets.iter().any(has), "{}", file.display());
+    }
+    let before = key(&dir).address("/", now());
     host.kill();
     let bench = one_file(&root, &bench);
     let (mut host, port) = start(&dir, &bench, &[]);
@@ -240,6 +382,19 @@ fn a_workbench_has_a_page_a_way_out_and_a_home_that_lasts() {
         l == "host workbench name=lines version=\"7\""
     });
     shell(port, "cat /var/me/note; echo re''ad", "kept\r\nread");
+    // A browser that was let in still is; an address made before the box was there is not good after.
+    let here = format!("workbench.localhost:{port}");
+    let page = asks(
+        port,
+        "GET",
+        "/",
+        &here,
+        &format!("Cookie: {cookie}\r\n"),
+        "",
+    );
+    assert!(page.starts_with("HTTP/1.1 200"), "{page}");
+    let no = asks(port, "GET", &before, &here, "", "");
+    assert!(no.starts_with("HTTP/1.1 403"), "{no}");
 
     // Stopped the instant it was written: the stop saves it first.
     let write =
@@ -275,7 +430,7 @@ fn a_workbench_that_fails_leaves_the_box_and_its_home() {
     );
     std::thread::sleep(Duration::from_secs(5));
 
-    let here = format!("127.0.0.1:{port}");
+    let here = format!("workbench.localhost:{port}");
     // Taken, or cut off by what it starts: the shell may loop before the device answers.
     let typed = ask(port, "POST", "/keys", &here, "", "while :; do :; done\n");
     let cut = typed.starts_with("HTTP/1.1 504") && typed.contains("still on the box's disk");
@@ -592,7 +747,8 @@ fn an_app_is_deployed_from_the_workbench() {
         let mut s = connect(port);
         write!(
             s,
-            "GET /apps/{name} HTTP/1.1\r\nHost: {bench_name}\r\nConnection: close\r\n{more}\r\n"
+            "GET /apps/{name} HTTP/1.1\r\nHost: {bench_name}\r\nConnection: close\r\n{}{more}\r\n",
+            shows(port, &bench_name)
         )
         .expect("asked");
         let mut got = Vec::new();

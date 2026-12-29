@@ -1,0 +1,54 @@
+[package]
+name = "bramble-desktop"
+description = "Bramble in a window on a computer: the screens of the app, the views it opens, and a remote control for both."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# The box, and what makes its components machine code.
+bramble-home-node = { path = "../node" }
+bramble-native-host = { path = "../../crates/bramble-native-host" }
+bramble-look = { path = "../look" }
+bramble-screens = { path = "../screens", features = ["made-up"] }
+# The window, the view's host and the remote control.
+bramble-window = { path = "../window" }
+masonry.workspace = true
+# What an added app is known by, its file's SHA-256: at the version that `bramble-native-host` has already.
+sha2 = { version = "0.11", default-features = false }
+oxidroid-xilem.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# The console it was started from, the browser, the picking of a file, the icon by the clock and the start with the computer. In the tree by the window already, at this
+# version.
+windows = { version = "0.62.2", default-features = false, features = [
+    "Win32_Graphics_Gdi",
+    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Time",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+# The relay of the checks that meet, on the loopback address, as `app/node` has it.
+bramble-box = { path = "../../crates/bramble-box" }
+# A workbench in one file, for the check that has one.
+bramble-devenv = { path = "../../crates/bramble-devenv" }
+bramble-http-wire = { path = "../../crates/bramble-http-wire" }
+bramble-meeting-relay = { path = "../../components/bramble-meeting-relay" }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+siggy-binding = { git = "https://github.com/backkem/siggy", rev = "412424c85135e91cb138fe4e00b25b4529f29980" }
+# An app of the mesh around a view, for the check that opens one.
+bramble-folder = { path = "../../crates/bramble-folder" }
+# The answers of the remote control.
+serde_json = "1.0"
+
+[lints]
+workspace = true

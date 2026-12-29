@@ -1,13 +1,13 @@
 # 0114. The app around a view, in a window on the PC
 
 Status: accepted, 2026-12-27 (rung G3 of the screen ladder, its second stage, first half: with a made-up mesh). Built: `app/`,
-and `Front` in `spikes/screen/window`. Builds on 0098 (a view and its screen) and 0113 (the window and its remote control).
+and `Front` in `app/window`. Builds on 0098 (a view and its screen) and 0113 (the window and its remote control).
 
 ## Context
 
 0113's window has a view and nothing else. The owner wants about what the phone's app has, drawn by Xilem, with a view open
-beside the app's own things, in a window of its own, or on the whole screen. The phone's app has those screens already, in
-another repository.
+beside the app's own things, in a window of its own, or on the whole screen. The phone's app had those screens already, in
+another repository. (It takes them from here since 0.10.1, and is in this tree since 2026-12-29: `app/android`.)
 
 ## Decision
 
@@ -48,8 +48,5 @@ Closing that window ends it. Escape as in 0113, and a short one leaves the whole
 ## Open
 
 - The node behind it, and the system's dialog for a file: decision 0115.
-- What `app/` needs of oxidroid and is not public yet is in one crate, `oxidroid-xilem`: its changes since the revision in
-  `app/Cargo.toml`, laid over that revision with no other crate changed, build `app/` and oxidroid's own example for a phone.
-- The phone's app still has its own copy of these screens, until it takes these.
 - The edge of a round corner over a view has no half tones.
 - The system's own screen reader is not told of the tree yet.

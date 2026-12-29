@@ -227,7 +227,10 @@ impl Net {
             http_edge: None,
             meeting: None,
             sign_in: None,
-            workbench: (self.bench).then(|| crate::workbench::Workbench::new(None, None).unwrap()),
+            workbench: (self.bench).then(|| {
+                let key = bramble_access::hook::PageKey::new([0x4b; 32]);
+                crate::workbench::Workbench::new(None, None, key).unwrap()
+            }),
             out_rules: vec![],
             app_grant: self.grant.clone(),
             meet: self.meet,

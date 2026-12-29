@@ -1,0 +1,59 @@
+diff -ru a/build.rs b/build.rs
+--- a/build.rs
++++ b/build.rs
+@@ -55,8 +55,16 @@
+ 
+     // If this OS isn't supported and no debug-builtins or if Cranelift doesn't support
+     // the host or there's no need to build these helpers.
++    //
++    // Android (a fork's change): without debug-builtins the helpers hold only the
++    // lookup of three weak libunwind symbols, which sys/unix/unwind.rs does in Rust
++    // there, at run time; so no C compiler is needed for this target.
++    let android = cfg_is("target_os", "android");
+     #[cfg(feature = "runtime")]
+-    if has_host_compiler_backend && (supported_os || cfg!(feature = "debug-builtins")) {
++    if has_host_compiler_backend
++        && (supported_os || cfg!(feature = "debug-builtins"))
++        && !(android && !cfg!(feature = "debug-builtins"))
++    {
+         build_c_helpers();
+     }
+ 
+diff -ru a/src/runtime/vm/sys/unix/unwind.rs b/src/runtime/vm/sys/unix/unwind.rs
+--- a/src/runtime/vm/sys/unix/unwind.rs
++++ b/src/runtime/vm/sys/unix/unwind.rs
+@@ -30,6 +30,34 @@
+ }
+ 
+ cfg_select! {
++    // Android (a fork's change): what helpers.c gives, in Rust. The C takes the
++    // addresses of three weak symbols, null where nothing defines them; here each
++    // is looked up once, at run time, among the symbols the process exports
++    // (`dlsym(RTLD_DEFAULT, ..)`), null where none does. The two differ only for
++    // an unwinder linked into the same library and not exported, which a weak
++    // reference finds and the lookup does not.
++    target_os = "android" => {
++        unsafe extern "C" {
++            fn __register_frame(fde: *const u8);
++            fn __deregister_frame(fde: *const u8);
++        }
++        unsafe fn wasmtime_libunwind() -> Libunwind {
++            fn find(name: &core::ffi::CStr) -> Option<UnwindFn> {
++                // SAFETY: a lookup by a NUL-terminated name; the symbols, where
++                // they exist, are libunwind's, of the type `UnwindFn` declares.
++                unsafe {
++                    let symbol = libc::dlsym(libc::RTLD_DEFAULT, name.as_ptr());
++                    (!symbol.is_null())
++                        .then(|| core::mem::transmute::<*mut libc::c_void, UnwindFn>(symbol))
++                }
++            }
++            Libunwind {
++                add_dynamic_fde: find(c"__unw_add_dynamic_fde"),
++                add_dynamic_eh_frame_section: find(c"__unw_add_dynamic_eh_frame_section"),
++                remove_dynamic_eh_frame_section: find(c"__unw_remove_dynamic_eh_frame_section"),
++            }
++        }
++    }
+     // FIXME: at least on the `gcc-arm-linux-gnueabihf` toolchain on Ubuntu
+     // these symbols are not provided by default like they are on other targets.
+     // I'm not ARM expert so I don't know why. For now though consider this an

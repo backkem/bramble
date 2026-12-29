@@ -106,7 +106,8 @@ pub(crate) struct Spec {
     pub(crate) sign_in: Option<bramble_box::SignIn>,
     /// The box's workbench (`--workbench`, decision 0096): its component and its files are its
     /// owner's directory, its home the box's (`<dir>/workbench/`).
-    pub(crate) workbench: Option<(crate::host::Workbench, Bench)>,
+    /// With what its page is opened by.
+    pub(crate) workbench: Option<(crate::host::Workbench, Bench, String)>,
     /// The devices beside it (`--beside`, 0096, section 5): what lasts of each is the box's
     /// (`<dir>/beside-<name>/`).
     pub(crate) beside: Vec<Brings>,
@@ -128,7 +129,7 @@ impl Spec {
     fn components(&self) -> Vec<(String, Part)> {
         let bench = self.workbench.iter();
         let beside = self.beside.iter();
-        (bench.map(|(_, b)| (bramble_box::WORKBENCH.to_owned(), b.component.clone())))
+        (bench.map(|(_, b, _)| (bramble_box::WORKBENCH.to_owned(), b.component.clone())))
             .chain(beside.map(|b| (b.device.component(), b.component.clone())))
             .collect()
     }
@@ -138,7 +139,7 @@ impl Spec {
         let bench = self
             .workbench
             .iter()
-            .map(|(_, b)| (bramble_box::WORKBENCH_FILES.to_owned(), b.files.clone()));
+            .map(|(_, b, _)| (bramble_box::WORKBENCH_FILES.to_owned(), b.files.clone()));
         let beside = self.beside.iter();
         bench
             .chain(beside.map(|b| (b.device.files(), b.files.clone())))
@@ -350,7 +351,8 @@ fn wiring(spec: &Spec) -> Result<bramble_box::Wiring, String> {
                     workbench: spec
                         .workbench
                         .as_ref()
-                        .map(|(w, _)| bramble_box::Workbench {
+                        .map(|(w, _, key)| bramble_box::Workbench {
+                            key: key.clone(),
                             opened_at: w.opened_at,
                             shut: w.shut,
                             made_beside: true,
