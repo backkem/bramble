@@ -37,6 +37,7 @@ use crate::model::{
     Action, Caller, Conditions, Context, Delegation, Grant, GrantTerms, Kind, PrincipalKind,
     RecordId, Resource, ResourceId, Scoping, Subject, SystemKind, hex16, plain,
 };
+use crate::opened::Opener;
 use crate::view::View;
 
 /// The counts the conditions `rate` and `count` read, kept by the caller.
@@ -77,6 +78,8 @@ enum By {
 struct Miss {
     code: Code,
     retry_ms: Option<u64>,
+    /// Who opens the page that was asked for, if that is what is missing.
+    opener: Option<Opener>,
 }
 
 impl Miss {
@@ -84,6 +87,7 @@ impl Miss {
         Miss {
             code: Code::NotGranted,
             retry_ms: None,
+            opener: None,
         }
     }
 }
@@ -289,6 +293,7 @@ fn first_failing(
         Some(Miss {
             code: Code::Condition(which),
             retry_ms: None,
+            opener: None,
         })
     };
     if let Some(via) = &c.via {
@@ -302,10 +307,14 @@ fn first_failing(
     if !crate::page::holds(facts) {
         return fail(Which::Page);
     }
-    if let Some(key) = &c.opened
-        && crate::opened::opened(key, facts, at.now).is_none()
+    if let Some(opens) = &c.opened
+        && crate::opened::opened(&opens.key, facts, at.now).is_none()
     {
-        return fail(Which::Opened);
+        let miss = fail(Which::Opened);
+        return miss.map(|miss| Miss {
+            opener: Some(opens.by),
+            ..miss
+        });
     }
     if let Some(methods) = &c.methods {
         let ok = facts
@@ -391,6 +400,7 @@ fn first_failing(
             return Some(Miss {
                 code: Code::Condition(Which::Rate),
                 retry_ms: Some(free),
+                opener: None,
             });
         }
     }
@@ -796,6 +806,9 @@ fn refusal_words(
     part: Part,
     miss: &Miss,
 ) -> String {
+    if let Some(opener) = miss.opener {
+        return opener.words().to_owned();
+    }
     let who = line::caller(view, ctx.caller);
     let what = format!("{who} may not {action} {}", line::escape(reference));
     let user = ctx
@@ -809,7 +822,6 @@ fn refusal_words(
         (Part::User, Code::NotGranted) => format!("{what} for {user}: {user} may not"),
         (_, Code::NotGranted) => format!("{what}: no grant lets it; the owner may grant it"),
         (_, Code::Asked(_)) => format!("{what}: it was asked, and not given"),
-        (_, Code::Condition(Which::Opened)) => crate::opened::WORDS.to_owned(),
         (_, Code::Condition(which)) => {
             let why = match which {
                 Which::Via => "not through this listener",

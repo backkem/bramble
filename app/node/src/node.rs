@@ -853,6 +853,7 @@ impl Node {
                 from,
                 opened_at: None,
                 shut: false,
+                of_an_app: true,
             }),
             beside: Vec::new(),
             system: bramble_native_host::Draw::IfAbsent,

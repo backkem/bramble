@@ -34,6 +34,9 @@ box to a program for longer than that browser is trusted.
 **`brambled ctl <dir> workbench address` prints such an address**, and the box says at its start that this is the word. The apps make one when their owner follows a link
 of the workbench's to its own page. Nothing else changes for who sits there; there is no account, no password and nothing to set.
 
+Whoever is refused is told where the page opens. Where the box is an app's, that is the app alone: nobody types a command there. The host says which it is
+(`workbench-opener`), and the core, whose words they are, says it.
+
 **The workbench has no part in it.** The router takes the two fields out before a request goes on, so a workbench made before this works as it is.
 
 **The bare addresses are closed** (`127.0.0.1`, `[::1]`, `localhost`): a cookie of theirs would go to whatever listens at any other port of the machine.

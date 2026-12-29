@@ -1,8 +1,6 @@
 //! The boxes of the mesh: one in a row, and what there is behind it.
 
-use look::{
-    Doing, Rolled, Theme, art, heading, icon, list, panel, row, scroll, status, title, two, words,
-};
+use look::{Doing, Rolled, Theme, art, heading, icon, list, panel, row, status, two, words};
 use masonry::core::ArcStr;
 use masonry::layout::AsUnit;
 use masonry::parley::{Alignment, FontWeight};
@@ -15,7 +13,7 @@ use xilem_masonry::view::{FlexExt, FlexSequence, FlexSpacer, flex_col, flex_row}
 
 use crate::apps::{on_box, titled};
 use crate::ids::{BESIDE, apart, grouped, told_apart};
-use crate::parts::{COPY, Pressed, back, plain, round, said, small};
+use crate::parts::{COPY, Pressed, ill, page, plain, round, small};
 use crate::state::{Health, Held, Member, Runs, State, Way, Wish};
 
 /// A box as it is shown.
@@ -220,6 +218,31 @@ pub(crate) fn one<S: 'static>(
     )
 }
 
+/// How a box does, and what else is known of it: what each thing is, and how that is.
+pub(crate) fn facts(
+    member: &Member,
+    state: &State,
+) -> ((ArcStr, Doing), Vec<(&'static str, String)>) {
+    let (word, doing) = how(member, state);
+    let knows = !matches!(state.runs, Runs::Stopped(_));
+    let word = match &member.since {
+        Some(since) if knows => format!("{word} since {since}").into(),
+        _ => word.into(),
+    };
+    let way = match (member.this, member.way) {
+        (true, _) => Some(HERE),
+        (_, Some(Way::Not)) => Some("Not from here"),
+        (_, way) => way.map(reached),
+    };
+    let way = way.filter(|_| knows).map(|way| ("Reached", way.to_owned()));
+    let held = state.held.filter(|_| member.this);
+    let held = held.map(|held| ("Holds", holds(held)));
+    ((word, doing), way.into_iter().chain(held).collect())
+}
+
+/// How this device is reached from itself.
+const HERE: &str = "Here";
+
 /// The page of the box of this `id`.
 pub(crate) fn one_whole<S: 'static>(
     id: &str,
@@ -234,53 +257,24 @@ pub(crate) fn one_whole<S: 'static>(
         Some(seen) if seen.member.this || seen.member.name.is_some() => seen.name.to_string(),
         _ => grouped(id, 8),
     };
-    let head = flex_row((back(t), title(name, t).color(t.ink).flex(1.0))).gap(t.space.m);
     let known = seen.map(|seen| {
         let member = &seen.member;
-        let (word, doing) = how(member, state);
-        let knows = !matches!(state.runs, Runs::Stopped(_));
-        let word: ArcStr = match &member.since {
-            Some(since) if knows => format!("{word} since {since}").into(),
-            _ => word.into(),
-        };
         let why = match &state.runs {
             Runs::Stopped(Some(why)) if member.this => Some(plain(why)),
             _ => None,
         };
-        let why = why.map(|why| {
-            let lies = look::Tint {
-                ground: t.card,
-                ink: t.warn,
-            };
-            (FlexSpacer::Fixed(12.px()), said(why, lies, t))
-        });
-        let mut facts = vec![fact("State", Either::A(status(word, doing, t)), t)];
-        let mut says = |what, value: String| facts.push(fact(what, Either::B(worth(value, t)), t));
-        if let Some(way) = member.way.filter(|_| !member.this && knows) {
-            let way = match way {
-                Way::Not => "Not from here",
-                way => reached(way),
-            };
-            says("Reached", way.to_owned());
-        }
-        if let Some(held) = state.held.filter(|_| member.this) {
-            says("Holds", holds(held));
-        }
-        (list(facts, t), why)
+        let why = why.map(|why| (FlexSpacer::Fixed(12.px()), ill(why, t)));
+        let ((word, doing), more) = facts(member, state);
+        let stands = fact("State", Either::A(status(word, doing, t)), t);
+        let more = more.into_iter().filter(|(_, value)| *value != HERE);
+        let more = more.map(|(what, value)| fact(what, Either::B(worth(value, t)), t));
+        (list([stands].into_iter().chain(more).collect(), t), why)
     });
     let apps = on_box(id, state, t);
     let apps = (!apps.is_empty()).then(|| (heading("Apps", t), list(apps, t)));
     let whole = (!id.is_empty()).then(|| (heading("Id", t), whole(id, t)));
-    let column = flex_col((
-        panel(head).pad(Padding::vertical(4.px())),
-        FlexSpacer::Fixed(14.px()),
-        known,
-        apps,
-        whole,
-    ))
-    .cross_axis_alignment(CrossAxisAlignment::Stretch)
-    .gap(0.px());
-    scroll(panel(column).pad(free)).from(rolled)
+    let parts = (FlexSpacer::Fixed(14.px()), known, apps, whole);
+    page(name, (), parts, free, rolled, t)
 }
 
 /// What is known of one thing, beside what it is; under it with large letters.

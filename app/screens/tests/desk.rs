@@ -72,6 +72,13 @@ fn press(ui: &mut Shown, name: &str) {
     ui.draw(Duration::ZERO).expect("a frame");
 }
 
+/// The same with one whose name begins so.
+fn press_begun(ui: &mut Shown, begins: &str) {
+    let all = parts(ui);
+    let part = (all.into_iter()).find(|part| part.pressed && part.name.starts_with(begins));
+    press(ui, &part.expect("one that begins so").name);
+}
+
 fn wishes(ui: &mut Shown) -> Vec<Wish> {
     ui.take(Screens::wishes)
 }
@@ -153,9 +160,16 @@ fn every_screen_at_every_width() {
     ];
     for (width, size) in [("wide", WIDE), ("mid", MID), ("slim", SLIM)] {
         for (name, state, presses) in &scenes {
+            // In a narrow window the row of a box has its id too, and is spoken so.
+            let slim = |name: &&str| size == SLIM && name.starts_with("Attic");
             for (day, dark) in [("", false), ("-night", true)] {
                 let mut ui = shown_so(state, size, dark);
-                presses.iter().for_each(|name| press(&mut ui, name));
+                for name in *presses {
+                    match slim(name) {
+                        true => press_begun(&mut ui, "Attic"),
+                        false => press(&mut ui, name),
+                    }
+                }
                 keep(&ui, &format!("{name}-{width}{day}"));
             }
         }
@@ -408,6 +422,8 @@ fn a_workbench_has_environments() {
         keep(&ui, &format!("bench-{at}"));
         let memory = "Memory: 640 MB, Bramble and all that runs in it";
         let goes = "What you say to Lines goes to its maker, who writes it down.";
+        // Each line that is broken has two names.
+        let all = names(&mut ui).join(" ").replace("  ", " ");
         for line in [
             "Being made ready, 7 of 26",
             "Version 0.6.3",
@@ -415,9 +431,9 @@ fn a_workbench_has_environments() {
             memory,
             goes,
         ] {
-            assert!(says(&mut ui, line), "{line}");
+            assert!(all.contains(line), "{line}");
         }
-        press(&mut ui, "Back to Apps");
+        press(&mut ui, if size == SLIM { "Back" } else { "Back to Apps" });
         press(&mut ui, "Lines. Blood: being made ready, 7 of 26");
         press(&mut ui, "Replace Blood");
         press(&mut ui, "Remove Blood");
@@ -442,7 +458,7 @@ fn a_workbench_has_environments() {
         assert_eq!(wishes(&mut ui), [Wish::Adds(Adds::Not)]);
         // Its workbench is gone, and one is back at the apps.
         news(&mut ui, &computer());
-        assert!(says(&mut ui, "In your mesh"));
+        assert!(says(&mut ui, "On this computer"));
         assert!(!says(&mut ui, "Lines. Workbench, 7"));
     }
 }

@@ -19,8 +19,8 @@ use crate::boxes::{more, seen};
 use crate::mesh::stands;
 use crate::nav::Tab;
 use crate::own;
-use crate::parts::{Pressed, back, plain, said, stopped};
-use crate::state::{Browser, Draws, From, Health, MeshApp, Replica, Runs, State, Wish};
+use crate::parts::{Pressed, calm, col, ill, page, pill, plain, rounded, small, tells};
+use crate::state::{Browser, Draws, From, Health, MeshApp, Replica, Runs, State, WORKBENCH, Wish};
 
 /// The place in the bar one is at first, its content `free` of what lies about it.
 pub(crate) fn apps<S: 'static>(
@@ -33,8 +33,7 @@ pub(crate) fn apps<S: 'static>(
     let shown = state.apps.as_deref().map(|apps| match apps {
         [] => {
             let none = words("No apps in this mesh yet", 17.0, FontWeight::MEDIUM, t);
-            let place = "Add them where your mesh was started";
-            let place = words(place, 15.0, FontWeight::NORMAL, t).color(t.quiet);
+            let place = words(state.none_says(), 15.0, FontWeight::NORMAL, t).color(t.quiet);
             let none = flex_col((none.color(t.quiet), place))
                 .cross_axis_alignment(CrossAxisAlignment::Start)
                 .gap(6.px());
@@ -43,40 +42,28 @@ pub(crate) fn apps<S: 'static>(
         [one] if !t.letters.large() => OneOf3::B(alone(one, state, t)),
         apps => {
             let cards: Vec<_> = in_order(apps).map(|app| card(app, state, t)).collect();
-            OneOf3::C(
-                flex_col(cards)
-                    .cross_axis_alignment(CrossAxisAlignment::Stretch)
-                    .gap(12.px()),
-            )
+            OneOf3::C(col(12.0, cards))
         }
     });
-    let stopped = stopped(state, t).map(|says| (says, FlexSpacer::Fixed(12.px())));
-    let tells = match (&state.runs, &state.browser) {
-        (Runs::Stopped(_), _) => None,
-        (_, Browser::Shut(why)) => Some(why),
-        _ => state.unopened.as_ref(),
-    };
-    let tells = tells.map(|why| {
-        let lies = Tint {
-            ground: t.card,
-            ink: t.warn,
-        };
-        (said(plain(why), lies, t), FlexSpacer::Fixed(12.px()))
-    });
-    let column = flex_col((
+    let tells = tells(state, t).map(|says| (says, FlexSpacer::Fixed(12.px())));
+    let column = (
         panel(head).pad(Padding::from_vh(8.px(), 4.px())),
         FlexSpacer::Fixed(t.space.s),
-        stopped,
         tells,
         shown,
         cards(state, t),
-    ))
-    .cross_axis_alignment(CrossAxisAlignment::Stretch)
-    .gap(0.px());
-    scroll(panel(column).pad(free)).from(rolled)
+    );
+    scroll(panel(col(0.0, column)).pad(free)).from(rolled)
 }
 
-/// The cards of the phone's own, set apart from the mesh's.
+/// Whether what was worked on at a workbench that is gone has a card of its own; what that is called, and what there is to
+/// say of it.
+pub(crate) fn left(state: &State) -> bool {
+    state.left && state.own.iter().all(|own| *own.id != *WORKBENCH)
+}
+pub(crate) const WORK: (&str, &str) = ("Your work", "Kept from the workbench you removed");
+
+/// The cards of the device's own, set apart from the mesh's.
 fn cards<S: 'static>(state: &State, t: &Theme) -> impl WidgetView<S, Pressed> + use<S> {
     let gap = |n| if n == 0 { 32.px() } else { t.space.s };
     let own: Vec<_> = state
@@ -86,16 +73,20 @@ fn cards<S: 'static>(state: &State, t: &Theme) -> impl WidgetView<S, Pressed> + 
         .collect();
     let last = own.len();
     let cards = own.into_iter().enumerate();
-    let cards = cards.map(|(n, app)| {
-        flex_col((FlexSpacer::Fixed(gap(n)), own::card(app, state, true, t)))
-            .cross_axis_alignment(CrossAxisAlignment::Stretch)
-            .gap(0.px())
+    let cards = cards.map(|(n, app)| (FlexSpacer::Fixed(gap(n)), own::card(app, state, true, t)));
+    let work = left(state).then(|| {
+        let word = words(WORK.0, 28.0, FontWeight::EXTRA_BOLD, t).color(t.ink);
+        let deletes = pill("Delete", t.quiet, Pressed::Work, t).label("Delete your work");
+        let foot = flex_row((deletes, FlexSpacer::Flex(1.0)));
+        let whole = col(18.0, (two(word, Some(small(WORK.1.into(), t))), foot));
+        let card = panel(whole).pad(Padding::all(20.px()));
+        let card = card.round(t.round.card).ground(t.card);
+        (FlexSpacer::Fixed(gap(last)), card)
     });
     // Below none of its own it is as far from the mesh's as they would be.
-    let more = (FlexSpacer::Fixed(gap(last)), own::adds(state.here, t));
-    flex_col((cards.collect::<Vec<_>>(), more))
-        .cross_axis_alignment(CrossAxisAlignment::Stretch)
-        .gap(0.px())
+    let more = FlexSpacer::Fixed(gap(last + usize::from(work.is_some())));
+    let cards = cards.collect::<Vec<_>>();
+    col(0.0, (cards, work, more, own::adds(state.here, t)))
 }
 
 /// By their names, so that none changes its place because another does otherwise.
@@ -114,17 +105,9 @@ fn carrier<S: 'static>(state: &State, t: &Theme) -> Option<impl WidgetView<S, Pr
         &stands.short
     };
     let doing = if stands.well { Doing::Well } else { Doing::Ill };
-    let pill = press(
-        status(word.into(), doing, t),
-        t.touch(t.ink),
-        |_: &mut S| Pressed::Tab(Tab::Mesh),
-    );
-    Some(
-        pill.pad(Padding::from_vh(13.px(), 14.px()))
-            .round(t.round.full)
-            .ground(t.card)
-            .moves(t.motion.quick),
-    )
+    let pad = Padding::from_vh(13.px(), 14.px());
+    let says = status(word.into(), doing, t);
+    Some(rounded(says, calm(t), pad, Pressed::Tab(Tab::Mesh), t))
 }
 
 /// What people call an app: by the first word of where it opens, or by its name in the mesh.
@@ -269,10 +252,7 @@ fn first(name: &str) -> usize {
 fn tint(at: usize, t: &Theme) -> Tint {
     let [day, night] = COLOURS[at];
     let [_, r, g, b] = if t.night { night } else { day }.to_be_bytes();
-    Tint {
-        ground: Color::from_rgb8(r, g, b),
-        ink: Color::WHITE,
-    }
+    Tint::new(Color::from_rgb8(r, g, b), Color::WHITE)
 }
 
 /// The colour of an app that is none of the mesh's, by its name alone.
@@ -342,9 +322,8 @@ fn alone<S: 'static>(
         .letter_spacing(-1.4)
         .line_height(LineHeight::FontSizeRelative(1.1))
         .color(tint.ink);
-    let address = app.opens.as_deref().map(breaks);
-    let address = address.map(|at| words(at, 16.0, FontWeight::NORMAL, t).color(quiet));
-    let whole = flex_col((
+    let address = address(app, 16.0, quiet, t);
+    let whole = (
         flex_row((
             mark(app, 64.px(), can, state, t),
             FlexSpacer::Flex(1.0),
@@ -353,19 +332,16 @@ fn alone<S: 'static>(
         FlexSpacer::Fixed(48.px()),
         two(name, address),
         can.then(|| (FlexSpacer::Fixed(24.px()), open_wide(app, tint, t))),
-    ))
-    .cross_axis_alignment(CrossAxisAlignment::Stretch)
-    .gap(0.px())
-    .dims((Dim::Stretch, Dim::MaxContent));
-    behind(whole, app, &stands, tint, t)
+    );
+    behind(col(0.0, whole), app, &stands, (tint, HIGH), t)
 }
 
 /// A card with what there is behind the app.
-fn behind<S: 'static, V: WidgetView<S, Pressed>>(
+pub(crate) fn behind<S: 'static, V: WidgetView<S, Pressed>>(
     whole: V,
     app: &MeshApp,
     stands: &Stands,
-    tint: Tint,
+    (tint, size): (Tint, (Dim, Dim)),
     t: &Theme,
 ) -> impl WidgetView<S, Pressed> + use<S, V> {
     let to = Pressed::App(app.name.clone());
@@ -375,7 +351,11 @@ fn behind<S: 'static, V: WidgetView<S, Pressed>>(
         .round(t.round.card)
         .ground(tint.ground)
         .moves(t.motion.quick)
+        .dims(size)
 }
+
+/// How large a card is in a list of them.
+const HIGH: (Dim, Dim) = (Dim::Stretch, Dim::MaxContent);
 
 /// An app: pressed, what there is behind it, but for Open, which opens it.
 fn card<S: 'static>(
@@ -390,8 +370,7 @@ fn card<S: 'static>(
         .letter_spacing(-0.8)
         .line_height(LineHeight::FontSizeRelative(1.1))
         .color(tint.ink);
-    let address = app.opens.as_deref().map(breaks);
-    let address = address.map(|at| words(at, 14.0, FontWeight::NORMAL, t).color(quiet));
+    let address = address(app, 14.0, quiet, t);
     let top = flex_row((
         two(word, address).flex(1.0),
         (!large).then(|| mark(app, 56.px(), stands.opens, state, t)),
@@ -399,35 +378,34 @@ fn card<S: 'static>(
     .gap(14.px());
     let (can, says) = (stands.opens, standing(&stands, tint, t));
     let foot = match large {
-        true => Either::A(
-            flex_col((says, can.then(|| open_wide(app, tint, t))))
-                .cross_axis_alignment(CrossAxisAlignment::Stretch)
-                .gap(12.px()),
-        ),
+        true => Either::A(col(12.0, (says, can.then(|| open_wide(app, tint, t))))),
         false => {
-            let open = can.then(|| open(app, tint, t));
+            let of = (16.0, FontWeight::BOLD, Padding::from_vh(14.px(), 22.px()));
+            let open = can.then(|| open(app, tint, of, t));
             Either::B(flex_row((says.flex(1.0), open)).gap(12.px()))
         }
     };
-    let whole = flex_col((top, foot))
-        .cross_axis_alignment(CrossAxisAlignment::Stretch)
-        .gap(18.px())
-        .dims((Dim::Stretch, Dim::MaxContent));
-    behind(whole, app, &stands, tint, t)
+    behind(col(18.0, (top, foot)), app, &stands, (tint, HIGH), t)
 }
 
-/// An address that may go on in the next line after each of its dots.
-pub(crate) fn breaks(address: &str) -> ArcStr {
-    address.replace('.', ".\u{200b}").into()
+/// Where it opens, which may go on in the next line after each of its dots.
+pub(crate) fn address<S: 'static>(
+    app: &MeshApp,
+    size: f32,
+    ink: Color,
+    t: &Theme,
+) -> Option<impl WidgetView<S, Pressed> + use<S>> {
+    let opens = app.opens.as_ref()?.replace('.', ".\u{200b}");
+    Some(words(opens, size, FontWeight::NORMAL, t).color(ink))
 }
 
 /// What is beside Open on an app that leads out of this one: into the browser.
-pub(crate) fn out(app: &MeshApp) -> Option<art::Art> {
+fn out(app: &MeshApp) -> Option<art::Art> {
     (app.draws == Draws::No).then_some(art::OUT)
 }
 
 /// Open, as it is read out.
-pub(crate) fn spoken(app: &MeshApp) -> String {
+fn spoken(app: &MeshApp) -> String {
     match app.draws {
         Draws::No => browsed(app),
         _ => format!("Open {}", titled(app)),
@@ -439,20 +417,23 @@ pub(crate) fn browsed(app: &MeshApp) -> String {
     format!("Open {} in your browser", titled(app))
 }
 
-/// The one word that opens an app, on its card of `tint`.
-fn open<S: 'static>(app: &MeshApp, tint: Tint, t: &Theme) -> impl WidgetView<S, Pressed> + use<S> {
-    let word = words("Open", 16.0, FontWeight::BOLD, t).color(tint.ground);
+/// The one word that opens an app, on its card of `tint`: how large its letters are, how thick, and the room about them.
+pub(crate) fn open<S: 'static>(
+    app: &MeshApp,
+    tint: Tint,
+    (size, weight, pad): (f32, FontWeight, Padding),
+    t: &Theme,
+) -> impl WidgetView<S, Pressed> + use<S> {
+    let word = words("Open", size, weight, t).color(tint.ground);
     let wish = Pressed::Wish(Wish::Open(app.name.clone()));
-    press(
-        flex_row((word, out(app).map(|out| icon(out, tint.ground)))).gap(t.space.s),
-        t.touch(tint.ground),
-        move |_: &mut S| wish.clone(),
-    )
-    .label(spoken(app))
-    .pad(Padding::from_vh(14.px(), 22.px()))
-    .round(t.round.full)
-    .ground(tint.ink)
-    .moves(t.motion.quick)
+    let (side, gap) = if size > 15.0 {
+        (20.0, 8.0)
+    } else {
+        (18.0, 9.0)
+    };
+    let out = out(app).map(|out| icon(out, tint.ground).size(Length::px(side)));
+    let both = flex_row((word, out)).gap(Length::px(gap));
+    rounded(both, Tint::new(tint.ink, tint.ground), pad, wish, t).label(spoken(app))
 }
 
 /// The same, as wide as the card.
@@ -461,10 +442,7 @@ fn open_wide<S: 'static>(
     tint: Tint,
     t: &Theme,
 ) -> impl WidgetView<S, Pressed> + use<S> {
-    let turned = Tint {
-        ground: tint.ink,
-        ink: tint.ground,
-    };
+    let turned = Tint::new(tint.ink, tint.ground);
     let wish = Pressed::Wish(Wish::Open(app.name.clone()));
     button(out(app), "Open", turned, move |_: &mut S| wish.clone(), t)
         .label(spoken(app))
@@ -481,28 +459,30 @@ pub(crate) fn app<S: 'static>(
 ) -> impl WidgetView<S, Pressed> + use<S> {
     let app = state.apps.iter().flatten().find(|app| *app.name == *name);
     let word = app.map_or_else(|| name.to_owned(), titled);
-    let head = flex_row((back(t), title(word, t).color(t.ink).flex(1.0))).gap(t.space.m);
     let known = app.map(|app| {
         let why = app.why.as_ref().map(|why| {
-            let lies = Tint {
-                ground: t.card,
-                ink: t.warn,
-            };
             let why = plain(&format!("Not on this {}: {why}", state.here.word()));
-            (FlexSpacer::Fixed(12.px()), said(why, lies, t))
+            (FlexSpacer::Fixed(12.px()), ill(why, t))
         });
         let on = on(app, state, t);
         let on = (!on.is_empty()).then(|| (heading("Boxes", t), list(on, t)));
-        (whole(app, state, t), why, on)
+        // Whoever has no key could ask for nothing with it.
+        let removes = state.key.is_here().then(|| {
+            let asks = Pressed::RemoveApp(app.name.clone());
+            let removes = button(None, "Remove", calm(t), move |_: &mut S| asks.clone(), t);
+            let removes = removes.label(format!("Remove {}", titled(app)));
+            (FlexSpacer::Fixed(20.px()), removes.round(t.round.full))
+        });
+        (whole(app, state, t), why, on, removes)
     });
-    let column = flex_col((
-        panel(head).pad(Padding::vertical(4.px())),
-        FlexSpacer::Fixed(14.px()),
-        known,
-    ))
-    .cross_axis_alignment(CrossAxisAlignment::Stretch)
-    .gap(0.px());
-    scroll(panel(column).pad(free)).from(rolled)
+    page(
+        word,
+        (),
+        (FlexSpacer::Fixed(14.px()), known),
+        free,
+        rolled,
+        t,
+    )
 }
 
 /// Where it opens and how it stands, on its colour while it can be opened.
@@ -515,8 +495,7 @@ fn whole<S: 'static>(
     let can = stands.opens;
     let (tint, quiet) = colours(app, &stands, state, t);
     let says = words(stands.says.clone(), 17.0, FontWeight::SEMI_BOLD, t).color(tint.ink);
-    let address = app.opens.as_deref().map(breaks);
-    let address = address.map(|at| words(at, 14.0, FontWeight::NORMAL, t).color(quiet));
+    let address = address(app, 14.0, quiet, t);
     let top = flex_row((
         (!t.letters.large()).then(|| mark(app, 48.px(), can, state, t)),
         two(says, address).flex(1.0),
@@ -525,10 +504,7 @@ fn whole<S: 'static>(
     let open = can.then(|| open_wide(app, tint, t));
     // One that draws has its page all the same.
     let browse = (stands.browses && app.draws != Draws::No).then(|| {
-        let lies = Tint {
-            ground: tint.soft(),
-            ink: tint.ink,
-        };
+        let lies = Tint::new(tint.soft(), tint.ink);
         let wish = Pressed::Wish(Wish::Browse(app.name.clone()));
         button(
             Some(art::OUT),
@@ -540,10 +516,7 @@ fn whole<S: 'static>(
         .label(browsed(app))
         .round(t.round.full)
     });
-    let column = flex_col((top, open, browse))
-        .cross_axis_alignment(CrossAxisAlignment::Stretch)
-        .gap(18.px());
-    panel(column)
+    panel(col(18.0, (top, open, browse)))
         .pad(Padding::all(20.px()))
         .round(t.round.card)
         .ground(tint.ground)

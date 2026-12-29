@@ -44,5 +44,5 @@ cargo test --workspace --features bramble-screens/made-up
 ```
 
 The pictures go to `target/pictures/` in the tree's root: `phone` and `desk` (the screens of a phone and of a
-computer, at three widths, by day and by night). `SCREENS_LIKE=<directory>` holds the phone's against earlier ones;
+computer, at three widths, by day and by night), and `turned` (every place at ten sizes, a phone on its side among them). `SCREENS_LIKE=<directory>` holds the phone's against earlier ones;
 `SCREENS_FONTS=system` draws the computer's in the system's letters.

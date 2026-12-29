@@ -1,5 +1,4 @@
-//! An app of this computer's own that is on the screen: the bar over it, and what is in its place while it has a
-//! window of its own. The rest it draws itself.
+//! An app of the device's own in a frame, the places beside it, or on the whole screen. What it draws is its own.
 
 use look::{Doing, Theme, Tint, art, panel, status, words};
 use masonry::layout::{AsUnit, Dim, Length};
@@ -12,57 +11,47 @@ use xilem_masonry::core::one_of::Either;
 use xilem_masonry::style::Style;
 use xilem_masonry::view::{FlexExt, FlexSpacer, flex_col, flex_row};
 
-use super::parts::{button, plain_in, round, small, soft};
+use super::parts::{button, round, small};
 use super::rail;
 use crate::layout::{APP_BAR, Kind, Room};
 use crate::nav::Tab;
-use crate::parts::{CORNERS, POP, Pressed};
+use crate::own::{elsewhere, is_apart, leaves};
+use crate::parts::{CORNERS, POP, Pressed, soft};
 use crate::state::{Own, Place, Wish};
 
 /// What an app draws on, before it does.
 const DARK: Color = Color::from_rgb8(0x0E, 0x15, 0x11);
 
+/// How to leave the whole screen, seen for a moment in the middle at the top, over what the app draws.
+pub(crate) fn whole<S: 'static>(own: &Own, t: &Theme) -> impl WidgetView<S, Pressed> + use<S> {
+    let (says, wide) = says_over(own);
+    let says = words(says, 14.0, FontWeight::MEDIUM, t).color(Color::WHITE);
+    let says = panel(
+        flex_row(says)
+            .main_axis_alignment(MainAxisAlignment::Center)
+            .cross_axis_alignment(CrossAxisAlignment::Center),
+    )
+    .ground(Color::BLACK)
+    .dims((Length::px(wide), Length::px(HIGH)));
+    let column = flex_col((says, FlexSpacer::Flex(1.0)))
+        .cross_axis_alignment(CrossAxisAlignment::Center)
+        .gap(0.px());
+    panel(column)
+        .pad(Padding::top(Length::px(SAYS_FROM)))
+        .ground(DARK)
+        .dims(Dim::Stretch)
+}
+
 /// The window about `own`, which `says` this of itself.
-pub(crate) fn own<S: 'static>(
+pub(crate) fn framed<S: 'static>(
     own: &Own,
     says: &str,
     room: Room,
     t: &Theme,
 ) -> impl WidgetView<S, Pressed> + use<S> {
-    if own.place == Place::Whole {
-        // Seen for a moment in the middle at the top, over what the app draws.
-        let light = Tint {
-            ground: Color::BLACK,
-            ink: Color::WHITE,
-        };
-        let (says, wide) = says_over(own);
-        let says = words(says, 14.0, FontWeight::MEDIUM, t).color(light.ink);
-        let says = panel(
-            flex_row(says)
-                .main_axis_alignment(MainAxisAlignment::Center)
-                .cross_axis_alignment(CrossAxisAlignment::Center),
-        )
-        .ground(light.ground)
-        .dims((Length::px(wide), Length::px(HIGH)));
-        let column = flex_col((says, FlexSpacer::Flex(1.0)))
-            .cross_axis_alignment(CrossAxisAlignment::Center)
-            .gap(0.px());
-        return panel(column)
-            .pad(Padding::top(Length::px(SAYS_FROM)))
-            .ground(DARK)
-            .dims(Dim::Stretch)
-            .boxed();
-    }
-    let slim = room.kind() == Kind::Slim;
-    let apart = own.place == Place::Apart;
-    let to = |place| Pressed::Wish(Wish::PlaceOwn(place));
     let name = words(own.name.clone(), 20.0, FontWeight::MEDIUM, t)
         .letter_spacing(-0.2)
         .color(t.ink);
-    let leave = match apart {
-        true => Pressed::Stay,
-        false => Pressed::Wish(Wish::LeaveOwn),
-    };
     let says = match own.hears {
         true => Some(Either::A(status(
             format!("{} hears you", own.name).into(),
@@ -71,80 +60,43 @@ pub(crate) fn own<S: 'static>(
         ))),
         false => (!says.is_empty()).then(|| Either::B(small(says.to_owned(), t))),
     };
-    let deaf = own.hears.then(|| {
-        button(
-            None,
-            "Stop listening",
-            soft(t),
-            Pressed::Wish(Wish::DeafOwn),
-            t,
-        )
-    });
-    let pop =
-        (!slim && !apart).then(|| button(Some(POP), "Own window", soft(t), to(Place::Apart), t));
-    let whole = (!apart).then(|| match slim {
-        // The window is as narrow as a phone: the drawing alone.
-        true => Either::A(round(CORNERS, "Whole screen", to(Place::Whole), t)),
-        false => Either::B(button(
-            Some(CORNERS),
-            "Whole screen",
-            soft(t),
-            to(Place::Whole),
-            t,
-        )),
+    let does = |art, word, wish| button(art, word, soft(t), Pressed::Wish(wish), t);
+    let deaf = (own.hears).then(|| does(None, "Stop listening", Wish::DeafOwn));
+    let places = (!is_apart(own)).then(|| {
+        let to = |art, word, place| does(Some(art), word, Wish::PlaceOwn(place));
+        let apart = to(POP, "Own window", Place::Apart);
+        (apart, to(CORNERS, "Whole screen", Place::Whole))
     });
     let bar = flex_row((
-        round(art::BACK, "Back to Apps", leave, t),
+        round(art::BACK, "Back to Apps", leaves(own), t),
         name,
         says.map(|says| panel(says).flex(1.0)),
         FlexSpacer::Flex(0.01),
         deaf,
-        pop,
-        whole,
+        places,
     ))
     .gap(12.px());
     let bar = panel(bar)
         .pad(Padding::from_vh(12.px(), 16.px()))
         .dims((Dim::Stretch, Length::px(APP_BAR)));
-    let stage = apart.then(|| {
-        let says = plain_in(
-            format!("{} has a window of its own", own.name),
-            Color::WHITE,
-            t,
-        );
-        let back = Tint {
-            ground: Color::WHITE,
-            ink: DARK,
-        };
-        let back = button(None, "Bring it back", back, to(Place::Inside), t);
-        (says, back)
-    });
-    let stage = flex_col(stage)
-        .main_axis_alignment(MainAxisAlignment::Center)
-        .gap(16.px());
+    let lies = Tint::new(Color::WHITE, DARK);
     let spot = room.spot();
-    let stage = panel(stage)
-        .round(if slim {
-            0.px()
-        } else {
-            Length::px(own.round())
-        })
+    let stage = panel(elsewhere(own, lies, t))
+        .round(Length::px(own.round()))
         .ground(DARK)
         .dims((Length::px(spot.width), Length::px(spot.height)));
     let main = flex_col((bar, stage))
         .cross_axis_alignment(CrossAxisAlignment::Start)
         .gap(0.px());
-    let side = (!slim).then(|| rail(Tab::Apps, t));
     let left = if room.kind() == Kind::Wide { 16.0 } else { 0.0 };
     let main = panel(main).pad(Padding::left(Length::px(left)));
-    panel(
-        flex_row((side, main.flex(1.0)))
-            .cross_axis_alignment(CrossAxisAlignment::Stretch)
-            .gap(0.px()),
-    )
-    .ground(t.ground)
-    .dims(Dim::Stretch)
-    .boxed()
+    let both = flex_row((rail(Tab::Apps, room, t), main.flex(1.0)))
+        .cross_axis_alignment(CrossAxisAlignment::Stretch)
+        .gap(0.px());
+    panel(both)
+        .pad(room.edges(0.0))
+        .ground(t.ground)
+        .dims(Dim::Stretch)
 }
 
 /// What is said over an app on the whole screen, and how wide that is: how to leave, or for as long as it hears whoever is there, that.

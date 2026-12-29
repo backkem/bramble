@@ -5,16 +5,13 @@ use masonry::core::ArcStr;
 use masonry::layout::{AsUnit, Dim, Length};
 use masonry::parley::{FontWeight, LineHeight};
 use masonry::peniko::Color;
-use masonry::properties::types::{CrossAxisAlignment, MainAxisAlignment};
+use masonry::properties::types::MainAxisAlignment;
 use masonry::properties::{ContentColor, Padding};
+use xilem_masonry::WidgetView;
 use xilem_masonry::style::Style;
-use xilem_masonry::view::{FlexSequence, FlexSpacer, Label, Prop, flex_col, flex_row};
-use xilem_masonry::{AnyWidgetView, WidgetView};
+use xilem_masonry::view::{FlexSequence, FlexSpacer, Label, Prop, flex_row};
 
-use crate::parts::Pressed;
-
-/// Any part of a screen.
-pub(crate) type Any<S> = Box<AnyWidgetView<S, Pressed>>;
+use crate::parts::{Any, Pressed, col, rounded, soft};
 
 /// Words in their colour.
 pub(crate) type Words<S> = Prop<ContentColor, Label, S, Pressed>;
@@ -73,22 +70,6 @@ pub(crate) fn small_in<S: 'static>(text: impl Into<ArcStr>, ink: Color, t: &Them
     words(text, 14.0, FontWeight::NORMAL, t).color(ink)
 }
 
-/// What is offered beside others.
-pub(crate) fn soft(t: &Theme) -> Tint {
-    Tint {
-        ground: t.chip,
-        ink: t.ink,
-    }
-}
-
-/// What is offered first.
-pub(crate) fn ink(t: &Theme) -> Tint {
-    Tint {
-        ground: t.ink,
-        ink: t.ground,
-    }
-}
-
 /// A button as wide as its word, `art` before it.
 pub(crate) fn button<S: 'static>(
     art: Option<art::Art>,
@@ -107,15 +88,8 @@ pub(crate) fn button<S: 'static>(
     let row = flex_row((art, word))
         .main_axis_alignment(MainAxisAlignment::Center)
         .gap(9.px());
-    press(
-        panel(row).dims((Dim::MaxContent, 20.px())),
-        t.touch(tint.ink),
-        move |_: &mut S| to.clone(),
-    )
-    .pad(Padding::from_vh(13.px(), 20.px()))
-    .round(t.round.full)
-    .ground(tint.ground)
-    .moves(t.motion.quick)
+    let row = panel(row).dims((Dim::MaxContent, 20.px()));
+    rounded(row, tint, Padding::from_vh(beyond(13.0, t), 20.px()), to, t)
 }
 
 /// The same, as wide as it is told.
@@ -132,7 +106,7 @@ pub(crate) fn wide_button<S: 'static>(
     Pressed,
 > {
     look::button(art, word, tint, move |_: &mut S| to.clone(), t)
-        .pad(Padding::from_vh(13.px(), 12.px()))
+        .pad(Padding::from_vh(beyond(13.0, t), 12.px()))
         .round(t.round.full)
 }
 
@@ -143,16 +117,13 @@ pub(crate) fn round<S: 'static>(
     to: Pressed,
     t: &Theme,
 ) -> impl WidgetView<S, Pressed> + use<S> {
-    press(
-        icon(art, t.ink).size(22.px()),
-        t.touch(t.ink),
-        move |_: &mut S| to.clone(),
-    )
-    .label(spoken)
-    .pad(Padding::all(12.px()))
-    .round(t.round.full)
-    .ground(t.chip)
-    .moves(t.motion.quick)
+    let art = icon(art, t.ink).size(22.px());
+    rounded(art, soft(t), Padding::all(beyond(12.0, t)), to, t).label(spoken)
+}
+
+/// How far what is pressed goes beyond what is on it, `about`: for a finger a little more.
+pub(crate) fn beyond(about: f64, t: &Theme) -> Length {
+    Length::px(if t.finger { about + 1.0 } else { about })
 }
 
 /// A drawing at the head of a row, on `ground`.
@@ -219,15 +190,18 @@ pub(crate) fn pressed_row<S: 'static, P: FlexSequence<S, Pressed> + 'static>(
     panel(row).pad(Padding::all(Length::px(INSET)))
 }
 
+/// At the end of a row of one line that leads somewhere.
+pub(crate) fn leads<S: 'static>(t: &Theme) -> impl WidgetView<S, Pressed> + use<S> {
+    let high = if t.finger { 7.0 } else { 0.0 };
+    panel(icon(art::MORE, t.quiet)).pad(Padding::vertical(Length::px(high)))
+}
+
 /// Parts of a screen under each other, `gap` apart.
 pub(crate) fn column<S: 'static>(
     parts: Vec<Any<S>>,
     gap: f64,
 ) -> impl WidgetView<S, Pressed> + use<S> {
-    flex_col(parts)
-        .cross_axis_alignment(CrossAxisAlignment::Stretch)
-        .gap(Length::px(gap))
-        .height(Dim::MaxContent)
+    col(gap, parts).height(Dim::MaxContent)
 }
 
 /// `cards` in rows of so many.
@@ -239,13 +213,10 @@ pub(crate) fn grid<S: 'static>(
     let mut rows = Vec::new();
     let mut cards = cards.into_iter().peekable();
     while cards.peek().is_some() {
-        let mut row: Vec<_> = cards.by_ref().take(beside).collect();
-        row.shrink_to_fit();
+        let row: Vec<_> = cards.by_ref().take(beside).collect();
         rows.push(flex_row((row, FlexSpacer::Flex(1.0))).gap(Length::px(gap)));
     }
-    flex_col(rows)
-        .cross_axis_alignment(CrossAxisAlignment::Stretch)
-        .gap(Length::px(gap))
+    col(gap, rows)
 }
 
 /// Room between two parts of a column.

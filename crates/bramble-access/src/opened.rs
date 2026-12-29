@@ -225,9 +225,34 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The core's sentence for whoever did not open it so.
-pub(crate) const WORDS: &str = "This page opens from Bramble: open it there, or by the address that \
-`brambled ctl <the box's directory> workbench address` prints. Such an address is good once, for ten minutes.";
+/// Who opens such a page for the box's owner: what somebody who is refused is told to do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Opener {
+    /// Bramble's app, whose box it is: it opens the page itself, and nobody types a command there.
+    App,
+    /// Whoever runs the box by its commands, one of which prints an address.
+    Command,
+}
+
+impl Opener {
+    /// The core's sentence for whoever did not open it so.
+    pub(crate) const fn words(self) -> &'static str {
+        match self {
+            Opener::App => "This page opens from Bramble: open it there.",
+            Opener::Command => {
+                "This page opens from Bramble: open it there, or by the address that \
+                 `brambled ctl <the box's directory> workbench address` prints. Such an address is good once, for ten minutes."
+            }
+        }
+    }
+}
+
+/// What a page of the box's own is opened by, and who does it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) struct Opens {
+    pub(crate) key: PageKey,
+    pub(crate) by: Opener,
+}
 
 #[cfg(test)]
 mod tests {
@@ -370,5 +395,14 @@ mod tests {
             assert_eq!(to(away).as_deref(), Some("/"), "{away}");
         }
         assert_eq!(to("/?tickets=1"), None);
+    }
+
+    /// Whoever is refused is told what there is to do where the box is: an app's has no command.
+    #[test]
+    fn a_refusal_names_who_opens_the_page() {
+        let (app, command) = (Opener::App.words(), Opener::Command.words());
+        assert_eq!(app, "This page opens from Bramble: open it there.");
+        assert!(command.starts_with("This page opens from Bramble: open it there, or by "));
+        assert!(command.contains("`brambled ctl <the box's directory> workbench address`"));
     }
 }

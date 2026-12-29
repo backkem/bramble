@@ -376,7 +376,8 @@ Bramble's app (`app/`, decisions 0114 and 0115) is a workspace of its own on a n
 (`app/android/README.md`) one more. No workflow lints or tests them; `release` builds the APK. After `cargo run -p xtask -- build --without-image`, and `-- web`, on a machine with a GPU:
 
 ```sh
-# Every screen drawn at a computer's three widths and a phone's, by day and by night, and pressed; boxes that meet by a code on the
+# Every screen drawn at a computer's three widths and a phone's, by day and by night, and pressed; every place at ten sizes, a phone on its side
+# and a tablet among them: nothing out of reach, and the same picture after a turn there and back; boxes that meet by a code on the
 # loopback address; and the window on a computer and its program by their remote control, with nothing shown or sounded (Windows alone: on Linux those two do not
 # build yet, so there `-p bramble-screens -p bramble-home-node` in the place of `--workspace`). Pictures in target/pictures/.
 (cd app && cargo fmt --all --check && cargo clippy --workspace --all-targets --features bramble-screens/made-up -- -D warnings \

@@ -1381,13 +1381,13 @@ impl Core {
             answer.valid = Validity::Until(until.min(end));
         }
         if answer.allowed()
-            && let Some(opened) = self
-                .page_key(&ask.resource)
-                .and_then(|key| crate::opened::opened(key, ask.facts, now))
+            && let Some(opens) = self.opens(&ask.resource)
+            && let Some(opened) = crate::opened::opened(&opens.key, ask.facts, now)
         {
+            let words = opens.by.words();
             // The ticket goes once, now that nothing else is in its way.
             if let Some((made, until)) = opened.ticket {
-                let again = |why| refuse(why, crate::opened::WORDS);
+                let again = |why| refuse(why, words);
                 if made < self.start {
                     return again(Why::BeforeStart);
                 }
@@ -1427,7 +1427,7 @@ impl Core {
     }
 
     /// What opens this page of the box's own, if it is one.
-    fn page_key(&self, asked: &Named<'_>) -> Option<&crate::hook::PageKey> {
+    fn opens(&self, asked: &Named<'_>) -> Option<&crate::opened::Opens> {
         let (Some("system"), "service", NamedId::Text(id), None) =
             (asked.scope, asked.kind, asked.id, asked.subresource)
         else {

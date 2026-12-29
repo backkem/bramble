@@ -7,11 +7,15 @@
      Its only Java is the DEX of forwarders that oxidroid writes: the application, the foreground service and the activity. The
      activity is Android's own NativeActivity, which calls ANativeActivity_onCreate of the library named below, but for
      what a class alone is told: a file that another app opens with this one, and what a picker answers. There is one at a
-     time, so that such a file comes to the one that is there. -->
+     time, so that such a file comes to the one that is there.
+
+     It turns with the phone, as Android's own switch says, and is the same activity then: `configChanges` names all that
+     Android says of a turn. A pixel of another size (`density`) is no turn, and has a new one made: the app's host reads
+     that once. The box is the process's, and runs on beside either. -->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="me.backkem.bramble"
-    android:versionCode="1"
-    android:versionName="0.15.0">
+    android:versionCode="2"
+    android:versionName="0.16.0">
 
     <uses-sdk android:minSdkVersion="34" android:targetSdkVersion="37" />
 
@@ -40,8 +44,7 @@
             android:name="rust.android.app.NativeActivity$Rust"
             android:exported="true"
             android:launchMode="singleTask"
-            android:screenOrientation="portrait"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density">
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode">
             <meta-data android:name="android.app.lib_name" android:value="bramble_android" />
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

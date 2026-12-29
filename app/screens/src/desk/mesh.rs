@@ -10,19 +10,18 @@ use xilem_masonry::style::Style;
 use xilem_masonry::view::{FlexExt, flex_row};
 
 use super::parts::{
-    Any, Pressing, between, button, column, head, heading, ink, pressed_row, round, row, small,
-    tile,
+    Pressing, between, button, column, head, heading, pressed_row, round, row, small, tile,
 };
 use crate::apps::{in_order, mark, ready, titled};
-use crate::boxes::{Seen, about, holds, how, reached, seen};
+use crate::boxes::{Seen, about, how, seen};
 use crate::ids::grouped;
 use crate::layout::{BETWEEN, Kind, Room};
-use crate::mesh::stands;
+use crate::mesh::{only, stands};
 use crate::nav::{Nav, Page};
-use crate::parts::{COPY, HOLDS, Pressed, SCREEN};
-use crate::state::{Here, Member, Runs, State, Way, Wish};
+use crate::parts::{Any, COPY, HOLDS, Pressed, full, screen};
+use crate::state::{Member, State, Wish};
 
-/// The place.
+/// The place, or a box gone into from elsewhere.
 pub(crate) fn mesh<S: 'static>(
     state: &State,
     nav: &Nav,
@@ -34,7 +33,7 @@ pub(crate) fn mesh<S: 'static>(
         Page::Box(id) => boxes.iter().find(|seen| seen.member.id == *id),
         _ => None,
     });
-    let wide = room.kind() == Kind::Wide;
+    let wide = room.kind() == Kind::Wide && nav.lists();
     // The first is shown beside them until another is chosen.
     let shown = match wide {
         true => picked.or_else(|| boxes.iter().find(|seen| seen.member.this)),
@@ -43,12 +42,21 @@ pub(crate) fn mesh<S: 'static>(
     let alone = !wide && shown.is_some();
     let head = match shown.filter(|_| alone) {
         Some(shown) => {
-            let back = round(art::BACK, "Back to the mesh", Pressed::Stay, t).boxed();
+            let back = super::back(nav, t);
             head(Some(back), shown.name.clone(), None, t)
         }
         None => {
-            let add = button(Some(art::PHONE), "Add a device", ink(t), Pressed::Device, t);
-            head(None, "Mesh".into(), Some(add.boxed()), t)
+            let add = || {
+                button(
+                    Some(art::PHONE),
+                    "Add a device",
+                    full(t),
+                    Pressed::Device,
+                    t,
+                )
+            };
+            let add = state.here.can().admits.then(|| add().boxed());
+            head(None, "Mesh".into(), add, t)
         }
     };
     let mut columns: Vec<Any<S>> = Vec::new();
@@ -64,7 +72,7 @@ pub(crate) fn mesh<S: 'static>(
                 .round(t.round.full)
                 .ground(ground);
             let line = words(stands.line, 20.0, FontWeight::MEDIUM, t).color(t.ink);
-            let card = row((mark, line.flex(1.0)))
+            let card = row((mark, two(line, only(state, t)).flex(1.0)))
                 .round(t.round.card)
                 .ground(t.card);
             parts.extend([card.boxed(), between(24.0)]);
@@ -93,10 +101,9 @@ pub(crate) fn mesh<S: 'static>(
 
 /// What a box is, as far as one knows: this one a computer or a phone, another a box.
 fn drawn(member: &Member, state: &State) -> art::Art {
-    match (member.this, state.here) {
-        (true, Here::Computer) => SCREEN,
-        (true, Here::Phone) => art::PHONE,
-        _ => HOLDS,
+    match member.this {
+        true => screen(state.here),
+        false => HOLDS,
     }
 }
 
@@ -145,24 +152,12 @@ fn whole<S: 'static>(
             .color(t.ink);
         facts.push(row(name.flex(1.0)).boxed());
     }
-    let (word, doing) = how(member, state);
-    let word = match &member.since {
-        Some(since) => format!("{word} since {since}"),
-        None => word.to_owned(),
-    };
-    facts.push(fact("State", status(word.into(), doing, t).boxed()));
-    let knows = !matches!(state.runs, Runs::Stopped(_));
-    let way = match (member.this, member.way) {
-        (true, _) => Some("Here"),
-        (_, Some(Way::Not)) => Some("Not from here"),
-        (_, way) => way.map(reached),
-    };
-    if let Some(way) = way.filter(|_| knows) {
-        facts.push(fact("Reached", says(way.to_owned())));
-    }
-    if let Some(held) = state.held.filter(|_| member.this) {
-        facts.push(fact("Holds", says(holds(held))));
-    }
+    let ((word, doing), more) = crate::boxes::facts(member, state);
+    facts.push(fact("State", status(word, doing, t).boxed()));
+    facts.extend(
+        more.into_iter()
+            .map(|(what, value)| fact(what, says(value))),
+    );
     let mut parts = vec![list(facts, t).boxed()];
     let apps = in_order(state.apps.as_deref().unwrap_or_default());
     let apps: Vec<_> = apps

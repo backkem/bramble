@@ -2,17 +2,16 @@
 
 use look::{Theme, Tint, button, words};
 use masonry::core::ArcStr;
-use masonry::layout::AsUnit;
+use masonry::layout::{AsUnit, Length};
 use masonry::parley::{FontWeight, LineHeight};
-use masonry::properties::types::CrossAxisAlignment;
 use xilem_masonry::WidgetView;
 use xilem_masonry::core::one_of::Either;
 use xilem_masonry::style::Style;
-use xilem_masonry::view::{FlexExt, FlexSpacer, flex_col, flex_row};
+use xilem_masonry::view::{FlexExt, FlexSpacer, flex_row};
 
 use crate::boxes::holds;
 use crate::nav::Asks;
-use crate::parts::Pressed;
+use crate::parts::{Pressed, col, soft};
 use crate::state::State;
 
 /// What is on the sheet, drawn with [`Theme::raised`].
@@ -65,45 +64,31 @@ pub(crate) fn leaving<S: 'static>(
         .line_height(LineHeight::FontSizeRelative(1.15))
         .color(t.ink);
     let lost = words(lost, 16.0, FontWeight::NORMAL, t).color(t.quiet);
-    let chip = Tint {
-        ground: t.chip,
-        ink: t.ink,
+    let stay = button(None, "Stay", soft(t), |_: &mut S| Pressed::Stay, t);
+    let first = asks == Asks::Leave;
+    let tint = if first {
+        Tint::new(t.chip, t.grave)
+    } else {
+        t.stop
     };
-    let stay = button(None, "Stay", chip, |_: &mut S| Pressed::Stay, t);
-    let tint = if asks == Asks::Leave { chip } else { t.stop };
-    let grave = Tint {
-        ink: t.grave,
-        ..tint
-    };
-    let tint = if asks == Asks::Leave { grave } else { tint };
     let yes = button(None, yes, tint, move |_: &mut S| to.clone(), t);
     // The second time they stand the other way about: who presses twice in one place stays.
-    let first = asks == Asks::Leave;
-    let both = match (t.letters.large(), first) {
-        (false, true) => Either::A(Either::A(
-            flex_row((stay.flex(1.0), yes.flex(1.0))).gap(10.px()),
-        )),
-        (false, false) => Either::A(Either::B(
-            flex_row((yes.flex(1.0), stay.flex(1.0))).gap(10.px()),
-        )),
-        (true, true) => Either::B(Either::A(
-            flex_col((stay, yes))
-                .cross_axis_alignment(CrossAxisAlignment::Stretch)
-                .gap(10.px()),
-        )),
-        (true, false) => Either::B(Either::B(
-            flex_col((yes, stay))
-                .cross_axis_alignment(CrossAxisAlignment::Stretch)
-                .gap(10.px()),
-        )),
+    let both = match first {
+        true => Either::A(pair(stay, yes, t)),
+        false => Either::B(pair(yes, stay, t)),
     };
-    flex_col((
-        asked,
-        FlexSpacer::Fixed(8.px()),
-        lost,
-        FlexSpacer::Fixed(24.px()),
-        both,
-    ))
-    .cross_axis_alignment(CrossAxisAlignment::Stretch)
-    .gap(0.px())
+    let space = |px| FlexSpacer::Fixed(Length::px(px));
+    col(0.0, (asked, space(8.0), lost, space(24.0), both))
+}
+
+/// Beside each other, or with large letters under each other.
+fn pair<S: 'static, A, B>(a: A, b: B, t: &Theme) -> impl WidgetView<S, Pressed> + use<S, A, B>
+where
+    A: WidgetView<S, Pressed>,
+    B: WidgetView<S, Pressed>,
+{
+    match t.letters.large() {
+        true => Either::A(col(10.0, (a, b))),
+        false => Either::B(flex_row((a.flex(1.0), b.flex(1.0))).gap(10.px())),
+    }
 }

@@ -967,7 +967,7 @@ fn an_app_of_the_phones_own() {
     for (name, wish) in [
         ("Open Spin", Wish::OpenOwn(spin.clone())),
         ("Remove Spin", Wish::RemoveOwn(spin)),
-        ("Add an app from a file", Wish::AddOwn),
+        ("Add an app", Wish::AddOwn),
         ("Open Thicket", Wish::OpenOwn("thicket".into())),
     ] {
         let button = called(&mut ui, name);
@@ -1134,7 +1134,7 @@ fn no_app_of_the_phones_own() {
         let mut ui = shown(&state);
         assert!(!says(&mut ui).contains(&"On this phone".to_owned()));
         assert!(says(&mut ui).contains(&"Add an app to this phone".to_owned()));
-        let adds = called(&mut ui, "Add an app from a file").expect("a button for it");
+        let adds = called(&mut ui, "Add an app").expect("a button for it");
         tap(&mut ui, adds);
         assert_eq!(wishes(&mut ui), [Wish::AddOwn]);
     }

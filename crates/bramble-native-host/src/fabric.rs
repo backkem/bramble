@@ -355,6 +355,7 @@ fn wiring(spec: &Spec) -> Result<bramble_box::Wiring, String> {
                             key: key.clone(),
                             opened_at: w.opened_at,
                             shut: w.shut,
+                            of_an_app: w.of_an_app,
                             made_beside: true,
                             networks: crate::networks::of_this_machine(),
                             settings: spec

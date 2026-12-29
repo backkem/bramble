@@ -25,7 +25,7 @@ pub use crate::local::{
 };
 pub use crate::make::Issuer;
 pub use crate::model::{MeshId, RecordId};
-pub use crate::opened::{Entry, PageKey, Shown};
+pub use crate::opened::{Entry, Opener, PageKey, Shown};
 pub use crate::page::Page;
 pub use crate::sealed::{Sealed, SecretVersion};
 pub use crate::text::{Admission, BadText, Invite, JOIN_TAG, Records, join_tag};

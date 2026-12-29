@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "bramble-android"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "bramble-android-stage",
  "bramble-code-reader",
@@ -248,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "bramble-android-make"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "bramble-screen-host",
  "oxidroid-build",
@@ -260,7 +260,7 @@ dependencies = [
 
 [[package]]
 name = "bramble-android-stage"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "bramble-screen-host",
  "oxidroid-activity",
@@ -280,7 +280,7 @@ version = "0.0.0"
 
 [[package]]
 name = "bramble-code-reader"
-version = "0.15.0"
+version = "0.16.0"
 dependencies = [
  "rqrr",
 ]

@@ -75,11 +75,12 @@ fn every_place_is_gone_to_by_its_name() {
                 see("apps"),
                 "press Add an app\n".into(),
                 see("add"),
-                "press Back\npress Mesh\n".into(),
+                // In a narrow window a sheet slides away, and there is nothing else to press until it has.
+                "press Back\nwait still\npress Mesh\n".into(),
                 see("mesh"),
                 "press Add a device\n".into(),
                 see("device"),
-                "press Copy the code\npress Back\npress Settings\npress Keep running\ntree\n"
+                "press Copy the code\npress Back\nwait still\npress Settings\npress Keep running\ntree\n"
                     .into(),
                 see("settings"),
             ];
@@ -88,7 +89,9 @@ fn every_place_is_gone_to_by_its_name() {
             let answers = play(&format!("{width}{day}"), &options, &steps.concat());
             let tree = answers.iter().find(|answer| answer["step"] == "tree");
             let tree = tree.expect("the tree");
-            assert!(names(tree).contains(&"What the box says"), "{tree}");
+            // They are listed beside the rest, or a row leads to them.
+            let says = |name: &&str| name.starts_with("What the box says");
+            assert!(names(tree).iter().any(says), "{tree}");
             let parts = tree["tree"].as_array().expect("a tree");
             let keeps = |part: &&Value| {
                 let name = part["name"].as_str();
@@ -121,7 +124,7 @@ fn an_app_is_within_the_window_beside_it_and_on_the_whole_screen() {
         "key Escape 1s\nwait 200ms\ntree\n",
         "size 420 860\npress Open Thicket\nwait open\nwait still\n",
         &picture("within-slim.png"),
-        "press Back to Apps\nwait 200ms\n",
+        "press Leave\nwait 200ms\n",
     ];
     let answers = play("thicket", &["--size", "1280x860"], &steps.concat());
     let after = |step: &str| {
@@ -453,7 +456,7 @@ fn a_workbench_is_sat_at() {
         "close window\nshow\nwait for Open Workbench\npress Open Workbench\nwait open\nwait text whole\n",
         "size 420 860\nwait still\n",
         &picture("workbench-slim.png"),
-        "press Back to Apps\n",
+        "press Leave\n",
     ];
     let steps = steps.concat().replace("WHERE", "click 130 83");
     let answers = does("workbench", &["--size", "1280x860"], &its, &steps);

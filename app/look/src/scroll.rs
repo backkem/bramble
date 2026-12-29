@@ -97,7 +97,8 @@ where
             content: content.new_widget.erased().to_pod(),
             high: 0.0,
             room: 0.0,
-            at: self.rolled.as_ref().map_or(0.0, Rolled::get),
+            at: 0.0,
+            kept: self.rolled.as_ref().map_or(0.0, Rolled::get),
             rolled: self.rolled.clone(),
             fling: None,
         });
@@ -115,11 +116,11 @@ where
         // Another thing may be scrolled here now, or the app has sent this one to an end.
         let widget = &mut *element.widget;
         widget.rolled.clone_from(&self.rolled);
-        let kept = self.rolled.as_ref().map_or(widget.at, Rolled::get);
-        if kept != widget.at {
+        let kept = self.rolled.as_ref().map_or(widget.kept, Rolled::get);
+        if kept != widget.kept {
             widget.fling = None;
             // Within the content as it will be: the layout brings it there.
-            widget.at = kept;
+            widget.kept = kept;
             element.ctx.request_layout();
             element.ctx.request_compose();
             element.ctx.request_accessibility_update();
@@ -165,7 +166,9 @@ pub struct Scrolled {
     room: f64,
     /// How much of the content is above the room.
     at: f64,
-    /// The same, for the app to keep.
+    /// The same as it was last moved, which may be more than there is now: with less room it is there again.
+    kept: f64,
+    /// That, for the app to keep.
     rolled: Option<Rolled>,
     /// It goes on by itself, from here.
     fling: Option<(f64, Fling)>,
@@ -184,6 +187,7 @@ impl Scrolled {
     /// Goes to where `to` of the content is above the room, as far as there is any.
     fn to(&mut self, to: f64) {
         self.at = to.clamp(0.0, self.beyond());
+        self.kept = self.at;
         if let Some(rolled) = &self.rolled {
             rolled.set(self.at);
         }
@@ -316,7 +320,11 @@ impl Widget for Scrolled {
         ctx.place_child(&mut self.content, Point::ORIGIN);
         ctx.set_clip_path(size.to_rect());
         (self.high, self.room) = (high, size.height);
-        self.to(self.at);
+        // The end is where it is now.
+        match self.kept.is_finite() {
+            true => self.at = self.kept.clamp(0.0, self.beyond()),
+            false => self.to(self.kept),
+        }
     }
 
     fn compose(&mut self, ctx: &mut ComposeCtx<'_>) {

@@ -93,11 +93,11 @@ impl Sight {
 
 /// Looks until it has read a code of ours: its text, the camera closed. None when the owner has left, the app
 /// has been out of the front for long, or no camera is to be had, which is then said. `here` says whether the
-/// app is in front; `open` opens the camera, which is closed by being dropped, and says why it cannot in words
-/// for the owner, or as another end of it; what comes of it is `heard`.
+/// app is in front, asked ten times a second; `open` opens the camera, which is closed by being dropped, and says why it
+/// cannot in words for the owner, or as another end of it; what comes of it is `heard`.
 pub fn find<C>(
     sight: &Sight,
-    here: &dyn Fn() -> bool,
+    mut here: impl FnMut() -> bool,
     heard: &Receiver<Heard>,
     mut open: impl FnMut() -> Result<C, Standing>,
 ) -> Option<String> {
@@ -155,6 +155,13 @@ pub fn find<C>(
         }
     }
     None
+}
+
+/// How many degrees a camera's pictures are to be turned clockwise to stand on the screen as it is held: `sensor` is what they
+/// want on a phone held as it was made to be, and `screen` how far the screen's picture is turned from that, clockwise too.
+/// Of a camera at the phone's back, which turns with it.
+pub fn turned(sensor: u32, screen: u32) -> u32 {
+    (sensor + 360 - screen % 360) % 360
 }
 
 /// The rows of a picture `width` wide turned clockwise by `turn` degrees, a quarter's multiple, and how wide
@@ -245,17 +252,19 @@ pub(crate) use phone::scan;
 
 #[cfg(target_os = "android")]
 mod phone {
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::mpsc::channel;
     use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
     use camera::{Camera, Error, Event, Facing, Want};
     use codereader::{Picture, Reader};
     use framework::android::app::Activity;
-    use jrt::Env;
+    use framework::android::view::Display;
+    use jrt::{Env, Method};
     use oxidroid_activity::Priority;
     use screens::Standing;
 
-    use super::{Heard, Sight, Told, find, upright};
+    use super::{Heard, Sight, Told, find, turned, upright};
     use crate::permission::{self, front};
     use home::node::Turn;
 
@@ -296,7 +305,9 @@ mod phone {
             }
         }
         let told = Arc::new(Mutex::new(Told::new()));
-        let turned: Arc<OnceLock<u32>> = Arc::default();
+        let sensor: Arc<OnceLock<u32>> = Arc::default();
+        // How the phone is held, looked at while the camera is open: Android says nothing where it goes from one side to the other.
+        let screen = Arc::new(AtomicU32::new(held(env, activity).unwrap_or(0)));
         let (says, heard) = channel();
         let (found, reads) = (says.clone(), Arc::clone(&told));
         let reader = Reader::new(move |texts| {
@@ -315,14 +326,18 @@ mod phone {
         let open = || {
             let (sight, reader, says) = (Arc::clone(&sight), Arc::clone(&reader), says.clone());
             // Known once the camera is open; frames before that are let go.
-            let (turn, told) = (Arc::clone(&turned), Arc::clone(&told));
+            let (sensor_is, told) = (Arc::clone(&sensor), Arc::clone(&told));
+            let screen = Arc::clone(&screen);
             let sink = move |event: Event<'_>| match event {
                 Event::Frame(frame) => {
-                    let Some(turn) = turn.get() else { return };
+                    let Some(sensor) = sensor_is.get() else {
+                        return;
+                    };
+                    let turn = turned(*sensor, screen.load(Ordering::Relaxed));
                     if lock(&told).frame(frame.width(), frame.height(), frame.stride()) {
                         log("the first picture");
                     }
-                    let (width, grey) = upright(frame.rows(), frame.width(), *turn);
+                    let (width, grey) = upright(frame.rows(), frame.width(), turn);
                     sight.sees(width, &grey);
                     if let Some(picture) = Picture::new(width, grey.len() / width.max(1), grey) {
                         reader.look(picture);
@@ -341,19 +356,40 @@ mod phone {
                 no_camera(e)
             })?;
             let (size, turn) = (camera.size(), camera.turn());
-            let _ = turned.set(turn);
+            let _ = sensor.set(turn);
             log(&format!("the camera is open: {size:?}, turned {turn}"));
             Ok(Open(Some(camera)))
         };
-        let code = find(&sight, &front::here, &heard, open);
+        let mut was = screen.load(Ordering::Relaxed);
+        let here = || {
+            if let Some(now) = held(env, activity).filter(|now| *now != was) {
+                was = now;
+                screen.store(now, Ordering::Relaxed);
+                log(&format!("the screen is turned {now}"));
+            }
+            front::here()
+        };
+        let code = find(&sight, here, &heard, open);
         let fared = reader.fared();
         node.tell(&format!(
             "{}; pictures looked at: {}, given up: {}",
-            lock(&told).says(turned.get().copied()),
+            lock(&told).says(sensor.get().copied()),
             fared.looked,
             fared.panicked + fared.left,
         ));
         code
+    }
+
+    /// How far the screen's picture is turned from how the phone was made to be held, clockwise in degrees; none if Android
+    /// does not say.
+    fn held(env: &mut Env<'_>, activity: &Activity) -> Option<u32> {
+        // `Display.getRotation()`: `Surface.ROTATION_0` and the three after it.
+        static ROTATION: Method = Method::new("getRotation");
+        let turns = env.frame(4, |env| {
+            let display = activity.get_display(env)?;
+            env.call::<Display, _, i32>(&display, &ROTATION, ())
+        });
+        u32::try_from(turns.ok()?).ok().map(|turns| turns % 4 * 90)
     }
 
     /// Why there is no camera, for the owner.
@@ -416,7 +452,7 @@ mod tests {
     /// What is found by a look of an app that is in front as `here` says, with cameras that each do the next of
     /// `does` as they are opened; what became of them; and what is shown at the end.
     fn found(
-        here: impl Fn() -> bool,
+        here: impl FnMut() -> bool,
         mut does: Vec<Does>,
     ) -> (Option<String>, Vec<&'static str>, Standing) {
         let node = node();
@@ -425,7 +461,7 @@ mod tests {
         let (says, heard) = channel();
         let did = Rc::new(RefCell::new(Vec::new()));
         does.reverse();
-        let code = find(&sight, &here, &heard, || {
+        let code = find(&sight, here, &heard, || {
             let next = does.pop().ok_or(Standing::NoCamera)?;
             did.borrow_mut().push("open");
             next(&sight, &says);
@@ -590,6 +626,17 @@ mod tests {
                 reader.look(codereader::Picture::new(width, high, grey).unwrap());
                 let read = heard.recv_timeout(Duration::from_secs(20)).unwrap();
                 assert_eq!(read, [text.as_str()], "{wide} by {high}, turned {turn}");
+            }
+        }
+    }
+
+    /// Held upright, on its left side, upside down and on its right side, by a camera that sits as most do and by one that
+    /// sits the other way: the phone goes one way round and the scene on its screen stands.
+    #[test]
+    fn a_scene_stands_however_the_phone_is_held() {
+        for (sensor, turns) in [(90, [90, 0, 270, 180]), (270, [270, 180, 90, 0])] {
+            for (screen, turn) in [0, 90, 180, 270].into_iter().zip(turns) {
+                assert_eq!(turned(sensor, screen), turn, "{sensor}, {screen}");
             }
         }
     }

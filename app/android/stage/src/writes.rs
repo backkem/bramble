@@ -1,5 +1,6 @@
 //! A view's text: what it says of its field goes to a field of Android's, and what a keyboard does there to the view.
 
+use std::mem;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::time::Instant;
@@ -76,9 +77,16 @@ impl Writes {
         }
     }
 
-    /// Its picture lies here now.
-    pub(crate) fn lies(&self, left: u32, top: u32) {
-        *lock(&self.corner) = (left, top);
+    /// Its picture lies here now. Android's field goes there with it, for what it shows beside the text.
+    pub(crate) fn lies(self: &Arc<Self>, left: u32, top: u32) {
+        let was = mem::replace(&mut *lock(&self.corner), (left, top));
+        let writing = lock(&self.is)
+            .writing
+            .as_ref()
+            .map(|its| its.field().clone());
+        if let Some(field) = writing.filter(|_| was != (left, top)) {
+            self.hears(Word::Write(field));
+        }
     }
 
     pub(crate) fn covers(&self) -> u32 {

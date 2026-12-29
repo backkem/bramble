@@ -54,6 +54,9 @@ The app asks these permissions, and `permissions.txt` holds the manifest to them
 
 ## How it behaves
 
+**It turns with the phone** where Android's own switch lets it. What is on the screen follows the room there is, one is where one was, and
+the box does not notice. A camera in the edge and the system's bars are kept clear at each side.
+
 **A box in no mesh has no network** and stands at the way in. *Scan a code* reads the code that another of your screens shows; the
 camera is open only while it looks, and nothing it sees is kept. *Enter from clipboard* takes the same code as text, or the lines that
 `brambled admit` prints, or the owner's key; the clipboard is read on that press alone and cleared at once. Which text is a code, who is let

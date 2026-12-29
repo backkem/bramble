@@ -1,6 +1,7 @@
 //! What is Android's: a layer, touches, the display's signals, the app's own threads.
 //!
-//! - The view's pictures go to a layer of the app's own, laid under the bar at each window Android gives.
+//! - The view's pictures go to a layer of the app's own, laid beside the bar at each window Android gives, and again when
+//!   that is turned: the view draws in the new size at once, and Android scales the last picture until then.
 //! - A frame is due when the display says so: a thread for the view alone has Android's signals, so what the bar
 //!   does costs the view no frame, and what the view does costs the bar none.
 //! - Touches on the layer are the view's, each finger of them. Where it writes is `writes.rs`, and what it sounds and
@@ -36,7 +37,7 @@ use crate::keeps::{Keeps, Opening};
 use crate::kept::{Kept, Shelf, hash};
 use crate::sounds::{self, Sounds};
 use crate::writes::Writes;
-use crate::{VIEWS, late, panics, press, under};
+use crate::{Spot, VIEWS, covered, late, panics, place, press};
 
 /// A second, between two times that the app is told to look again.
 const SECOND: Duration = Duration::from_secs(1);
@@ -765,7 +766,9 @@ struct Open {
     ear: Ear,
     /// None before the main thread has made it, and again when it is closed.
     layer: Arc<Mutex<Option<Layer>>>,
+    /// Where it lies in the app's window, and what that window is.
     place: Place,
+    size: Size,
     setting: Setting,
     /// The fingers that came down on it.
     down: BTreeSet<i32>,
@@ -791,10 +794,11 @@ struct Due {
     lay: bool,
 }
 
-/// Where a view is shown: all of the window but the app's bar. It is the app thread's.
+/// Where a view is shown: in the part of the window that the app's screens leave for it. It is the app thread's.
 pub struct Stage {
     says: Arc<dyn Fn(Said) + Send + Sync>,
-    bar: f64,
+    /// Where the screens have room for a view, while they do.
+    spot: Option<Spot>,
     size: Option<Size>,
     device: Device,
     due: Due,
@@ -828,12 +832,11 @@ impl fmt::Debug for Stage {
 }
 
 impl Stage {
-    /// An empty one, under a bar of the app's that is so many logical pixels high, below the system's. `says` is
-    /// called on any thread, and returns at once.
-    pub fn new(bar: f64, device: &Device, says: impl Fn(Said) + Send + Sync + 'static) -> Self {
+    /// An empty one. `says` is called on any thread, and returns at once.
+    pub fn new(device: &Device, says: impl Fn(Said) + Send + Sync + 'static) -> Self {
         Self {
             says: Arc::new(says),
-            bar,
+            spot: None,
             size: None,
             device: *device,
             due: Due::default(),
@@ -866,10 +869,26 @@ impl Stage {
         }
     }
 
-    /// The device is another (`App::device`).
+    /// The device is another (`App::device`), or the window lies on it otherwise.
     pub fn device(&mut self, device: &Device) {
         self.device = *device;
         self.due.lay = true;
+        if self.open.is_some() {
+            // A phone turned from one side to the other has a window of the same size, and the app is asked to do nothing.
+            changed();
+        }
+    }
+
+    /// Where the app's screens leave room for the view, said before each [`Stage::act`]. None is opened while they leave none.
+    pub fn at(&mut self, spot: Option<Spot>) {
+        self.due.lay |= self.spot != spot;
+        self.spot = spot;
+    }
+
+    /// The same in the window there is.
+    fn place(&self) -> Option<(Place, Size)> {
+        let size = self.size?;
+        Some((place(&self.spot?, &size), size))
     }
 
     /// Which view may well be opened soon, by its place and its hash, from what the app shows now. While that is so and the app has its
@@ -966,8 +985,8 @@ impl Stage {
         {
             self.put_away(open);
         }
-        if let (Some((which, at)), Some(size), Some(engine)) =
-            (self.due.open.clone(), self.size, ENGINE.get())
+        if let (Some((which, at)), Some(lies), Some(engine)) =
+            (self.due.open.clone(), self.place(), ENGINE.get())
             && !self.may_keep(&which.place)
             && let Some(opened) = self.found(engine, &which.sha256)
         {
@@ -976,11 +995,11 @@ impl Stage {
             let opened = opened.and_then(|(engine, view)| match waits {
                 Some(open) => Ok(open),
                 None => match at {
-                    None => self.start(phone, &engine.host, &which, &view, &size),
+                    None => self.start(phone, &engine.host, &which, &view, lies),
                     Some(at) => {
                         let host = engine.host.reaching(move || at());
                         let host = host.map_err(|error| format!("It could not start: {error:#}"));
-                        host.and_then(|host| self.start(phone, &host, &which, &view, &size))
+                        host.and_then(|host| self.start(phone, &host, &which, &view, lies))
                     }
                 },
             });
@@ -997,12 +1016,10 @@ impl Stage {
         }
         if self.again.swap(false, Ordering::AcqRel) | mem::take(&mut self.due.lay) {
             // Without a window it is told of the next.
-            if let Some(size) = self.size {
-                self.lay(phone, &size);
-            }
+            self.lay(phone);
         }
         if let Some(open) = &mut self.open {
-            open.covered(&self.device);
+            open.hears_of(&self.device);
         }
         for line in sounds::told() {
             (self.says)(Said::Opened(line));
@@ -1054,7 +1071,17 @@ impl Stage {
             self.put_away(open);
         }
         let may = !self.failed && !self.shows() && self.rests();
-        let (Some(which), Some(size)) = (self.expects.clone().filter(|_| may), self.size) else {
+        // The screens have no room for one that nobody has opened: it is as large as the window until then.
+        let window = self.size.map(|size| {
+            let whole = Place {
+                left: 0,
+                top: 0,
+                width: size.width,
+                height: size.height,
+            };
+            (whole, size)
+        });
+        let (Some(which), Some(lies)) = (self.expects.clone().filter(|_| may), window) else {
             self.calm = None;
             if let Some(open) = self.waits.take() {
                 self.put_away(open);
@@ -1062,7 +1089,7 @@ impl Stage {
             return;
         };
         if let Some(open) = &mut self.waits {
-            open.changes(under(self.bar, &size, &self.device), &size, &self.device);
+            open.changes(lies, &self.device);
             return;
         }
         let Some(since) = self.calm else {
@@ -1085,7 +1112,7 @@ impl Stage {
             return;
         };
         let started = |(engine, view): (&Engine, Component)| {
-            self.start(phone, &engine.host, &which, &view, &size)
+            self.start(phone, &engine.host, &which, &view, lies)
         };
         match found.and_then(started) {
             Ok(open) => {
@@ -1104,7 +1131,7 @@ impl Stage {
         host: &Host,
         which: &Which,
         component: &Component,
-        size: &Size,
+        (place, size): (Place, Size),
     ) -> Result<Open, String> {
         let (keeps, kept) = keeps().and_then(|keeps| keeps.open(&which.place)).unzip();
         let ear = Ear {
@@ -1115,8 +1142,7 @@ impl Stage {
             fingers: Arc::default(),
             writes: Writes::new(phone),
         };
-        let place = under(self.bar, size, &self.device);
-        let mut setting = setting(&place, size, &self.device);
+        let mut setting = setting(&place, &size, &self.device, 0);
         setting.shown = false;
         let hear = {
             let ear = ear.clone();
@@ -1135,20 +1161,29 @@ impl Stage {
             ear,
             layer: Arc::default(),
             place,
+            size,
             setting,
             down: BTreeSet::new(),
         })
     }
 
     /// Lays the view's layer on the window there is now, and tells the view of it.
-    fn lay(&mut self, phone: &Phone, size: &Size) {
+    fn lay(&mut self, phone: &Phone) {
+        let Some((place, size)) = self.place() else {
+            return;
+        };
         let Some(open) = &mut self.open else { return };
-        let place = under(self.bar, size, &self.device);
-        open.place = place;
+        if (open.place, open.size) != (place, size) {
+            // Where the fingers are that are down is said in the window as it was.
+            open.lift();
+        }
+        (open.place, open.size) = (place, size);
         open.ear.writes.lies(place.left, place.top);
-        let before = mem::replace(&mut open.setting, setting(&place, size, &self.device));
-        open.setting.covered.bottom = open.setting.covered.bottom.max(open.ear.writes.covers());
-        open.setting.focused = open.ear.writes.covers() > 0;
+        let covers = open.ear.writes.covers();
+        let before = mem::replace(
+            &mut open.setting,
+            setting(&place, &size, &self.device, covers),
+        );
         open.view.change(open.setting);
         let turned = (before.width, before.height) != (place.width, place.height);
         open.ear.say(Said::Lays(place, !before.shown, turned));
@@ -1279,27 +1314,21 @@ impl Open {
     }
 
     /// The screen it is to be on, if that is another now.
-    fn changes(&mut self, place: Place, size: &Size, device: &Device) {
-        let mut setting = setting(&place, size, device);
+    fn changes(&mut self, (place, size): (Place, Size), device: &Device) {
+        let mut setting = setting(&place, &size, device, 0);
         setting.shown = false;
         if place != self.place || !alike(&setting, &self.setting) {
-            self.place = place;
+            (self.place, self.size) = (place, size);
             self.setting = setting;
             self.view.change(setting);
         }
     }
 
     /// The keyboard may have come or gone: the view is told how much of it that covers.
-    fn covered(&mut self, device: &Device) {
-        let system = (device.insets.bottom * self.setting.scale).ceil() as u32;
-        let keyboard = self.ear.writes.covers();
-        let (covers, focused) = (keyboard.max(system), keyboard > 0);
-        if self.setting.shown
-            && (covers, focused) != (self.setting.covered.bottom, self.setting.focused)
-        {
-            self.setting.covered.bottom = covers;
-            // While it is there, what is typed goes to the view.
-            self.setting.focused = focused;
+    fn hears_of(&mut self, device: &Device) {
+        let now = setting(&self.place, &self.size, device, self.ear.writes.covers());
+        if self.setting.shown && !alike(&now, &self.setting) {
+            self.setting = now;
             self.view.change(self.setting);
         }
     }
@@ -1341,26 +1370,28 @@ fn alike(one: &Setting, other: &Setting) -> bool {
     let of = |it: &Setting| {
         let edges = &it.covered;
         let edges = [edges.top, edges.right, edges.bottom, edges.left];
-        (it.width, it.height, it.scale, edges, it.dark, it.calm)
+        let is = (it.focused, it.dark, it.calm);
+        (it.width, it.height, it.scale, edges, is)
     };
     of(one) == of(other)
 }
 
-/// What the view is told of its screen.
-fn setting(place: &Place, size: &Size, device: &Device) -> Setting {
-    let pixels = |logical: f64| (logical * size.scale).ceil() as u32;
+/// What the view is told of its screen, a `keyboard` covering so many pixels of the window.
+fn setting(place: &Place, size: &Size, device: &Device, keyboard: u32) -> Setting {
+    let [left, top, right, bottom] = covered(place, size, device, keyboard);
     Setting {
         width: place.width,
         height: place.height,
         scale: size.scale,
         covered: Edges {
-            left: pixels(device.insets.left),
-            top: 0,
-            right: pixels(device.insets.right),
-            bottom: pixels(device.insets.bottom),
+            left,
+            top,
+            right,
+            bottom,
         },
         shown: true,
-        focused: false,
+        // While it is there, what is typed goes to the view.
+        focused: keyboard > 0,
         dark: device.dark,
         calm: device.still,
     }

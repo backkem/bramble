@@ -202,7 +202,7 @@ impl App for Bramble {
         for wish in self.0.wishes() {
             does(wish, phone);
         }
-        own::act(phone);
+        own::act(phone, self.0.spot());
     }
 }
 

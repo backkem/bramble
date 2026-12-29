@@ -443,6 +443,7 @@ pub(crate) fn run(
                         from,
                         opened_at: None,
                         shut: false,
+                        of_an_app: false,
                     };
                     let step = match bench.open() {
                         Err(why) => Step::Failed(why),

@@ -823,6 +823,7 @@ fn run() -> Result<(), String> {
             from,
             opened_at: args.opened_at,
             shut: args.shut,
+            of_an_app: false,
         }),
         beside: args.beside,
         roots,

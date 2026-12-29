@@ -1344,7 +1344,7 @@ fn a_device_is_known_by_its_port_and_its_local_grants() {
 /// cookie it brings, and a page of another site with all of that.
 #[test]
 fn a_page_of_the_boxs_own_opens_by_what_its_key_makes() {
-    use crate::hook::{Page, PageKey, Shown, Which};
+    use crate::hook::{Opener, Page, PageKey, Shown, Which};
     let Boxes { mut a, .. } = boxes();
     let bench = InstanceName::new("workbench").unwrap();
     a.started(
@@ -1353,7 +1353,9 @@ fn a_page_of_the_boxs_own_opens_by_what_its_key_makes() {
     );
     let key = PageKey::new([0x4b; 32]);
     let mut local = LocalGrants::new();
-    local.at_this_machine("workbench", key.clone()).unwrap();
+    local
+        .at_this_machine("workbench", key.clone(), Opener::Command)
+        .unwrap();
     a.local_grants(local);
     let page = "http://workbench.localhost:8023";
     let own = Page {
@@ -1419,7 +1421,7 @@ fn a_page_of_the_boxs_own_opens_by_what_its_key_makes() {
 /// device does.
 #[test]
 fn a_page_of_the_boxs_own_is_its_machines_alone_and_what_lasts_is_asked_again() {
-    use crate::hook::{Page, PageKey, Shown, Validity};
+    use crate::hook::{Opener, Page, PageKey, Shown, Validity};
     let Boxes { mut a, .. } = boxes();
     let at = Port::Address(IpAddr::V4(Ipv4Addr::new(169, 254, 1, 6)));
     let name = InstanceName::new("workbench").unwrap();
@@ -1446,7 +1448,7 @@ fn a_page_of_the_boxs_own_is_its_machines_alone_and_what_lasts_is_asked_again() 
             Limits::default(),
         )
         .unwrap()
-        .at_this_machine("workbench", key.clone())
+        .at_this_machine("workbench", key.clone(), Opener::App)
         .unwrap();
     a.local_grants(local);
     let own = Page {
@@ -1486,6 +1488,17 @@ fn a_page_of_the_boxs_own_is_its_machines_alone_and_what_lasts_is_asked_again() 
             "{service} {action}"
         );
     }
+    // An app's box sends whoever shows nothing to the app, and to no command.
+    let facts = [
+        Fact::Via(Via::Loopback),
+        Fact::Method("GET"),
+        Fact::Page(own),
+    ];
+    let n = named(Some("system"), "service", "workbench", None);
+    let no = a.ask(NOW, &asking(Point::Ingress, &[], None, "invoke", n, &facts));
+    assert_eq!(code(&no), Some(Code::Condition(crate::hook::Which::Opened)));
+    let words = no.refusal().unwrap().words();
+    assert!(words.contains("open it there") && !words.contains("brambled"));
     // The device's own connection out, to the host named and to no other, for ten seconds.
     let mut out = |id| {
         let facts = [Fact::Port(at), Fact::Lasts];
@@ -1558,7 +1571,7 @@ fn a_page_of_the_boxs_own_is_its_machines_alone_and_what_lasts_is_asked_again() 
     assert_eq!(code(&gone), Some(Code::NotGranted));
     assert!(
         LocalGrants::new()
-            .at_this_machine("Work bench", key)
+            .at_this_machine("Work bench", key, Opener::App)
             .is_err()
     );
 }

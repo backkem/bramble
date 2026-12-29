@@ -1,25 +1,27 @@
 //! The camera looking for the code that lets this phone into a mesh.
 
-use look::{Doing, Theme, panel, words};
-use masonry::layout::{AsUnit, Length};
+use look::{Doing, Theme, panel, scroll, words};
+use masonry::layout::{AsUnit, Dim, Length};
 use masonry::parley::FontWeight;
 use masonry::properties::Padding;
 use masonry::properties::types::CrossAxisAlignment;
 use xilem_masonry::WidgetView;
 use xilem_masonry::core::one_of::Either;
 use xilem_masonry::style::Style;
-use xilem_masonry::view::{FlexExt, FlexSpacer, flex_col, zstack};
+use xilem_masonry::view::{FlexExt, FlexSpacer, flex_row, zstack};
 
 use crate::finder::finder;
 use crate::join::{head, large, stop};
-use crate::parts::Pressed;
+use crate::layout::JOIN;
+use crate::parts::{Pressed, col};
 use crate::room::room;
 use crate::state::Scan;
 
-/// The screen: what the camera sees over its whole width, with where to aim, the rest `free` of what lies
-/// about it.
+/// The screen: what the camera sees over its whole width, or with room at the side over its whole height, with where to aim;
+/// the rest `free` of what lies about it.
 pub(crate) fn scan<S: 'static>(
     scan: &Scan,
+    beside: bool,
     free: Padding,
     t: &Theme,
 ) -> impl WidgetView<S, Pressed> + use<S> {
@@ -34,20 +36,30 @@ pub(crate) fn scan<S: 'static>(
             false => Either::B(large("Scan\nthe code".into(), about, t)),
         }
     };
-    let none = Length::ZERO;
     let head = panel(head("Scanning", Doing::Nothing, false, t)).pad(Padding {
         bottom: 12.px(),
         ..free
     });
     let text = panel(room(says(scan.other), zstack((says(false), says(true)))));
-    let foot = flex_col((text, FlexSpacer::Fixed(40.px()), stop(t)))
-        .cross_axis_alignment(CrossAxisAlignment::Stretch)
-        .gap(none);
-    let foot = panel(foot).pad(Padding {
+    let sees = finder(scan.seen.clone()).flex(1.0);
+    let sides = Padding {
+        top: Length::ZERO,
+        ..free
+    };
+    if beside {
+        let text = scroll(panel(text).pad(Padding {
+            bottom: 12.px(),
+            ..sides
+        }))
+        .flex(1.0);
+        let rest = panel(col(0.0, (head, text, panel(stop(t)).pad(sides))));
+        let rest = rest.dims((Length::px(JOIN), Dim::Stretch));
+        let both = flex_row((sees, rest)).cross_axis_alignment(CrossAxisAlignment::Stretch);
+        return Either::A(both.gap(0.px()));
+    }
+    let foot = panel(col(0.0, (text, FlexSpacer::Fixed(40.px()), stop(t)))).pad(Padding {
         top: 24.px(),
         ..free
     });
-    flex_col((head, finder(scan.seen.clone()).flex(1.0), foot))
-        .cross_axis_alignment(CrossAxisAlignment::Stretch)
-        .gap(none)
+    Either::B(col(0.0, (head, sees, foot)))
 }

@@ -5,13 +5,15 @@
 //! The app holds a [`Stage`], tells it of its window, its device and its touches, and hears of the view by [`Said`]:
 //!
 //! ```ignore
-//! let mut stage = Stage::new(64.0, &device, |said| { /* on any thread: keep it, the app's `news` comes after */ });
+//! let mut stage = Stage::new(&device, |said| { /* on any thread: keep it, the app's `news` comes after */ });
 //! stage.enter(VIEWS[0].name, VIEWS[0].sha256); // "Open" was pressed on the first of those built in
+//! stage.at(spot);           // where the screens leave room for it now
 //! stage.act(phone);         // in each `App::act`: what is due is done there
 //! ```
 //!
-//! - **The bar is the app's**, and beside the view, never under it: so the way out works whatever the view does.
-//!   The view has the window below it.
+//! - **The bar is the app's**, and beside the view, never under it: so the way out works whatever the view does. The app
+//!   says where in the window the view lies ([`Spot`]), again when that is turned, and the view goes on there.
+//! - **What reaches into the window** (the system's bars, a camera, the keyboard) the view is told as far as it lies under it.
 //! - **A view is one file on every host**, and is known here as anywhere by its SHA-256. Some are built in, as the
 //!   machine code that `../make` made of them ([`VIEWS`]); others are added while the app runs, as their files ([`about`]
 //!   says what one is, `add` compiles and keeps it, with the feature `compile`). Those are this phone's own.
@@ -91,18 +93,53 @@ pub struct Held {
 /// The views of this build, by their names. A build may hold none.
 pub const VIEWS: &[Held] = include!(concat!(env!("OUT_DIR"), "/made.rs"));
 
-/// The place in the window that is a view's, under the system's bar and one of the app's own that is `bar` logical
-/// pixels high.
-pub fn under(bar: f64, size: &Size, device: &Device) -> Place {
-    let top = ((device.insets.top + bar) * size.scale).round() as u32;
-    // A window too low for both has a row of the view's all the same: a layer of none cannot be.
-    let top = top.min(size.height.saturating_sub(1));
+/// Where a view lies in the app's window, in logical pixels from its upper left corner: where the app's own screens leave
+/// room for it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Spot {
+    /// From the left.
+    pub x: f64,
+    /// From the top.
+    pub y: f64,
+    /// Its size.
+    pub width: f64,
+    /// Its size.
+    pub height: f64,
+}
+
+/// The same in the window's pixels.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn place(spot: &Spot, size: &Size) -> Place {
+    let within = |at: f64, long: u32| (at * size.scale).round().clamp(0.0, f64::from(long)) as u32;
+    // A window too small for it has a row of the view's all the same: a layer of none cannot be.
+    let along = |from: f64, long: f64, all: u32| {
+        let start = within(from, all).min(all.saturating_sub(1));
+        (start, within(from + long, all).max(start + 1) - start)
+    };
+    let (left, width) = along(spot.x, spot.width, size.width);
+    let (top, height) = along(spot.y, spot.height, size.height);
     Place {
-        left: 0,
+        left,
         top,
-        width: size.width,
-        height: size.height - top,
+        width,
+        height,
     }
+}
+
+/// How far into a view at this `place` reaches what is over the window's edges, in pixels from the left, the top, the right
+/// and the bottom: the system's bars and the camera (`device`), and a `keyboard` that covers so many pixels from below.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+fn covered(place: &Place, size: &Size, device: &Device, keyboard: u32) -> [u32; 4] {
+    let pixels = |logical: f64| (logical * size.scale).ceil() as u32;
+    let insets = &device.insets;
+    let below = size.height.saturating_sub(place.top + place.height);
+    let beside = size.width.saturating_sub(place.left + place.width);
+    [
+        pixels(insets.left).saturating_sub(place.left),
+        pixels(insets.top).saturating_sub(place.top),
+        pixels(insets.right).saturating_sub(beside),
+        pixels(insets.bottom).max(keyboard).saturating_sub(below),
+    ]
 }
 
 /// The name that `bramble-screen-host` gives a view's thread.
@@ -134,13 +171,16 @@ mod tests {
 
     use super::*;
 
+    /// A phone of 1080 by 2424 pixels, a camera in its upper edge: as it is held, and on either side.
     #[test]
-    fn the_view_has_all_that_is_under_the_bar() {
-        let device = Device {
+    fn a_view_lies_where_there_is_room_for_it() {
+        let scale = 2.625;
+        let device = |[left, top, right, bottom]: [f64; 4]| Device {
             insets: Insets {
-                top: 52.0,
-                bottom: 24.0,
-                ..Insets::default()
+                left,
+                top,
+                right,
+                bottom,
             },
             dark: true,
             letters: Letters::DRAWN,
@@ -149,13 +189,38 @@ mod tests {
         let size = |width, height| Size {
             width,
             height,
-            scale: 2.625,
+            scale,
         };
-        let place = under(64.0, &size(1080, 2424), &device);
-        assert_eq!((place.left, place.top), (0, 305));
-        assert_eq!((place.width, place.top + place.height), (1080, 2424));
+        let spot = |x, y, width, height| Spot {
+            x,
+            y,
+            width,
+            height,
+        };
+        let (wide, high) = (1080.0 / scale, 2424.0 / scale);
+
+        // The whole of the window under a bar, down to its edge.
+        let (upright, its) = (size(1080, 2424), device([0.0, 52.0, 0.0, 24.0]));
+        let lies = place(&spot(0.0, 116.0, wide, high - 116.0), &upright);
+        assert_eq!((lies.left, lies.top), (0, 305));
+        assert_eq!((lies.width, lies.top + lies.height), (1080, 2424));
+        assert_eq!(covered(&lies, &upright, &its, 0), [0, 0, 0, 63]);
+        assert_eq!(covered(&lies, &upright, &its, 900), [0, 0, 0, 900]);
+
+        // On its side, clear of the camera, of a strip beside it and of the bar below: only a keyboard is over it.
+        let (side, its) = (size(2424, 1080), device([52.0, 0.0, 0.0, 24.0]));
+        let lies = place(&spot(148.0, 0.0, high - 148.0, wide - 24.0), &side);
+        assert_eq!((lies.left, lies.top), (389, 0));
+        assert_eq!((lies.left + lies.width, lies.height), (2424, 1017));
+        assert_eq!(covered(&lies, &side, &its, 0), [0; 4]);
+        assert_eq!(covered(&lies, &side, &its, 600), [0, 0, 0, 537]);
+        // And with all of the window it is under all of that.
+        let whole = place(&spot(0.0, 0.0, high, wide), &side);
+        assert_eq!(covered(&whole, &side, &its, 0), [137, 0, 0, 63]);
+
         // In the least of windows there is still a view.
-        assert_eq!(under(64.0, &size(200, 100), &device).height, 1);
+        let least = place(&spot(0.0, 116.0, 1.0, 1.0), &size(200, 100));
+        assert_eq!((least.top, least.height), (99, 1));
     }
 
     /// The hooks of an app stand in a row, whichever was set first: a view's panic is said and ends there, one of

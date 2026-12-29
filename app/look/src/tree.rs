@@ -91,7 +91,8 @@ impl Walk<'_> {
                 on: node.toggled().map(|on| on == Toggled::True),
                 depth,
                 at,
-                seen: shown.width() + 1.0 > at.width() && shown.height() + 1.0 > at.height(),
+                // Each length is rounded to a whole one, which may leave a pixel over.
+                seen: shown.width() + 1.0 >= at.width() && shown.height() + 1.0 >= at.height(),
             });
         }
         let clip = match node.clips_children() {

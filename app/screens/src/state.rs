@@ -3,6 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
+use masonry::core::ArcStr;
 use masonry::peniko::{Blob, ImageAlphaType, ImageData, ImageFormat};
 
 /// What runs these screens, for the words that name it.
@@ -28,6 +29,34 @@ impl Here {
     pub const fn word(self) -> &'static str {
         self.says("phone", "computer")
     }
+
+    /// What can be done there.
+    pub(crate) const fn can(self) -> Can {
+        let phone = matches!(self, Here::Phone);
+        Can {
+            scan: phone,
+            share: phone,
+            asks: phone,
+            windows: !phone,
+            admits: !phone,
+        }
+    }
+}
+
+/// What the system under these screens can do, where not every one can: all that differs between a phone's and a computer's
+/// but their words. How the screens are laid out is no part of it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Can {
+    /// A camera looks for a code; elsewhere a key is had from a file, and a mesh is begun.
+    pub(crate) scan: bool,
+    /// What is read here goes to another app.
+    pub(crate) share: bool,
+    /// It asks for what is to be added, for a name, and whether to remove something: else these screens do.
+    pub(crate) asks: bool,
+    /// An app may have a window of its own, or the whole screen.
+    pub(crate) windows: bool,
+    /// Another device is let into the mesh.
+    pub(crate) admits: bool,
 }
 
 /// All that is shown, as whoever has the box last knew it. The default is an app just opened, of whose box
@@ -177,6 +206,16 @@ pub enum Step {
     Check(Arc<str>),
     /// The other side has said yes, and the box goes in.
     Enters,
+}
+
+impl Step {
+    /// It, where nothing is asked by a system that asks nothing.
+    pub(crate) fn seen(&self, here: Here) -> &Step {
+        match self {
+            Step::Asks if !here.can().asks => &Step::Ready,
+            step => step,
+        }
+    }
 }
 
 /// How it goes with leaving the mesh, once the owner has said so twice ([`Wish::LeaveMesh`]).
@@ -411,6 +450,33 @@ impl Devenv {
 }
 
 impl State {
+    /// What there is to say of keeping it running, if its owner chooses that.
+    pub(crate) fn stays(&self) -> Option<&'static str> {
+        match (self.here, self.keeps) {
+            (Here::Computer, _) => self.stays,
+            (Here::Phone, true) => Some("Stay up in the background"),
+            (Here::Phone, false) => Some("Off: Bramble stops when you leave the app"),
+        }
+    }
+
+    /// What there is to say of the owner's key, if it is here, and whether that is as it should be.
+    pub(crate) fn key_says(&self) -> Option<(ArcStr, bool)> {
+        Some(match &self.key {
+            Key::Unknown => return None,
+            Key::Kept => ("Lets devices in. Save a copy somewhere safe".into(), true),
+            Key::Copied(Ok(file)) => (format!("Copied to {file}").into(), true),
+            Key::Copied(Err(why)) => (crate::parts::plain(why), false),
+        })
+    }
+
+    /// Where there is no app in the mesh: how one is added, or for whoever may not, where.
+    pub(crate) fn none_says(&self) -> &'static str {
+        match self.key.is_here() {
+            true => "Add one from its file, or drop the file here",
+            false => "Add them where your mesh was started",
+        }
+    }
+
     /// The line of [`State::memory`], for the workbench's page.
     pub(crate) fn takes(&self) -> Option<String> {
         let memory = self.memory?;

@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use home::View;
 use home::bench::{Bench, Files};
 use oxidroid_xilem::{Device, Input, Phone, Size, changed};
-use screens::{BAR, From, MeshApp, Own, Place, WORKBENCH};
+use screens::{From, MeshApp, Own, Place, Spot, WORKBENCH};
 use stage::count::Count;
 use stage::terminal::{Program, Said as Told};
 use stage::{COMES, Kept, Said, Stage, VIEWS};
@@ -452,7 +452,7 @@ pub(crate) fn stands() -> Vec<Own> {
 pub(crate) fn device(device: &Device) {
     if stage(|stage| stage.device(device)).is_none() {
         *shows() = Shows::NONE;
-        STAGE.set(Some(Stage::new(BAR, device, hear)));
+        STAGE.set(Some(Stage::new(device, hear)));
     }
 }
 
@@ -589,8 +589,8 @@ fn told_where(
     Ok(yes)
 }
 
-/// Does what is due.
-pub(crate) fn act(phone: &Phone) {
+/// Does what is due. The screens leave room for the one that is open at this `spot`.
+pub(crate) fn act(phone: &Phone, spot: Option<Spot>) {
     *PHONE.lock().unwrap_or_else(PoisonError::into_inner) = Some(*phone);
     let came = CAME.lock().unwrap_or_else(PoisonError::into_inner).take();
     // Another may have been opened while this one was fetched: that one stays.
@@ -604,6 +604,12 @@ pub(crate) fn act(phone: &Phone) {
         if !on && stage.shows() {
             stage.leave();
         }
+        stage.at(spot.map(|spot| stage::Spot {
+            x: spot.x,
+            y: spot.y,
+            width: spot.width,
+            height: spot.height,
+        }));
         stage.act(phone);
         stage.rests()
     });

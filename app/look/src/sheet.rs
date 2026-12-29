@@ -33,10 +33,11 @@ where
 }
 
 /// What a [`sheet`] is on a phone, for a window that is wider: `content` in its middle, at most `wide`, on a ground of its
-/// own. It is there at once, and gone at once.
+/// own, `free` of the window's edges. It is there at once, and gone at once.
 pub fn dialog<State: 'static, Action: 'static, V, F>(
     content: V,
     wide: Length,
+    free: Padding,
     on_close: F,
     t: &Theme,
 ) -> impl WidgetView<State, Action> + use<State, Action, V, F>
@@ -52,7 +53,7 @@ where
         .dialog()
         .free()
         .width(wide);
-    let raised = panel(raised).pad(Padding::all(24.px())).touched_through();
+    let raised = panel(raised).pad(free).touched_through();
     let shade = panel(flex_row(()))
         .ground(shade)
         .touched_through()

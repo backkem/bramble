@@ -63,6 +63,8 @@ pub struct Theme {
     pub motion: Motions,
     /// How large the system has its letters; all text follows it ([`words`](crate::words())).
     pub letters: Letters,
+    /// Whether it is pressed by a finger, which a mouse's place is too small for.
+    pub finger: bool,
 }
 
 /// The grounds a [`Theme`] has above a screen: by night what is nearer is lighter.
@@ -89,6 +91,11 @@ pub struct Tint {
 }
 
 impl Tint {
+    /// `ink` written on `ground`.
+    pub const fn new(ground: Color, ink: Color) -> Tint {
+        Tint { ground, ink }
+    }
+
     /// The ground of what lies on this one: its ink, thinned.
     pub const fn soft(&self) -> Color {
         self.ink.with_alpha(0.18)
@@ -243,6 +250,7 @@ impl Theme {
             hold: Duration::from_millis(100),
         },
         letters: Letters::DRAWN,
+        finger: false,
     };
 
     /// By night.
@@ -285,6 +293,11 @@ impl Theme {
     /// The same, for a system that has its letters so large.
     pub const fn letters(self, letters: Letters) -> Theme {
         Theme { letters, ..self }
+    }
+
+    /// The same, for a screen that is touched.
+    pub const fn fingers(self, finger: bool) -> Theme {
+        Theme { finger, ..self }
     }
 
     /// The same, with everything a fifth quicker.

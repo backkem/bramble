@@ -108,6 +108,8 @@ pub struct Workbench {
     pub opened_at: Option<u16>,
     /// Started shut (decision 0096, section 7): it may connect to nothing until its owner opens it.
     pub shut: bool,
+    /// The box is an app's, which opens the workbench's page: whoever is refused there is told so, and of no command.
+    pub of_an_app: bool,
 }
 
 /// A workbench, its files found: where its component is, its files, and what it says of itself if it is one

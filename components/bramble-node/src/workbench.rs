@@ -27,8 +27,8 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use bramble_access::hook::{
-    Ask, Core, Fact, Instance, InstanceName, Limits, LocalGrants, Millis, Named, NamedId, PageKey,
-    Point, Port, Refusal,
+    Ask, Core, Fact, Instance, InstanceName, Limits, LocalGrants, Millis, Named, NamedId, Opener,
+    PageKey, Point, Port, Refusal,
 };
 
 /// The service it stands for, and the name its page is opened under at the machine
@@ -113,11 +113,13 @@ const STARTS: u64 = 120_000;
 
 impl Workbench {
     /// The workbench of a box on a machine that is on `networks` (`<address>/<length>,...`), with
-    /// the devices `beside` it (`<name> <address>:<port> <link-local address>,...`), its page opened by `key`; or why not.
+    /// the devices `beside` it (`<name> <address>:<port> <link-local address>,...`), its page opened by `key`,
+    /// which is handed out `by` one of two; or why not.
     pub fn new(
         networks: Option<&str>,
         beside: Option<&str>,
         key: PageKey,
+        by: Opener,
     ) -> Result<Workbench, String> {
         let beside = beside
             .into_iter()
@@ -137,7 +139,7 @@ impl Workbench {
             })
             .transpose()?;
         let mut page = LocalGrants::new();
-        page.at_this_machine(SERVICE, key)
+        page.at_this_machine(SERVICE, key, by)
             .map_err(|e| e.to_string())?;
         let mut open = page.clone();
         let internet = named(INTERNET, "*");
@@ -392,7 +394,7 @@ pub(crate) mod tests {
     /// A workbench with a device beside it, `builder`.
     pub(crate) fn bench() -> Workbench {
         let beside = "builder 169.254.1.16:8080 fe80::10";
-        Workbench::new(Some(""), Some(beside), key()).unwrap()
+        Workbench::new(Some(""), Some(beside), key(), Opener::Command).unwrap()
     }
 
     /// What its page opens by.
@@ -463,11 +465,20 @@ pub(crate) mod tests {
     #[test]
     fn the_internet_and_not_the_lan() {
         for bad in ["10.0.0.1", "a/8", "10.0.0.0/x"] {
-            assert!(Workbench::new(Some(bad), None, key()).is_err(), "{bad}");
+            assert!(
+                Workbench::new(Some(bad), None, key(), Opener::Command).is_err(),
+                "{bad}"
+            );
         }
         const NOW: Millis = 1_000_000;
         let mut core = core(NOW);
-        let bench = Workbench::new(Some("192.168.1.7/24,2606:4700:aa::7/64"), None, key()).unwrap();
+        let bench = Workbench::new(
+            Some("192.168.1.7/24,2606:4700:aa::7/64"),
+            None,
+            key(),
+            Opener::Command,
+        )
+        .unwrap();
         let mut dial =
             |from: &str, to: &str| bench.may_dial(Some(&mut core), NOW, from.parse().unwrap(), to);
         for from in ["169.254.1.6", "fe80::6"] {
@@ -522,7 +533,10 @@ pub(crate) mod tests {
             "Builder 169.254.1.16:8080 fe80::10",
             "",
         ] {
-            assert!(Workbench::new(None, Some(bad), key()).is_err(), "{bad:?}");
+            assert!(
+                Workbench::new(None, Some(bad), key(), Opener::Command).is_err(),
+                "{bad:?}"
+            );
         }
         const NOW: Millis = 1_000_000;
         let (mut core, bench) = (core(NOW), bench());

@@ -2,28 +2,26 @@
 
 use std::sync::Arc;
 
-use look::{Drawn, Leaving, Rolled, Side, Theme, art, bar, dialog, leave, panel, sheet};
+use look::{Drawn, Leaving, Rolled, Side, Theme, bar, dialog, leave, panel, sheet};
 use masonry::layout::{Dim, Length};
 use masonry::properties::Padding;
-use masonry::properties::types::CrossAxisAlignment;
-use oxidroid_xilem::{App, Device, Led, Look, Size, WayBack};
+use oxidroid_xilem::{App, Device, Insets, Led, Look, Size, WayBack};
 use xilem_masonry::WidgetView;
 use xilem_masonry::core::map_action;
-use xilem_masonry::core::one_of::{Either, OneOf3, OneOf9};
+use xilem_masonry::core::one_of::{Either, OneOf3, OneOf4, OneOf9};
 use xilem_masonry::style::Style;
-use xilem_masonry::view::{FlexExt, flex_col, zstack};
+use xilem_masonry::view::{FlexExt, zstack};
 
 use crate::apps::{app, apps};
 use crate::boxes::one_whole;
 use crate::desk;
 use crate::devenvs::bench;
 use crate::join::join;
-use crate::layout::{DIALOG, Kind, Room, Spot};
-use crate::leaving::leaving;
+use crate::layout::{Beside, DIALOG, Kind, Room, Spot};
 use crate::mesh::mesh;
 use crate::nav::{Asks, Nav, Page, Tab};
 use crate::own;
-use crate::parts::{APPS, Pressed};
+use crate::parts::{PLACES, Pressed, col};
 use crate::says::says;
 use crate::scan::scan;
 use crate::settings::{outside, settings};
@@ -40,11 +38,11 @@ pub struct Screens {
     device: Device,
     /// How far the way into a mesh is scrolled.
     join: Rolled,
-    /// How large the window is, for a computer.
-    room: Room,
+    /// How large the window is, in logical pixels.
+    window: (f64, f64),
     /// One is where an app is that has a window of its own.
     at_own: bool,
-    /// What is written where a computer is given another name.
+    /// What is written where the device is given another name.
     typed: String,
     /// The app of its own that one is asked about, whether to remove it.
     removes: Option<Arc<str>>,
@@ -77,24 +75,25 @@ impl Screens {
     fn own(&self) -> Option<(&Own, &Arc<str>)> {
         let all = self.state.own.iter();
         all.filter_map(|own| Some((own, own.shows.as_ref()?)))
-            .find(|(own, _)| self.at_own || !desk::is_apart(own))
+            .find(|(own, _)| self.at_own || !own::is_apart(own))
     }
 
-    fn computer(&self) -> bool {
-        self.state.here == Here::Computer
+    fn room(&self) -> Room {
+        Room::new(self.window, &self.device, self.state.here.can().windows)
     }
 
-    /// Where in a computer's window the app of its own draws that is on the screen, in logical pixels; none where there
-    /// is no such app, or it has a window of its own.
+    /// Where in the window the app of the device's own draws that is on the screen, in logical pixels, clear of what reaches
+    /// in from the window's edges; none where there is no such app, or it has a window of its own.
     pub fn spot(&self) -> Option<Spot> {
         let (own, _) = self.own()?;
+        let (width, height) = self.window;
         match own.place {
-            Place::Inside => Some(self.room.spot()),
+            Place::Inside => Some(self.room().spot()),
             Place::Whole => Some(Spot {
                 x: 0.0,
                 y: 0.0,
-                width: self.room.width,
-                height: self.room.height,
+                width,
+                height,
             }),
             Place::Apart => None,
         }
@@ -102,7 +101,7 @@ impl Screens {
 
     /// Whether the corners of [`Screens::spot`] are round, as those of what is drawn there are.
     pub fn is_round(&self) -> bool {
-        self.room.kind() != Kind::Slim
+        self.room().beside() == Beside::Framed
     }
 
     /// Where it is said how to leave the whole screen, or that the app hears whoever is there: seen over it, if whoever shows it does that.
@@ -110,7 +109,7 @@ impl Screens {
         let (own, _) = self.own()?;
         let (width, height) = (desk::says_over(own).1, desk::HIGH);
         (own.place == Place::Whole).then(|| Spot {
-            x: ((self.room.width - width) / 2.0).round(),
+            x: ((self.window.0 - width) / 2.0).round(),
             y: desk::SAYS_FROM,
             width,
             height,
@@ -120,12 +119,6 @@ impl Screens {
     /// Whether a name is written: its line is the only one there is.
     pub fn names(&self) -> bool {
         self.nav.asks() == Some(Asks::Name)
-    }
-
-    /// Whether the apps of the phone's own have their cards on the screen.
-    pub fn near_own(&self) -> bool {
-        let here = self.nav.tab() == Some(Tab::Apps) && self.nav.page().is_none() && self.within();
-        here && !self.state.own.is_empty() && self.own().is_none()
     }
 
     /// Until it is known where the box stands there is nowhere to go back from.
@@ -151,7 +144,7 @@ impl Screens {
         let other = self.state.mesh != state.mesh;
         let apart = |state: &State| {
             let mut own = state.own.iter();
-            own.any(|own| own.shows.is_some() && desk::is_apart(own))
+            own.any(|own| own.shows.is_some() && own::is_apart(own))
         };
         // One stays where it was when it goes to a window of its own.
         self.at_own = apart(&state) && (self.at_own || !apart(&self.state));
@@ -211,6 +204,10 @@ impl Screens {
     }
 
     fn pressed(&mut self, pressed: Pressed) {
+        let pressed = match self.state.here.can().asks {
+            true => pressed.asked_there(),
+            false => pressed,
+        };
         match &pressed {
             // From beside an app, one goes on without it.
             Pressed::Tab(_) if self.own().is_some() => {
@@ -236,9 +233,6 @@ impl Screens {
                 let mut own = self.state.own.iter();
                 self.at_own = own.any(|own| own.id == *id && own.shows.is_some());
             }
-            // What there is to it is in another place.
-            Pressed::App(_) if self.computer() => self.nav.go(Tab::Apps),
-            Pressed::Box(_) if self.computer() => self.nav.go(Tab::Mesh),
             _ => {}
         }
         match pressed {
@@ -254,7 +248,10 @@ impl Screens {
             Pressed::Settings => self.nav.enter(Page::Settings),
             Pressed::Says => self.nav.enter(Page::Says),
             Pressed::App(name) => self.nav.enter(Page::App(name)),
-            Pressed::Box(id) if self.computer() => self.nav.pick(Page::Box(id)),
+            // In the place of the one that is beside the list.
+            Pressed::Box(id) if self.room().kind() == Kind::Wide && self.nav.lists() => {
+                self.nav.pick(Page::Box(id));
+            }
             Pressed::Box(id) => self.nav.enter(Page::Box(id)),
             Pressed::Add => self.nav.ask(Some(Asks::Add)),
             Pressed::Remove(id) => {
@@ -301,21 +298,20 @@ impl Screens {
         let Some(to) = self.nav.back() else {
             return;
         };
-        match self.nav.asks() {
-            Some(Asks::Device) => self.wishes.push(Wish::EndInvite),
-            Some(Asks::Replace) => self.wishes.push(Wish::Adds(Adds::Not)),
-            _ => {}
-        }
-        if self.computer() {
-            self.nav = to;
-            return;
-        }
+        let ends = match self.nav.asks() {
+            Some(Asks::Device) => Some(Wish::EndInvite),
+            Some(Asks::Replace) => Some(Wish::Adds(Adds::Not)),
+            _ => None,
+        };
+        // What is ended has nothing more to show while it leaves, and only what fills the window is seen to leave it.
+        let still = self.device.still || ends.is_some() || self.room().kind() != Kind::Slim;
+        self.wishes.extend(ends);
         let count = match self.goes {
             Some(Goes::From(_, count)) => count.wrapping_add(1),
             _ => 0,
         };
         let from = std::mem::replace(&mut self.nav, to);
-        self.goes = (!self.device.still).then(|| Goes::From(Box::new(from), count));
+        self.goes = (!still).then(|| Goes::From(Box::new(from), count));
     }
 
     /// What left is out of sight.
@@ -326,12 +322,17 @@ impl Screens {
     /// The room about what is on a screen; it ends at the system's bar above.
     fn free(&self, sides: f64) -> Padding {
         let insets = self.device.insets;
+        let (above, below) = if self.room().low() {
+            (12.0, 16.0)
+        } else {
+            (44.0, 40.0)
+        };
         let at_least = |inset: f64, room: f64, least: f64| (inset + room).max(least);
         Padding {
             left: Length::px(insets.left + sides),
             right: Length::px(insets.right + sides),
-            top: Length::px(at_least(insets.top, 4.0, 44.0) - insets.top),
-            bottom: Length::px(at_least(insets.bottom, 16.0, 40.0)),
+            top: Length::px(at_least(insets.top, 4.0, above) - insets.top),
+            bottom: Length::px(at_least(insets.bottom, 16.0, below)),
         }
     }
 
@@ -361,7 +362,7 @@ impl Screens {
                 }
             }
             (None, None) => match &state.mesh {
-                Standing::Scanning(sees) => OneOf9::H(scan(sees, self.free(20.0), t)),
+                Standing::Scanning(sees) => OneOf9::H(scan(sees, false, self.free(20.0), t)),
                 _ => OneOf9::I(join(state, self.free(20.0), &self.join, t)),
             },
         };
@@ -373,21 +374,12 @@ impl Screens {
                 bottom: Length::px((insets.bottom + 6.0).max(28.0)),
                 ..Padding::ZERO
             };
-            let places = [
-                (APPS, "Apps"),
-                (art::MESH, "Mesh"),
-                (art::SLIDERS, "Settings"),
-            ];
             let go = |_: &mut Self, i: usize| Pressed::Tab(Tab::ALL[i]);
-            bar(&places, here as usize, go, free, t)
+            bar(&PLACES, here as usize, go, free, t)
         });
         let screen = match ways {
             None => Either::A(screen),
-            Some(ways) => Either::B(
-                flex_col((screen.flex(1.0), ways))
-                    .cross_axis_alignment(CrossAxisAlignment::Stretch)
-                    .gap(Length::ZERO),
-            ),
+            Some(ways) => Either::B(col(0.0, (screen.flex(1.0), ways))),
         };
         let screen = map_action(screen, |app: &mut Self, pressed| app.pressed(pressed));
         panel(screen)
@@ -397,55 +389,52 @@ impl Screens {
             .dims(Dim::Stretch)
     }
 
-    /// All of a computer's window.
-    fn desk(&self, t: &Theme) -> impl WidgetView<Self> + use<> {
-        let (state, room) = (&*self.state, self.room);
-        let screen = match (self.own(), self.nav.tab()) {
-            (Some((own, says)), _) => OneOf3::A(desk::own(own, says, room, t)),
-            (None, Some(tab)) if self.known() => {
-                OneOf3::B(desk::within(state, &self.nav, tab, room, t))
+    /// The same where there is room at the side.
+    fn wide(&self, room: Room, t: &Theme) -> impl WidgetView<Self> + use<> {
+        let (state, nav) = (&*self.state, &self.nav);
+        let at = nav.page().filter(|_| self.known());
+        let screen = match (at, nav.tab()) {
+            (_, Some(tab)) if self.known() => OneOf4::A(desk::within(state, nav, tab, room, t)),
+            // What one goes into from the way into a mesh is one column.
+            (Some(at), _) => {
+                let free = self.free(room.alone());
+                let page = match at.page {
+                    Page::Says => Either::A(says(state, free, &at.rolled, t)),
+                    _ => Either::B(outside(state, free, &at.rolled, t)),
+                };
+                OneOf4::B(panel(page).pad(Padding::top(Length::px(room.free.top))))
             }
-            _ => OneOf3::C(desk::join(state, room, t)),
+            _ => match &state.mesh {
+                Standing::Scanning(sees) => {
+                    let scan = scan(sees, room.width > room.height, self.free(20.0), t);
+                    OneOf4::C(panel(scan).pad(Padding::top(Length::px(room.free.top))))
+                }
+                _ => OneOf4::D(desk::join(state, room, &self.join, t)),
+            },
         };
+        let screen = map_action(screen, |app: &mut Self, pressed| app.pressed(pressed));
         let screen = panel(screen).ground(t.ground).dims(Dim::Stretch);
-        let asks = self.nav.asks().filter(|_| self.own().is_none());
-        let over = asks.map(|asks| {
-            let removes = self.removes.as_deref();
-            let content = desk::sheet(asks, state, &self.typed, removes, &t.raised());
-            match room.kind() {
-                Kind::Slim => {
-                    let free = Padding {
-                        top: Length::px(64.0),
-                        ..Padding::all(Length::px(28.0))
-                    };
-                    let content = map_action(content, |app: &mut Self, p| app.pressed(p));
-                    let back = Self::goes_to_back;
-                    Either::A(sheet(content, free, Leaving::Stays, back, Self::gone, t))
-                }
-                _ => {
-                    let content = map_action(content, |app: &mut Self, p| app.pressed(p));
-                    let wide = Length::px(DIALOG);
-                    Either::B(dialog(content, wide, Self::goes_to_back, t))
-                }
-            }
-        });
-        zstack((map_action(screen, |app: &mut Self, p| app.pressed(p)), over))
+        let over = nav.asks().map(|asks| self.over(asks, Leaving::Stays, t));
+        zstack((screen, over))
     }
 
-    /// The sheet over the screen.
-    fn over(&self, asks: Asks, leaving_: Leaving, t: &Theme) -> impl WidgetView<Self> + use<> {
-        let insets = self.device.insets;
+    /// What is asked over the screen: on a sheet, or where the window is wider on a dialog.
+    fn over(&self, asks: Asks, leaving: Leaving, t: &Theme) -> impl WidgetView<Self> + use<> {
+        let removes = self.removes.as_deref();
+        let content = desk::sheet(asks, &self.state, &self.typed, removes, &t.raised());
+        let content = map_action(content, |app: &mut Self, pressed| app.pressed(pressed));
+        let (room, back) = (self.room(), Self::goes_to_back);
+        if room.kind() != Kind::Slim {
+            let free = room.edges(if room.low() { 12.0 } else { 24.0 });
+            return Either::A(dialog(content, Length::px(DIALOG), free, back, t));
+        }
+        let Insets { top, bottom, .. } = room.free;
         let free = Padding {
-            left: Length::px(insets.left + 20.0),
-            right: Length::px(insets.right + 20.0),
-            top: Length::px((insets.top + 24.0).max(64.0)),
-            bottom: Length::px((insets.bottom + 20.0).max(44.0)),
+            top: Length::px((top + 24.0).max(64.0)),
+            bottom: Length::px((bottom + 20.0).max(44.0)),
+            ..room.edges(20.0)
         };
-        let content = map_action(
-            leaving(asks, &self.state, &t.raised()),
-            |app: &mut Self, pressed| app.pressed(pressed),
-        );
-        sheet(content, free, leaving_, Self::goes_to_back, Self::gone, t)
+        Either::B(sheet(content, free, leaving, back, Self::gone, t))
     }
 }
 
@@ -460,10 +449,7 @@ impl App for Screens {
             goes: None,
             device: *device,
             join: Rolled::new(),
-            room: Room {
-                width: 1.0,
-                height: 1.0,
-            },
+            window: (1.0, 1.0),
             at_own: false,
             typed: String::new(),
             removes: None,
@@ -478,23 +464,23 @@ impl App for Screens {
 
     fn window(&mut self, window: Option<Size>) {
         if let Some(window) = window {
-            self.room = Room {
-                width: f64::from(window.width) / window.scale,
-                height: f64::from(window.height) / window.scale,
-            };
+            let logical = |pixels| f64::from(pixels) / window.scale;
+            self.window = (logical(window.width), logical(window.height));
+            // One is where one was in the other form at once.
+            self.goes = None;
         }
     }
 
     fn view(&mut self) -> impl WidgetView<Self> + use<> {
-        let t = &self.theme(&self.device);
-        if self.computer() {
-            return OneOf3::A(self.desk(t));
-        }
+        let (t, room) = (&self.theme(&self.device), self.room());
         if let Some((own, says)) = self.own() {
-            let bar = own::bar(own, says, self.device.insets, t);
-            return OneOf3::B(map_action(bar, |app: &mut Self, pressed| {
+            let shown = own::shown(own, says, room, t);
+            return OneOf3::A(map_action(shown, |app: &mut Self, pressed| {
                 app.pressed(pressed)
             }));
+        }
+        if room.kind() != Kind::Slim {
+            return OneOf3::B(self.wide(room, t));
         }
         // What leaves, and what is seen behind it.
         let back = self.nav.back().filter(|_| self.known());
@@ -519,6 +505,7 @@ impl App for Screens {
 
     fn theme(&self, device: &Device) -> Theme {
         let theme = Drawn::theme(device).brisk();
+        let theme = theme.fingers(self.state.here == Here::Phone);
         match device.still {
             true => theme.still(),
             false => theme,
@@ -608,7 +595,9 @@ impl App for Screens {
 
     fn led(&mut self, finger: Option<Led>) {
         if !self.device.still {
-            let leads = self.known() && self.own().is_none() && self.nav.back().is_some();
+            // Only what fills the window follows it.
+            let fills = self.own().is_none() && self.room().kind() == Kind::Slim;
+            let leads = fills && self.known() && self.nav.back().is_some();
             self.goes = finger.filter(|_| leads).map(|finger| Goes::Led(finger.by));
         }
     }

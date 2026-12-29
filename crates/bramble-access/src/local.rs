@@ -10,8 +10,9 @@ use core::fmt;
 
 use sha2::{Digest as _, Sha256};
 
-use crate::hook::{Millis, Named, NamedId, PageKey, Port, Via};
+use crate::hook::{Millis, Named, NamedId, Opener, PageKey, Port, Via};
 use crate::model::{Action, is_word};
+use crate::opened::Opens;
 
 /// An instance's name on its box: 1 to 64 of `a-z`, `0-9`, `.` and `-` (`spec/records.md`,
 /// section 3, "Texts"). Today a replica's name, or a device's (`meeting`, `http-edge`).
@@ -171,7 +172,7 @@ pub(crate) struct LocalGrant {
     pub(crate) sub: Option<String>,
     pub(crate) limits: Limits,
     /// What opens the page it is to, if it is to one.
-    pub(crate) opened: Option<PageKey>,
+    pub(crate) opened: Option<Opens>,
 }
 
 /// A box's local grants: what its node says its own instances may do on that box
@@ -263,12 +264,14 @@ impl LocalGrants {
 
     /// Opens the service `service` of scope `system`, which an instance of this box stands for,
     /// at the machine the box runs on to whoever its owner opens it for: `anyone`, `invoke`, `via` its loopback alone
-    /// (decision 0096), and with what `key` makes (decision 0127). The one local grant whose subject is no service: a page of the box's own,
+    /// (decision 0096), and with what `key` makes (decision 0127), handed out `by` one of two, which a refusal
+    /// names. The one local grant whose subject is no service: a page of the box's own,
     /// opened there as G6 opens every app's (decision 0092).
     pub fn at_this_machine(
         &mut self,
         service: &str,
         key: PageKey,
+        by: Opener,
     ) -> Result<&mut LocalGrants, BadLocalGrant> {
         if !is_word(service) {
             return Err(BadLocalGrant("the scope and the service are words"));
@@ -286,7 +289,7 @@ impl LocalGrants {
             resource: Some(LocalId::Text(service.to_owned())),
             sub: None,
             limits,
-            opened: Some(key),
+            opened: Some(Opens { key, by }),
         });
         Ok(self)
     }

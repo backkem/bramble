@@ -1,39 +1,40 @@
-//! This phone: its id, what it holds and does in the mesh, and what its box says.
+//! This device: its id, what it holds and does in the mesh, and what its box says.
 
-use look::{Rolled, Theme, art, heading, icon, knob, list, panel, row, scroll, title, two, words};
+use look::{
+    Rolled, Theme, Tint, art, heading, icon, knob, list, panel, row, scroll, title, two, words,
+};
 use masonry::core::ArcStr;
 use masonry::layout::AsUnit;
 use masonry::parley::FontWeight;
 use masonry::properties::Padding;
 use masonry::properties::types::CrossAxisAlignment;
 use xilem_masonry::WidgetView;
-use xilem_masonry::core::one_of::{Either, OneOf4};
+use xilem_masonry::core::one_of::Either;
 use xilem_masonry::style::Style;
 use xilem_masonry::view::{FlexExt, FlexSpacer, flex_col, flex_row};
 
 use crate::boxes::holds;
 use crate::ids::{grouped, told_apart};
-use crate::parts::{COPY, HOLDS, NUMBER, PEN, Pressed, back, chip, plain, round, small};
-use crate::state::{Here, Leaves, Relay, Standing, State, Wish};
+use crate::parts::{
+    Any, COPY, HOLDS, KEY, NUMBER, PEN, POWER, Pressed, chip, col, page, pill, plain, round,
+    screen, small,
+};
+use crate::state::{Leaves, Standing, State, Wish};
 
-/// The settings of a phone that is in no mesh: its id, for who would admit it by that, and what its box says.
+/// The settings of a device that is in no mesh: its id, for who would admit it by that, and what its box says.
 pub(crate) fn outside<S: 'static>(
     state: &State,
     free: Padding,
     rolled: &Rolled,
     t: &Theme,
 ) -> impl WidgetView<S, Pressed> + use<S> {
-    let head = flex_row((back(t), title("Settings", t).color(t.ink).flex(1.0))).gap(t.space.m);
-    let column = flex_col((
-        panel(head).pad(Padding::vertical(4.px())),
+    let parts = (
         heading(state.here.says("This phone", "This computer"), t),
         list(who(state, t), t),
         heading("Its box", t),
-        list(vec![to_says(t)], t),
-    ))
-    .cross_axis_alignment(CrossAxisAlignment::Stretch)
-    .gap(0.px());
-    scroll(panel(column).pad(free)).from(rolled)
+        list(vec![to_says(state, t)], t),
+    );
+    page("Settings", (), parts, free, rolled, t)
 }
 
 /// The place in the bar, its content `free` of what lies about it.
@@ -43,167 +44,175 @@ pub(crate) fn settings<S: 'static>(
     rolled: &Rolled,
     t: &Theme,
 ) -> impl WidgetView<S, Pressed> + use<S> {
-    let column = flex_col((
+    let mesh = of_mesh(state).into_iter().map(|line| drawn(line, t));
+    let mesh = mesh.chain([leave(state, t).boxed()]).collect();
+    let does = does(state).into_iter().map(|line| drawn(line, t));
+    let does = does.chain([to_says(state, t).boxed()]).collect();
+    let column = (
         panel(title("Settings", t).color(t.ink)).pad(Padding::from_vh(9.px(), 4.px())),
         heading(state.here.says("This phone", "This computer"), t),
         list(who(state, t), t),
         FlexSpacer::Fixed(12.px()),
-        list(phone(state, t), t),
+        list(does, t),
         heading("This mesh", t),
-        list(
-            vec![Either::A(which(state, t)), Either::B(leave(state, t))],
-            t,
-        ),
-    ))
-    .cross_axis_alignment(CrossAxisAlignment::Stretch)
-    .gap(0.px());
-    scroll(panel(column).pad(free)).from(rolled)
+        list(mesh, t),
+    );
+    scroll(panel(col(0.0, column)).pad(free)).from(rolled)
 }
 
-/// What this phone is called, to be changed, and its id, to be taken elsewhere.
-fn who<S: 'static>(state: &State, t: &Theme) -> Vec<impl WidgetView<S, Pressed> + use<S>> {
+/// What this device is called, to be changed, and its id, to be taken elsewhere.
+fn who<S: 'static>(state: &State, t: &Theme) -> Vec<Any<S>> {
     let here = state.here.word();
     let name = state.name.as_ref().map(|name| {
         let word = words(name.clone(), 16.0, FontWeight::SEMI_BOLD, t).color(t.ink);
         let parts = (
-            (!t.letters.large()).then(|| chip(art::PHONE, t)),
+            (!t.letters.large()).then(|| chip(screen(state.here), t)),
             two(word, Some(small(format!("This {here}'s name").into(), t))).flex(1.0),
             icon(PEN, t.quiet),
         );
-        let to = |_: &mut S| Pressed::Wish(Wish::Rename);
-        row(parts, t.ink, to, t).label(format!("Change this {here}'s name"))
+        let to = |_: &mut S| Pressed::Rename;
+        let name = row(parts, t.ink, to, t);
+        name.label(format!("Change this {here}'s name")).boxed()
     });
-    let id = state.id.as_ref().map(|id| its_id(id, state.here, t));
-    let rows = [name.map(Either::A), id.map(Either::B)];
-    rows.into_iter().flatten().collect()
-}
-
-fn its_id<S: 'static>(
-    id: &std::sync::Arc<str>,
-    here: Here,
-    t: &Theme,
-) -> impl WidgetView<S, Pressed> + use<S> {
-    let copy = Wish::CopyId(id.clone());
-    let id = told_apart(&[id]).remove(0);
-    let id = words(id, 16.0, FontWeight::SEMI_BOLD, t).color(t.ink);
-    let round = |art, spoken, wish| round(art, spoken, Pressed::Wish(wish), t.chip, t);
-    panel(
-        flex_row((
+    let id = state.id.as_ref().map(|id| {
+        let copy = Wish::CopyId(id.clone());
+        let id = words(told_apart(&[id]).remove(0), 16.0, FontWeight::SEMI_BOLD, t).color(t.ink);
+        let round = |art, does, wish| {
+            let spoken = format!("{does} this {here}'s id");
+            round(art, spoken, Pressed::Wish(wish), t.chip, t)
+        };
+        let share = || round(art::EXPORT, "Share", Wish::ShareId);
+        let parts = (
             (!t.letters.large()).then(|| chip(NUMBER, t)),
-            two(
-                id,
-                Some(small(
-                    here.says("This phone's id", "This computer's id").into(),
-                    t,
-                )),
-            )
-            .flex(1.0),
-            round(
-                COPY,
-                here.says("Copy this phone's id", "Copy this computer's id"),
-                copy,
-            ),
-            round(
-                art::EXPORT,
-                here.says("Share this phone's id", "Share this computer's id"),
-                Wish::ShareId,
-            ),
-        ))
-        .gap(t.space.m),
-    )
-    .pad(Padding {
-        left: 18.px(),
-        ..Padding::from_vh(10.px(), 14.px())
-    })
-}
-
-/// What a row says that is not pressed.
-fn still<S: 'static, V: WidgetView<S, Pressed>>(
-    art: art::Art,
-    word: &'static str,
-    under: V,
-    t: &Theme,
-) -> impl WidgetView<S, Pressed> + use<S, V> {
-    let word = words(word, 16.0, FontWeight::MEDIUM, t).color(t.ink);
-    panel(flex_row((chip(art, t), two(word, Some(under)).flex(1.0))).gap(t.space.m))
-        .pad(Padding::from_vh(10.px(), 18.px()))
-}
-
-/// What this phone holds and does in the mesh, and more of it.
-fn phone<S: 'static>(state: &State, t: &Theme) -> Vec<impl WidgetView<S, Pressed> + use<S>> {
-    let held = state.held.map(|held| {
-        let mut much = holds(held);
-        if held.objects == 0 {
-            much = "Nothing yet".to_owned();
-        }
-        still(HOLDS, "What it holds", small(much.into(), t), t)
+            two(id, Some(small(format!("This {here}'s id").into(), t))).flex(1.0),
+            round(COPY, "Copy", copy),
+            state.here.can().share.then(share),
+        );
+        let pad = Padding {
+            left: 18.px(),
+            ..Padding::from_vh(10.px(), 14.px())
+        };
+        panel(flex_row(parts).gap(t.space.m)).pad(pad).boxed()
     });
-    let keeps = state.keeps;
-    let how = match keeps {
-        true => "Stay up in the background",
-        false => "Off: Bramble stops when you leave the app",
+    [name, id].into_iter().flatten().collect()
+}
+
+/// One thing about this device, or its part in the mesh.
+pub(crate) struct Line {
+    pub(crate) art: art::Art,
+    pub(crate) word: &'static str,
+    /// What there is to say of it, line by line, and whether the last of them is well.
+    pub(crate) says: Vec<ArcStr>,
+    pub(crate) well: bool,
+    pub(crate) does: Does,
+}
+
+/// What can be done to one.
+pub(crate) enum Does {
+    Nothing,
+    /// It is a switch, and on or not; pressed, this.
+    Switch(bool, Wish),
+    /// The key is copied to a file.
+    Copy,
+}
+
+/// What this device holds and does in the mesh.
+pub(crate) fn does(state: &State) -> Vec<Line> {
+    let line = |art, word, says, does| Line {
+        art,
+        word,
+        says,
+        well: true,
+        does,
     };
-    let keep = row(
-        (
-            chip(art::PULSE, t),
-            two(
-                words("Keep running", 16.0, FontWeight::MEDIUM, t).color(t.ink),
-                Some(small(how.into(), t)),
-            )
-            .flex(1.0),
-            knob(keeps, t),
-        ),
-        t.ink,
-        move |_: &mut S| Pressed::Wish(Wish::KeepRunning(!keeps)),
-        t,
-    )
-    .on(keeps);
-    let relay = state.relay.as_ref();
-    let relay = relay.map(|relay| still(art::MAST, "Relay", place(relay, t), t));
-    let rows = [
-        held.map(OneOf4::A),
-        Some(OneOf4::B(keep)),
-        relay.map(OneOf4::C),
-        Some(OneOf4::D(to_says(t))),
-    ];
-    rows.into_iter().flatten().collect()
+    let held = state.held.map(|held| match held.objects {
+        0 => "Nothing yet".into(),
+        _ => holds(held).into(),
+    });
+    let held = held.map(|much| line(HOLDS, "What it holds", vec![much], Does::Nothing));
+    let keeps = Does::Switch(state.keeps, Wish::KeepRunning(!state.keeps));
+    let keeps =
+        (state.stays()).map(|says| line(art::PULSE, "Keep running", vec![says.into()], keeps));
+    let starts = state.starts.map(|on| {
+        let says = "Your apps are there after a restart".into();
+        let does = Does::Switch(on, Wish::StartWith(!on));
+        line(POWER, "Start with the computer", vec![says], does)
+    });
+    let relay = state.relay.as_ref().map(|relay| {
+        let says = Some(plain(&relay.says)).filter(|says| !says.is_empty());
+        let says = [relay.host.clone()].into_iter().chain(says).collect();
+        Line {
+            well: relay.well,
+            ..line(art::MAST, "Relay", says, Does::Nothing)
+        }
+    });
+    [held, keeps, starts, relay].into_iter().flatten().collect()
 }
 
-/// The relay's host, and how it stands there.
-fn place<S: 'static>(relay: &Relay, t: &Theme) -> impl WidgetView<S, Pressed> + use<S> {
-    let ink = if relay.well { t.quiet } else { t.warn };
-    let says = words(plain(&relay.says), 14.0, FontWeight::NORMAL, t).color(ink);
-    flex_col((
-        small(relay.host.clone(), t),
-        (!relay.says.is_empty()).then_some(says),
-    ))
-    .cross_axis_alignment(CrossAxisAlignment::Start)
-    .gap(0.px())
-}
-
-/// The way to what the box says.
-fn to_says<S: 'static>(t: &Theme) -> impl WidgetView<S, Pressed> + use<S> {
-    let name = words("What the box says", 16.0, FontWeight::MEDIUM, t).color(t.ink);
-    let under = small("Its last lines, to read or share".into(), t);
-    row(
-        (
-            chip(art::PAGE, t),
-            two(name, Some(under)).flex(1.0),
-            icon(art::MORE, t.quiet),
-        ),
-        t.ink,
-        |_: &mut S| Pressed::Says,
-        t,
-    )
-}
-
-/// Which mesh it is.
-fn which<S: 'static>(state: &State, t: &Theme) -> impl WidgetView<S, Pressed> + use<S> {
+/// The mesh it is in, and the owner's key to that if it is here.
+pub(crate) fn of_mesh(state: &State) -> Vec<Line> {
     let id = match &state.mesh {
         Standing::In(id) => grouped(id, 16),
         _ => String::new(),
     };
-    still(art::MESH, "Its id", small(id.into(), t), t)
+    let line = |art, word, says, well, does| Line {
+        art,
+        word,
+        says: vec![says],
+        well,
+        does,
+    };
+    let key = state.key_says();
+    let key = key.map(|(says, well)| line(KEY, "Your key", says, well, Does::Copy));
+    let id = line(art::MESH, "Its id", id.into(), true, Does::Nothing);
+    [id].into_iter().chain(key).collect()
+}
+
+/// One of them.
+fn drawn<S: 'static>(line: Line, t: &Theme) -> Any<S> {
+    let last = line.says.len() - 1;
+    let says = line.says.into_iter().enumerate().map(|(n, says)| {
+        let ink = if n < last || line.well {
+            t.quiet
+        } else {
+            t.warn
+        };
+        words(says, 14.0, FontWeight::NORMAL, t).color(ink)
+    });
+    let says = flex_col(says.collect::<Vec<_>>())
+        .cross_axis_alignment(CrossAxisAlignment::Start)
+        .gap(0.px());
+    let word = words(line.word, 16.0, FontWeight::MEDIUM, t).color(t.ink);
+    let both = (chip(line.art, t), two(word, Some(says)).flex(1.0));
+    let still = |both| panel(flex_row(both).gap(t.space.m)).pad(Padding::from_vh(10.px(), 18.px()));
+    match line.does {
+        Does::Nothing => still(both).boxed(),
+        Does::Switch(on, wish) => {
+            let to = move |_: &mut S| Pressed::Wish(wish.clone());
+            row((both, knob(on, t)), t.ink, to, t).on(on).boxed()
+        }
+        Does::Copy => {
+            let copies = pill("Save a copy", t.ink, Pressed::Wish(Wish::SaveKey), t);
+            let copies = panel(flex_row((copies, FlexSpacer::Flex(1.0)))).pad(Padding {
+                bottom: 14.px(),
+                ..Padding::horizontal(18.px())
+            });
+            col(0.0, (still(both), copies)).boxed()
+        }
+    }
+}
+
+/// The way to what the box says.
+fn to_says<S: 'static>(state: &State, t: &Theme) -> impl WidgetView<S, Pressed> + use<S> {
+    let name = words("What the box says", 16.0, FontWeight::MEDIUM, t).color(t.ink);
+    let under = match state.here.can().share {
+        true => "Its last lines, to read or share",
+        false => "Its last lines",
+    };
+    let under = small(under.into(), t);
+    let both = two(name, Some(under)).flex(1.0);
+    let parts = (chip(art::PAGE, t), both, icon(art::MORE, t.quiet));
+    row(parts, t.ink, |_: &mut S| Pressed::Says, t)
 }
 
 /// Out of the mesh; nothing to press while that is under way.
@@ -216,10 +225,7 @@ fn leave<S: 'static>(state: &State, t: &Theme) -> impl WidgetView<S, Pressed> + 
     };
     let goes = state.leaves == Leaves::Now;
     let ink = if goes { t.quiet } else { ink };
-    let lies = look::Tint {
-        ground: t.chip,
-        ink,
-    };
+    let lies = Tint::new(t.chip, ink);
     let parts = flex_row((
         look::tile(art::LEAVE, lies, 9.px(), t),
         two(

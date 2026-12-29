@@ -417,6 +417,8 @@ pub struct WayOut {
 pub struct Workbench {
     /// What its page is opened by (decision 0127): 64 hexadecimal digits, which the host keeps for the box's owner alone.
     pub key: String,
+    /// An app's box: the app hands out what the key makes, and whoever is refused is sent there and to no command.
+    pub of_an_app: bool,
     /// The networks the machine is on, each an address of it and the prefix's length
     /// (`192.168.1.7/24`), if the host knows them: the Internet is what is on none of them.
     pub networks: Option<Vec<String>>,
@@ -1148,6 +1150,9 @@ pub fn wiring(place: &Place, parts: &Parts) -> Result<Wiring, Refused> {
                 if w.shut { "shut" } else { "on" }.into(),
             );
             set(node_key("workbench-key"), w.key.clone());
+            if w.of_an_app {
+                set(node_key("workbench-opener"), "app".into());
+            }
             if w.made_beside {
                 set(node_key("making"), "host".into());
             }
@@ -1777,6 +1782,7 @@ mod tests {
     fn a_workbench_its_way_out_and_its_two_disks() {
         let bench = Workbench {
             key: "4b".repeat(32),
+            of_an_app: true,
             networks: Some(vec!["192.168.1.7/24".into(), "2001:db8::7/64".into()]),
             settings: vec![("app.bramble-workbench.roots".into(), "AAAA".into())],
             beside: Vec::new(),
@@ -1798,6 +1804,7 @@ mod tests {
         assert_eq!(w.workbench.as_deref(), Some("w1"));
         assert_eq!(w.config["app.bramble-node.workbench"], "on");
         assert_eq!(w.config["app.bramble-node.workbench-key"], bench.key);
+        assert_eq!(w.config["app.bramble-node.workbench-opener"], "app");
         assert_eq!(
             w.config["app.bramble-node.networks"],
             "192.168.1.7/24,2001:db8::7/64"

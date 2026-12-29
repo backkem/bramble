@@ -1,18 +1,19 @@
-//! What there is behind the workbench on a phone: its development environments, each with how far it is.
+//! What there is behind the workbench in a narrow window: its development environments, each with how far it is.
 
-use look::{Rolled, Theme, Tint, button, heading, list, panel, press, scroll, title, two, words};
+use look::{Rolled, Theme, button, heading, list, panel, two, words};
 use masonry::core::ArcStr;
 use masonry::layout::AsUnit;
 use masonry::parley::FontWeight;
+use masonry::peniko::Color;
 use masonry::properties::Padding;
 use masonry::properties::types::CrossAxisAlignment;
 use xilem_masonry::WidgetView;
 use xilem_masonry::style::Style;
-use xilem_masonry::view::{FlexExt, FlexSpacer, flex_col, flex_row};
+use xilem_masonry::view::{FlexSpacer, flex_col, flex_row};
 
 use crate::apps::called;
 use crate::own;
-use crate::parts::{Pressed, back, plain};
+use crate::parts::{Pressed, calm, col, page, pill, plain};
 use crate::state::{Devenv, Made, Own, State, WORKBENCH, Wish};
 
 /// What they are called where they are listed.
@@ -27,6 +28,14 @@ pub(crate) fn of_it(own: &Own, state: &State) -> Vec<ArcStr> {
     memory.into_iter().chain(goes).collect()
 }
 
+/// What is said of one is written in this.
+pub(crate) fn ink(devenv: &Devenv, t: &Theme) -> Color {
+    match devenv.made {
+        Made::Failed(_) => t.warn,
+        _ => t.quiet,
+    }
+}
+
 /// The page.
 pub(crate) fn bench<S: 'static>(
     state: &State,
@@ -36,11 +45,7 @@ pub(crate) fn bench<S: 'static>(
 ) -> impl WidgetView<S, Pressed> + use<S> {
     let own = state.own.iter().find(|own| *own.id == *WORKBENCH);
     let word = own.map_or_else(|| "Workbench".to_owned(), |own| own.name.to_string());
-    let head = flex_row((back(t), title(word, t).color(t.ink).flex(1.0))).gap(t.space.m);
-    let rows: Vec<_> = state
-        .devenvs
-        .iter()
-        .flatten()
+    let rows: Vec<_> = (state.devenvs.iter().flatten())
         .map(|devenv| row(devenv, t).boxed())
         .collect();
     let none = rows.is_empty().then(|| {
@@ -56,21 +61,11 @@ pub(crate) fn bench<S: 'static>(
         let says = flex_col(says).cross_axis_alignment(CrossAxisAlignment::Start);
         panel(says.gap(6.px())).pad(Padding::from_vh(14.px(), 8.px()))
     });
-    let lies = Tint {
-        ground: t.card,
-        ink: t.ink,
-    };
-    let adds = button(
-        None,
-        "Add",
-        lies,
-        |_: &mut S| Pressed::Wish(Wish::AddOwn),
-        t,
-    )
-    .label("Add a development environment")
-    .round(t.round.full);
-    let column = flex_col((
-        panel(head).pad(Padding::vertical(4.px())),
+    let add = |_: &mut S| Pressed::Wish(Wish::AddOwn);
+    let adds = button(None, "Add", calm(t), add, t)
+        .label("Add a development environment")
+        .round(t.round.full);
+    let parts = (
         FlexSpacer::Fixed(14.px()),
         own.map(|own| own::card(own, state, false, t)),
         says,
@@ -78,38 +73,18 @@ pub(crate) fn bench<S: 'static>(
         list(rows, t),
         FlexSpacer::Fixed(t.space.s),
         adds,
-    ))
-    .cross_axis_alignment(CrossAxisAlignment::Stretch)
-    .gap(0.px());
-    scroll(panel(column).pad(free)).from(rolled)
+    );
+    page(word, (), parts, free, rolled, t)
 }
 
 /// One of them, with what can be done to it under it.
 fn row<S: 'static>(devenv: &Devenv, t: &Theme) -> impl WidgetView<S, Pressed> + use<S> {
-    let name = words(called(&devenv.name), 16.0, FontWeight::SEMI_BOLD, t).color(t.ink);
-    let ink = match devenv.made {
-        Made::Failed(_) => t.warn,
-        _ => t.quiet,
-    };
-    let says = words(plain(&devenv.says()), 14.0, FontWeight::NORMAL, t).color(ink);
-    let does = |word, spoken: String, wish: Wish| {
-        let word = words(word, 15.0, FontWeight::SEMI_BOLD, t).color(t.ink);
-        press(word, t.touch(t.ink), move |_: &mut S| {
-            Pressed::Wish(wish.clone())
-        })
-        .label(spoken)
-        .pad(Padding::from_vh(14.px(), 18.px()))
-        .round(t.round.full)
-        .ground(t.chip)
-        .moves(t.motion.quick)
-    };
     let called = called(&devenv.name);
-    let replaces = does("Replace", format!("Replace {called}"), Wish::AddOwn);
-    let removes = Wish::RemoveDevenv(devenv.name.clone());
-    let removes = does("Remove", format!("Remove {called}"), removes);
+    let name = words(called.clone(), 16.0, FontWeight::SEMI_BOLD, t).color(t.ink);
+    let says = words(plain(&devenv.says()), 14.0, FontWeight::NORMAL, t).color(ink(devenv, t));
+    let does = |word, to| pill(word, t.ink, to, t).label(format!("{word} {called}"));
+    let replaces = does("Replace", Pressed::Wish(Wish::AddOwn));
+    let removes = does("Remove", Pressed::RemoveDevenv(devenv.name.clone()));
     let foot = flex_row((replaces, removes, FlexSpacer::Flex(1.0))).gap(10.px());
-    let whole = flex_col((two(name, Some(says)), foot))
-        .cross_axis_alignment(CrossAxisAlignment::Stretch)
-        .gap(12.px());
-    panel(whole).pad(Padding::from_vh(16.px(), 18.px()))
+    panel(col(12.0, (two(name, Some(says)), foot))).pad(Padding::from_vh(16.px(), 18.px()))
 }

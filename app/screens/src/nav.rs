@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use look::Rolled;
 
-/// The places in the bar, for a phone that is in a mesh.
+/// The places there are always, for a device that is in a mesh.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Tab {
     /// The mesh's apps. The one Back leaves the app from.
@@ -126,6 +126,16 @@ impl Nav {
     /// The page one is at; none at the top of where one is.
     pub(crate) fn page(&self) -> Option<&At> {
         self.path().last()
+    }
+
+    /// How many pages one is in.
+    pub(crate) fn deep(&self) -> usize {
+        self.path().len()
+    }
+
+    /// Whether the boxes are listed here, where one of them is shown beside them.
+    pub(crate) fn lists(&self) -> bool {
+        self.tab == Some(Tab::Mesh) && self.deep() < 2
     }
 
     /// Whether one is at the same place in both.

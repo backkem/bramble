@@ -1,4 +1,4 @@
-//! This computer's part in the mesh, and what its box says.
+//! This device's part in the mesh, and what its box says.
 
 use look::{Theme, Tint, art, knob, list, panel, two, words};
 use masonry::layout::{AsUnit, Dim, Length};
@@ -10,14 +10,15 @@ use xilem_masonry::style::Style;
 use xilem_masonry::view::{FlexExt, flex_row};
 
 use super::parts::{
-    Any, Pressing, button, column, head, heading, plain, plain_in, pressed_row, row, small,
-    small_in, soft, tile,
+    Pressing, button, column, head, heading, plain, plain_in, pressed_row, row, small, small_in,
+    tile,
 };
-use crate::boxes::holds;
-use crate::ids::{grouped, shortened};
-use crate::layout::{BETWEEN, Room};
-use crate::parts::{HOLDS, KEY, POWER, Pressed, SCREEN};
-use crate::state::{Key, Leaves, Standing, State, Wish};
+use crate::ids::shortened;
+use crate::layout::{BETWEEN, Kind, Room};
+use crate::parts::{Any, Pressed, screen, soft};
+use crate::says::share;
+use crate::settings::{Does, Line, does, of_mesh};
+use crate::state::{Leaves, State, Wish};
 
 /// The place.
 pub(crate) fn settings<S: 'static>(
@@ -30,88 +31,54 @@ pub(crate) fn settings<S: 'static>(
     let width = Length::px(room.column());
     let columns = columns.map(|column| panel(column).dims((width, Dim::MaxContent)).boxed());
     let both = match room.kind() {
-        crate::layout::Kind::Wide => flex_row(columns.into_iter().collect::<Vec<_>>())
+        Kind::Wide => flex_row(columns.into_iter().collect::<Vec<_>>())
             .cross_axis_alignment(CrossAxisAlignment::Start)
             .gap(Length::px(BETWEEN))
             .boxed(),
         _ => column(columns.into_iter().collect(), 24.0).boxed(),
     };
-    column(
-        vec![head(None, "Settings".into(), None, t).boxed(), both],
-        0.0,
-    )
+    let share = share(state, t).map(|share| share.boxed());
+    let head = head(None, "Settings".into(), share, t).boxed();
+    column(vec![head, both], 0.0)
 }
 
 /// A drawing, what it is about, and how that is.
-fn line<S: 'static>(
-    art: art::Art,
-    word: &'static str,
-    says: String,
-    ink: masonry::peniko::Color,
-    after: Option<Any<S>>,
-    t: &Theme,
-) -> Any<S> {
-    let says = small_in(says, ink, t);
-    let both = two(plain(word, t), Some(says)).flex(1.0);
-    row((tile(art, soft(t)), both, after)).boxed()
+fn drawn<S: 'static>(line: Line, t: &Theme) -> Any<S> {
+    let ink = if line.well { t.quiet } else { t.warn };
+    let says = small_in(line.says.join(", "), ink, t);
+    let both = (
+        tile(line.art, soft(t)),
+        two(plain(line.word, t), Some(says)).flex(1.0),
+    );
+    match line.does {
+        Does::Nothing => row(both).boxed(),
+        Does::Switch(on, wish) => {
+            let to = Pressed::Wish(wish);
+            pressed_row((both, knob(on, t)), to, Pressing::Switch(on), t).boxed()
+        }
+        Does::Copy => {
+            let save = Pressed::Wish(Wish::SaveKey);
+            row((both, button(None, "Save a copy", soft(t), save, t))).boxed()
+        }
+    }
 }
 
 fn this<S: 'static>(state: &State, t: &Theme) -> impl WidgetView<S, Pressed> + use<S> {
-    let mut rows: Vec<Any<S>> = Vec::new();
-    if let Some(name) = &state.name {
+    let name = state.name.as_ref().map(|name| {
         let rename = button(None, "Rename", soft(t), Pressed::Rename, t);
         let both = two(
             plain(name.clone(), t),
             Some(small("Its name in the mesh", t)),
         );
-        rows.push(row((tile(SCREEN, soft(t)), both.flex(1.0), rename)).boxed());
-    }
-    if let Some(held) = state.held {
-        let much = holds(held);
-        rows.push(line(HOLDS, "What it holds", much, t.quiet, None, t));
-    }
-    let switch = |art, word, says, on: bool, wish| {
-        let both = two(plain(word, t), Some(small(says, t))).flex(1.0);
-        let parts = (tile(art, soft(t)), both, knob(on, t));
-        pressed_row(parts, Pressed::Wish(wish), Pressing::Switch(on), t).boxed()
-    };
-    if let Some(says) = state.stays {
-        rows.push(switch(
-            art::PULSE,
-            "Keep running",
-            says,
-            state.keeps,
-            Wish::KeepRunning(!state.keeps),
-        ));
-    }
-    if let Some(starts) = state.starts {
-        rows.push(switch(
-            POWER,
-            "Start with the computer",
-            "Your apps are there after a restart",
-            starts,
-            Wish::StartWith(!starts),
-        ));
-    }
-    if let Some(relay) = &state.relay {
-        let says = format!("{}, {}", relay.host, crate::parts::plain(&relay.says));
-        let ink = if relay.well { t.quiet } else { t.warn };
-        rows.push(line(art::MAST, "Relay", says, ink, None, t));
-    }
-    let rows = list(rows, t).boxed();
-    column(vec![heading("This computer", t).boxed(), rows], 0.0)
+        row((tile(screen(state.here), soft(t)), both.flex(1.0), rename)).boxed()
+    });
+    let does = does(state).into_iter().map(|line| drawn(line, t));
+    let rows = list(name.into_iter().chain(does).collect(), t).boxed();
+    let name = state.here.says("This phone", "This computer");
+    column(vec![heading(name, t).boxed(), rows], 0.0)
 }
 
 fn mesh<S: 'static>(state: &State, t: &Theme) -> impl WidgetView<S, Pressed> + use<S> {
-    let id = match &state.mesh {
-        Standing::In(id) => grouped(id, 16),
-        _ => String::new(),
-    };
-    let id = line(art::MESH, "Its id", id, t.quiet, None, t);
-    let grave = Tint {
-        ground: t.chip,
-        ink: t.grave,
-    };
     let leave = match &state.leaves {
         Leaves::Now => row((tile(art::LEAVE, soft(t)), plain("Leaving", t).flex(1.0))).boxed(),
         leaves => {
@@ -120,36 +87,12 @@ fn mesh<S: 'static>(state: &State, t: &Theme) -> impl WidgetView<S, Pressed> + u
                 _ => None,
             };
             let word = two(plain_in("Leave this mesh", t.grave, t), why).flex(1.0);
-            pressed_row(
-                (tile(art::LEAVE, grave), word),
-                Pressed::Leave,
-                Pressing::Plain,
-                t,
-            )
-            .boxed()
+            let both = (tile(art::LEAVE, Tint::new(t.chip, t.grave)), word);
+            pressed_row(both, Pressed::Leave, Pressing::Plain, t).boxed()
         }
     };
-    let key = match &state.key {
-        Key::Unknown => None,
-        Key::Kept => Some((
-            "Lets devices in. Save a copy somewhere safe".into(),
-            t.quiet,
-        )),
-        Key::Copied(Ok(file)) => Some((format!("Copied to {file}"), t.quiet)),
-        Key::Copied(Err(why)) => Some((crate::parts::plain(why).to_string(), t.warn)),
-    };
-    let key = key.map(|(says, ink)| {
-        let save = button(
-            None,
-            "Save a copy",
-            soft(t),
-            Pressed::Wish(Wish::SaveKey),
-            t,
-        );
-        line(KEY, "Your key", says, ink, Some(save.boxed()), t)
-    });
-    let rows = [Some(id), key, Some(leave)].into_iter().flatten().collect();
-    let rows = list(rows, t).boxed();
+    let rows = of_mesh(state).into_iter().map(|line| drawn(line, t));
+    let rows = list(rows.chain([leave]).collect(), t).boxed();
     column(vec![heading("This mesh", t).boxed(), rows], 0.0)
 }
 

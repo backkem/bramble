@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 
 use look::{Theme, Tint, art, field, icon, panel, words};
+use masonry::core::ArcStr;
 use masonry::layout::{AsUnit, Dim};
 use masonry::parley::{Alignment, FontWeight};
 use masonry::peniko::Color;
@@ -12,12 +13,12 @@ use xilem_masonry::WidgetView;
 use xilem_masonry::style::Style;
 use xilem_masonry::view::{FlexExt, flex_col, flex_row};
 
-use super::parts::{Any, column, ink, small, small_in, soft, titled, wide_button};
+use super::parts::{column, small, small_in, titled, wide_button};
 use crate::badge::Badge;
 use crate::leaving::leaving;
 use crate::nav::Asks;
-use crate::parts::{COPY, Pressed, plain, said};
-use crate::state::{Adds, Comes, Devenv, Instead, Invites, MeshApp, Own, State, WORKBENCH, Wish};
+use crate::parts::{Any, COPY, Pressed, full, ill, plain, soft};
+use crate::state::{Adds, Comes, Devenv, Instead, Invites, State, WORKBENCH, Wish};
 
 /// What is on it, drawn with [`Theme::raised`].
 pub(crate) fn sheet<S: 'static>(
@@ -27,269 +28,183 @@ pub(crate) fn sheet<S: 'static>(
     removes: Option<&str>,
     t: &Theme,
 ) -> Any<S> {
+    let id = removes.unwrap_or_default();
     match asks {
         Asks::Leave | Asks::Delete => leaving(asks, state, t).boxed(),
-        Asks::Add => add(t).boxed(),
-        Asks::Replace => replace(state.comes.as_ref(), t).boxed(),
+        Asks::Add => add(t),
+        // It is gone in a moment.
+        Asks::Replace => (state.comes.as_ref()).map_or_else(
+            || column(Vec::new(), 16.0).boxed(),
+            |comes| replace(comes, t),
+        ),
         Asks::Remove => {
-            let mut own = state.own.iter();
-            remove(own.find(|own| Some(&*own.id) == removes), t).boxed()
+            let own = state.own.iter().find(|own| *own.id == *id);
+            let to = Pressed::Wish(Wish::RemoveOwn(id.into()));
+            let title = format!("Remove {}?", own.map_or("it", |own| &*own.name));
+            if id != WORKBENCH {
+                let says = "What it remembers goes with it. To have it again, add its file again.";
+                return says_yes(title, says, "Remove", to, t);
+            }
+            let grave = Tint::new(t.chip, t.grave);
+            let all = Pressed::Wish(Wish::RemoveWork);
+            let all = wide_button(None, "Remove, and delete all that is in it", grave, all, t);
+            let says = "What runs there ends. What you worked on stays: another workbench finds it, or you delete it later.";
+            let parts = vec![
+                small(says, t).boxed(),
+                all.boxed(),
+                or_back("Remove", to, t),
+            ];
+            asked(title, parts, t)
         }
         Asks::RemoveApp => {
             let mut apps = state.apps.iter().flatten();
-            remove_app(apps.find(|app| Some(&*app.name) == removes), t).boxed()
+            let app = apps.find(|app| *app.name == *id);
+            let name = app.map_or_else(|| "it".to_owned(), crate::apps::titled);
+            let says = "It stops on every box. What it has kept stays in your mesh, for an app of its name.";
+            let to = Pressed::Wish(Wish::RemoveApp(id.into()));
+            says_yes(format!("Remove {name}?"), says, "Remove", to, t)
         }
-        Asks::RemoveDevenv => remove_devenv(removes, t).boxed(),
-        Asks::Work => work(t).boxed(),
-        Asks::Name => name(typed, t).boxed(),
-        Asks::Device => device(&state.invites, t).boxed(),
+        Asks::RemoveDevenv => {
+            let (title, says) = Devenv::leaves(id);
+            let to = Pressed::Wish(Wish::RemoveDevenv(id.into()));
+            says_yes(title, says, "Remove", to, t)
+        }
+        // Asked once, and so it says what goes and what does not.
+        Asks::Work => {
+            let says = "Your projects and files, the workbench's settings and environments and its sign-in go for good. No other device has a copy. What you put into your mesh from there stays.";
+            let deletes = (None, "Delete", Pressed::Wish(Wish::RemoveWork));
+            let both = both(("Back", Pressed::Stay), deletes, t.stop, t);
+            asked(
+                "Delete all you worked on?",
+                vec![small(says, t).boxed(), both],
+                t,
+            )
+        }
+        Asks::Name => name(typed, t),
+        Asks::Device => device(&state.invites, t),
     }
 }
 
-/// Two buttons beside each other, as wide as both can be.
+/// What is asked, and under it these.
+fn asked<S: 'static>(title: impl Into<ArcStr>, parts: Vec<Any<S>>, t: &Theme) -> Any<S> {
+    let title = titled(title, 28.0, t).boxed();
+    column([title].into_iter().chain(parts).collect(), 16.0).boxed()
+}
+
+/// The same with a line about it, and a Yes in this word.
+fn says_yes<S: 'static>(
+    title: impl Into<ArcStr>,
+    says: impl Into<ArcStr>,
+    yes: &'static str,
+    to: Pressed,
+    t: &Theme,
+) -> Any<S> {
+    asked(title, vec![small(says, t).boxed(), or_back(yes, to, t)], t)
+}
+
+/// Two buttons beside each other, as wide as both can be, the other in this `tint`.
 fn both<S: 'static>(
     (one, one_to): (&'static str, Pressed),
     (other_art, other, other_to): (Option<art::Art>, &'static str, Pressed),
+    tint: Tint,
     t: &Theme,
 ) -> Any<S> {
     flex_row((
         wide_button(None, one, soft(t), one_to, t).flex(1.0),
-        wide_button(other_art, other, ink(t), other_to, t).flex(1.0),
+        wide_button(other_art, other, tint, other_to, t).flex(1.0),
     ))
     .gap(10.px())
     .boxed()
 }
 
-fn add<S: 'static>(t: &Theme) -> impl WidgetView<S, Pressed> + use<S> {
-    let drop = flex_col((
-        icon(art::FILE, t.quiet).size(34.px()),
-        words(
-            "Drop a .wasm file anywhere in this window",
-            15.0,
-            FontWeight::MEDIUM,
-            t,
-        )
+/// This, or back.
+fn or_back<S: 'static>(yes: &'static str, to: Pressed, t: &Theme) -> Any<S> {
+    both(("Back", Pressed::Stay), (None, yes, to), full(t), t)
+}
+
+fn add<S: 'static>(t: &Theme) -> Any<S> {
+    let says = "Drop a .wasm file anywhere in this window";
+    let says = words(says, 15.0, FontWeight::MEDIUM, t)
         .text_alignment(Alignment::Center)
-        .color(t.ink),
-    ))
-    .cross_axis_alignment(CrossAxisAlignment::Center)
-    .gap(12.px());
+        .color(t.ink);
+    let drop = flex_col((icon(art::FILE, t.quiet).size(34.px()), says))
+        .cross_axis_alignment(CrossAxisAlignment::Center)
+        .gap(12.px());
     let drop = panel(drop)
         .pad(Padding::from_vh(38.px(), 20.px()))
         .round(24.px())
         .edge(t.quiet)
         .dims((Dim::Stretch, Dim::MaxContent));
-    column(
-        vec![
-            titled("Add an app", 28.0, t).boxed(),
-            drop.boxed(),
-            both(
-                ("Back", Pressed::Stay),
-                (None, "Choose a file", Pressed::Wish(Wish::AddOwn)),
-                t,
-            ),
-        ],
-        16.0,
-    )
+    let choose = or_back("Choose a file", Pressed::Wish(Wish::AddOwn), t);
+    asked("Add an app", vec![drop.boxed(), choose], t)
 }
 
-fn replace<S: 'static>(comes: Option<&Comes>, t: &Theme) -> impl WidgetView<S, Pressed> + use<S> {
-    // It is gone in a moment.
-    let Some(comes) = comes else {
-        return column(Vec::new(), 16.0);
-    };
+fn replace<S: 'static>(comes: &Comes, t: &Theme) -> Any<S> {
     let (says, tight) = comes.says();
     let adds = |adds| Pressed::Wish(Wish::Adds(adds));
     let another = wide_button(None, "Add as another", soft(t), adds(Adds::Another), t);
-    let mut parts = vec![
-        titled(comes.asks(), 28.0, t).boxed(),
-        small(says, t).boxed(),
-    ];
+    let mut parts = vec![small(says, t).boxed()];
     parts.extend(tight.map(|why| small_in(why, t.warn, t).boxed()));
     parts.extend((comes.instead == Instead::Own).then(|| another.boxed()));
-    parts.push(both(
-        ("Back", Pressed::Stay),
-        (None, comes.yes(), adds(Adds::Instead)),
-        t,
-    ));
-    column(parts, 16.0)
-}
-
-/// Whether a development environment of the workbench is to go.
-fn remove_devenv<S: 'static>(
-    name: Option<&str>,
-    t: &Theme,
-) -> impl WidgetView<S, Pressed> + use<S> {
-    let name = name.unwrap_or_default();
-    let (asks, says) = Devenv::leaves(name);
-    let to = Pressed::Wish(Wish::RemoveDevenv(name.into()));
-    column(
-        vec![
-            titled(asks, 28.0, t).boxed(),
-            small(says, t).boxed(),
-            both(("Back", Pressed::Stay), (None, "Remove", to), t),
-        ],
-        16.0,
-    )
-}
-
-fn remove<S: 'static>(own: Option<&Own>, t: &Theme) -> impl WidgetView<S, Pressed> + use<S> {
-    let (name, to) = match own {
-        Some(own) => (&*own.name, Pressed::Wish(Wish::RemoveOwn(own.id.clone()))),
-        None => ("it", Pressed::Stay),
-    };
-    let works = own.is_some_and(|own| *own.id == *WORKBENCH);
-    let says = match works {
-        true => {
-            "What runs there ends. What you worked on stays: another workbench finds it, or you delete it later."
-        }
-        false => "What it remembers goes with it. To have it again, add its file again.",
-    };
-    let grave = Tint {
-        ink: t.grave,
-        ..soft(t)
-    };
-    let all = Pressed::Wish(Wish::RemoveWork);
-    let all = wide_button(None, "Remove, and delete all that is in it", grave, all, t);
-    let mut parts = vec![
-        titled(format!("Remove {name}?"), 28.0, t).boxed(),
-        small(says, t).boxed(),
-    ];
-    parts.extend(works.then(|| all.boxed()));
-    parts.push(both(("Back", Pressed::Stay), (None, "Remove", to), t));
-    column(parts, 16.0)
-}
-
-/// The same of one of the mesh's.
-fn remove_app<S: 'static>(
-    app: Option<&MeshApp>,
-    t: &Theme,
-) -> impl WidgetView<S, Pressed> + use<S> {
-    let (name, to) = match app {
-        Some(app) => (
-            crate::apps::titled(app),
-            Pressed::Wish(Wish::RemoveApp(app.name.clone())),
-        ),
-        None => ("it".to_owned(), Pressed::Stay),
-    };
-    let says =
-        "It stops on every box. What it has kept stays in your mesh, for an app of its name.";
-    column(
-        vec![
-            titled(format!("Remove {name}?"), 28.0, t).boxed(),
-            small(says, t).boxed(),
-            both(("Back", Pressed::Stay), (None, "Remove", to), t),
-        ],
-        16.0,
-    )
-}
-
-/// Asked once, and so it says what goes and what does not.
-fn work<S: 'static>(t: &Theme) -> impl WidgetView<S, Pressed> + use<S> {
-    let says = "Your projects and files, the workbench's settings and environments and its sign-in go for good. No other device has a copy. What you put into your mesh from there stays.";
-    let delete = wide_button(None, "Delete", t.stop, Pressed::Wish(Wish::RemoveWork), t);
-    let stay = wide_button(None, "Back", soft(t), Pressed::Stay, t);
-    column(
-        vec![
-            titled("Delete all you worked on?", 28.0, t).boxed(),
-            small(says, t).boxed(),
-            flex_row((stay.flex(1.0), delete.flex(1.0)))
-                .gap(10.px())
-                .boxed(),
-        ],
-        16.0,
-    )
+    parts.push(or_back(comes.yes(), adds(Adds::Instead), t));
+    asked(comes.asks(), parts, t)
 }
 
 /// By no name at all, it is called as its system calls it.
-fn name<S: 'static>(typed: &str, t: &Theme) -> impl WidgetView<S, Pressed> + use<S> {
+fn name<S: 'static>(typed: &str, t: &Theme) -> Any<S> {
     let named = |name: &str| Pressed::Wish(Wish::Name(name.trim().into()));
-    column(
-        vec![
-            titled("Name this computer", 28.0, t).boxed(),
-            small("Your other devices show it by this name.", t).boxed(),
-            field(
-                typed.to_owned(),
-                |_: &mut S, typed| Pressed::Typed(typed),
-                move |_: &mut S, typed| named(&typed),
-                t,
-            )
-            .boxed(),
-            both(("Back", Pressed::Stay), (None, "Save", named(typed)), t),
-        ],
-        16.0,
-    )
+    let field = field(
+        typed.to_owned(),
+        |_: &mut S, typed| Pressed::Typed(typed),
+        move |_: &mut S, typed| named(&typed),
+        t,
+    );
+    let says = small("Your other devices show it by this name.", t).boxed();
+    let parts = vec![says, field.boxed(), or_back("Save", named(typed), t)];
+    asked("Name this computer", parts, t)
 }
 
-fn device<S: 'static>(invites: &Invites, t: &Theme) -> impl WidgetView<S, Pressed> + use<S> {
-    let title = |word: &'static str| titled(word, 28.0, t).boxed();
+fn device<S: 'static>(invites: &Invites, t: &Theme) -> Any<S> {
+    let adds = |parts| asked("Add a device", parts, t);
     let back = || wide_button(None, "Back", soft(t), Pressed::Stay, t).boxed();
-    let parts = match invites {
-        Invites::No | Invites::Making => vec![
-            title("Add a device"),
-            small("Getting a code", t).boxed(),
-            back(),
-        ],
-        Invites::Failed(why) => {
-            let lies = Tint {
-                ground: t.card,
-                ink: t.warn,
-            };
-            vec![
-                title("Add a device"),
-                said(plain(why), lies, t).boxed(),
-                back(),
-            ]
+    match invites {
+        Invites::No | Invites::Making => adds(vec![small("Getting a code", t).boxed(), back()]),
+        Invites::Failed(why) => adds(vec![ill(plain(why), t).boxed(), back()]),
+        Invites::NoKey => {
+            let says = "This needs your key, and that is not on this computer. Open its file to get a code.";
+            let opens = or_back("Open my key file", Pressed::Wish(Wish::OpenKey), t);
+            adds(vec![small(says, t).boxed(), opens])
         }
-        Invites::NoKey => vec![
-            title("Add a device"),
-            small(
-                "This needs your key, and that is not on this computer. Open its file to get a code.",
-                t,
-            )
-            .boxed(),
-            both(
-                ("Back", Pressed::Stay),
-                (None, "Open my key file", Pressed::Wish(Wish::OpenKey)),
-                t,
-            ),
-        ],
         Invites::Code(code) => {
             let shown = panel(qr(code).dims(232.px()))
                 .pad(Padding::all(18.px()))
                 .round(24.px())
                 .ground(Color::WHITE);
             let shown = flex_col(shown).cross_axis_alignment(CrossAxisAlignment::Center);
-            vec![
-                title("Add a device"),
-                small(
-                    "Scan it with Bramble on a phone, or copy it to a computer.",
-                    t,
-                )
-                .boxed(),
-                shown.boxed(),
-                both(
-                    ("Back", Pressed::Stay),
-                    (Some(COPY), "Copy the code", Pressed::Wish(Wish::CopyCode)),
-                    t,
-                ),
-            ]
+            let says = "Scan it with Bramble on a phone, or copy it to a computer.";
+            let copies = (Some(COPY), "Copy the code", Pressed::Wish(Wish::CopyCode));
+            let both = both(("Back", Pressed::Stay), copies, full(t), t);
+            adds(vec![small(says, t).boxed(), shown.boxed(), both])
         }
-        Invites::Asks(shows) => vec![
-            title("Add this device?"),
-            words(shows.clone(), 38.0, FontWeight::NORMAL, t)
+        Invites::Asks(shows) => {
+            let shows = words(shows.clone(), 38.0, FontWeight::NORMAL, t)
                 .letter_spacing(0.76)
-                .color(t.ink)
-                .boxed(),
-            small("Check that the other screen shows the same.", t).boxed(),
-            both(
-                ("No", Pressed::Wish(Wish::Admit(false))),
-                (None, "Add", Pressed::Wish(Wish::Admit(true))),
+                .color(t.ink);
+            let says = small("Check that the other screen shows the same.", t);
+            let admits = |yes| Pressed::Wish(Wish::Admit(yes));
+            let both = both(
+                ("No", admits(false)),
+                (None, "Add", admits(true)),
+                full(t),
                 t,
-            ),
-        ],
-    };
-    column(parts, 16.0)
+            );
+            asked(
+                "Add this device?",
+                vec![shows.boxed(), says.boxed(), both],
+                t,
+            )
+        }
+    }
 }
 
 /// `text` as a QR code, black on nothing; nothing where it is too long for one.
