@@ -87,7 +87,7 @@ async function until(pred, ms) {
 const act = (kind) => page.evaluate(([k, b]) => window.bramble.act({ kind: k, box: b }), [kind, BOX]);
 
 const t0 = performance.now();
-await page.goto(`http://127.0.0.1:${server.address().port}/bramble/?speed=8`);
+await page.goto(`http://127.0.0.1:${server.address().port}/bramble/?speed=8#playground`);
 await page.waitForFunction(() => document.body.dataset.state !== 'loading', null, { timeout: 300_000 });
 const first = await until((b) => b.power === 'on' && b.member, 120_000);
 check(!!first, 'the box is on and a member', `(${first?.name})`);

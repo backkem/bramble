@@ -215,7 +215,7 @@ page.on('pageerror', (e) => errors.push(String(e)));
 page.on('console', (m) => {
   if (m.type() === 'error' || m.type() === 'warning') consoled.push(`${m.type()}: ${m.text()}`);
 });
-await page.goto(`${origin}/bramble/`);
+await page.goto(`${origin}/bramble/#playground`);
 await page.waitForFunction(() => document.body.dataset.state === 'running', null, { timeout: 120_000 });
 /** How far the dialog would scroll: its phone part must not, at any of the sizes below. */
 const scrolls = () =>
@@ -406,7 +406,7 @@ await check(rm.exit !== 0 && rm.err.includes('is in mesh') && rm.err.includes('a
   const ctx2 = await browser.newContext({ viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true });
   const fresh = await ctx2.newPage();
   fresh.on('pageerror', (e) => errors.push(`fresh tab: ${String(e)}`));
-  await fresh.goto(`${origin}/bramble/`);
+  await fresh.goto(`${origin}/bramble/#playground`);
   await fresh.waitForFunction(() => document.body.dataset.state === 'running', null, { timeout: 120_000 });
   await fresh.click('#expand');
   await fresh.waitForFunction(() => document.getElementById('mesh-dialog')?.open === true, null, { timeout: 10_000 });
@@ -441,7 +441,7 @@ const runs = [ru, rl, rs1, rs1b, rs2, rp];
   });
   const slow = await ctx3.newPage();
   slow.on('pageerror', (e) => errors.push(`slow tab: ${String(e)}`));
-  await slow.goto(`${origin}/bramble/`);
+  await slow.goto(`${origin}/bramble/#playground`);
   await slow.waitForFunction(() => document.body.dataset.state === 'running', null, { timeout: 120_000 });
   await slow.click('#expand');
   await slow.waitForFunction(() => document.getElementById('mesh-dialog')?.open === true, null, { timeout: 10_000 });

@@ -831,7 +831,10 @@ fn web_on_demand(ws: &Workspace, inputs: &Path) -> Result<()> {
 }
 
 /// The views the page has a tab for, by the page's name for each, and their package (decision 0098).
-const WEB_VIEWS: [(&str, &str); 1] = [("thicket", "bramble-app-thicket")];
+const WEB_VIEWS: [(&str, &str); 2] = [
+    ("thicket", "bramble-app-thicket"),
+    ("fireflies", "bramble-app-fireflies"),
+];
 
 /// The views the checks take, `inputs/test/<package>.wasm`: in no page.
 const WEB_TEST_VIEWS: [&str; 2] = ["bramble-screen-probe", "bramble-app-try-it"];

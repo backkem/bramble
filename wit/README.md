@@ -51,7 +51,7 @@ so that the node's package above does not take it in.
 (decision 0098). `screen/deps/wasi-webgpu-0.3.0-rc.2` is `wasi:webgpu` as published
 ([WebAssembly/wasi-webgpu](https://github.com/WebAssembly/wasi-webgpu) at `6a776bada0b6`, Apache-2.0 WITH
 LLVM-exception, its licence beside it), never edited. A view binds this directory
-(`apps/thicket`, `components/bramble-screen-probe`); `components/wgpu-wasi` binds the copy of `wasi:webgpu`
+(`apps/thicket`, `apps/fireflies`, `components/bramble-screen-probe`); `components/wgpu-wasi` binds the copy of `wasi:webgpu`
 alone. A directory of its own, as `http/` is.
 
 ## `text/`, `speaker/`, `microphone/`: `bramble:text`, `bramble:speaker`, `bramble:microphone`, each `@0.1.0`

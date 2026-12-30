@@ -234,7 +234,7 @@ async function tab(name, options = {}) {
   page.on('console', (m) => {
     if (m.type() === 'error' || m.type() === 'warning') consoled[name].push(`${m.type()}: ${m.text()}`);
   });
-  await page.goto(`${origin}/bramble/`);
+  await page.goto(`${origin}/bramble/#playground`);
   await page.waitForFunction(() => document.body.dataset.state === 'running', null, { timeout: 120_000 });
   return page;
 }

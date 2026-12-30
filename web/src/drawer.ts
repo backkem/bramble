@@ -210,6 +210,9 @@ export class Drawer {
       $(`mrTab-${this.tab}`).focus();
     });
     $('mrOpen').addEventListener('click', () => this.toggle(!this.open));
+    // The page's other ways in: its packets, and its files.
+    $('mrFrom').addEventListener('click', () => this.show('pk'));
+    $('mrFiles').addEventListener('click', () => this.show('cmp'));
     $('mrClose').addEventListener('click', () => this.toggle(false));
     $('mr').addEventListener('keydown', (e) => {
       if (e.key === 'Escape') this.toggle(false);

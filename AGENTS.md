@@ -142,7 +142,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 for p in bramble-node bramble-client bramble-fabric bramble-front bramble-localhost bramble-mdns bramble-disk \
          bramble-meeting bramble-http-out bramble-http-edge bramble-meeting-probe bramble-meeting-relay \
          bramble-http-exports bramble-http-client bramble-http-fetch bramble-way-out-probe bramble-peers \
-         bramble-app-pages bramble-app-noticeboard bramble-app-thicket bramble-app-try-it bramble-screen-probe wgpu-wasi \
+         bramble-app-pages bramble-app-noticeboard bramble-app-thicket bramble-app-fireflies bramble-app-try-it bramble-screen-probe wgpu-wasi \
          bramble-terminal bramble-tty-http bramble-vt-view bramble-workbench bramble-rootfs bramble-packed bramble-devenv bramble-tcp-out \
          bramble-folder bramble-http-serve bramble-replica karyon-wasi; do
   cargo clippy --target wasm32-wasip2 -p $p --all-targets -- -D warnings
@@ -243,7 +243,7 @@ for p in bramble-keys bramble-owner bramble-qr bramble-admission bramble-door br
          bramble-meeting \
          bramble-http-out bramble-http-edge bramble-http-exports \
          bramble-meeting-probe bramble-meeting-relay bramble-http-client bramble-way-out-probe \
-         bramble-peers bramble-webrtc bramble-node bramble-client bramble-app-pages bramble-app-noticeboard bramble-app-thicket bramble-app-try-it \
+         bramble-peers bramble-webrtc bramble-node bramble-client bramble-app-pages bramble-app-noticeboard bramble-app-thicket bramble-app-fireflies bramble-app-try-it \
          bramble-terminal bramble-tty-http bramble-vt-view bramble-workbench bramble-rootfs bramble-packed bramble-devenv bramble-tcp-out \
          bramble-folder bramble-http-serve bramble-replica karyon-wasi; do
   CARGO_TARGET_WASM32_WASIP2_RUNNER=wasmtime cargo test --target wasm32-wasip2 -p $p

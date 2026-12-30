@@ -78,7 +78,7 @@ for (const s of [relay.stdout, relay.stderr]) s.on('data', (d) => relayLog.push(
 // The relying party is the page's host name, and WebAuthn takes no IP address for one: `localhost`.
 const server = await serve(site, { port: 0 });
 const origin = `http://localhost:${server.address().port}`;
-const base = `${origin}/bramble/`;
+const base = `${origin}/bramble/#playground`;
 const executablePath = process.env.CHROMIUM ?? (fs.existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined);
 const browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
 
@@ -489,7 +489,7 @@ const aAlone = await until(async () => {
 }, 30_000);
 check(aAlone !== null, 'alone with them, its mark says starved: no other tab is open', aAlone ? `(“${aAlone}”)` : JSON.stringify((await door(a))?.replication));
 // Its words say what is there now: a mesh of one tab, which is one place; nothing of the cabin.
-const aWords = await a.evaluate(() => ({ control: document.getElementById('expand')?.textContent, sub: document.querySelector('header.top .sub')?.textContent ?? '', more: document.getElementById('more')?.textContent ?? '', where: document.getElementById('where')?.innerText ?? '', bar: document.getElementById('barstat')?.textContent ?? '' }));
+const aWords = await a.evaluate(() => ({ control: document.getElementById('expand')?.textContent, sub: document.querySelector('#hero .sub')?.textContent ?? '', more: document.getElementById('more')?.textContent ?? '', where: document.getElementById('where')?.innerText ?? '', bar: document.getElementById('barstat')?.textContent ?? '' }));
 check(
   aWords.control === 'Mesh · 1 tab' && /three boxes in this tab, one place of the mesh/.test(aWords.sub) && ![aWords.sub, aWords.more, aWords.where, aWords.bar].some((t) => /cabin|cut the places/i.test(t)),
   'its control reads “Mesh · 1 tab”, and its words say the boxes are in this tab, one place of the mesh, with nothing of the cabin',

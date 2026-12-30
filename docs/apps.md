@@ -1,6 +1,6 @@
 # Apps and supply chain
 
-Potential direction, mostly intent. See [README.md](README.md) for framing. *Built* so far: a reconciler on every box that decides from desired state which app replicas it runs, an app host that runs each replica as a device of its own on the box's app network, and two first-party apps (static pages, and a noticeboard). Nothing below about grants, distribution or review is built.
+Potential direction, mostly intent. See [README.md](README.md) for framing. *Built* so far: a reconciler on every box that decides from desired state which app replicas it runs, an app host that runs each replica as a device of its own on the box's app network, and two first-party apps (static pages, and a noticeboard). An app is one file, by its hash, and can be made on the box itself. Nothing below about grants, distribution or review is built.
 
 ## Idea
 
@@ -21,7 +21,7 @@ Home automation example: an integration is a small component granted "talk to th
 
 - **Abuse inside the grant.** Data access plus internet egress is the dangerous pair. Flag it at install.
 - **App web UIs.** App JavaScript runs in the browser, outside the sandbox. One origin per app; the dashboard origin never serves app content.
-- **An app that draws.** The other way to a screen: a component of the app's, its *view*, draws through `wasi:webgpu` on a screen its host gives it and can always take back, with no page and no JavaScript of the app's. *Built in the playground alone:* the game Thicket ([decision 0098](decisions/0098-a-view-and-its-screen.md)). A window on a PC, a phone's screen, and a view that speaks to its app are intent.
+- **An app that draws.** The other way to a screen: a component of the app's, its *view*, draws through `wasi:webgpu` on a screen its host gives it and can always take back, with no page and no JavaScript of the app's. *Built,* on a page, in a window on a computer and on a phone: the game Thicket ([decision 0098](decisions/0098-a-view-and-its-screen.md)). A view that speaks to its app is intent.
 - **Dependencies inside one component** share its privileges. Isolation exists only at component boundaries.
 - **Noisy imports.** Toolchains import broad WASI worlds. Owner grants are the real boundary, not the import list.
 

@@ -46,7 +46,7 @@ if (!demand) {
 }
 const REST_S = Number(process.env.REST_S ?? 20);
 const server = await serve(site, { port: 0 });
-const url = `http://127.0.0.1:${server.address().port}/bramble/`;
+const url = `http://127.0.0.1:${server.address().port}/bramble/#playground`;
 const executablePath = process.env.CHROMIUM ?? (fs.existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined);
 const browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
 const page = await browser.newPage({ viewport: { width: 1360, height: 1400 } });

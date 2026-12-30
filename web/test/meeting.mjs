@@ -123,7 +123,7 @@ async function tab(name, clockAhead = 0) {
   page.on('pageerror', (e) => errors[name].push(String(e)));
   consoled[name] = [];
   page.on('console', (m) => { if (m.type() === 'error' || m.type() === 'warning' || m.type() === 'info') consoled[name].push(`${m.type()}: ${m.text()}`); });
-  await page.goto(`${origin}/bramble/${SPEED ? `?speed=${SPEED}` : ''}`);
+  await page.goto(`${origin}/bramble/${SPEED ? `?speed=${SPEED}` : ''}#playground`);
   await page.waitForFunction(() => document.body.dataset.state === 'running', null, { timeout: 120_000 });
   return page;
 }

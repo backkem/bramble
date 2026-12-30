@@ -1,0 +1,140 @@
+/* The page around the playground: its type, its header, Fireflies, the doors and the films' window. */
+@font-face{font-family:Fraunces;src:url("type/fraunces.woff2") format("woff2");font-weight:100 900;font-display:swap}
+@font-face{font-family:Fraunces;src:url("type/italic.woff2") format("woff2");font-style:italic;font-weight:100 900;font-display:swap}
+@font-face{font-family:"DM Sans";src:url("type/dm-sans.woff2") format("woff2");font-weight:100 900;font-display:swap}
+:root{--serif:Fraunces,Georgia,serif;--sans:"DM Sans",system-ui,sans-serif;--soft:color-mix(in srgb,var(--ink) 78%,var(--paper))}
+body{font:400 16px/1.5 var(--sans);margin:0}
+b,strong{font-weight:650}
+
+.brand{font:560 25px/1 var(--serif);letter-spacing:-.04em;color:var(--ink)}
+.brand svg{width:23px;height:31px}
+.brandrow nav{font:550 14.5px var(--sans);gap:26px;margin-left:auto}
+.brandrow nav a{color:var(--soft);text-decoration:none}
+.brandrow nav a:hover{color:var(--accent-ink);text-decoration:underline;text-underline-offset:.25em}
+.brandrow .expandrow{margin-left:0}
+h1,.night h2{font:500 clamp(2.5rem,1.3rem + 3.6vw,4.3rem)/1.04 var(--serif);letter-spacing:-.045em;max-width:none}
+
+h1 em,.night h2 em{font-weight:420;color:var(--accent-ink)}
+.sub{font-size:1.12rem;color:var(--soft);max-width:none;display:flex;flex-wrap:wrap;align-items:center;gap:4px 18px}
+
+/* What is to be pressed. */
+.cta{display:inline-block;font:620 15.5px/1.2 var(--sans);letter-spacing:0;padding:12px 18px;border-radius:10px;border:0;background:var(--accent-ink);color:var(--paper);text-decoration:none;cursor:pointer;transition:transform .15s,filter .15s}
+.cta:hover,.door:hover .cta{filter:brightness(1.12)}
+.cta:active{transform:scale(.97)}
+.press{display:flex;flex-wrap:wrap;align-items:center;gap:12px 18px;margin:18px 0 0}
+.watch{display:inline-flex;align-items:center;gap:8px;font:560 14.5px var(--sans);letter-spacing:0;background:none;border:0;padding:6px 2px;color:var(--accent-ink);white-space:nowrap}
+.watch::before{content:"";width:24px;height:24px;border-radius:50%;background:currentColor;clip-path:path(evenodd,"M12 0A12 12 0 1 0 12 24A12 12 0 1 0 12 0ZM9.3 7L17.6 12L9.3 17Z")}
+.watch:hover{text-decoration:underline;text-underline-offset:.25em}
+
+/* The banner, a still of the film's own set; pressed, its words stay and the playground takes the picture's place. */
+.day{background:#DDD3C7 url("film/pull-the-plug-app.jpg") right bottom/cover;color:#29213A;margin-top:14px}
+.day .say{box-sizing:border-box;max-width:1280px;min-height:clamp(440px,38vw,600px);margin-inline:auto;padding:clamp(30px,5vw,68px) 16px}
+.day h1{margin:0 0 10px}
+.day h1 em{color:#5130B8}
+.day .sub{color:#3D3450;max-width:30em}
+.day .press{margin-top:22px}
+.day .cta{background:#5130B8;color:#FFFCF5}
+.day .watch{color:#29213A}
+body:not([data-play]) .play{display:none}
+[data-play] .day{background:none;color:inherit;margin-top:0}
+[data-play] .day .say{min-height:0;padding-block:14px 0}
+[data-play] .day h1{margin-bottom:6px}
+[data-play] .day h1 em{color:var(--accent-ink)}
+[data-play] .day .sub{color:var(--soft);max-width:none}
+[data-play] .day .press{display:none}
+#mesh:focus{outline:none}
+@media (max-width:940px){
+  .day{background-image:url("film/pull-the-plug-app-tall.jpg");background-position:center bottom}
+  .day .say{min-height:620px;text-align:center}
+  .day .sub,.day .press{justify-content:center;margin-inline:auto}
+  [data-play] .day .say{text-align:left}
+  [data-play] .day .sub{justify-content:flex-start;margin-inline:0}
+}
+@media (prefers-color-scheme:dark){
+  body:not([data-play]) .day{background-color:#746A9C;background-blend-mode:multiply;color:#FFFCF5}
+  body:not([data-play]) .day .sub{color:#F1ECFF} body:not([data-play]) .day h1 em{color:#FFD98A}
+  body:not([data-play]) .day .cta{background:#FFD98A;color:#241A41} body:not([data-play]) .day .watch{color:#FFFCF5}
+}
+
+.steps{font:500 1rem var(--sans);margin-top:14px;padding:11px 0;border-block:1px solid var(--rule)}
+.steps li.cur{font-weight:650}
+.steps b{font:650 13px var(--sans)}
+.more{font:500 1rem var(--sans);color:var(--accent-ink);margin-top:14px}
+
+/* The playground */
+#mesh,#home,#fireflies{scroll-margin-top:12px}
+.stage{padding-block:14px 44px}
+.cap{font:600 12.5px var(--sans);letter-spacing:.01em;text-transform:none;color:var(--label)}
+.now{min-height:5.6em}
+.nowh{font:520 1.55rem/1.16 var(--serif);letter-spacing:-.03em}
+.prev,.key,.tapekey,.since,.runline,.small,.controls button,.controls select,.where,.where button,.nbhead p,.statusbar,.statusbar *,.owner button,.wintabs button,.owner .sent,.page .pfoot{font-family:var(--sans)}
+#g text:not(.hand){font-family:var(--sans);letter-spacing:0}
+#g .nm{font-weight:700}
+#g .plug.hint .body{fill:var(--you);stroke:var(--accent-ink);stroke-width:3}
+.win{border-radius:14px}
+.winbar{align-items:center}
+.wintabs button{font-weight:600}
+.nbhead h2{font:520 1.7rem/1.15 var(--serif);letter-spacing:-.035em}
+.owner input{font:400 16px var(--sans)}
+
+/* Fireflies: its own picture until it is pressed, and then itself, in the same place. */
+.night{position:relative;background:#141130;color:#FFFCF5;overflow:hidden;color-scheme:dark}
+.night .gamebox{background:none}
+.night .gamepic{aspect-ratio:auto;height:clamp(420px,52vw,660px);background:#141130 url("film/fireflies-app.jpg") center/cover}
+.night .gamebar{display:none}
+.night .gamebox[data-state] .gamebar{display:flex;position:absolute;z-index:2;right:12px;bottom:10px;padding:0 0 0 16px}
+.night .gamebar p:empty{display:none}
+.night .gamebar p{color:#E3DEF3;min-height:0;font-family:var(--sans)}
+.night .gamebox.whole{background:#141130}
+.night .gamebox.whole .gamebar{position:static;padding:8px 12px 6px}
+.night .gamebox.whole .gamepic{height:auto}
+.night .say{position:absolute;z-index:1;inset:0;display:flex;flex-direction:column;justify-content:flex-start;align-items:center;text-align:center;padding:clamp(28px,5vw,64px) 20px;pointer-events:none;text-shadow:0 1px 18px rgba(10,6,40,.75);transition:opacity .6s}
+.night .say .press{pointer-events:auto;justify-content:center;text-shadow:none}
+.night h2{margin:0 0 10px}
+.night .say .press{margin-top:22px}
+.night h2 em{color:#FFD98A}
+.night .say p{margin:0;font-size:1.12rem;color:#F1ECFF;max-width:46ch}
+.night .cta{background:#FFD98A;color:#241A41}
+.night .watch{color:#FFFCF5}
+.night .gamebox[data-state]:not([data-state="failed"],[data-state="missing"])+.say{opacity:0;visibility:hidden}
+@media (min-width:941px){ .night .say{align-items:flex-start;text-align:left;padding-inline:max(16px,calc((100vw - 1248px)/2))} .night .say .press{justify-content:flex-start} }
+
+/* Below */
+.under{padding-block:40px 48px}
+.under .cap{color:var(--label)}
+.under .reveal,.under .hometitle{font:500 clamp(1.9rem,1.2rem + 1.9vw,2.7rem)/1.08 var(--serif);letter-spacing:-.04em;margin-bottom:12px}
+.under .lede,.home .homep{font-size:1.08rem;color:var(--soft)}
+.home .homelinks,.home .homeos,.home .stepcap,.home .tlab,.ostabs button,.home .say{font-family:var(--sans)}
+.usec{border-top:0;align-items:center;padding-block:30px 40px}
+.doors{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:24px}
+.door{display:flex;flex-direction:column;border:1px solid var(--card-edge);border-radius:18px;overflow:hidden;padding:0;background:var(--card);color:var(--ink);text-decoration:none;text-align:left;font:400 1.03rem/1.45 var(--sans);letter-spacing:0;transition:transform .25s,box-shadow .25s}
+.door:hover{transform:translateY(-4px);box-shadow:0 22px 40px -24px var(--shadow)}
+.door>:first-child{height:250px;margin:0;background:#1A1535;color:#ECE8F7}
+.door pre{padding:24px 26px;font:500 14px/1.55 var(--mono);overflow:hidden}
+.door pre b{color:#BDA9FF;font-weight:500} .door pre i{color:#FFD98A;font-style:normal} .door pre .c{color:#9C97B8} .door pre .p,.door pre .o{color:#7FE0A6}
+.door .t{display:flex;flex-direction:column;align-items:flex-start;gap:6px;padding:20px 26px 24px;color:var(--soft)}
+.door strong{font:520 1.55rem/1.15 var(--serif);letter-spacing:-.03em;color:var(--ink)}
+.door .t .cta{margin-top:10px}
+/* A box with its lid off: what is in it rises when it is pointed at. */
+.lid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;align-content:end;padding:0 34px 26px;perspective:700px}
+.lid i{font:600 13px/1.2 var(--mono);display:grid;place-items:center;height:74px;border-radius:10px;color:#241A41;background:#CFC4FF;transition:transform .35s cubic-bezier(.2,.9,.3,1.4);box-shadow:0 8px 0 #7C5DF2;overflow-wrap:anywhere;padding:0 6px;text-align:center}
+.lid i:nth-child(2){background:#A6CB73;box-shadow:0 8px 0 #55803F} .lid i:nth-child(3){background:#FFD98A;box-shadow:0 8px 0 #C8824D}
+.lid i:nth-child(4){background:#FFC2CC;box-shadow:0 8px 0 #D93A61} .lid i:nth-child(5){background:#FFFCF5;box-shadow:0 8px 0 #B4AD9C} .lid i:nth-child(6){background:#A48BFF;box-shadow:0 8px 0 #5136C4}
+.door:is(:hover,:focus-visible) .lid i{transform:translateY(calc(-8px - 5px * var(--n,1)))} .lid i:nth-child(2n){--n:4} .lid i:nth-child(3n){--n:2}
+.foot .wrap{font:400 14px var(--sans);gap:22px}
+.foot .wrap span{margin-right:auto}
+
+/* A film, over the page */
+.filmdlg{width:min(1120px,calc(100vw - 24px));padding:0;border:0;border-radius:16px;background:#0E0C16;overflow:hidden}
+.filmdlg::backdrop{background:rgba(12,8,30,.78)}
+.filmdlg video{display:block;width:100%;height:auto;aspect-ratio:16/9}
+.filmdlg .close{position:absolute;top:10px;right:10px;width:44px;height:44px;border-radius:50%;border:0;font-size:24px;line-height:1;color:#FFF;background:rgba(14,12,22,.6)}
+
+@media (max-width:940px){ .doors{grid-template-columns:minmax(0,1fr)} }
+@media (max-width:520px){
+  h1 em,.night h2 em{display:block}
+  .steps{display:grid;gap:8px}
+  .door pre{font-size:12px;padding:20px 16px} .lid{padding-inline:16px;gap:8px} .lid i{font-size:11.5px}
+  .night .gamepic{height:620px} .night .gamebox:not([data-state]) .gamepic{background:url("film/fireflies-app-tall.jpg") bottom/cover}
+}
+@media (prefers-reduced-motion:reduce){ .cta,.door,.lid i,.night .say{transition:none} .door:hover,.door:hover .lid i{transform:none} }

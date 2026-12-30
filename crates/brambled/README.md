@@ -9,8 +9,8 @@ reads no byte of a frame or of a file, and no word of a line it routes.
 
 A release (decision 0066) is an archive per platform on the repository's GitHub Releases:
 `brambled` and, beside it, `components/`, the components a box reads, with `SHA256SUMS`, their
-manifest. The installers at the repository's root put it in `~/.bramble/bin` (the README's "Try
-it" has the one-liners and the first five minutes). `brambled --version` prints the release, its
+manifest. The installers at the repository's root put it in `~/.bramble/bin` (the README's "Take
+it home" has the one-liners and the first five minutes). `brambled --version` prints the release, its
 commit and the manifest's SHA-256:
 
 ```text

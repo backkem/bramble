@@ -65,7 +65,7 @@ export function viewPlace(box: HTMLElement, view: Shown): Game & { open(): void;
       canvas.setAttribute('aria-label', view.label);
       canvas.setAttribute('aria-describedby', line.id);
       picture.replaceChildren(canvas);
-      if (!box.closest<HTMLElement>('[role="tabpanel"]')!.hidden) canvas.focus({ preventScroll: true });
+      if (!box.closest<HTMLElement>('[role="tabpanel"]')?.hidden) canvas.focus({ preventScroll: true });
       place.host = new ViewHost(
         canvas,
         source,
@@ -178,4 +178,11 @@ export function gameTab(tabs: WinTabs): Game {
   const game = viewPlace($('gameBox'), { label: 'Thicket, a game: a bramble grows', called: 'The game', name: 'Thicket', source: async () => 'thicket' });
   tabs.has({ button: $('tabGame'), panel: $('game'), shown: game.open, left: game.left });
   return game;
+}
+
+/** Fireflies, in a place of its own on the page: it begins when it is asked for. */
+export function firefliesPlace(): Game {
+  const flies = viewPlace($('fliesBox'), { label: 'Fireflies: a lake at night, and lights that follow you', called: 'Fireflies', name: 'Fireflies', source: async () => 'fireflies' });
+  $('playFireflies').addEventListener('click', flies.open);
+  return flies;
 }

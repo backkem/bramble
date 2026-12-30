@@ -35,6 +35,7 @@ members = [
     "apps/pages",
     "apps/noticeboard",
     "apps/thicket",
+    "apps/fireflies",
     "apps/try-it",
     "xtask",
 ]

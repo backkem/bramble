@@ -301,7 +301,9 @@ writeFileSync(join(out, 'assets.json'), `${JSON.stringify(assets, null, 2)}\n`);
 try {
   const said = (file) => readFileSync(join(inputs, 'licences', file), 'utf8');
   const packages = [...signallers.map(packageOf), ...translator.dirs, packageOf(fileURLToPath(import.meta.resolve('@wasi-gfx/wasi-gfx-shim/webgpu')))];
-  const text = licences(said('built.txt'), JSON.parse(said('allowed.json')), packages, join(web, 'licences'));
+  // The page's fonts carry theirs beside them (page/type/).
+  const fonts = readdirSync(join(web, 'page', 'type')).filter((f) => f.endsWith('.txt')).map((f) => `\n${'='.repeat(100)}\n\n${f.replace('-OFL.txt', '')}, a font (OFL-1.1)\n\n${'-'.repeat(100)}\n\n${readFileSync(join(web, 'page', 'type', f), 'utf8').replace(/\r\n/g, '\n').trim()}\n`);
+  const text = licences(said('built.txt'), JSON.parse(said('allowed.json')), packages, join(web, 'licences')) + fonts.join('');
   writeFileSync(join(out, 'licences.txt'), text);
   const size = `${Math.ceil(Buffer.byteLength(text) / 1e3)} kB`;
   const index = join(out, 'index.html');

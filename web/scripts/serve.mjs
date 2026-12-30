@@ -16,6 +16,10 @@ const TYPES = {
   '.wasm': 'application/wasm',
   '.json': 'application/json',
   '.txt': 'text/plain; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.jpg': 'image/jpeg',
+  '.mp4': 'video/mp4',
+  '.woff2': 'font/woff2',
 };
 
 /** Starts a server for `dir` under `base`; resolves to it once listening. */
@@ -37,8 +41,22 @@ export function serve(dir, { port = 8080, base = '/bramble/', host = '127.0.0.1'
       res.writeHead(404).end();
       return;
     }
-    res.writeHead(200, { 'content-type': TYPES[extname(file)] ?? 'application/octet-stream', 'content-length': statSync(file).size });
-    createReadStream(file).pipe(res);
+    // A film is asked for in parts.
+    const size = statSync(file).size;
+    const part = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? '');
+    const start = part ? Number(part[1]) : 0;
+    const end = part?.[2] ? Math.min(Number(part[2]), size - 1) : size - 1;
+    if (start > end) {
+      res.writeHead(416, { 'content-range': `bytes */${size}` }).end();
+      return;
+    }
+    res.writeHead(part ? 206 : 200, {
+      'content-type': TYPES[extname(file)] ?? 'application/octet-stream',
+      'accept-ranges': 'bytes',
+      'content-length': end - start + 1,
+      ...(part ? { 'content-range': `bytes ${start}-${end}/${size}` } : {}),
+    });
+    createReadStream(file, { start, end }).pipe(res);
   });
   return new Promise((r) => server.listen(port, host, () => r(server)));
 }

@@ -1,4 +1,4 @@
-/* Layout: a small physical world on the left (computers, a switch, a power strip), the
+/* The type and what lies around the playground are in site.css. Layout: a small physical world on the left (computers, a switch, a power strip), the
    visitor's browser on the right, the machinery below. The berries are branding only:
    header and footer. Behaviour is described in plain language. */
 :root{
@@ -119,7 +119,6 @@ h1{font:500 clamp(1.8rem,1.1rem + 2.1vw,2.7rem)/1.1 var(--serif);letter-spacing:
 .net.wifi.out .main{opacity:.16}
 .net.wan .cut{fill:none;stroke:var(--turn);stroke-width:3;stroke-linecap:round;opacity:0}
 .net.wan.out .cut{opacity:1}
-.placebox{fill:none;stroke:var(--muted);stroke-width:1.2}
 .pwr{cursor:pointer}
 .pwr circle{fill:var(--card);stroke:var(--case-edge);stroke-width:1.5}
 .pwr path{fill:none;stroke:var(--ink);stroke-width:2;stroke-linecap:round}
@@ -128,13 +127,6 @@ h1{font:500 clamp(1.8rem,1.1rem + 2.1vw,2.7rem)/1.1 var(--serif);letter-spacing:
 .pwr:focus{outline:none}
 .act.two{align-items:center;padding-bottom:30px}
 .act .reveal{margin-bottom:14px}
-.idea{display:block;width:100%;height:auto;max-width:560px;margin-inline:auto}
-.idea text{font:400 12.5px var(--mono);fill:var(--label)}
-.idea .big{font:500 21px var(--serif);fill:var(--ink)}
-.meshring{fill:none;stroke:var(--you);stroke-width:1.5;stroke-dasharray:3 6}
-.idea .ko{paint-order:stroke;stroke:var(--band);stroke-width:9px;stroke-linejoin:round}
-.idea .pill{fill:var(--band);stroke:var(--you);stroke-width:1.5}
-.fab{fill:none;stroke:var(--cane);stroke-width:2.6;stroke-linecap:round}
 .fold{border:1px solid var(--card-edge);border-radius:12px;background:var(--card);max-width:720px;margin-top:6px}
 .fold summary{cursor:pointer;padding:12px 16px;font:400 13.5px var(--mono)}
 .foldbody{padding:4px 16px 16px}
@@ -560,8 +552,7 @@ body.mropen{padding-bottom:44vh}
 
 /* "Expand mesh" (decision 0064): one small control at the right end of the header's top row, the
    replication mark beside it (decision 0062), and the dialog it opens. Never above the title; on a
-   phone the row stays one line: the nav's links give way there (the link below the stage,
-   "take it home · the bigger idea · on this page", names them). */
+   phone the row stays one line: the nav's links give way there (Take it home is a section below). */
 .expandrow{display:inline-flex;align-items:center;gap:8px;margin-left:auto;min-width:0}
 .expand{display:inline-flex;align-items:center;gap:7px;padding:5px 10px;font-size:12px;white-space:nowrap}
 .expand .dot{width:7px;height:7px;border-radius:50%;background:var(--led-off);flex:none}

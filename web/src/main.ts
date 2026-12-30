@@ -29,7 +29,9 @@ import { type QrEncode, qrComponent } from './qr.js';
 import { MeetingMark, heldText, replicationWords, starvedWords, type MeetingDoor } from './mark.js';
 import { takeItHome } from './home.js';
 import { Apps } from './apps.js';
-import { gameTab } from './game.js';
+import { films } from './film.js';
+import { firefliesPlace, gameTab } from './game.js';
+import { againInPlayground, playground, showPlayground } from './play.js';
 import { WinTabs } from './wintabs.js';
 
 type AssetComponent = { module: string; moduleBytes: number; componentBytes: number; coreModules: { file: string; path: string; bytes: number }[]; imports: string[]; digest: string };
@@ -867,14 +869,15 @@ function draw(l: Live): void {
  * names home against the cabin has nothing to act on, and the page says why in one line.
  */
 function onePlace(): void {
+  showPlayground();
   for (const b of Array.from($('where').querySelectorAll('button')) as HTMLButtonElement[]) b.hidden = Number(b.dataset.s) >= WORLD.sites.length;
   const head = document.querySelector('.nbhead p');
   if (head) head.textContent = 'Notes kept in every tab of this mesh. In a linked mesh the places are the tabs: this tab is one place, and each other tab is another.';
   // The header's words, for a tab that is one place (decision 0064): no cabin, nothing to cut apart.
-  const sub = document.querySelector('header.top .sub');
-  if (sub) sub.textContent = 'A personal compute mesh with no master. Below, one noticeboard lives on three boxes in this tab, one place of the mesh; each other tab or box with its key is another. Each box runs Bramble’s own components. Pull a plug, or close a tab, and it keeps working.';
+  const sub = document.querySelector('#hero .sub span');
+  if (sub) sub.textContent = 'One noticeboard on three boxes in this tab, one place of the mesh; each other tab or box with its key is another. Pull a plug, or close a tab, and it keeps working.';
   const more = document.getElementById('more');
-  if (more) more.textContent = 'Keep going: pull a network cable, or add a box and invite it. Open the key in another tab, then close this one once its mark says replicated.';
+  if (more) more.textContent = 'Now open the key in another tab, and close this one once its mark says replicated.';
   const at = document.querySelector('#where span');
   if (at) at.textContent = 'You are in';
   const here = document.querySelector('#where button[data-s="0"]');
@@ -908,6 +911,9 @@ async function main(): Promise<void> {
   const tabs = new WinTabs($('winTabs'));
   tabs.has({ button: $('tabBoard'), panel: $('board') });
   const game = gameTab(tabs);
+  const fireflies = firefliesPlace();
+  films();
+  playground();
   if (!hasJspi()) {
     setState('unsupported');
     $('nowh').textContent = 'This browser cannot run the boxes.';
@@ -1129,6 +1135,7 @@ async function main(): Promise<void> {
     if (!t || !live || !shelf) return;
     live.watching = true;
     shelf.light(t.cables);
+    showPlayground();
     document.querySelector('.room')?.scrollIntoView({ behavior: 'auto', block: 'center' });
     shelf.watch(t.cables, [...new Set(t.frames.filter((f) => f.lost).map((f) => f.cable))]);
     draw(live);
@@ -1140,7 +1147,7 @@ async function main(): Promise<void> {
   $('reset').addEventListener('click', () => {
     // A tab that expanded starts over by loading again; while objects are only here, it asks first (decision 0064).
     if (login && !login.confirmEnd('Starting over')) return;
-    void leaveThen(() => (asked ? (tabsLink ? tabsLink.again() : location.reload()) : login ? location.reload() : start()));
+    void leaveThen(() => (asked ? (tabsLink ? tabsLink.again() : againInPlayground()) : login ? againInPlayground() : start()));
   });
 
   (window as unknown as { bramble: unknown }).bramble = {
@@ -1150,6 +1157,8 @@ async function main(): Promise<void> {
     seed: () => live?.seed,
     /** The game's tab: its view once opened, and what a check asks of it (game.ts). */
     game,
+    /** Fireflies, in its own place: the same. */
+    fireflies,
     /** The view as plain data. */
     view: () => {
       if (!live) return null;

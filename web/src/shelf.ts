@@ -173,32 +173,7 @@ function footer(): void {
   }
 }
 
-function idea(): void {
-  const s = $('idea');
-  const P: [Parameters<typeof device>[1], string, number, number][] = [
-    ['mini', 'home server', 130, 140],
-    ['laptop', 'laptop', 430, 140],
-    ['phone', 'phone', 130, 266],
-    ['tab', 'browser tab', 430, 266],
-  ];
-  el('rect', { class: 'meshring', x: 12, y: 16, width: 536, height: 288, rx: 28 }, s);
-  for (const [x, label] of [[130, 'at home'], [430, 'somewhere else']] as const) {
-    el('rect', { class: 'placebox', x: x - 82, y: 46, width: 164, height: 246, rx: 18 }, s);
-    el('text', { x, y: 66, 'text-anchor': 'middle' }, s).textContent = label;
-  }
-  for (let i = 0; i < 4; i++) for (let j = i + 1; j < 4; j++) el('path', { class: 'fab', d: `M${P[i]![2]},${P[i]![3] - 24}L${P[j]![2]},${P[j]![3] - 24}` }, s);
-  el('text', { class: 'big ko', x: 280, y: 23, 'text-anchor': 'middle' }, s).textContent = 'one mesh';
-  el('text', { class: 'ko', x: 280, y: 120, 'text-anchor': 'middle' }, s).textContent = 'wasmnet, the fabric';
-  el('rect', { class: 'pill', x: 186, y: 160, width: 188, height: 30, rx: 15 }, s);
-  el('text', { x: 280, y: 179, 'text-anchor': 'middle' }, s).textContent = 'your apps and your data';
-  for (const d of P) {
-    const g = el('g', { transform: `translate(${d[2]},${d[3]}) scale(0.6)` }, s);
-    device(g, d[0]).setAttribute('class', 'led on');
-    el('text', { class: 'ko', x: d[2], y: d[3] + 20, 'text-anchor': 'middle' }, s).textContent = d[1];
-  }
-}
-
-/** The header's mark, the footer's canes and the bigger idea's picture: branding, not the run. */
+/** The header's mark and the footer's canes: branding, not the run. */
 export function drawBranding(): void {
   berry($('mark'), 1, '');
   footer();
@@ -207,7 +182,6 @@ export function drawBranding(): void {
     clearTimeout(t);
     t = setTimeout(footer, 150);
   });
-  idea();
 }
 
 // ---- the shelf ----

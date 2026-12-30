@@ -101,7 +101,7 @@ const REST_WORKER_MIB = 8;
 let terminalUsed = false;
 const SHOT = process.env.SHOT;
 const server = await serve(site, { port: 0 });
-const url = `http://127.0.0.1:${server.address().port}/bramble/${SPEED ? `?speed=${SPEED}` : ''}`;
+const url = `http://127.0.0.1:${server.address().port}/bramble/${SPEED ? `?speed=${SPEED}` : ''}#playground`;
 const executablePath = process.env.CHROMIUM ?? (fs.existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined);
 const browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
 // Tall enough that the shelf and the packet tail are both on screen: the run reads the cables'
@@ -536,7 +536,7 @@ let typed = { members: null, map: null };
   for (const f of wanted) {
     const bytes = fs.readFileSync(f.path);
     const row = rows.find((r) => r.file === f.file);
-    const served = Buffer.from(await (await fetch(new URL(f.served, url.replace(/\?.*$/, '')))).arrayBuffer());
+    const served = Buffer.from(await (await fetch(new URL(f.served, url.replace(/[?#].*$/, '')))).arrayBuffer());
     if (!row || row.sha256 !== sha(bytes) || row.bytes !== bytes.length || sha(served) !== sha(bytes)) bad.push(f.file);
   }
   check(rows.length === wanted.length && bad.length === 0, 'every file the Components list, its size and SHA-256 those of the bytes xtask staged, and of the file the page serves', `(${rows.length} files${bad.length ? `; not matching: ${bad.join(', ')}` : ''})`);

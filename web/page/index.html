@@ -5,13 +5,15 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <!--
   The playground (decision 0022), wired to the node (decision 0027): the shelf, the visitor's
-  browser and the story are drawn from a run of the node's components in this tab. Its design
-  is the target's, docs/target/playground.html.
+  browser and the story are drawn from a run of the node's components in this tab.
 -->
-<title>Bramble Playground</title>
-<link rel="icon" href="data:,">
+<title>Bramble · Pull the plug. Keep writing.</title>
+<meta name="description" content="The computers you own, working as one. Three of them run in this tab: switch one off and keep writing.">
+<link rel="icon" href="bramble.svg">
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="site.css">
 <script type="module" src="main.js"></script>
+
 </head>
 <body data-state="loading">
 <!-- The berries' fills, for the mark in the header and the canes in the footer. -->
@@ -26,21 +28,31 @@
 <header class="wrap top">
   <div class="brandrow">
     <span class="brand"><svg id="mark" viewBox="-27 -8 54 76" aria-hidden="true"></svg>Bramble</span>
-    <nav><a class="navhome" href="#home">take it home</a><a href="#idea-act">the bigger idea</a><a href="#inside">on this page</a></nav>
+    <nav aria-label="Bramble"><a class="navhome" href="#home">Take it home</a><a href="https://github.com/backkem/bramble/blob/main/docs/make-an-app.md">Make an app</a><a href="https://github.com/backkem/bramble">GitHub</a></nav>
   </div>
-  <h1>The computers you own, working as one.</h1>
-  <p class="sub">A personal compute mesh with no master. Below, one noticeboard lives on three boxes at two places, home and the cabin, joined over the internet. Each box runs Bramble’s own components, here in this tab. Pull a plug, or cut the places apart, and it keeps working.</p>
-  <ol class="steps" id="steps">
-    <li data-n="1"><b>1</b><span>Write a note and add it.</span></li>
-    <li data-n="2"><b>2</b><span>Pull the plug on a box that serves it.</span></li>
-    <li data-n="3"><b>3</b><span id="step3">See if it is still there.</span></li>
-  </ol>
-  <p class="more" id="more" hidden>Keep going: cut the places apart, move to the cabin and add a note there, then join them again. Or pull a network cable, add a box at the cabin and invite it, or pull every plug at one place.</p>
 </header>
 
-<div class="beadbar"><div class="wrap"><span id="barstat"></span><div class="tape" id="tape2"></div></div></div>
+<!-- The banner. Its button opens the playground in its place (src/play.ts); the boxes start with the page. -->
+<section class="day" id="hero">
+  <div class="say">
+    <h1>Pull the plug. <em>Keep writing.</em></h1>
+    <p class="sub"><span>Three computers share one noticeboard, right here in this tab. Switch one off and see who answers.</span></p>
+    <p class="press"><a class="cta" id="play" href="#playground">Try it yourself</a><button type="button" class="watch" data-film="pull-the-plug">Watch the film</button></p>
+  </div>
+</section>
 
-<main class="wrap stage">
+<div class="wrap play">
+  <ol class="steps" id="steps">
+    <li data-n="1"><b>1</b><span>Write a note.</span></li>
+    <li data-n="2"><b>2</b><span>Pull the plug on the box that serves it.</span></li>
+    <li data-n="3"><b>3</b><span id="step3">See who answers.</span></li>
+  </ol>
+  <p class="more" id="more" hidden>Now cut the internet between the two places, write a note at each, and join them again.</p>
+</div>
+
+<div class="beadbar play"><div class="wrap"><span id="barstat"></span><div class="tape" id="tape2"></div></div></div>
+
+<main class="wrap stage play" id="mesh" tabindex="-1">
   <section class="room" aria-labelledby="caproom">
     <p class="cap" id="caproom">The boxes</p>
     <div class="now" aria-live="polite"><p class="nowh" id="nowh">Starting three boxes…</p><p class="nowd" id="nowd">Loading Bramble’s components into this tab.</p><p class="prev" id="prev"></p></div>
@@ -83,7 +95,7 @@
   </section>
 
   <aside class="visitor" aria-labelledby="capvis">
-    <p class="cap" id="capvis">What a visitor sees</p>
+    <p class="cap" id="capvis">Your browser</p>
     <div class="win">
       <div class="wintabs"><span class="dots"><i></i><i></i><i></i></span><span role="tablist" id="winTabs" aria-label="In this window"><button type="button" role="tab" id="tabBoard" aria-controls="board" aria-selected="true">Noticeboard</button><button type="button" role="tab" id="tabGame" aria-controls="game" aria-selected="false" tabindex="-1">Thicket, a game</button></span><button type="button" class="addapp" id="addApp" hidden aria-label="Add an app" title="Add an app">+</button></div>
       <div id="board" role="tabpanel" aria-labelledby="tabBoard">
@@ -92,7 +104,7 @@
       <div class="where" id="where" role="group" aria-label="Where you are"><span>You are at</span><button type="button" data-s="0">home</button><button type="button" data-s="1">the cabin</button></div>
       <div class="nbhead"><h2>Our noticeboard</h2><p>Notes kept at home and at the cabin.</p></div>
       <form class="owner cur" id="owner">
-        <div class="row"><input id="note-text" type="text" maxlength="120" autocomplete="off" placeholder="Write a note…" aria-label="A note for the noticeboard"><button type="submit" id="add" disabled>Add</button></div>
+        <div class="row"><input id="note-text" type="text" maxlength="120" autocomplete="off" placeholder="Pancakes at eight" aria-label="A note for the noticeboard"><button type="submit" id="add" disabled>Add</button></div>
         <p class="sent" id="sent" aria-live="polite"></p>
       </form>
       <div class="page wait" id="page"><p>Waiting for the boxes…</p></div>
@@ -113,7 +125,18 @@
   </aside>
 </main>
 
-<div class="down"><a href="#under">take it home · the bigger idea · on this page ↓</a></div>
+<!-- Fireflies, an app that draws (src/game.ts): it runs in this place once it is pressed, and nothing of it is fetched before. -->
+<section class="night" id="fireflies" aria-labelledby="fliesTitle">
+  <div class="gamebox" id="fliesBox">
+    <div class="gamepic"></div>
+    <div class="gamebar"><p class="gamehears" role="status" hidden></p><p class="gameline" id="fliesLine" role="status"></p><button type="button" class="gameagain">Start again</button><button type="button" class="gamewhole">Full screen</button><button type="button" class="gameleave">Leave Fireflies</button></div>
+  </div>
+  <div class="say">
+    <h2 id="fliesTitle">One app. <em>Every screen.</em></h2>
+    <p>One file draws this on your own GPU, here, on a phone or in a window of its own.</p>
+    <p class="press"><button type="button" class="cta" id="playFireflies">Chase the fireflies</button><button type="button" class="watch" data-film="fireflies">Watch the film</button></p>
+  </div>
+</section>
 
 <section class="under" id="under">
   <div class="wrap">
@@ -131,7 +154,7 @@
         <p class="cap">Run it yourself</p>
         <h2 class="hometitle">Take it home</h2>
         <p class="homep" id="homeSay">Run a box on your machine and join it to this tab’s mesh.</p>
-        <p class="homelinks"><!-- android --><a class="droid" href="https://github.com/backkem/bramble#on-your-phone">What this is, and the cautious way</a><!-- /android --><a class="pc" href="https://github.com/backkem/bramble#brambled-on-your-machine">What this does, and the cautious way</a><a href="https://github.com/backkem/bramble/releases">Releases</a><a class="pc" href="https://github.com/backkem/bramble#try-it:~:text=The%20first%20five%20minutes">The first five minutes</a></p>
+        <p class="homelinks"><!-- android --><a class="droid" href="https://github.com/backkem/bramble#on-your-phone">What the app does</a><!-- /android --><a class="pc" href="https://github.com/backkem/bramble#brambled-on-your-machine">What the installer does</a><a href="https://github.com/backkem/bramble/releases">Releases</a><a class="pc" href="https://github.com/backkem/bramble#try-it:~:text=The%20first%20five%20minutes">The first five minutes</a></p>
       </div>
       <div>
         <div class="term install" id="install">
@@ -184,74 +207,33 @@ bramble: to use it in this PowerShell window, run:
       </div>
     </div>
 
-    <div class="two act" id="idea-act">
-      <div>
-        <p class="cap">01 / The bigger idea</p>
-        <h2 class="reveal">One mesh. Across devices and places.</h2>
-        <p class="lede">Bramble joins the computers you own into one personal compute mesh, whether they sit in the same room or across the internet. Your apps and data belong to the mesh, not to any single machine.</p>
-        <p class="lede">Built from portable WebAssembly components and connected by wasmnet, the mesh can grow across home servers, laptops, phones and browser tabs.</p>
-      </div>
-      <div>
-        <svg id="idea" class="idea" viewBox="0 0 560 312" role="img" aria-label="A home server, a laptop, a phone and a browser tab as equal peers, each linked to every other by the fabric, together forming one mesh that holds your apps and your data"></svg>
-      </div>
+    <div class="doors">
+      <a class="door" href="https://github.com/backkem/bramble/blob/main/docs/make-an-app.md">
+        <pre aria-hidden="true"><span class="c">// server.js, all of it</span>
+host.serve(<b>async</b> () =&gt; {
+  <b>const</b> n = 1 + Number(<b>await</b> store.get(<i>"n"</i>));
+  <b>await</b> store.put(<i>"n"</i>, String(n));
+  <b>return new</b> Response(<i>`Visit ${n}`</i>);
+});
+
+<span class="p">$</span> deploy
+<span class="o">http://lab-visits.localhost:47080/</span></pre>
+        <span class="t"><strong>Five lines. Every device you own.</strong><span>Write an app on the box it runs on, then type <code>deploy</code>.</span><span class="cta">Make an app</span></span>
+      </a>
+      <button type="button" class="door" id="mrFiles">
+        <span class="lid" aria-hidden="true"><i>bramble-node</i><i>bramble-fabric</i><i>bramble-disk</i><i>netstack</i><i>noticeboard</i><i>front</i></span>
+        <span class="t"><strong>What is in a box?</strong><span>The very files this tab runs, each with its interface and its hash.</span><span class="cta">Take the lid off</span></span>
+      </button>
     </div>
 
-    <div class="usec act two" id="inside">
+    <div class="usec two" id="trail">
       <div>
-        <p class="cap">02 / On this page</p>
-        <h2 class="reveal">The world is simulated. The nodes aren’t.</h2>
-        <p class="lede">The shelf above is not an animation. Each box runs Bramble’s actual components, the same bytes the project’s tests run. Only what surrounds them is virtual: the network, the disks, the clocks and the power. Pull a plug and the nodes respond for themselves.</p>
-        <p class="lede">The page only reads what the boxes print and what the network records, and types what an owner would: enter, with the admission this tab’s key makes for its first box, then invite, join, the app and each place’s address for its way in. Everything you read above the shelf comes from a line one of them wrote.</p>
-      </div>
-      <div>
-        <p class="cap">Inside a box</p>
-        <div class="world">
-          <div class="stack">
-            <div class="devbox"><span>the node · Bramble’s own components</span>
-              <div class="comp">bramble-node<small>gossip · shared map · store · apps · layer 7 router</small></div>
-              <div class="comps"><div class="comp">bramble-fabric</div><div class="comp">bramble-disk</div><div class="comp">netstack<small>wasmnet’s TCP/IP</small></div></div></div>
-            <div class="devbox"><span>the noticeboard, where the box runs one · a device of its own</span><div class="comps"><div class="comp">bramble-app-noticeboard<small>the board and its notes, kept in the store</small></div><div class="comp">netstack</div></div></div>
-            <div class="devbox"><span>the way in, while the box holds its place’s · a device of its own</span><div class="comps"><div class="comp">bramble-front<small>noticeboard.local by mDNS · relays visitors to the box</small></div><div class="comp">netstack</div></div></div>
-          </div>
-          <span class="wl">supplied by wasmnet, simulated here</span>
-          <div class="worldrow"><span>cables and switches</span><span>two disks</span><span>a clock</span><span>power</span></div>
-        </div>
-      </div>
-    </div>
-
-    <div class="usec act two" id="trail">
-      <div>
-        <p class="cap">03 / See for yourself</p>
         <h2 class="reveal">Every cable carries real packets.</h2>
-        <p class="lede">When a visitor asks for the noticeboard, the request crosses the network as real packets: to the way in at their place, into the box that holds it, on to a box that runs the noticeboard, and back, across the internet when that box is at the other place. Pull a plug and you can watch a request go unanswered, then find another way.</p>
-        <p class="lede">The network records the cables you see on the shelf. On the right is the tail of this run, read from those records and decoded as far as the page can: addresses, ports, the first line of a web request. Click a visit to follow its journey, then watch it cross the shelf.</p>
+        <p class="lede">These are crossing the shelf right now. Pick a visit, follow it from box to box, then pull a plug and watch the next one find another way.</p>
+        <p class="press"><button type="button" class="cta" id="mrFrom">Open the machine room</button></p>
       </div>
       <div>
         <div class="term"><div class="termbar"><span class="dots"><i></i><i></i><i></i></span><span id="tailcap">tail of every cable · live</span><button id="pinbtn" type="button">Follow the latest request</button></div><p class="trip hint" id="trip"></p><pre class="pcap" id="pcap" aria-label="The latest packets on the network"></pre><p class="trips" id="trips" aria-label="The last visits, to follow"></p><div class="tripact" id="tripact" hidden><button id="watch" type="button">Watch it on the shelf ↑</button></div></div>
-      </div>
-    </div>
-
-    <div class="usec">
-      <h3 style="margin-bottom:16px">Built on two projects you can try on their own</h3>
-      <div class="two cards">
-        <article class="proj">
-          <div class="phead">
-            <svg class="pic" viewBox="0 0 48 48" aria-hidden="true"><path d="M24,11 L10,36 H38 Z"/><circle class="dot" cx="24" cy="11" r="5"/><circle class="dot" cx="10" cy="36" r="5"/><circle class="dot" cx="38" cy="36" r="5"/></svg>
-            <div><p class="cap">The network fabric</p><h4>wasmnet</h4></div>
-          </div>
-          <p class="tag">One network. Any machine.</p>
-          <p>The portable fabric that connects servers, laptops, phones and browser tabs. It is built from WebAssembly components, so the same network can also run as a fully reproducible simulation. That is how Bramble is tested.</p>
-          <p class="links"><a class="btn fill" href="https://backkem.github.io/wasmnet/">Explore wasmnet</a><a class="btn" href="https://github.com/backkem/wasmnet">Source code</a></p>
-        </article>
-        <article class="proj shim">
-          <div class="phead">
-            <svg class="pic" viewBox="0 0 48 48" aria-hidden="true"><path d="M9,13 L21,24 L9,35"/><path d="M25,36 H40"/></svg>
-            <div><p class="cap">Linux compatibility</p><h4>wasmshim</h4></div>
-          </div>
-          <p class="tag">Linux programs. No Linux required.</p>
-          <p>Brings unmodified ARM64 Linux programs onto the fabric as WebAssembly components, with no Linux kernel and no Linux host. Bramble’s own node needs none of it. This is for the software you already have.</p>
-          <p class="links"><a class="btn fill" href="https://backkem.github.io/wasmshim/">Try wasmshim</a><a class="btn" href="https://github.com/backkem/wasmshim">Source code</a></p>
-        </article>
       </div>
     </div>
   </div>
@@ -259,7 +241,7 @@ bramble: to use it in this PowerShell window, run:
 
 <footer class="foot">
   <svg id="fsvg" viewBox="0 0 1000 150" preserveAspectRatio="xMidYMid meet" aria-hidden="true"></svg>
-  <div class="wrap"><span>Bramble · a mesh of home servers with no master</span><a href="licences.txt" target="_blank" rel="noopener" title="The licences of others’ work in this page: a text of {{licences.size}}">licences</a></div>
+  <div class="wrap"><span>The computers you own, working as one.</span><a href="https://github.com/backkem/bramble">GitHub</a><a href="https://github.com/backkem/bramble/discussions">Discussions</a><a href="licences.txt" target="_blank" rel="noopener" title="The licences of others’ work in this page: a text of {{licences.size}}">licences</a></div>
 </footer>
 
 <!--
@@ -305,5 +287,6 @@ bramble: to use it in this PowerShell window, run:
     </div>
   </div>
 </section>
+<dialog class="filmdlg" id="filmDialog" aria-label="A film of Bramble"><video controls muted playsinline preload="none"></video><button type="button" class="close" aria-label="Close the film">×</button></dialog>
 </body>
 </html>

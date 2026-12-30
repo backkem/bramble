@@ -338,6 +338,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "bramble-app-fireflies"
+version = "0.0.0"
+dependencies = [
+ "wasip3",
+ "wgpu",
+ "wgpu-wasi",
+ "wit-bindgen 0.61.1",
+]
+
+[[package]]
 name = "bramble-app-noticeboard"
 version = "0.0.0"
 dependencies = [

@@ -1,4 +1,4 @@
-// "Take it home" (decision 0066, "As built": the page's section; decision 0067, section 11.14), in
+// The banner, whose button opens the playground in its place, and "Take it home" (decision 0066, "As built": the page's section; decision 0067, section 11.14), in
 // headless Chromium: the section is below the playground, never above the title; with a Windows
 // user agent the
 // PowerShell line shows, with a macOS and a Linux one the `curl` line, on an iPhone and a tablet both; the
@@ -199,6 +199,34 @@ async function markFilled(page) {
   }, null, { timeout: 30_000 });
 }
 
+// ======== 0. the banner: two buttons, the playground in its place, and Back ========
+for (const [agent, view] of [['linux', { viewport: { width: 1360, height: 900 } }], ['phone', { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true }]]) {
+  const { ctx, page } = await open(agent, view);
+  const now = () =>
+    page.evaluate(() => {
+      const on = (s) => [...document.querySelectorAll(s)].filter((e) => e.getClientRects().length > 0);
+      return { pressable: on('#hero a, #hero button').map((e) => e.textContent), playground: on('#mesh, #steps').length, title: document.querySelector('h1').innerText.replace(/\s+/g, ' '), fits: document.documentElement.scrollWidth <= innerWidth, order: [...document.querySelectorAll('#hero, #mesh, #fireflies, #home, .doors, #trail')].map((e) => e.id || 'doors').join() };
+    });
+  const at = await now();
+  check(at.pressable.join() === 'Try it yourself,Watch the film' && at.playground === 0 && at.fits, `${agent}: the banner has two buttons and no playground yet`, JSON.stringify(at));
+  check(at.order === 'hero,mesh,fireflies,home,doors,trail', `${agent}: the packets come last`, at.order);
+  await page.click('#hero .watch');
+  const film = await page.evaluate(() => ({ open: document.getElementById('filmDialog').open, src: document.querySelector('#filmDialog video').getAttribute('src') }));
+  check(film.open && film.src === 'film/pull-the-plug.mp4', `${agent}: “Watch the film” opens its film`, JSON.stringify(film));
+  await page.keyboard.press('Escape');
+  await page.click('#play');
+  await page.waitForSelector('#mesh', { state: 'visible', timeout: 10_000 });
+  const opened = await now();
+  check(opened.playground === 2 && opened.pressable.length === 0 && opened.title === at.title && opened.fits, `${agent}: “Try it yourself” opens the playground in the banner’s place, under the same title`, JSON.stringify(opened));
+  await page.waitForFunction(() => document.body.dataset.state === 'running', null, { timeout: 300_000 });
+  await page.reload();
+  await page.waitForSelector('#mesh', { state: 'visible', timeout: 30_000 });
+  await page.goBack();
+  await page.waitForSelector('#mesh', { state: 'hidden', timeout: 10_000 });
+  check((await now()).pressable.length === 2, `${agent}: loaded again it stays open, and Back leads to the banner`);
+  await ctx.close();
+}
+
 // ======== 1. Windows, macOS, Linux at 1360 wide: their line, the other a tap away ========
 for (const [agent, mine, other] of [
   ['windows', 'win', 'unix'],
@@ -240,7 +268,6 @@ for (const [agent, mine, other] of [
         inHeader: !!home.closest('header'),
         firstOfUnder,
         nav: [...document.querySelectorAll('header nav a')].filter((a) => a.getClientRects().length > 0).map((a) => `${a.textContent}=${a.getAttribute('href')}`),
-        down: document.querySelector('.down a')?.textContent,
         text: home.innerText,
         title: home.querySelector('h2')?.textContent,
         links: [...home.querySelectorAll('a')].filter((a) => a.getClientRects().length > 0).map((a) => ({ text: a.textContent, href: a.href })),
@@ -248,7 +275,7 @@ for (const [agent, mine, other] of [
       };
     });
     check(where.homeTop >= where.stageBottom && where.homeTop > where.titleBottom && !where.inHeader && where.firstOfUnder, 'the section is below the playground, the first thing under it, not above the title and not in the header', `(section at ${Math.round(where.homeTop)} px, the playground ends at ${Math.round(where.stageBottom)}, the title at ${Math.round(where.titleBottom)})`);
-    check(where.nav[0] === 'take it home=#home' && /take it home/.test(where.down ?? ''), 'at 1360 wide the header’s link row and the link below the stage name it', `(${where.nav.join(', ')}; “${where.down}”)`);
+    check(where.nav[0] === 'Take it home=#home', 'at 1360 wide the header’s link row names it first', `(${where.nav.join(', ')})`);
     check(where.title === 'Take it home' && !/preview|loopback address only|not encrypted|cannot reach each other/.test(where.text), 'straight to the point: no preview, loopback-only or encryption caveats, no “cannot reach each other yet”', JSON.stringify(where.text.split('\n').slice(0, 4)));
     // The box's line and the key's line: on a page built with a relay, the README's lines with
     // this page's relay and this tab's key mark, each copied whole; without a relay, neither shows.
@@ -306,7 +333,7 @@ for (const [agent, mine, other] of [
     check(ink.ground === 'rgba(0, 0, 0, 0)' && ink.card < 0.15 && ink.text > 0.7, 'the line is light on the card’s dark ground', JSON.stringify(ink));
     const gh = 'https://github.com/backkem/bramble';
     const want = [
-      { text: 'What this does, and the cautious way', href: `${gh}#brambled-on-your-machine` },
+      { text: 'What the installer does', href: `${gh}#brambled-on-your-machine` },
       { text: 'Releases', href: `${gh}/releases` },
       { text: 'The first five minutes', href: `${gh}#try-it:~:text=The%20first%20five%20minutes` },
     ];

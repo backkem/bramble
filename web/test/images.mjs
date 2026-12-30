@@ -138,7 +138,7 @@ function renderer() {
 }
 
 const server = await serve(site, { port: 0 });
-const url = `http://127.0.0.1:${server.address().port}/bramble/?speed=${SPEED}`;
+const url = `http://127.0.0.1:${server.address().port}/bramble/?speed=${SPEED}#playground`;
 const executablePath = process.env.CHROMIUM ?? (fs.existsSync('/usr/bin/chromium') ? '/usr/bin/chromium' : undefined);
 const browser = await chromium.launch({ headless: true, ...(executablePath ? { executablePath } : {}) });
 const page = await browser.newPage({ viewport: { width: 1360, height: 2000 } });

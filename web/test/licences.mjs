@@ -79,7 +79,7 @@ page.on('request', (r) => {
 });
 await page.goto(base);
 await page.waitForFunction(() => (document.getElementById('mark')?.childElementCount ?? 0) > 0, null, { timeout: 30_000 });
-const link = page.locator('footer.foot a');
+const link = page.locator('footer.foot a[href="licences.txt"]');
 const title = await link.getAttribute('title');
 check((await link.count()) === 1 && (await link.textContent()) === 'licences' && title.includes(`${Math.ceil(Buffer.byteLength(text) / 1e3)} kB`), 'one word in the footer leads to it, and says its size', `(“${title}”)`);
 for (const colorScheme of ['light', 'dark']) {

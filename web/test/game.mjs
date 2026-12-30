@@ -70,7 +70,7 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const SOFTWARE_GPU = ['--enable-unsafe-webgpu', '--use-angle=swiftshader', '--enable-features=Vulkan', '--use-vulkan=swiftshader'];
 const launch = (more = []) => chromium.launch({ headless: true, executablePath: process.env.CHROMIUM ?? '/usr/bin/chromium', args: [...SOFTWARE_GPU, ...more] });
 const server = await serve(site, { port: 0 });
-const url = `http://127.0.0.1:${server.address().port}/bramble/`;
+const url = `http://127.0.0.1:${server.address().port}/bramble/#playground`;
 // A browser for each part of the check: of three pages of one browser that ask for a device at the same
 // instant, some never get one from this GPU in software, with bare WebGPU as well as with the game. One
 // after another all do.
@@ -82,7 +82,7 @@ const launched = async (more) => {
 };
 
 /** What belongs to the game and its host: asked for when the tab is opened, never before. */
-const OF_THE_GAME = /\/(view-host|view-gpu|view-keep|view-sound|view-text|view-audio|view-worklet|view-words|view)\.js$|\/gfx-shim\/|\/components\/thicket\//;
+const OF_THE_GAME = /\/(view-host|view-gpu|view-keep|view-sound|view-text|view-audio|view-worklet|view-words|view)\.js$|\/gfx-shim\/|\/components\/(thicket|fireflies)\//;
 const PHONE = { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true };
 const DESK = { viewport: { width: 1360, height: 900 } };
 
@@ -932,7 +932,58 @@ async function without() {
 }
 
 // Side by side: each has a page of its own, and most of the time each waits.
+// ======== Fireflies, in its place on the page ========
+async function fireflies() {
+  for (const [name, options] of Object.entries({ phone: { ...PHONE, colorScheme: 'light' }, desktop: { ...DESK, colorScheme: 'dark' } })) {
+    const v = await open(options);
+    const { page } = v;
+    await v.running();
+    check(!v.requested.some((r) => OF_THE_GAME.test(r) || /\.mp4$/.test(r)), `Fireflies, ${name}: nothing of it, and no film, is asked for before it is wanted`);
+    await page.locator('#playFireflies').scrollIntoViewIfNeeded();
+    await page.click('#playFireflies');
+    await page.waitForSelector('#fliesBox:is([data-state="on"],[data-state="failed"])', { timeout: LONG });
+    const canvas = page.locator('#fliesBox canvas');
+    const frames = () => page.evaluate(async () => (await window.bramble.fireflies.host.ask({ kind: 'look' })).frames);
+    const more = async (than) => {
+      for (let i = 0; i < 100 && (await frames()) <= than; i += 1) await page.waitForTimeout(100);
+      return (await frames()) > than;
+    };
+    const began = await frames();
+    check((await page.getAttribute('#fliesBox', 'data-state')) === 'on' && (await more(began)), 'pressed, it runs and draws');
+    check(await page.evaluate(() => getComputedStyle(document.querySelector('.night .say')).visibility === 'hidden'), 'and the words over it are gone');
+    const box = await canvas.boundingBox();
+    if (name === 'phone') await v.touch('touchStart', [{ x: box.x + box.width / 2, y: box.y + 200, id: 1 }]);
+    else await page.mouse.move(box.x + box.width / 2, box.y + 200);
+    await more((await frames()) + 20);
+    const seen = await pixels(page, await canvas.screenshot());
+    const colours = new Set();
+    for (let y = 5; y < seen.height; y += 23) for (let x = 5; x < seen.width; x += 23) colours.add(seen.at(x, y).map((c) => c >> 4).join());
+    check(colours.size > 20, 'a lake at night is in its place', `${colours.size} colours`);
+    await page.screenshot({ path: path.join(SHOTS, `fireflies-${name}.png`) });
+    if (name === 'phone') await v.touch('touchEnd', []);
+    // Out of sight it rests, and back in sight it goes on.
+    await page.evaluate(() => scrollTo(0, 0));
+    await page.waitForFunction(() => window.bramble.fireflies.host.setting.shown === false, null, { timeout: LONG });
+    const rest = await rests(frames, 400);
+    check(rest !== undefined, 'scrolled away, it draws nothing', `${rest} frames`);
+    await canvas.scrollIntoViewIfNeeded();
+    check(await more(rest), 'and back it draws again');
+    check(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), 'nothing scrolls sideways');
+    // The whole screen, and out of it by the page's own button.
+    const whole = () => page.evaluate(() => document.getElementById('fliesBox').classList.contains('whole'));
+    await page.click('#fliesBox .gamewhole');
+    check(await whole(), 'it takes the whole screen');
+    await page.waitForTimeout(300);
+    await page.screenshot({ path: path.join(SHOTS, `fireflies-${name}-whole.png`) });
+    await page.click('#fliesBox .gameleave');
+    check(!(await whole()) && (await world(page)).answered > 0, 'and is left by the page’s button, the boxes running on');
+    check(v.errors.length === 0, `Fireflies, ${name}: no errors`, v.errors.join(' | '));
+    await v.close();
+  }
+}
+
 const PARTS = {
+  fireflies,
   phone: () => played('phone', { ...PHONE, colorScheme: 'dark' }, 'phone', [0x5b, 0x93, 0x7a]),
   desktop: () => played('desktop', { ...DESK, colorScheme: 'light' }, 'keys', [0x4c, 0x74, 0x60]),
   host,

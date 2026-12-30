@@ -15,7 +15,7 @@ through a relay, to the tabs and boxes of its key elsewhere.
 **Upgrading**: from v0.1.0-preview.4 one box at a time, with nothing to type. From an earlier release `UPGRADING.md`,
 beside this file, says how (one command at one box for a mesh entered with an owner key).
 
-The first five minutes, the key file and what is not there yet are in the repository's README;
+The first five minutes and the key file are in the repository's `docs/running-bramble.md`;
 the program's commands are in `crates/brambled/README.md` there. What a box compiles from its
 components is kept in your own cache directory (`%LOCALAPPDATA%\bramble\compile-cache`,
 `~/Library/Caches/bramble/compile-cache` or `~/.cache/bramble/compile-cache`) so that it starts
