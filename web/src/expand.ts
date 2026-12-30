@@ -43,7 +43,7 @@ export interface ExpandState {
   started: number;
   /** The join room (decision 0090), as its lines say: its phase, the short code once asked, the phone's name once added, the words it ended with. Not the code's text. */
   join: { phase: JoinPhase; sas: string | null; name: string | null; words: string | null };
-  /** What the dialog shows: its sections, or "Add a phone" alone (its code, the question, the end). */
+  /** What the dialog shows: its sections, or "Add a device" alone (its code, the question, the end). */
   view: 'home' | 'phone';
 }
 
@@ -66,7 +66,7 @@ export interface ExpandHooks {
   canJoin(): boolean;
   /** Puts keys on the meeting device's disk (`join`, `join-answer`). */
   join(put: Record<string, string>): void;
-  /** Whether this page offers "Add a phone" at all: built to meet through its own node. */
+  /** Whether this page offers "Add a device" at all: built to meet through its own node. */
   offersJoin: boolean;
   /** The QR encoder, once its component is ready. */
   qr(): QrEncode | null;
@@ -134,12 +134,12 @@ export class Expand {
   private asked: string | null = null;
   /** The room was ended here (the dialog closed): a line the device wrote before it read the `end` does not open it again. */
   private closed = false;
-  /** "Add a phone" was pressed: a code is made as soon as this tab can keep a room. */
+  /** "Add a device" was pressed: a code is made as soon as this tab can keep a room. */
   private wantCode = false;
   /** When the room's code came (page ms), for the time left; and the code the QR shows now. */
   private codeAt = 0;
   private drawn: string | null = null;
-  /** This "Add a phone" expanded the tab: its boxes start again, said in one line until the code. */
+  /** This "Add a device" expanded the tab: its boxes start again, said in one line until the code. */
   private starting = false;
   private busy = false;
 
@@ -178,18 +178,18 @@ export class Expand {
     this.download = el('button', { type: 'button', id: 'key-download', textContent: 'Download key' });
     this.shareNote = el('p', { id: 'key-share-note', className: 'fine' });
     this.said = el('p', { id: 'key-said', className: 'said' });
-    // "Add a phone" (decision 0090): first in the dialog. Pressed, the dialog shows it alone: the
+    // "Add a device" (decision 0090): first in the dialog. Pressed, the dialog shows it alone: the
     // code as a QR code (its text only copied, never shown), then one question with the short code
     // alone in the code's place, then the name added. Nothing the phone chose is shown before the
     // Add: section 7 of the record says why.
-    this.joinMake = el('button', { type: 'button', id: 'join-make', className: 'primary', textContent: 'Add a phone' });
+    this.joinMake = el('button', { type: 'button', id: 'join-make', className: 'primary', textContent: 'Add a device' });
     this.joinCopy = el('button', { type: 'button', id: 'join-copy', className: 'quiet', textContent: 'Copy code', hidden: true });
     this.joinQr = el('div', { id: 'join-qr', className: 'joinqr', hidden: true });
     this.joinLeft = el('p', { id: 'join-left', className: 'left' });
     this.joinSas = el('p', { id: 'join-sas', className: 'sas' });
     const joinAdd = el('button', { type: 'button', id: 'join-add', className: 'primary', textContent: 'Add' });
     const joinNo = el('button', { type: 'button', id: 'join-no', textContent: 'No' });
-    this.joinAsk = el('div', { id: 'join-ask', className: 'joinask', hidden: true }, el('p', { className: 'ask', textContent: 'Add this phone?' }), this.joinSas, el('div', { className: 'btns' }, joinAdd, joinNo));
+    this.joinAsk = el('div', { id: 'join-ask', className: 'joinask', hidden: true }, el('p', { className: 'ask', textContent: 'Add this device?' }), this.joinSas, el('div', { className: 'btns' }, joinAdd, joinNo));
     this.joinNote = el('p', { id: 'join-note', className: 'fine' });
     this.joinSaidLine = el('p', { id: 'join-said', className: 'said' });
     this.joinBack = el('button', { type: 'button', id: 'join-back', textContent: 'Back' });
@@ -205,10 +205,8 @@ export class Expand {
       { id: 'mesh-info' },
       el('summary', {}, el('span', { className: 'info', textContent: 'i' }), ' What this is'),
       el('p', { className: 'fine', textContent: 'A mesh here belongs to a key, not to a tab or a box: the owner’s key. This tab made one when it opened. Every tab that holds the same key, in this browser or on another device, and every Bramble box given it, is in the same mesh by construction: none of them needs another to let it in, so the mesh lives on when the tab that started it closes.' }),
-      el('p', { className: 'fine', textContent: 'Adding a phone the first time, like sharing the key the first time, starts this tab’s boxes again as the mesh’s first place, so that others can reach them. Its notes come along, put again: each shows the time it was put again, and this tab as its place. Importing a key starts this tab’s boxes again in that key’s mesh; what this tab holds now stays behind.' }),
-      el('p', { className: 'fine', textContent: 'Whoever holds the key can bring in any box and act as the mesh’s owner. Keep it in a password manager; give it only to your own devices. Adding a phone gives it no key: the phone is let in once, by this tab, after you compare the short code on both screens.' }),
-      // Where the app is to be had, in one line and without a link, until the owner says how it is given out.
-      el('p', { className: 'fine', id: 'app-where', hidden: !hooks.offersJoin, textContent: 'The Bramble app for Android is not published yet.' }),
+      el('p', { className: 'fine', textContent: 'Adding a device the first time, like sharing the key the first time, starts this tab’s boxes again as the mesh’s first place, so that others can reach them. Its notes come along, put again: each shows the time it was put again, and this tab as its place. Importing a key starts this tab’s boxes again in that key’s mesh; what this tab holds now stays behind.' }),
+      el('p', { className: 'fine', textContent: 'Whoever holds the key can bring in any box and act as the mesh’s owner. Keep it in a password manager; give it only to your own devices. Adding a device gives it no key: it is let in once, by this tab, after you compare the short code on both screens.' }),
       el('p', { className: 'fine', textContent: `Where the key comes from is your choice. A passkey gives the same key wherever you log in with it (it belongs to ${host}, the name this page is served under).${shared} An imported key is a key another tab shared. This page stores nothing secret: the key is in this tab’s memory while it is open, and a reload makes a new random key (a new mesh), forgets an imported one (import it again), and asks the passkey again (one tap). One should not lose the passkey: its mesh is found only through it.` }),
       this.note,
     );
@@ -220,7 +218,7 @@ export class Expand {
         'div',
         { id: 'mesh-home' },
         this.meshLine,
-        el('section', { id: 'join', hidden: !hooks.offersJoin }, el('h3', { textContent: 'Add a phone' }), el('div', { className: 'btns' }, this.joinMake)),
+        el('section', { id: 'join', hidden: !hooks.offersJoin }, el('h3', { textContent: 'Add a device' }), el('div', { className: 'btns' }, this.joinMake)),
         el('section', {}, el('h3', { textContent: 'Use a passkey' }), el('div', { className: 'btns' }, this.loginButton, this.make), this.passkeySaid),
         el('section', {}, el('h3', { textContent: 'Bring in a key' }), el('div', { className: 'btns' }, this.field, go), el('div', { className: 'btns' }, this.file), this.importSaid),
         el('section', {}, el('h3', { textContent: 'Share this key' }), el('p', { className: 'fine', id: 'key-warning', textContent: 'Whoever holds this key owns this mesh.' }), el('div', { className: 'btns' }, this.copy, this.download), this.shareNote, this.said),
@@ -231,7 +229,7 @@ export class Expand {
       (this.joinView = el(
         'section',
         { id: 'join-view', className: 'joinview', hidden: true },
-        el('h3', { textContent: 'Add a phone' }),
+        el('h3', { textContent: 'Add a device' }),
         this.joinQr,
         this.joinAsk,
         this.joinSaidLine,
@@ -261,7 +259,7 @@ export class Expand {
     });
     this.joinDone.addEventListener('click', () => this.toHome());
     this.joinCopy.addEventListener('click', () => {
-      if (this.code) void navigator.clipboard.writeText(this.code).then(() => this.copied('Copied. On the phone, choose Enter from clipboard.'), () => this.copied('The browser did not let the page copy it: scan the code instead.'));
+      if (this.code) void navigator.clipboard.writeText(this.code).then(() => this.copied('Copied. In the app: Enter from clipboard. For brambled: brambled ctl box join, then paste it.'), () => this.copied('The browser did not let the page copy it: scan the code instead.'));
     });
     joinAdd.addEventListener('click', () => void this.answer(true));
     joinNo.addEventListener('click', () => void this.answer(false));
@@ -412,7 +410,7 @@ export class Expand {
   }
 
   /**
-   * "Add a phone" (and "New code"): the dialog shows the phone's part alone, and a code is made as
+   * "Add a device" (and "New code"): the dialog shows the phone's part alone, and a code is made as
    * soon as the tab can keep a room. A tab that has not expanded yet expands with its own key
    * first, as sharing the key the first time does (decision 0064): its boxes start again as the
    * mesh's first place, its notes coming along. The key is neither shown nor copied by this.
@@ -471,7 +469,7 @@ export class Expand {
     } catch (err) {
       this.hooks.join({ 'join-answer': 'no' });
       delete this.joinNote.dataset.copied;
-      this.joinNote.textContent = `The admission could not be made (${err instanceof Error ? err.message : String(err)}): the phone was told no.`;
+      this.joinNote.textContent = `The admission could not be made (${err instanceof Error ? err.message : String(err)}): the device was told no.`;
     }
   }
 
@@ -519,7 +517,7 @@ export class Expand {
     this.draw();
   }
 
-  /** Draws "Add a phone": the button among the sections, and the phone's part alone once pressed. */
+  /** Draws "Add a device": the button among the sections, and the phone's part alone once pressed. */
   private drawJoin(): void {
     const j = this.state.join;
     const open = j.phase === 'code' || j.phase === 'called' || j.phase === 'asks';
@@ -569,10 +567,10 @@ export class Expand {
     const s = Math.ceil(left / 1000);
     this.joinLeft.textContent = showing ? `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')} left` : '';
     let said: string;
-    if (this.wantCode || (!open && !over)) said = this.starting ? 'Starting this tab’s boxes again as the mesh’s first place, its notes coming along…' : 'Getting this tab ready for a phone…';
-    else if (j.phase === 'code') said = this.code ? (this.joinQr.hidden ? 'Copy the code into the Bramble app.' : 'Scan it with the Bramble app.') : 'Making a code…';
-    else if (j.phase === 'called') said = 'A phone answered. Linking…';
-    else if (j.phase === 'asks') said = asking ? 'Check that the phone shows the same code.' : 'Answering…';
+    if (this.wantCode || (!open && !over)) said = this.starting ? 'Starting this tab’s boxes again as the mesh’s first place, its notes coming along…' : 'Getting this tab ready for a device…';
+    else if (j.phase === 'code') said = this.code ? (this.joinQr.hidden ? 'Copy it into the Bramble app, or for brambled.' : 'Scan it with the Bramble app, or copy it for brambled.') : 'Making a code…';
+    else if (j.phase === 'called') said = 'A device answered. Linking…';
+    else if (j.phase === 'asks') said = asking ? 'Check that the device shows the same code.' : 'Answering…';
     else if (j.phase === 'added') said = `“${j.name ?? ''}” added.`;
     else if (j.phase === 'declined') said = 'Not added.';
     else said = j.words ? j.words.charAt(0).toUpperCase() + j.words.slice(1) + '.' : '';

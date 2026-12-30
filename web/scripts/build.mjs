@@ -223,7 +223,7 @@ if (!existsSync(admissionWasm)) {
   process.exit(2);
 }
 assets.admission = await pack(ADMISSION, admissionWasm, []);
-// A join code's QR code (decision 0090): the same kind of component, for the "Add a phone" dialog.
+// A join code's QR code (decision 0090): the same kind of component, for the "Add a device" dialog.
 const QR = 'bramble-qr-modules';
 const qrWasm = join(inputs, 'qr', `${QR}.wasm`);
 if (!existsSync(qrWasm)) {

@@ -71,7 +71,7 @@ impl fmt::Display for JoinLineError {
         f.write_str(match self {
             Self::Shape => "it is not a join line",
             Self::Node => "its node is not 64 lower-case hex digits",
-            Self::Name => "the phone's name is not plain text of 1 to 32 characters",
+            Self::Name => "the device's name is not plain text of 1 to 32 characters",
             Self::Text => "its admission or meeting line is not printable text",
         })
     }

@@ -913,6 +913,18 @@ async function without() {
     const buttons = await v.page.locator('#gameBox button:visible').count();
     check((await v.line()) === want && buttons === 0 && (await v.canvas.count()) === 0, `${name}: said in one line`, await v.line());
     check(!v.requested.some((r) => /\/view\.js$|gfx-shim|components\/thicket/.test(r)), `${name}: and nothing of the game is fetched`);
+    // Fireflies' place keeps its picture and its words, says why, and its film plays all the same.
+    await v.page.click('#playFireflies');
+    await v.page.waitForSelector('#fliesBox[data-state="missing"]', { timeout: LONG });
+    const flies = await v.page.evaluate(() => {
+      const seen = (e) => e.checkVisibility({ visibilityProperty: true, opacityProperty: true }) && e.getBoundingClientRect().height > 0;
+      const night = document.querySelector('.night');
+      return { high: night.getBoundingClientRect().height, line: document.getElementById('fliesLine').textContent, seen: ['#fliesLine', '#fliesTitle', '.watch'].every((s) => seen(night.querySelector(s))) };
+    });
+    check(flies.high > 400 && flies.seen && /^Fireflies cannot start /.test(flies.line), `${name}: Fireflies says it too, its picture, words and film still there`, JSON.stringify(flies));
+    await v.page.locator('#fireflies').screenshot({ path: path.join(SHOTS, `fireflies-${name.replace(' ', '-')}.png`) });
+    await v.page.click('#fireflies .watch');
+    check(await v.page.locator('video').first().isVisible(), `${name}: and the film opens`);
     await v.shot(name.replace(' ', '-'));
     await v.close();
   }

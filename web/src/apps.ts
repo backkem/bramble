@@ -385,7 +385,7 @@ export class Apps {
       if (turn !== app.turn) return;
       if (got['status'] !== '200') throw new Error(!got['status'] || got['status'] === '0' ? 'It did not answer.' : `It answered ${got['status']}.`);
       const type = got['type'] ?? '';
-      const body = new TextDecoder().decode(Uint8Array.from(got['body'] ?? '', (c) => c.charCodeAt(0)));
+      const body = got['body'] ?? '';
       const html = type.startsWith('text/html');
       if (got['body-cut'] === 'yes' || !/^(text\/|application\/json|$)/.test(type)) throw new Error('This page is too much for here: open it on a phone or a box.');
       // The app's own scripts would be the only ones: it shows without what they do.

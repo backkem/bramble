@@ -396,16 +396,19 @@ export function termLine(line: string): string | null {
 /** The length of one step of virtual time: the run's grain, in ms. Actions apply at its end. */
 export const STEP_MS = 50;
 
+const utf8 = new TextDecoder();
+
 /**
- * Reads `<kind> <key>=<value> ...`, a line as the node and the client print them: values have
- * every byte outside printable ASCII, and every backslash, as `\xNN`.
+ * Reads `<kind> <key>=<value> ...`, a line as the node and the client print them: values are UTF-8 with
+ * every byte outside printable ASCII, and every backslash, as `\xNN`. Bytes that are no UTF-8 become U+FFFD.
  */
 export function readLine(line: string): { kind: string; f: Record<string, string> } {
   const [kind = '', ...words] = line.split(' ');
   const f: Record<string, string> = {};
   for (const w of words) {
     const i = w.indexOf('=');
-    if (i > 0) f[w.slice(0, i)] = w.slice(i + 1).replace(/\\x([0-9a-f]{2})/g, (_, h: string) => String.fromCharCode(parseInt(h, 16)));
+    // A character's bytes stand side by side, so each run of them is text by itself.
+    if (i > 0) f[w.slice(0, i)] = w.slice(i + 1).replace(/(?:\\x[0-9a-f]{2})+/g, (run) => utf8.decode(Uint8Array.from(run.slice(2).split('\\x'), (h) => parseInt(h, 16))));
   }
   return { kind, f };
 }

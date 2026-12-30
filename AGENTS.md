@@ -306,7 +306,7 @@ BRAMBLE_MEETING=device BRAMBLE_RELAY=http://127.0.0.1:47843 pnpm run build \
 # tab's dialog says so (decision 0081).
 pnpm run test:meeting-box
 # A phone joins by a code (decision 0090), on the same build: boxes with no key started with
-# `--meet` at the loopback relay's TLS front; the tab makes a code in "Add a phone", a box takes it
+# `--meet` at the loopback relay's TLS front; the tab makes a code in "Add a device", a box takes it
 # by `brambled ctl <dir> join -`, the tab asks with the short code alone and the box shows the same;
 # added, entered, one mesh. Refused in words: the used code, a code whose dialog closed, a second
 # caller, a No, a damaged code, a box in a mesh already; a tab and a box whose clock is 10 minutes

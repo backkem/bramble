@@ -76,7 +76,7 @@ pub(crate) fn told<'a>(state: &'a State, t: &Theme) -> Option<(&'a str, Tint)> {
 /// What lets one in, and where it is had.
 pub(crate) fn way_in(here: Here) -> &'static str {
     match here.can().scan {
-        true => "On your computer choose Add a phone, then scan the code it shows.",
+        true => "On your computer choose Add a device, then scan the code it shows.",
         false => "On a screen that is in it, choose Add a device and copy the code.",
     }
 }

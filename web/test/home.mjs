@@ -60,15 +60,12 @@ const README = {
 };
 check(README.unix !== null && README.win !== null, 'the README gives each install line once, as a line of its own', `(${README.unix} | ${README.win})`);
 // A box and a tab, one mesh (decision 0067, section 11.13): the line that starts a box meeting at
-// the published page's relay (the same on every system), and the line that enters it with the
-// tab's key file (on macOS and Linux after a `chmod 600`, which brambled asks of a key file).
+// the published page's relay, and the line that joins it by the tab's code, the same on every system.
+/** The first five minutes, in the guides. */
+const FIVE = 'running-bramble.md#three-boxes-one-mesh';
 const meetLines = [...new Set(lines.filter((l) => /^brambled --dir box --box 1 --meet https:\/\/\S+ --way-out 'any,loopback'$/.test(l)))];
-const MEET = {
-  meet: meetLines.length === 1 ? meetLines[0] : null,
-  unix: only(/^chmod 600 bramble-owner-<mark>\.key && brambled ctl box enter bramble-owner-<mark>\.key$/),
-  win: only(/^brambled ctl box enter bramble-owner-<mark>\.key$/),
-};
-check(MEET.meet !== null && MEET.unix !== null && MEET.win !== null, 'the README gives the box’s line, and the key’s line for each system once, as lines of their own', JSON.stringify(MEET));
+const MEET = { meet: meetLines.length === 1 ? meetLines[0] : null, join: only(/^brambled ctl box join$/) };
+check(MEET.meet !== null && MEET.join !== null, 'the README gives the box’s line and the line that joins it, once each, as lines of their own', JSON.stringify(MEET));
 /** The relay this page was built for (its `bramble-relay` meta), or null. */
 const built = fs.readFileSync(path.join(site, 'index.html'), 'utf8');
 const RELAY = /<meta name="bramble-relay" content="([^"]+)">/.exec(built)?.[1] ?? null;
@@ -190,14 +187,6 @@ const fits = async (page) => {
   return { ok: fit.row < 48 && fit.scroll <= 390 && fit.home <= 390 && fit.bar < 40 && fit.tabs <= fit.card && narrow.tabs <= narrow.card, fit: JSON.stringify(fit) };
 };
 const NAMES = { unix: 'the curl line', win: 'the PowerShell line' };
-/** On a page built with a relay: waits until the key's lines name this tab's key file (it is made once the page has loaded). */
-async function markFilled(page) {
-  if (!RELAY) return;
-  await page.waitForFunction(() => {
-    const m = window.bramble?.mark?.();
-    return !!m && [...document.querySelectorAll('#home .step[data-line="enter"] .ln')].every((e) => e.textContent.includes(`bramble-owner-${m}.key`));
-  }, null, { timeout: 30_000 });
-}
 
 // ======== 0. the banner: two buttons, the playground in its place, and Back ========
 for (const [agent, view] of [['linux', { viewport: { width: 1360, height: 900 } }], ['phone', { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true }]]) {
@@ -245,7 +234,6 @@ for (const [agent, mine, other] of [
   check(c2.clip === README[other] && c2.said === 'Copied', `${agent}: and its Copy puts exactly the README’s line`, `(“${c2.clip}”)`);
   if (agent === 'macos') {
     await page.click('#home .ostabs button[data-os="unix"]');
-    await markFilled(page);
     await picture(page, 'wide-1360');
     if (APK) {
       await page.click('#home .ostabs button[data-os="android"]');
@@ -278,40 +266,29 @@ for (const [agent, mine, other] of [
     check(where.nav[0] === 'Take it home=#home', 'at 1360 wide the header’s link row names it first', `(${where.nav.join(', ')})`);
     check(where.title === 'Take it home' && !/preview|loopback address only|not encrypted|cannot reach each other/.test(where.text), 'straight to the point: no preview, loopback-only or encryption caveats, no “cannot reach each other yet”', JSON.stringify(where.text.split('\n').slice(0, 4)));
     // The box's line and the key's line: on a page built with a relay, the README's lines with
-    // this page's relay and this tab's key mark, each copied whole; without a relay, neither shows.
+    // On a page built with a relay, a box that meets here and the line that joins it by this tab's code:
+    // the README's, at this page's relay, each copied whole; without a relay, neither shows.
     // This agent is Linux's; the switch above left Windows' lines showing.
     await page.click('#home .ostabs button[data-os="unix"]');
-    const stepsNow = () =>
-      page.evaluate(() => {
-        const on = (e) => !!e && getComputedStyle(e).display !== 'none' && e.getClientRects().length > 0;
-        const shownOf = (k) => [...document.querySelectorAll(`#home .step[data-line="${k}"]`)].filter(on).map((e) => e.querySelector('.ln').textContent);
-        return { meet: shownOf('meet'), enter: shownOf('enter'), mark: window.bramble?.mark?.() ?? null };
-      });
-    // The tab's key is made once its page has loaded; the line names it within a second.
-    const end = performance.now() + 30_000;
-    let steps = await stepsNow();
-    while (RELAY && performance.now() < end && !(steps.mark && steps.enter.join().includes(steps.mark))) {
-      await new Promise((r) => setTimeout(r, 250));
-      steps = await stepsNow();
-    }
+    const steps = await page.evaluate(() => {
+      const on = (e) => getComputedStyle(e).display !== 'none' && e.getClientRects().length > 0;
+      const shownOf = (k) => [...document.querySelectorAll(`#home .step[data-line="${k}"]`)].filter(on).map((e) => e.querySelector('.ln').textContent);
+      return { meet: shownOf('meet'), join: shownOf('join') };
+    });
     if (RELAY) {
-      // This agent is Linux's: its key line is the chmod one.
       const wantMeet = MEET.meet?.replace(/--meet https:\/\/\S+/, `--meet ${RELAY}`);
-      const wantEnter = MEET.unix?.replaceAll('<mark>', steps.mark ?? '<mark>');
-      check(steps.meet.join() === wantMeet && steps.enter.join() === wantEnter && !!steps.mark, 'built with a relay: the box’s line meets at this page’s relay, the key’s line names this tab’s key file, both the README’s', JSON.stringify(steps));
+      check(steps.meet.join() === wantMeet && steps.join.join() === MEET.join, 'built with a relay: the box’s line meets at this page’s relay, and a line joins it, both the README’s', JSON.stringify(steps));
       for (const [k, sel, want] of [
         ['meet', '[data-line="meet"]', wantMeet],
-        ['enter', '[data-line="enter"][data-os="unix"]', wantEnter],
+        ['join', '[data-line="join"]', MEET.join],
       ]) {
         await page.evaluate(() => navigator.clipboard.writeText(''));
         await page.click(`#home .step${sel} .copy`);
         await page.waitForFunction((x) => document.querySelector(`#home .step${x} .copy`).textContent !== 'Copy', sel, { timeout: 5_000 }).catch(() => {});
         const clip = await page.evaluate(() => navigator.clipboard.readText());
-        check(clip === want, `its Copy puts exactly the ${k === 'meet' ? 'box’s' : 'key’s'} line on the clipboard`, `(“${clip}”)`);
+        check(clip === want, `its Copy puts exactly the line that ${k === 'meet' ? 'starts the box' : 'joins it'} on the clipboard`, `(“${clip}”)`);
       }
       await page.click('#home .ostabs button[data-os="win"]');
-      const win = await page.evaluate(() => [...document.querySelectorAll('#home .step[data-line="enter"]')].filter((e) => getComputedStyle(e).display !== 'none').map((e) => e.querySelector('.ln').textContent));
-      check(win.join() === MEET.win?.replaceAll('<mark>', steps.mark ?? '<mark>'), 'switched to Windows, the key’s line has no chmod', JSON.stringify(win));
       const prompts = await page.evaluate(() => [...document.querySelectorAll('#home .oscmd, #home .step')].filter((e) => getComputedStyle(e).display !== 'none').map((e) => getComputedStyle(e.querySelector('.ln'), '::before').content));
       check(prompts.length === 3 && prompts.every((p) => p === '"PS> "'), 'on Windows every shown step has PowerShell’s prompt', JSON.stringify(prompts));
       await page.evaluate(() => navigator.clipboard.writeText(''));
@@ -320,7 +297,7 @@ for (const [agent, mine, other] of [
       const winMeet = await page.evaluate(() => navigator.clipboard.readText());
       check(winMeet === wantMeet && winMeet.includes("'any,loopback'"), 'on Windows the box’s line is copied with its way out quoted, as PowerShell needs', `(“${winMeet}”)`);
       await page.click('#home .ostabs button[data-os="unix"]');
-    } else check(steps.meet.length === 0 && steps.enter.length === 0, 'built without a relay: the box’s line and the key’s line do not show', JSON.stringify(steps));
+    } else check(steps.meet.length === 0 && steps.join.length === 0, 'built without a relay: neither line shows', JSON.stringify(steps));
     // Legible: the line light on the card's dark ground, no other rule's box laid over it.
     const ink = await page.evaluate(() => {
       const line = document.querySelector('#home .oscmd[data-os="unix"] .iline');
@@ -335,11 +312,10 @@ for (const [agent, mine, other] of [
     const want = [
       { text: 'What the installer does', href: `${gh}#brambled-on-your-machine` },
       { text: 'Releases', href: `${gh}/releases` },
-      { text: 'The first five minutes', href: `${gh}#try-it:~:text=The%20first%20five%20minutes` },
+      { text: 'The first five minutes', href: `${gh}/blob/main/docs/${FIVE}` },
     ];
     check(JSON.stringify(where.links) === JSON.stringify(want), 'three links, no more: the README’s section, the releases, the first five minutes', JSON.stringify(where.links.map((l) => l.text)));
-    const fragmentText = decodeURIComponent(want[2].href.split(':~:text=')[1]);
-    check(anchors.has('brambled-on-your-machine') && anchors.has('try-it') && readme.split(fragmentText).length === 2, 'each link’s place is in the README: the two headings, and the first five minutes’ words once', `(${[...anchors].filter((a) => /brambled|try/.test(a)).join(', ')})`);
+    check(anchors.has('brambled-on-your-machine') && readme.includes(`(docs/${FIVE})`), 'the README has that section, and leads to the first five minutes by the same link', `(${[...anchors].filter((x) => /brambled/.test(x)).join(', ')})`);
     // What follows each line is the installer's own: each whole line of it (none cut by "…") is a line that installer prints.
     const said = (os) => where.out[os].split('\n').filter((l) => l.startsWith('bramble: ') && !l.includes('…')).map((l) => l.slice('bramble: '.length));
     // install.sh's `say "…"` adds the prefix; install.ps1's `Write-Host "bramble: …"` has it in the string.
@@ -407,7 +383,6 @@ for (const agent of APK ? ['tablet'] : ['tablet', 'phone']) {
   check(c.clip === README.win && c.said === 'Copied', 'on a phone, each line still has its Copy', `(“${c.clip}”)`);
   const fit = await fits(page);
   check(fit.ok, 'at 390 wide the header’s row stays one line, the card’s bar one line, and nothing scrolls sideways', fit.fit);
-  await markFilled(page);
   await picture(page, 'phone-390');
   await page.click('#home .ostabs button[data-os="unix"]');
   const one = await shown(page);

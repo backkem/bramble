@@ -83,3 +83,5 @@ cargo run -p xtask -- view bramble-app-fireflies      # a file you can give to a
 - **The app travels.** Deploy a new version, and every device opens that one next.
 - **What `store` keeps is the mesh's**, on at least two boxes when you have two.
 - **What a view keeps for itself stays on the device**: a high score on your phone is your phone's.
+
+One file, a phone, a laptop and a browser tab: how does it know what to do in each? It never asks. **[How an app travels →](how-an-app-travels.md)**

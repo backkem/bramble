@@ -462,7 +462,7 @@ key file; watch for `peers-gathered` (each side's public address), `door keeping
 links=` and the other box `up` in `health` lines; `put x y` on one and `get x` on the other.
 For one LAN, add `--way-out any,<prefix>` on both.
 
-A box can also join by the code a tab of the key shows in "Expand this mesh", "Add a phone"
+A box can also join by the code a tab of the key shows in "Expand this mesh", "Add a device"
 (decision 0090), with no key file: start it with `--meet <the code's relay>`, then
 `brambled ctl <dir> join` and paste the code (or pipe it in). It prints the short code to compare
 with the tab's; once the owner adds it there, it enters and writes the root as `ctl enter` does.

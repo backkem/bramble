@@ -487,7 +487,7 @@ fn a_side_that_leaves_before_the_link_is_heard_at_once() {
                 if keeper_leaves {
                     "ended the owner's side closed before it answered; ask for a new code"
                 } else {
-                    "ended the phone left before the answer: the room ended"
+                    "ended the device left before the answer: the room ended"
                 }
             );
             assert!(after <= 3_000, "{after} ms");

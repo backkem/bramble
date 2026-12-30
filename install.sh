@@ -79,7 +79,7 @@ main() {
     echo "    export PATH=\"$home/bin:\$PATH\""
     echo
     say "(put that line in your shell's profile to keep it). To remove everything: rm -rf \"$home\""
-    say "the first five minutes: https://github.com/$repo#try-it"
+    say "the first five minutes: https://github.com/$repo/blob/main/docs/running-bramble.md#three-boxes-one-mesh"
 }
 
 say() {

@@ -26,7 +26,7 @@ that tab. Close the tab, and what you wrote is still on the others.
 
 <a href="docs/make-an-app.md"><img src="docs/assets/fireflies.webp" width="100%" alt="An app that draws fireflies over a lake goes from a phone to the mesh, and opens in a laptop's browser and in a window on a desktop computer. The phone goes offline and both keep running."></a>
 
-An app is one WebAssembly file. The mesh carries it to your devices, and each one runs it with its own screen, touch and GPU.
+Make it on your phone. Open it on your laptop. The mesh carries the app, and each device draws it on its own GPU.
 
 [**Chase the fireflies**](https://backkem.github.io/bramble/#fireflies) in your browser, [read how they are drawn](apps/fireflies), or write an app of your own on the
 box it will run on:
@@ -43,12 +43,14 @@ Type `deploy`, and it has an address on every device you own.
 
 **[Make an app →](docs/make-an-app.md)**
 
+Nothing is built for the laptop, and nothing is installed on it. **[How an app travels →](docs/how-an-app-travels.md)**
+
 ## Take it home
 
 ### On your phone
 
 For Android 14 or newer. Install the `.apk` from the newest [release](https://github.com/backkem/bramble/releases), open the playground on a computer, choose
-**Expand mesh**, **Add a phone**, and scan the code. Both screens show the same short code; say yes, and your phone is in.
+**Expand mesh**, **Add a device**, and scan the code. Both screens show the same short code; say yes, and your phone is in.
 
 ### `brambled` on your machine
 
@@ -72,8 +74,13 @@ Now join it to the mesh in your tab. Start a box:
 brambled --dir box --box 1 --meet https://siggy.backkem.me --way-out 'any,loopback'
 ```
 
-In the playground choose **Expand mesh**, **Add a phone**, **Copy code**. In a second terminal run `brambled ctl box join`, give it the code, and
-say yes in the tab. Write a note, close the tab: the box has it.
+In the playground choose **Expand mesh**, **Add a device**, **Copy code**. In a second terminal, run this and paste the code:
+
+```sh
+brambled ctl box join
+```
+
+Both sides show the same short code; say yes in the tab. Write a note, close the tab: the box has it.
 
 <details>
 <summary>Or bring it in with the mesh's key</summary>
@@ -98,6 +105,7 @@ Keep a mesh on machines and networks you trust; [Security](docs/security.md) say
 ### In a window
 
 [`app/desktop`](app/desktop) is Bramble as a program for your computer: the mesh's apps, apps that draw on your graphics card, and a workbench to make them in.
+(On Windows, built from this source: [three commands](app/desktop#build-and-start-it).)
 
 ## What is inside
 
@@ -107,6 +115,7 @@ Follow a note from your finger to its second copy in **[How it works](docs/how-i
 |---|---|
 | **[Run a mesh](docs/running-bramble.md)** | Install, join, name, update, remove |
 | **[Make an app](docs/make-an-app.md)** | In JavaScript at the workbench, or one that draws |
+| **[How an app travels](docs/how-an-app-travels.md)** | One file on every device: what it is given, what it keeps |
 | **[Security](docs/security.md)** | Keys, and who can do what |
 | **[Decisions](docs/decisions/README.md)** | Why each part is as it is, with what was measured |
 

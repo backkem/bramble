@@ -85,6 +85,11 @@ body:not([data-play]) .play{display:none}
 .night .gamebox[data-state] .gamebar{display:flex;position:absolute;z-index:2;right:12px;bottom:10px;padding:0 0 0 16px}
 .night .gamebar p:empty{display:none}
 .night .gamebar p{color:#E3DEF3;min-height:0;font-family:var(--sans)}
+/* Where it cannot start, the picture and the words stay, the film with them, and its line says why. */
+.night .gamebox .gamepic{display:block}
+.night .gamebox:is([data-state="failed"],[data-state="missing"]) .gamebar{left:12px;bottom:22px;justify-content:center;padding:0}
+.night .gamebox:is([data-state="failed"],[data-state="missing"]) .gameline{flex:0 1 auto;padding:12px 20px;border-radius:14px;background:#141130F2;color:#FFFCF5;font-size:1.02rem;text-align:center}
+.night .gamebox[data-state="missing"]+.say .cta{display:none}
 .night .gamebox.whole{background:#141130}
 .night .gamebox.whole .gamebar{position:static;padding:8px 12px 6px}
 .night .gamebox.whole .gamepic{height:auto}
@@ -135,6 +140,6 @@ body:not([data-play]) .play{display:none}
   h1 em,.night h2 em{display:block}
   .steps{display:grid;gap:8px}
   .door pre{font-size:12px;padding:20px 16px} .lid{padding-inline:16px;gap:8px} .lid i{font-size:11.5px}
-  .night .gamepic{height:620px} .night .gamebox:not([data-state]) .gamepic{background:url("film/fireflies-app-tall.jpg") bottom/cover}
+  .night .gamepic{height:620px} .night .gamebox:is(:not([data-state]),[data-state="failed"],[data-state="missing"]) .gamepic{background:url("film/fireflies-app-tall.jpg") bottom/cover}
 }
 @media (prefers-reduced-motion:reduce){ .cta,.door,.lid i,.night .say{transition:none} .door:hover,.door:hover .lid i{transform:none} }

@@ -409,7 +409,6 @@ export class Shelf {
       p.sw.setAttribute('class', `sw${this.lit.includes(`router:${s}`) ? ' trace' : ''}`);
     });
     this.vcable.setAttribute('class', `vcable${this.lit.some((c) => c.startsWith('visitor:')) ? ' trace' : ''}`);
-    let hint = false;
     view.boxes.forEach((b, i) => {
       const u = this.ui[i]!;
       const s = this.slots[i]!;
@@ -433,10 +432,9 @@ export class Shelf {
       u.net.g.setAttribute('aria-label', `${b.cable ? 'Pull' : 'Plug back in'} ${b.name}’s network cable`);
       u.net.main.setAttribute('d', netPath(s, b.cable));
       u.cord.setAttribute('d', cordPath(s, !off));
-      // The plug to pull: a box that serves the visitor's place, by holding its way in or running the noticeboard.
-      const serving = !off && (view.way[view.visitorAt] === i || (b.replica === 'ready' && view.way[view.visitorAt] === null));
+      // The plug to pull: the box that answered the visitor last, which their browser names; before one did, their way in.
+      const serving = !off && (view.boards[view.visitorAt]?.by ?? view.way[view.visitorAt]) === i;
       const hintHere = view.step === 2 && serving && !this.hinted;
-      hint ||= hintHere;
       u.plug.setAttribute('class', `plug${off ? ' out' : ''}${hintHere ? ' hint' : ''}`);
       u.plug.setAttribute('aria-label', `${off ? 'Plug in' : 'Pull the plug on'} ${b.name}`);
       u.card.setAttribute('class', `card${off ? ' off' : ''}`);
@@ -468,7 +466,6 @@ export class Shelf {
     });
     $('note').setAttribute('class', view.step > 2 || view.boxes.some((b) => b.power === 'off') ? 'done' : '');
     if (view.step > 2) this.hinted = true;
-    void hint;
   }
 
   /** The cables lit (the trip's), or none; drawn at the next render. */

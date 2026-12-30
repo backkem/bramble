@@ -553,11 +553,11 @@ let typed = { members: null, map: null };
 }
 
 // ---- 2. a note at home, copied; seen at the cabin ----
-const first = await addNote('Bring jars on Saturday');
+const first = await addNote('Bring jars to the Café on Saturday 🍓');
 v = await until('the note is on home’s board, copied', (x) => onBoard(x, HOME, first) && x.visitorAt === HOME && x.lastVisit?.site === HOME, 60_000);
 if (v) {
   const li = (await paneLists((l) => l.some((n) => n.id === first && n.copied))).find((n) => n.id === first);
-  check(!!li && li.copied && /Bring jars on Saturday/.test(li.text) && !/not yet copied/.test(li.text), 'the pane lists the note, copied, as the app served it', `(${JSON.stringify(li)}; ${await page.textContent('#sent')})`);
+  check(!!li && li.copied && /Bring jars to the Café on Saturday 🍓/.test(li.text) && !/not yet copied/.test(li.text), 'the pane lists the note, copied, as the app served it', `(${JSON.stringify(li)}; ${await page.textContent('#sent')})`);
   const holders = v.boxes.filter((b) => b.notes.includes(first));
   const c = await cards();
   check(holders.length >= 2 && holders.every((b) => c[b.index].notes >= 1), 'the shelf shows the note on two boxes, from their stored and replicated lines', `(${holders.map((b) => b.name).join(', ')}; cards ${c.map((x) => x.notes).join(', ')})`);
@@ -578,6 +578,10 @@ await stand(HOME);
 
 // ---- 3. pull the plug on home's way in, with the tail on screen ----
 v = await view();
+// What the steps ask for: the box the visitor's browser names is the one whose plug is pointed at.
+await drawn();
+const asked = await page.evaluate(() => ({ hinted: [...document.querySelectorAll('#plugs .plug.hint')].map((p) => Number(p.dataset.box)), by: document.getElementById('by').textContent, step: window.bramble.view().step }));
+check(asked.step === 2 && asked.hinted.length === 1 && asked.by.endsWith(`answered by ${v.boxes[asked.hinted[0]].name.replace(/^./, (c) => c.toUpperCase())}`), 'the plug pointed at is the one of the box that answers', JSON.stringify(asked));
 const victim = v.way[HOME];
 const victimName = v.boxes[victim].name;
 const victimRan = v.boxes[victim].replica === 'ready';
@@ -629,6 +633,14 @@ if (v) {
   const step3 = await page.textContent('#step3');
   const unanswered = v.visits.filter((q) => q.at > pullAt && !ok(q));
   check(/^(Still there|It was gone for a moment)/.test(step3), 'the steps at the top say it is still there', `(${step3}; requests not answered since the pull: ${unanswered.map((q) => `${q.id}: ${q.status || q.failed}`).join(', ') || 'none'})`);
+  const prompt = await page.evaluate(() => ({ step: document.getElementById('step4').textContent, form: document.getElementById('owner').classList.contains('cur'), more: document.getElementById('more').hidden }));
+  check(/add another note/.test(prompt.step) && prompt.form && prompt.more, 'and then ask for another note', JSON.stringify(prompt));
+  const again = await addNote('And the syrup');
+  if (await until('the second note is on the board, with the box still off', (x) => onBoard(x, HOME, again) && x.step === 5, 60_000)) {
+    await drawn();
+    const done = await page.evaluate(() => ({ step: document.getElementById('step4').textContent, more: document.getElementById('more').hidden, all: [...document.querySelectorAll('#steps li')].every((l) => l.className === 'done') }));
+    check(/^Your second note is up, and .+ is still off\.$/.test(done.step) && !done.more && done.all, 'written with that box off, it says so, and what to try next shows', JSON.stringify(done));
+  }
 }
 
 // ---- the packet tail: a request retried or waited, followed ----

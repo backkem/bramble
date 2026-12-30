@@ -120,7 +120,7 @@ function Install-Brambled {
         Write-Host "    `$env:Path = `"$bin;`$env:Path`""
         Write-Host ""
         Write-Host "bramble: (to keep it, add $bin to your user Path in the system's settings). To remove everything, delete $home_"
-        Write-Host "bramble: the first five minutes: https://github.com/$repo#try-it"
+        Write-Host "bramble: the first five minutes: https://github.com/$repo/blob/main/docs/running-bramble.md#three-boxes-one-mesh"
     } finally {
         Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $tmp
     }

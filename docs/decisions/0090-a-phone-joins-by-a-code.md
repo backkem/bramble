@@ -6,6 +6,9 @@ to its owner by a tag) before the bulk of the code. Builds on decisions 0062
 (no place is special), 0064 (the owner secret in the tab and the tool), 0067 (the meeting), 0081
 (the owner's admission) and 0089 (the meeting line).
 
+*2026-12-30:* the page's button is "Add a device" now ("Add a phone" below): it adds a phone by its QR code and a `brambled` box by Copy code, and
+the page's "Take it home" and the README lead there.
+
 ## Context
 
 0089 gave the phone a pasted block: `enter <admission>` and `meet <signaller root> relay=<URL>`.

@@ -142,7 +142,7 @@ async function load(): Promise<Loaded> {
       admissionComponent(new URL(assets.admission.module, document.baseURI).href, Object.fromEntries(compiled)),
     ),
   );
-  // The QR component, for the "Add a phone" dialog: small, and ready before anyone asks.
+  // The QR component, for the "Add a device" dialog: small, and ready before anyone asks.
   const qrAsset = assets.qr;
   if (qrAsset)
     void Promise.all(qrAsset.coreModules.map(async (f) => [f.file, await compile(f.path)] as const))
@@ -749,14 +749,17 @@ function draw(l: Live): void {
   // The steps above.
   for (const li of Array.from($('steps').children) as HTMLElement[]) {
     const n = Number(li.dataset.n);
-    const done = v.step > n || (n === 3 && v.step === 4);
+    const done = v.step > n;
     li.className = done ? 'done' : v.step === n ? 'cur' : '';
     li.firstElementChild!.textContent = done ? '✓' : String(n);
   }
   const box = v.stepBox !== null ? T(WORLD.boxes[v.stepBox]!.name) : '';
-  $('step3').textContent = v.step === 4 ? (v.stepFailed ? 'It was gone for a moment, and it is back.' : v.stepWaited > 2_000 ? `Still there. ${box} is off; the browser waited ${Math.round(v.stepWaited / 1000)} s while the way in moved.` : `Still there. ${box} is off and the noticeboard did not notice.`) : 'See if it is still there.';
-  $('more').hidden = v.step !== 4;
-  $('owner').className = `owner${v.step === 1 ? ' cur' : ''}`;
+  $('step3').textContent = v.step < 4 ? 'See who answers.' : v.stepFailed ? 'It was gone for a moment, and it is back.' : v.stepWaited > 2_000 ? `Still there, without ${box}. The browser waited ${Math.round(v.stepWaited / 1000)} s while the way in moved.` : `Still there, without ${box}.`;
+  // What the headline promises: the second note, with that box off unless the person has plugged it in again.
+  $('step4').textContent = v.step < 4 ? 'Keep writing.' : v.step === 4 ? 'Keep writing: add another note.' : `Your second note is up${v.boxes[v.stepBox!]!.power === 'off' ? `, and ${box} is still off` : ''}.`;
+  $('more').hidden = v.step < 5;
+  $('owner').className = `owner${v.step === 1 || v.step === 4 ? ' cur' : ''}`;
+  ($('note-text') as HTMLInputElement).placeholder = v.step < 4 ? 'Pancakes at eight' : 'Bring the syrup';
   ($('add') as HTMLButtonElement).disabled = !v.lastVisit;
   for (const b of Array.from($('where').querySelectorAll('button')) as HTMLButtonElement[]) b.setAttribute('aria-pressed', String(Number(b.dataset.s) === v.visitorAt));
   // The visitor's browser: what the noticeboard served at the place the visitor stands, and nothing else.
@@ -839,7 +842,7 @@ function draw(l: Live): void {
     const who = inc.what === 'place' ? WORLD.sites[inc.site!]!.place : T(WORLD.boxes[inc.box!]!.name);
     const what = inc.what === 'place' ? `${T(who)} is cut off` : inc.what === 'cable' ? `${who}’s cable is out` : `${who} lost power`;
     if (!inc.total) [vt, vc] = [`${what}. Is the noticeboard still up?`, 'ask'];
-    else if (inc.ok === inc.total) [vt, vc] = [inc.what === 'place' ? `Still online at ${place}.` : `Still online without ${who}.`, 'ok'];
+    else if (inc.ok === inc.total) [vt, vc] = [inc.what === 'place' ? `Still online at ${place}.` : `Still online without ${who}.${v.step === 4 ? ' Keep writing.' : ''}`, 'ok'];
     else if (lv && !ok(lv)) [vt, vc] = [`The noticeboard is down at ${place}.`, 'bad'];
     else [vt, vc] = ['Back online. Some requests went unanswered.', 'warn'];
   }
@@ -906,7 +909,7 @@ async function leaveThen(then: () => void): Promise<void> {
 async function main(): Promise<void> {
   drawBranding();
   // Take it home (decision 0066): wired before anything that needs JSPI; it fetches nothing.
-  takeItHome(RELAY, () => owner?.mark ?? null);
+  takeItHome(RELAY);
   // The visitor's window's tabs: likewise, so that the game's says for itself what a browser lacks.
   const tabs = new WinTabs($('winTabs'));
   tabs.has({ button: $('tabBoard'), panel: $('board') });

@@ -111,7 +111,7 @@ pub(crate) const RELAY_REFUSED: &str = "the relay was reached and refused this d
      few minutes, then make a new code";
 
 /// The keeper's words for a phone that left, by its goodbye or by its link's end.
-const PHONE_LEFT: &str = "the phone left before the answer: the room ended";
+const PHONE_LEFT: &str = "the device left before the answer: the room ended";
 /// The phone's for a keeper that left.
 pub(crate) const KEEPER_LEFT: &str =
     "the owner's side closed before it answered; ask for a new code";
@@ -357,7 +357,7 @@ impl Room {
                 if let Side::Keeper { .. } = self.side {
                     if self.open {
                         self.end(
-                            "a second phone called: the room ended, nothing was sent; make a new code",
+                            "a second device called: the room ended, nothing was sent; make a new code",
                         );
                     } else {
                         self.end(KEEPER_UNREACHABLE);
@@ -394,7 +394,7 @@ impl Room {
                     } => "the answer was sent",
                     Side::Keeper { .. } if self.answered && !self.open => KEEPER_UNREACHABLE,
                     Side::Keeper { .. } if !self.answered => {
-                        self.nobody("the meeting ended before a phone called; make a new code")
+                        self.nobody("the meeting ended before a device called; make a new code")
                     }
                     Side::Keeper { .. } => PHONE_LEFT,
                     Side::Phone { .. } if self.open => KEEPER_LEFT,
@@ -472,10 +472,10 @@ impl Room {
                 self.keeper_asks();
             }
             (Side::Keeper { .. }, Err(bramble_door::JoinLineError::Name)) => {
-                self.end("the phone's name is not plain text: the room ended");
+                self.end("the device's name is not plain text: the room ended");
             }
             (Side::Keeper { .. }, _) => {
-                self.end("the phone said something out of turn: the room ended, nothing was sent");
+                self.end("the device said something out of turn: the room ended, nothing was sent");
             }
             (Side::Phone { .. }, Ok(JoinLine::Admitted { enter, meet })) => {
                 self.admitted(&enter, &meet);

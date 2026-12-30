@@ -73,7 +73,7 @@ brambled --dir box --box 1 --meet https://siggy.backkem.me --way-out 'any,loopba
 
 A box joins in one of two ways:
 
-- **By a code.** Any tab or app that holds the mesh's key shows one: **Expand mesh**, **Add a phone**. `brambled ctl <dir> join` takes it. Both sides show the same
+- **By a code.** Any tab or app that holds the mesh's key shows one: **Expand mesh**, **Add a device**. `brambled ctl <dir> join` takes it. Both sides show the same
   short code, and the box is in when you say yes. A code works once.
 - **By the key.** `brambled ctl <dir> enter <key file>`.
 

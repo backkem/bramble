@@ -47,7 +47,7 @@ The app asks these permissions, and `permissions.txt` holds the manifest to them
 | `INTERNET` | the relay, the other boxes, an address that the workbench calls | Android does not ask |
 | `ACCESS_LOCAL_NETWORK` | other boxes on the same Wi-Fi | when the box is first to reach its mesh; Android 17 and later |
 | `ACCESS_NETWORK_STATE` | to say why another box was not reached | Android does not ask |
-| `CAMERA` | to read the code of "Add a phone" from another screen | at "Scan a code" |
+| `CAMERA` | to read the code of "Add a device" from another screen | at "Scan a code" |
 | `RECORD_AUDIO` | an app of the phone's own, or the workbench, that listens | when one first wants to, on a press of yours |
 | `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_SPECIAL_USE` | the box runs on while the app is away | Android does not ask |
 | `POST_NOTIFICATIONS` | the notice that is there meanwhile | when you turn "Keep running" on |

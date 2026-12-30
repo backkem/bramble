@@ -1,12 +1,12 @@
 // A phone joins by a code (decision 0090), in headless Chromium on loopback: the page built with
 // the switch (`BRAMBLE_MEETING=device`) and a loopback relay, and `brambled` boxes with no key
 // standing for phones, started here beside it as `test:meeting-box` starts its boxes. The tab is
-// the keeper: "Add a phone" in its "Expand this mesh" dialog makes the code; a box takes it by
+// the keeper: "Add a device" in its "Expand this mesh" dialog makes the code; a box takes it by
 // `brambled ctl <dir> join`, from standard input.
 //
 //   1. Tab a imports a key made by `brambled key new` and expands. Box P, started with `--meet` and
 //      no key, joins by the tab's code under the name `check 7K2M 0QXR` (another code's words): the
-//      tab asks "Add this phone?" with the short code alone, the box shows the same code, and nothing
+//      tab asks "Add this device?" with the short code alone, the box shows the same code, and nothing
 //      of the name is in the dialog before the Add. Added: the tab says the name, the box enters and
 //      writes the root, and they are one mesh of four.
 //   2. Refused, each in words: the used code again (box U), a code whose dialog was closed (box L),
@@ -265,7 +265,7 @@ async function copyCode() {
     return t.startsWith('BRAMBLE-JOIN:') ? t : null;
   }, 5_000);
 }
-/** "Add a phone" (or "New code" where a room ended in the phone's part): its QR code shown, its code copied. */
+/** "Add a device" (or "New code" where a room ended in the phone's part): its QR code shown, its code copied. */
 async function makeCode() {
   await openDialog();
   if (await shown('#join-new')) await page.click('#join-new');
@@ -308,8 +308,8 @@ await check(!!code1 && code1.length <= 122, 'the tab makes a code: one line of a
 await check(!(await inDom(code1)), 'the code’s text is in no element of the page: drawn and copied, never shown');
 const said1 = await text('#join-said');
 const left1 = await text('#join-left');
-await check(said1 === 'Scan it with the Bramble app.' && /^[0-5]:\d\d left$/.test(left1), 'the phone’s part says “Scan it with the Bramble app” and the time left', `(“${said1}”, “${left1}”)`);
-await check(!(await shown('#mesh-home')), 'once “Add a phone” is pressed, the dialog shows the phone’s part alone');
+await check(said1 === 'Scan it with the Bramble app, or copy it for brambled.' && /^[0-5]:\d\d left$/.test(left1), 'the phone’s part says “Scan it with the Bramble app” and the time left', `(“${said1}”, “${left1}”)`);
+await check(!(await shown('#mesh-home')), 'once “Add a device” is pressed, the dialog shows the phone’s part alone');
 // At the door with nobody linked, the header says so, not that it is still expanding.
 const alone = await until(() => page.evaluate(() => (document.getElementById('expand')?.dataset.label === 'Mesh · 1 tab' ? true : null)), 30_000);
 await check(!!alone, 'the header reads “Mesh · 1 tab” while the tab waits alone at the door', `(“${await page.evaluate(() => document.getElementById('expand')?.dataset.label ?? '')}”)`);
@@ -317,7 +317,7 @@ await shot('phone-join-1-code.png', true);
 const nameCode = 'check 7K2M 0QXR';
 const rp = join(p, code1, nameCode);
 const sas = await asked();
-await check(!!sas && /^[0-9A-Z]{4} [0-9A-Z]{4}$/.test(sas), 'the tab asks "Add this phone?" with a short code', sas ?? '');
+await check(!!sas && /^[0-9A-Z]{4} [0-9A-Z]{4}$/.test(sas), 'the tab asks "Add this device?" with a short code', sas ?? '');
 const boxSas = await until(() => rp.out.find((l) => l.startsWith('check that the other screen shows ')), 30_000);
 await check(boxSas === `check that the other screen shows ${sas}`, 'box P shows the same code, in its words', boxSas ?? '');
 const before = await page.evaluate(() => document.getElementById('mesh-dialog')?.innerText ?? '');
@@ -399,7 +399,7 @@ await ended(rm, 30_000);
 await check(rm.exit !== 0 && rm.err.includes('is in mesh') && rm.err.includes('a code is for a box in no mesh'), 'a box in a mesh already is refused before anything is sent', rm.err.trim());
 
 // ---- 2b. a fresh tab adds a phone with one press ----
-// A tab that never shared or imported a key: "Add a phone" alone starts its boxes again as the
+// A tab that never shared or imported a key: "Add a device" alone starts its boxes again as the
 // mesh's first place, says so in one line, and shows the QR code once its device is at the door.
 // Back before a phone joined: the mesh stays, nothing is said of a key.
 {
@@ -411,10 +411,10 @@ await check(rm.exit !== 0 && rm.err.includes('is in mesh') && rm.err.includes('a
   await fresh.click('#expand');
   await fresh.waitForFunction(() => document.getElementById('mesh-dialog')?.open === true, null, { timeout: 10_000 });
   const first = await fresh.evaluate(() => document.querySelector('#mesh-home section')?.id ?? '');
-  await check(first === 'join', '“Add a phone” is the dialog’s first section', `(the first: “${first}”)`);
+  await check(first === 'join', '“Add a device” is the dialog’s first section', `(the first: “${first}”)`);
   await fresh.click('#join-make');
   const starting = await until(() => fresh.evaluate(() => document.getElementById('join-said')?.textContent ?? '').then((t) => (t.startsWith('Starting this tab’s boxes again') ? t : null)), 10_000);
-  await check(!!starting, 'a fresh tab’s “Add a phone” says in one line that its boxes start again as the mesh’s first place', `(“${starting ?? ''}”)`);
+  await check(!!starting, 'a fresh tab’s “Add a device” says in one line that its boxes start again as the mesh’s first place', `(“${starting ?? ''}”)`);
   const drawn = await until(
     () => fresh.evaluate(() => (document.querySelector('#join-qr svg')?.getClientRects().length ? (document.querySelector('#join-qr svg')?.getAttribute('data-modules') ?? '') : null)),
     180_000,

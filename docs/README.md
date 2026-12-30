@@ -29,6 +29,7 @@ A mesh version of unRAID: the same forgiving, appliance-like experience, spread 
 |---|---|
 | [how-it-works.md](how-it-works.md) | What is built, by following one note |
 | [make-an-app.md](make-an-app.md) | Writing an app, in JavaScript or one that draws |
+| [how-an-app-travels.md](how-an-app-travels.md) | One file on every device: hosts, WASI and WIT, what an app is given, what it keeps where |
 | [running-bramble.md](running-bramble.md) | Install, join, update, remove |
 | [security.md](security.md) | Keys, and who can do what |
 | [node.md](node.md) | What runs on a node, how nodes and browsers connect |

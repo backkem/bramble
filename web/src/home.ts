@@ -1,10 +1,10 @@
 // "Take it home" (decision 0066, "As built": the page's section; decision 0067, section 11.13): the
 // install line of `brambled` for the visitor's system, chosen from what the browser says of its
 // platform, the other a tap away in the card's bar; on a page built with a relay, the line that
-// starts a box meeting at that relay and the line that enters it with this tab's key file; a Copy
+// starts a box meeting at that relay and the line that joins it by this tab's code; a Copy
 // beside each. On an Android phone it is the app's file instead, on a page built with one
 // (scripts/apk.mjs). The lines are in the page (page/index.html), as the public README has them; this
-// chooses which shows and fills in the relay and the key's mark. It fetches nothing.
+// chooses which shows and fills in the relay. It fetches nothing.
 
 /**
  * What shows: macOS and Linux's install line, Windows', the phone's app, or both lines (for a system the
@@ -29,27 +29,19 @@ export const README_RELAY = 'https://relay.example';
 
 /**
  * Wires the section: the line for this browser's system, the switch, each Copy; with `relay` (the
- * page's, from its build) the box's line at that relay and the key's line with `mark()`, the mark of
- * the key this tab holds now (its file is `bramble-owner-<mark>.key`); without, those two hidden.
+ * page's, from its build) the box's line at that relay and the line that joins it by a code; without,
+ * those two hidden.
  */
-export function takeItHome(relay: string | null, mark: () => string | null): void {
+export function takeItHome(relay: string | null): void {
   const home = document.getElementById('home');
   if (!home) return;
   home.dataset.meet = relay ? 'on' : 'off';
   const meet = home.querySelector<HTMLElement>('.step[data-line="meet"] .ln');
-  const enter = [...home.querySelectorAll<HTMLElement>('.step[data-line="enter"] .ln')];
   if (relay && meet) meet.textContent = (meet.textContent ?? '').replace(README_RELAY, relay);
   if (!relay) {
     const say = document.getElementById('homeSay');
     if (say) say.textContent = 'Run the same boxes on your machine.';
   }
-  const keyLine = () => {
-    const m = mark();
-    // The file the dialog's Download key saves (`expand.ts`), wherever the line names it.
-    if (m) for (const e of enter) e.textContent = (e.textContent ?? '').replace(/bramble-owner-[^ ]*?\.key/g, `bramble-owner-${m}.key`);
-  };
-  keyLine();
-  if (relay) window.setInterval(keyLine, 1_000);
   const tabs = [...home.querySelectorAll<HTMLButtonElement>('.ostabs button[data-os]')];
   const label = home.querySelector('.tlab');
   const show = (os: Os) => {

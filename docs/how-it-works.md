@@ -60,4 +60,6 @@ runs of power cuts and splits in two minutes, and any of them can be played agai
 and in tests it is simulated whole; on a real box its edge is a real network. [wasmshim](https://github.com/backkem/wasmshim) runs the workbench's Linux programs.
 [codelib](https://github.com/backkem/codelib) brings components into the browser, and JavaScript into an app.
 
+An app is a component too. [How an app travels](how-an-app-travels.md) says what each host gives it.
+
 [The design notes](README.md) say where this is going. [The decisions](decisions/README.md) say why each part is as it is.

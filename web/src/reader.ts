@@ -115,6 +115,8 @@ export interface Visit {
 export interface Sent {
   id: string;
   text: string;
+  /** The step the person was at when the run sent it. */
+  step: number;
   /** Where the person stood when the run sent it. */
   site: number;
   /** `sending` until an answer; then the app's: `safe` (copied), `stored` (saved, not yet copied); or `failed` (no answer, sent again by the run while it may). */
@@ -166,7 +168,7 @@ export interface View {
   incident: Incident | null;
   /** Since the last action: its label and the requests begun after it and answered. */
   since: { label: string; ok: number; total: number; /** When the action was carried out: only requests begun after it count. */ at: number };
-  /** 1: add a note; 2: pull a plug; 3: see; 4: done (the target's steps). */
+  /** 1: add a note; 2: pull a plug; 3: see; 4: add another, that box still off or not; 5: done. */
   step: number;
   stepFailed: boolean;
   /** The longest wait of a request answered in step 3, in ms. */
@@ -408,7 +410,7 @@ export class Reader {
     const act = a.action;
     const cause = `action ${act.kind}`;
     if (act.kind === 'note') {
-      v.sent.push({ id: act.id, text: act.text, site: v.visitorAt, state: 'sending', storedOn: null });
+      v.sent.push({ id: act.id, text: act.text, site: v.visitorAt, step: v.step, state: 'sending', storedOn: null });
       if (v.sent.length > KEEP.sent) v.sent.splice(0, v.sent.length - KEEP.sent);
       v.since = { label: 'since you added a note', ok: 0, total: 0, at };
       this.say(at, 'Adding your note.', `Sent from ${this.place(v.visitorAt)} to ${lanName(this.world.app)}, under an id the page chose, so sending it again is safe.`, cause);
@@ -914,6 +916,7 @@ export class Reader {
       if (board.notes.some((n) => n.id === sent.id && n.copied)) sent.state = 'safe';
       this.once(`shown:${sent.id}`, l.at, 'Your note is on the board.', `${T(this.place(s))}’s board shows it, served by ${board.by !== null ? `${this.name(board.by)}’s noticeboard` : 'the noticeboard'}.`, cause);
       if (v.step === 1) v.step = 2;
+      else if (v.step === 4 && sent.step >= 3) v.step = 5;
     }
     const apart = v.apart.find((p) => p.to === null);
     if (apart && board.begun >= apart.from) {

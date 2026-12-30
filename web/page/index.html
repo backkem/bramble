@@ -46,6 +46,7 @@
     <li data-n="1"><b>1</b><span>Write a note.</span></li>
     <li data-n="2"><b>2</b><span>Pull the plug on the box that serves it.</span></li>
     <li data-n="3"><b>3</b><span id="step3">See who answers.</span></li>
+    <li data-n="4"><b>4</b><span id="step4">Keep writing.</span></li>
   </ol>
   <p class="more" id="more" hidden>Now cut the internet between the two places, write a note at each, and join them again.</p>
 </div>
@@ -133,7 +134,7 @@
   </div>
   <div class="say">
     <h2 id="fliesTitle">One app. <em>Every screen.</em></h2>
-    <p>One file draws this on your own GPU, here, on a phone or in a window of its own.</p>
+    <p>Make it on your phone. Open it on your laptop. The mesh carries the app. Each device draws it on its own GPU.</p>
     <p class="press"><button type="button" class="cta" id="playFireflies">Chase the fireflies</button><button type="button" class="watch" data-film="fireflies">Watch the film</button></p>
   </div>
 </section>
@@ -147,14 +148,14 @@
       The lines are the public README's, which test/home.mjs compares them with; what follows
       each install line is the installer's own last lines, shortened where it says "…". On a page
       built with a relay (decision 0067, section 11.13) two more: a box that meets at this page's
-      relay, and the key this tab downloads, both filled in by src/home.ts.
+      relay, filled in by src/home.ts, and the line that joins it by this tab's code.
     -->
     <div class="two home" id="home" data-os="both">
       <div>
         <p class="cap">Run it yourself</p>
         <h2 class="hometitle">Take it home</h2>
         <p class="homep" id="homeSay">Run a box on your machine and join it to this tab’s mesh.</p>
-        <p class="homelinks"><!-- android --><a class="droid" href="https://github.com/backkem/bramble#on-your-phone">What the app does</a><!-- /android --><a class="pc" href="https://github.com/backkem/bramble#brambled-on-your-machine">What the installer does</a><a href="https://github.com/backkem/bramble/releases">Releases</a><a class="pc" href="https://github.com/backkem/bramble#try-it:~:text=The%20first%20five%20minutes">The first five minutes</a></p>
+        <p class="homelinks"><!-- android --><a class="droid" href="https://github.com/backkem/bramble#on-your-phone">What the app does</a><!-- /android --><a class="pc" href="https://github.com/backkem/bramble#brambled-on-your-machine">What the installer does</a><a href="https://github.com/backkem/bramble/releases">Releases</a><a class="pc" href="https://github.com/backkem/bramble/blob/main/docs/running-bramble.md#three-boxes-one-mesh">The first five minutes</a></p>
       </div>
       <div>
         <div class="term install" id="install">
@@ -166,7 +167,7 @@
             <p class="say">Android asks whether this browser may install apps.</p>
             <div class="meetonly">
               <p class="stepcap">2 · Join a mesh</p>
-              <p class="say">This page on a computer: Expand mesh, Add a phone. Scan it with the app.</p>
+              <p class="say">This page on a computer: Expand mesh, Add a device. Scan it with the app.</p>
             </div>
           </div>
           <!-- /android -->
@@ -191,16 +192,10 @@ bramble: to use it in this PowerShell window, run:
             <pre class="iline"><span class="ln">brambled --dir box --box 1 --meet https://relay.example --way-out 'any,loopback'</span></pre>
             <button type="button" class="copy" aria-label="Copy the line that starts a box">Copy</button>
           </div>
-          <div class="step meetonly" data-line="enter" data-os="unix">
-            <p class="stepcap">3 · In a second terminal, where Download key (Expand mesh) saved the file</p>
-            <pre class="iline"><span class="ln">chmod 600 bramble-owner-&lt;mark&gt;.key &amp;&amp; brambled ctl box enter bramble-owner-&lt;mark&gt;.key</span></pre>
-            <button type="button" class="copy" aria-label="Copy the macOS and Linux line that joins the box to this tab’s mesh">Copy</button>
-          </div>
-          <div class="step meetonly" data-line="enter" data-os="win">
-            <p class="stepcap">3 · In a second terminal, where Download key (Expand mesh) saved the file</p>
-            <p class="oscap">Windows, in PowerShell</p>
-            <pre class="iline"><span class="ln ps">brambled ctl box enter bramble-owner-&lt;mark&gt;.key</span></pre>
-            <button type="button" class="copy" aria-label="Copy the Windows line that joins the box to this tab’s mesh">Copy</button>
+          <div class="step meetonly" data-line="join">
+            <p class="stepcap">3 · Here: Expand mesh, Add a device, Copy code. Then in a second terminal:</p>
+            <pre class="iline"><span class="ln">brambled ctl box join</span></pre>
+            <button type="button" class="copy" aria-label="Copy the line that joins the box to this tab’s mesh">Copy</button>
           </div>
         </div>
         <p class="homeos" id="installWhere">It runs on a computer: Linux, macOS or Windows.</p>
